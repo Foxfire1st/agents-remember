@@ -1,0 +1,186 @@
+"""Guards for the declared dependency policy and its refresh automation.
+
+The policy page is only true while its carriers and automation say the same thing. These
+tests read the declarations, the Renovate configuration, the fallback workflow and the
+certification profile, and fail when one of them drifts from the documented rule.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import tomllib
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[2]
+RENOVATE = ROOT / ".github/renovate.json5"
+WORKFLOW = ROOT / ".github/workflows/dependency-refresh.yml"
+POLICY = ROOT / "docs/dependency-policy.md"
+MAIN = ROOT / ".dagger/src/agents_remember_quality/main.py"
+PROFILE = ROOT / "mcp/certification-profile-v1.json"
+MCP_PYPROJECT = ROOT / "mcp/pyproject.toml"
+DASHBOARD_PACKAGE = ROOT / "dashboard/package.json"
+PLUGIN_PACKAGE = ROOT / "mcp/src/agents_remember/package_data/paseo_plugin/package.json"
+
+HOST_RULE = 'description: "The Paseo host contract takes no ordinary version update"'
+
+
+def _playwright_pattern() -> str:
+    """The custom manager's regex, read from the JSON5 string that carries it."""
+
+    line = next(
+        one.strip().rstrip(",")
+        for one in RENOVATE.read_text(encoding="utf-8").splitlines()
+        if "mcr" in one and "playwright" in one and one.strip().startswith('"')
+    )
+    return json.loads(line)
+
+
+def _python_regex(pattern: str) -> str:
+    """Renovate's ``(?<name>...)`` spelling in Python's ``(?P<name>...)`` form."""
+
+    return re.sub(r"\(\?<([A-Za-z0-9_]+)>", r"(?P<\1>", pattern)
+
+
+def _values(document: Any, key: str) -> list[Any]:
+    """Every value under ``key`` in a nested JSON document."""
+
+    if isinstance(document, dict):
+        return [value for name, value in document.items() if name == key] + [
+            found for value in document.values() for found in _values(value, key)
+        ]
+    if isinstance(document, list):
+        return [found for value in document for found in _values(value, key)]
+    return []
+
+
+def test_the_playwright_regex_matches_the_module_and_the_profile() -> None:
+    pattern = _python_regex(_playwright_pattern())
+
+    for path in (MAIN, PROFILE):
+        text = path.read_text(encoding="utf-8")
+        match = re.search(pattern, text)
+        assert match is not None, f"{path} is not matched by the Renovate docker manager"
+        assert match.group("currentValue").endswith("-noble")
+        assert re.fullmatch(r"[0-9a-f]{64}", match.group("currentDigest"))
+
+
+def test_the_profile_digest_and_runtime_identity_carriers_match_the_image_reference() -> None:
+    document = json.loads(PROFILE.read_text(encoding="utf-8"))
+    references = _values(document, "imageReference")
+    assert len(references) == 1
+    reference = re.fullmatch(
+        r"mcr\.microsoft\.com/playwright:([^@]+)@sha256:([0-9a-f]{64})", references[0]
+    )
+    assert reference is not None
+    tag, digest = reference.groups()
+
+    assert set(_values(document, "imageDigest")) == {digest}
+    node_identities = {
+        value
+        for value in _values(document, "runtimeIdentity")
+        if value.startswith("node-playwright-")
+    }
+    assert node_identities == {f"node-playwright-{tag}"}
+
+
+def _module_playwright_image() -> str:
+    """The concatenated ``PLAYWRIGHT_IMAGE`` constant from the Dagger quality module."""
+
+    text = MAIN.read_text(encoding="utf-8")
+    declaration = re.search(r"PLAYWRIGHT_IMAGE = \(\s*(.*?)\s*\)", text, re.DOTALL)
+    assert declaration is not None
+    parts = re.findall(r'"([^"]*)"', declaration.group(1))
+    assert parts
+    return "".join(parts)
+
+
+def test_the_module_and_profile_playwright_carriers_agree() -> None:
+    image = _module_playwright_image()
+    module = re.fullmatch(r"mcr\.microsoft\.com/playwright:([^@]+)@sha256:([0-9a-f]{64})", image)
+    assert module is not None
+    module_tag, module_digest = module.groups()
+
+    document = json.loads(PROFILE.read_text(encoding="utf-8"))
+    references = _values(document, "imageReference")
+    assert references == [image]
+    reference = re.fullmatch(
+        r"mcr\.microsoft\.com/playwright:([^@]+)@sha256:([0-9a-f]{64})", references[0]
+    )
+    assert reference is not None
+    tag, digest = reference.groups()
+    assert (module_tag, module_digest) == (tag, digest)
+    assert set(_values(document, "imageDigest")) == {module_digest}
+    node_identities = {
+        value
+        for value in _values(document, "runtimeIdentity")
+        if value.startswith("node-playwright-")
+    }
+    assert node_identities == {f"node-playwright-{module_tag}"}
+
+
+def test_every_label_the_fallback_uses_is_created_by_the_fallback() -> None:
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    created = set(re.findall(r"gh label create\s+([A-Za-z0-9:_-]+)", workflow))
+    used = set(re.findall(r"--(?:label|add-label)\s+([A-Za-z0-9:_-]+)", workflow))
+
+    assert used <= created
+    assert "dependency-refresh/weekly" in workflow
+
+
+def test_the_host_contract_rule_allows_lockfile_maintenance_only() -> None:
+    renovate = RENOVATE.read_text(encoding="utf-8")
+    block = renovate.split(HOST_RULE, 1)[1].split("},", 1)[0]
+
+    assert 'matchUpdateTypes: ["major", "minor", "patch", "pin", "digest"]' in block
+    assert "lockFileMaintenance" not in block
+    assert "lockFileMaintenance: {" in renovate
+    assert "enabled: true" in renovate
+
+
+def test_the_osv_action_is_pinned_by_a_commit_digest() -> None:
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    assert re.search(
+        r"uses: google/osv-scanner-action/\.github/workflows/osv-scanner-reusable\.yml"
+        r"@[0-9a-f]{40}\s+# v2\.7\.1",
+        workflow,
+    )
+
+
+def test_declared_constraints_are_ranges_outside_the_documented_exact_pins() -> None:
+    mcp = tomllib.loads(MCP_PYPROJECT.read_text(encoding="utf-8"))
+    python_declared = list(mcp["project"]["dependencies"]) + list(
+        mcp["project"]["optional-dependencies"]["dev"]
+    )
+    assert [one for one in python_declared if "==" in one] == ["dagger-io==0.21.8"]
+
+    dashboard = json.loads(DASHBOARD_PACKAGE.read_text(encoding="utf-8"))
+    dashboard_declared = {**dashboard["dependencies"], **dashboard["devDependencies"]}
+    assert [
+        name for name, value in dashboard_declared.items() if re.fullmatch(r"[0-9][^/]*", value)
+    ] == []
+
+    plugin = json.loads(PLUGIN_PACKAGE.read_text(encoding="utf-8"))
+    plugin_exact = [
+        f"{name}:{value}"
+        for name, value in {
+            **plugin.get("dependencies", {}),
+            **plugin.get("devDependencies", {}),
+        }.items()
+        if re.fullmatch(r"[0-9][^/]*", value)
+    ]
+    assert plugin_exact == ["@getpaseo/plugin:0.16.2"]
+
+
+def test_the_policy_names_every_exact_carrier_it_keeps() -> None:
+    policy = POLICY.read_text(encoding="utf-8")
+    for token in (
+        "CODEX_VERSION",
+        "@getpaseo/plugin",
+        "dagger-io",
+        "o200k_base",
+        "PLAYWRIGHT_VERSION",
+        "imageDigest",
+    ):
+        assert token in policy
