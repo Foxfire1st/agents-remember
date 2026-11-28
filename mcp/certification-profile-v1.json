@@ -109,7 +109,7 @@
       ]
     }
   ],
-  "profileDigest": "71668e1f4ffe08d4ea6e013ae16cdc895041a9ed82e104963a676d07b0f1b3a1",
+  "profileDigest": "793b516ace0945525ad5c59c1392f53399774062d53cd119beb58f0afddca6c1",
   "profileId": "agents-remember-certification",
   "publishedArtifacts": [
     {
@@ -3177,7 +3177,7 @@
         "--output",
         "{selector-output}"
       ],
-      "configurationDigest": "cc7c81ddb64505a5459c2d7feca359582a7b70be8a3c1e71d34e8fb2a511d9dc",
+      "configurationDigest": "1cce91c136af63912e47b6bc430770dc7659c8641dd214039d14ecacc47a4fc3",
       "externalInputs": [],
       "inputUniverse": [
         "configuration and generated projections",

@@ -13,8 +13,10 @@ from pathlib import Path
 
 import pytest
 from agents_remember_test_support.code_quality.dependency_ownership import (
+    CERTIFICATION_PROFILE_PATH,
     CODEX_CONFIG_PATH,
     LAYERS_CONTRACT_PATH,
+    REPOSITORY_TEST_INPUT_CONSUMERS,
     DependencyOwnershipGraph,
 )
 from agents_remember_test_support.testing.catalog_canonical import read_catalog
@@ -47,6 +49,27 @@ def test_repository_inputs_reach_their_supported_consumers() -> None:
     assert not impact.global_invalidation
     assert consumer in impact.tests
     assert any(reason.kind.value == "declared-consumer" for reason in impact.reasons_for(consumer))
+
+
+@pytest.mark.integration
+def test_every_declared_test_consumer_exists_and_is_tracked() -> None:
+    # A declaration that outlives its test file must redden here instead of silently narrowing
+    # the selected population.
+    graph = DependencyOwnershipGraph(REPOSITORY_ROOT)
+    absent = sorted(
+        (source.as_posix(), consumer.as_posix())
+        for source, consumers in REPOSITORY_TEST_INPUT_CONSUMERS.items()
+        for consumer in consumers
+        if consumer not in graph.tracked_set or not (REPOSITORY_ROOT / consumer).is_file()
+    )
+    assert not absent, f"declared test consumers that do not exist or are not tracked: {absent}"
+
+
+@pytest.mark.integration
+def test_the_certification_profile_selector_resolves_every_observed_consumer() -> None:
+    graph = DependencyOwnershipGraph(REPOSITORY_ROOT)
+    impact = graph.resolve([CERTIFICATION_PROFILE_PATH])
+    assert impact.complete, [reason.render() for reason in impact.unresolved_inputs]
 
 
 @pytest.mark.integration
