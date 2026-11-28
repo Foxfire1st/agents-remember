@@ -51,10 +51,11 @@ the exact value necessary; a change to one of them moves every carrier in one ch
   `imageDigest` and `node-playwright-*` runtime identity. The tag and digest move together; a
   test compares the profile carriers with the module's image reference, so a one-carrier move
   fails before it lands.
-- **The Dagger toolchain.** `.dagger/src/agents_remember_quality/main.py` also declares the
-  Codex CLI at `CODEX_VERSION = "0.151.0"`. It is an exact tool pin because the certified
-  sandbox image and its protocol fixtures are measured against that release; it moves with the
-  Dagger toolchain change, not by a dependency update.
+- **The Dagger toolchain.** `.dagger/src/agents_remember_quality/main.py` also declares
+  `CODEX_VERSION`. It is an exact tool pin because the certified sandbox image and its protocol
+  fixtures are measured against that release; it moves with the Dagger toolchain change owned by
+  <!-- docs-check: identifier: the policy names the owning leaf of the exact Codex tool pin -->
+  leaf `261125-DEP-L20` (`DEP-R19`), not by a dependency update.
 - **Vendored data and parser measurements.** The `o200k_base` vocabulary SHA-256 in
   `mcp/src/agents_remember/models/tokens.py`, the kit hashes in
   `mcp/src/agents_remember/package_data/canvas/kit/manifest.json`, the language catalog lock
