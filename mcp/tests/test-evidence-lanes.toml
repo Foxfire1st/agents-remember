@@ -657,6 +657,7 @@ unit-regression = [
   "mcp/tests/test_terminal_notice_subject.py",
   "mcp/tests/test_terminal_preview_expectation.py",
   "mcp/tests/test_token_names.py",
+  "mcp/tests/test_tokens.py",
   "mcp/tests/test_tool_answer_guard.py",
   "mcp/tests/test_tool_answer_log.py",
   "mcp/tests/test_tool_answer_rows_citation.py",

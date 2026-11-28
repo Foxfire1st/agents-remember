@@ -21,11 +21,11 @@ classifiers = [
 dependencies = [
   # The SQLite binding of the derived knowledge index, the only knowledge dataset this package
   # creates (knowledge itself is text in Git, and a merge is a structural merge of those files).
-  # The release is pinned exactly because the index's schema relies on build-time SQLite
-  # features (STRICT tables, deferrable foreign keys, RAISE(ABORT) triggers, recursive CTEs)
-  # that have to be proven on each platform the package claims, rather than assumed from the
-  # upstream project.
-  "apsw==3.53.4.0",
+  # The lock resolves one release, while this constraint admits the rest of the 3.x line; the
+  # index's schema relies on build-time SQLite features (STRICT tables, deferrable foreign keys,
+  # RAISE(ABORT) triggers, recursive CTEs) that have to be proven on the locked release for each
+  # platform the package claims, rather than assumed from the upstream project.
+  "apsw>=3.53.4.0,<4",
   "mcp>=2.3.0,<3",
   "pydantic>=2,<3",
   "tiktoken>=0.12,<1",
@@ -53,7 +53,7 @@ dev = [
   "pytest-xdist>=3,<4",
   "pyrefly>=1.5.0,<2",
   "radon>=6,<7",
-  "ruff==0.16.1",
+  "ruff>=0.16.1,<0.17",
 ]
 
 [project.scripts]

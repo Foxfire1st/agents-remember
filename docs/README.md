@@ -104,6 +104,8 @@ documentation for language models.
 is the page for work on the product itself. These pages add to it:
 
 - [Release Checklist](release-checklist.md)
+- [Dependency policy](dependency-policy.md) states the declared-range and exact-lock rule, the
+  documented exceptions and the weekly refresh paths.
 - [Benchmark Methodology](benchmarks-methodology.md)
 - [Python test policy and commands](design/python-pytest-bootstrap.md) states how the Python
   tests of the product's repository are admitted, selected and run.

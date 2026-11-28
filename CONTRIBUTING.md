@@ -126,6 +126,14 @@ a code repository with the id `agents-remember`. An agent then reads the card of
 edits, and your memory updates travel with your code change.
 [Getting Started](docs/getting-started.md) tells how to set up a coordination root.
 
+## Dependencies and lock refresh
+
+A declared dependency is a range; a lockfile is exact. The rule, the documented exact-pin
+exceptions and the two refresh paths are in [Dependency policy](docs/dependency-policy.md).
+Change a declaration, then regenerate its lock (`uv lock` or
+`npm install --package-lock-only`); never edit a lockfile by hand. The release checklist adds
+the release-time checks in [the dependency section](docs/release-checklist.md#dependencies).
+
 ## Generated copies
 
 The package carries copies of files whose source lies elsewhere in the repository. Change the

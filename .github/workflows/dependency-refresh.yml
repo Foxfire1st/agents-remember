@@ -1,0 +1,125 @@
+name: Dependency refresh
+
+# The fallback for a repository without the Renovate GitHub App: refresh the
+# lockfiles inside their declared ranges, open one pull request, and scan the
+# result. Renovate is the preferred route; this workflow is safe to keep
+# alongside it because it skips while any dependency pull request is open.
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: dependency-refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    name: Refresh locks within declared ranges
+    runs-on: ubuntu-latest
+    outputs:
+      branch: ${{ steps.publish.outputs.branch }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Read the uv minor line from the runtime contract
+        id: runtime-contract
+        run: |
+          . scripts/python-runtime-contract.env
+          printf 'uv-version=%s.x\n' "$AR_UV_VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: ${{ steps.runtime-contract.outputs.uv-version }}
+          enable-cache: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+
+      - name: Skip while a dependency pull request is already open
+        id: open-pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          open=$(gh pr list --state open --limit 100 \
+            --json headRefName,labels \
+            --jq '[.[] | select(
+              .headRefName == "dependency-refresh/weekly"
+              or (.headRefName | startswith("renovate/"))
+              or ([.labels[].name] | any(. == "dependencies" or . == "dependency-refresh"))
+            )] | length')
+          if [ "$open" -ne 0 ]; then
+            printf 'skip=true\n' >> "$GITHUB_OUTPUT"
+            echo "An open dependency pull request exists; the weekly refresh stays idle."
+          fi
+
+      - name: Refresh the Python lock
+        if: steps.open-pr.outputs.skip != 'true'
+        working-directory: mcp
+        run: uv lock --upgrade
+
+      - name: Refresh the dashboard lock
+        if: steps.open-pr.outputs.skip != 'true'
+        working-directory: dashboard
+        run: npm update --package-lock-only --ignore-scripts
+
+      - name: Open or update the one refresh pull request
+        id: publish
+        if: steps.open-pr.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if git diff --quiet -- mcp/uv.lock dashboard/package-lock.json; then
+            echo "No lock changed inside the declared ranges."
+            exit 0
+          fi
+          git config user.name "agents-remember dependency refresh"
+          git config user.email "actions@users.noreply.github.com"
+          gh auth setup-git
+          git switch -c dependency-refresh/weekly
+          git add mcp/uv.lock dashboard/package-lock.json
+          git commit -m "Refresh dependency locks"
+          git push --force origin dependency-refresh/weekly
+          gh label create dependency-refresh --color BFD4F2 \
+            --description "Automated dependency refresh" 2>/dev/null || true
+          body=$(printf '%s\n' \
+            "Refresh of \`mcp/uv.lock\` and \`dashboard/package-lock.json\` inside their declared ranges." \
+            "" \
+            "No declaration changed; the Paseo host contract is untouched. Review the resolved" \
+            "updates and the checks before merging.")
+          if ! gh pr create --base main --head dependency-refresh/weekly \
+            --title "Refresh dependency locks" --body "$body" \
+            --label dependency-refresh --label dependencies; then
+            gh pr reopen dependency-refresh/weekly 2>/dev/null || true
+            gh pr edit dependency-refresh/weekly \
+              --add-label dependency-refresh --add-label dependencies
+          fi
+          printf 'branch=%s\n' "dependency-refresh/weekly" >> "$GITHUB_OUTPUT"
+
+  scan:
+    name: Scan the refreshed locks
+    needs: refresh
+    if: always()
+    permissions:
+      contents: read
+    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@v2.7.1
+    with:
+      ref: ${{ needs.refresh.outputs.branch }}
+      scan-args: |-
+        --lockfile=mcp/uv.lock
+        --lockfile=dashboard/package-lock.json
+        --lockfile=mcp/src/agents_remember/package_data/paseo_host/package-lock.json
+      upload-sarif: false
+      fail-on-vuln: true
