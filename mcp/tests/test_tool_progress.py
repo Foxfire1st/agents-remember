@@ -1,4 +1,4 @@
-"""Progress bridge, heartbeat, phase timings, and the write-lock wait (DEP-R05b)."""
+"""Progress bridge, heartbeat, phase timings, and the write-lock wait."""
 
 from __future__ import annotations
 
