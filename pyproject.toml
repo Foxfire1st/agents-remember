@@ -107,6 +107,12 @@ missing-argument = false
 branch = true
 # Real Python children contribute to delivery coverage; ordinary pytest remains unmeasured.
 patch = ["subprocess"]
+# Coverage 7.17.5 defaults to sysmon on CPython 3.14. That core cannot switch dynamic
+# contexts, which pytest-cov does per test under xdist for --cov-context=test; with
+# filterwarnings = error every switch becomes a setup error and writes one full
+# report-log traceback per test. ctrace supports dynamic contexts and keeps the retry
+# proof exact, so select it rather than let the version-dependent default choose.
+core = "ctrace"
 
 [tool.agents_remember]
 # S4 (260731-EFA-L7): armed at full scope after L16 landed and worktree_sync completed
