@@ -1,10 +1,8 @@
 """Guards for the response token-accounting engine.
 
-These are the direct tests that were removed with the rest of the old token module in
-``d36109038``. The vendored-vocabulary guard they carried lives in ``test_cold_start.py``
-and is not repeated here; this module keeps the two contracts that only the engine can
-prove: each counter names what it is, and a finalized payload's ``tokens`` field recounts
-to itself.
+These are the direct tests for the two contracts only the engine can prove: each counter
+names what it is, and a finalized payload's ``tokens`` field recounts to itself. The
+vendored-vocabulary guard lives in ``test_cold_start.py`` and is not repeated here.
 """
 
 from __future__ import annotations

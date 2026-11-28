@@ -854,6 +854,7 @@ architecture-fitness = [
   "mcp/tests/test_atomic_write.py",
   "mcp/tests/test_dependency_facts_store.py",
   "mcp/tests/test_dependency_ownership_ast_helpers.py",
+  "mcp/tests/test_dependency_refresh_automation.py",
   "mcp/tests/test_evidence_lanes.py",
   "mcp/tests/test_file_size_detector.py",
   "mcp/tests/test_instrument_discipline.py",

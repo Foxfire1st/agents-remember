@@ -27,13 +27,15 @@
       dependencyDashboardApproval: true,
     },
     {
-      // The host contract and its npm lock move together through the release
-      // checklist; no dependency update may change one of them alone.
-      description: "The Paseo host contract moves only as one coordinated change",
+      // The host contract's exact version is not opened to an ordinary Renovate
+      // update. Lockfile maintenance stays enabled: it re-resolves the lock from
+      // the unchanged package.json and cannot move the pinned host version.
+      description: "The Paseo host contract takes no ordinary version update",
       matchFileNames: [
         "mcp/src/agents_remember/package_data/paseo_host/package.json",
         "mcp/src/agents_remember/package_data/paseo_host/package-lock.json",
       ],
+      matchUpdateTypes: ["major", "minor", "patch", "pin", "digest"],
       enabled: false,
     },
     {
@@ -46,10 +48,13 @@
   customManagers: [
     {
       customType: "regex",
-      description: "The Dagger Playwright image tag and digest",
-      managerFilePatterns: ["/^\\.dagger/src/agents_remember_quality/main\\.py$/"],
+      description: "The Dagger Playwright image tag and digest in the module and the profile",
+      managerFilePatterns: [
+        "/^\\.dagger/src/agents_remember_quality/main\\.py$/",
+        "/^mcp/certification-profile-v1\\.json$/",
+      ],
       matchStrings: [
-        "mcr\\.microsoft\\.com/playwright:(?<currentValue>[0-9.]+-noble)@[\"\\s]*sha256:(?<currentDigest>[0-9a-f]{64})",
+        "mcr\\.microsoft\\.com/playwright:v?(?<currentValue>[0-9.]+-noble)@[\"\\s]*sha256:(?<currentDigest>[0-9a-f]{64})",
       ],
       datasourceTemplate: "docker",
       depNameTemplate: "mcr.microsoft.com/playwright",
