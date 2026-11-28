@@ -6171,7 +6171,7 @@
     "every_other_role": 3742,
     "orchestrator": 3800
   },
-  "current_step_ceiling_words": 2500,
+  "current_step_ceiling_words": 2750,
   "current_digest_ceiling_words": 2327,
   "new_source_budgets": {
   "templates/file-card.md": 121,
