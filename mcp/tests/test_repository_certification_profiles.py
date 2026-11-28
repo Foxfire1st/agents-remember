@@ -26,11 +26,15 @@ from agents_remember.certification.repository_profiles import (
     validate_repository_profile,
 )
 from agents_remember.certification.repository_profiles.models import (
+    RepositoryCertificationProfile,
     RepositoryGateSelection,
 )
 from agents_remember.errors import CertificationProfileError
 from agents_remember.models.certification.base import RailIdentity
 from agents_remember_test_support.code_quality import profile_selection
+from agents_remember_test_support.code_quality.dependency_ownership import (
+    ownership_configuration_digest,
+)
 from repository_profile_test_support import (
     NODE_FIXTURE,
     RUST_FIXTURE,
@@ -356,3 +360,43 @@ def test_invalid_graphs_refuse_before_plan_compilation(mutation: str, expected: 
             candidate_identity=_CANDIDATE,
         )
     assert expected in _finding_codes(raised.value)
+
+
+_REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _shipped_profile() -> RepositoryCertificationProfile:
+    return RepositoryCertificationProfile.model_validate(
+        json.loads((_REPOSITORY_ROOT / "mcp" / "certification-profile-v1.json").read_text())
+    )
+
+
+def test_shipped_profile_selector_digest_matches_its_ownership_authority(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(_REPOSITORY_ROOT)
+    profile = _shipped_profile()
+
+    assert profile.selectors[0].configurationDigest == ownership_configuration_digest()
+
+
+def test_targeted_selection_omits_full_tree_layering_but_full_keeps_it() -> None:
+    profile = _shipped_profile()
+    canonical = canonicalize_repository_profile(profile)
+    targeted = compile_repository_profile_plan(
+        canonical,
+        selection_id="closeout-targeted",
+        candidate_identity=_CANDIDATE,
+    )
+    full = compile_repository_profile_plan(
+        canonical,
+        selection_id="closeout-full",
+        candidate_identity=_CANDIDATE,
+    )
+
+    targeted_gate_one = {rail.identity.railId for rail in targeted.gates[0].rails}
+    full_gate_one = {rail.identity.railId for rail in full.gates[0].rails}
+    assert "layering" not in targeted_gate_one
+    assert "layering" in full_gate_one
+    assert len(targeted_gate_one) == 21
+    assert len(full_gate_one) == 22
