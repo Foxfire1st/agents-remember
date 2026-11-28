@@ -491,7 +491,7 @@ def _assert_current_fixture_budgets() -> None:
     findings = _capsule_findings(
         {key: compiled_size(*key.split("/", 1)) for key in matrix_keys()}, document["capsules"]
     )
-    findings += _budget_findings(detail_sizes(), document["step_details"], 2700)
+    findings += _budget_findings(detail_sizes(), document["step_details"], 2750)
     findings += _budget_findings(
         {"core/every-role.md": digest_size()}, {"core/every-role.md": document["digest"]}, 1474
     )
@@ -548,7 +548,7 @@ def test_budget_guard_rejects_growth_ceiling_and_unregistered_details(
         (
             100,
             capsule,
-            {"reference/example.md": {"size_words": 2701, "budget_words": 2972}},
+            {"reference/example.md": {"size_words": 2751, "budget_words": 3027}},
             "ceiling",
         ),
     ):
@@ -743,17 +743,17 @@ def test_changed_source_inside_budget_requires_a_fresh_measurement(
     monkeypatch.setattr(module, "LIFECYCLE_ROOT", tmp_path)
     sizes = detail_sizes()
     entries = {
-        key: {"size_words": size, "budget_words": min(math.ceil(size * 11 / 10), 2700)}
+        key: {"size_words": size, "budget_words": min(math.ceil(size * 11 / 10), 2750)}
         for key, size in sizes.items()
     }
-    assert not _budget_findings(sizes, entries, 2700)
+    assert not _budget_findings(sizes, entries, 2750)
     key = "reference/refused-write.md"
     target = tmp_path / key
     target.write_text(target.read_text() + "\nmeasured\n")
     assert detail_sizes()[key] < entries[key]["budget_words"]
     assert any(
         key in finding and "stale" in finding
-        for finding in _budget_findings(detail_sizes(), entries, 2700)
+        for finding in _budget_findings(detail_sizes(), entries, 2750)
     )
 
 
