@@ -9,13 +9,14 @@ from pathlib import Path
 
 import pytest
 from agents_remember.application import review_frame_store as store
+from agents_remember.application import review_side_open
 from agents_remember.application.review_evidence_adapter import prepare_evidence
 from agents_remember.application.review_evidence_read import read_bound_source
 from agents_remember.application.review_evidence_relations import read_bound_relationships
+from agents_remember.application.review_side_build import SideOutcome
 from agents_remember.application.review_tree_comparison import reopened_trees, write_files_tree
 from agents_remember.memory.knowledge_index import KnowledgeIndex, KnowledgeIndexCache
 from agents_remember.memory.knowledge_index import cache as cache_owner
-from agents_remember.memory.knowledge_index.tree import MemoryTreeError
 from test_review_evidence_packet import (
     FAMILY,
     INVARIANT,
@@ -215,10 +216,17 @@ def test_f16_real_partial_index_cold_rebuild_and_historical_packet(world, tmp_pa
 
 
 def test_f16_failed_cache_build_keeps_the_owners_reason(world, tmp_path, monkeypatch) -> None:
-    def failed_build(*_args, **_kwargs):
-        raise MemoryTreeError("fixture index build failed")
+    def parent_build(*_args, **_kwargs):
+        pytest.fail("a cold pair is built in its children, never in this interpreter")
 
-    monkeypatch.setattr(cache_owner, "build_index", failed_build)
+    def failed_pair(_cache_directory, _repository, trees):
+        return {
+            side: SideOutcome(kind="unavailable", detail="fixture index build failed")
+            for side in trees
+        }
+
+    monkeypatch.setattr(cache_owner, "build_index", parent_build)
+    monkeypatch.setattr(review_side_open, "build_side_pair", failed_pair)
     trees = reopened_trees(tmp_path / "failed-cache", world["record"], None)
     assert trees.after.wire.state == "unavailable-history"
     assert trees.after.database is None

@@ -558,6 +558,7 @@ unit-regression = [
   "mcp/tests/test_review_result_blocks_through_real_tools.py",
   "mcp/tests/test_review_route_refusals.py",
   "mcp/tests/test_review_shared_preparation.py",
+  "mcp/tests/test_review_side_build.py",
   "mcp/tests/test_review_state.py",
   "mcp/tests/test_review_subject_catalogue.py",
   "mcp/tests/test_review_supplemental_evidence.py",

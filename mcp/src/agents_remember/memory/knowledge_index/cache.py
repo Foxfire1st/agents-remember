@@ -9,8 +9,10 @@
   built for that key, is reused; any other file at that name is rebuilt. A build writes a temporary
   file in the same directory and renames it into place, so a reader never sees a half-built index.
   On a miss, callers in one process share the result of one build per destination. Cold lookups
-  take one lock per cache directory and recheck for reuse after entering it. If exclusion is
-  unavailable or the lock wait reaches 60 seconds, the build still runs once within its process.
+  take one lock per index destination and recheck for reuse after entering it, so two destinations
+  build at once while callers for one destination take turns. Publication and eviction take one
+  directory guard, which never covers the build itself. If exclusion is unavailable or the lock
+  wait reaches 60 seconds, the build still runs once within its process.
   A process without a loaded source digest never reuses a file; its private namespace is unique
   and its files remain available to readers that reopen the dataset, under the same eviction.
 * **Freshness.** A lookup against a working tree recomputes the tree's key first
@@ -25,8 +27,9 @@
   process cannot be checked or another live process has taken its PID, its file stays until
   that process is known to have ended.
 
-SQLite indexes can be rebuilt from their source trees. Keep ``.build.lock`` and the cache directory
-in place while any process can use the cache.
+SQLite indexes can be rebuilt from their source trees. Keep the cache directory and its empty
+``.<destination>.build.lock`` and ``.evict.lock`` files in place while any process can use the
+cache: removing a lock file would let two callers hold two different files for one resource.
 """
 
 from __future__ import annotations
@@ -37,7 +40,7 @@ import re
 import stat
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from dataclasses import dataclass
 from functools import partial
@@ -68,7 +71,10 @@ DEFAULT_MAX_AGE_SECONDS: Final = 14 * 24 * 60 * 60
 DEFAULT_MAX_BYTES: Final = 1024 * 1024 * 1024
 _SUFFIX: Final = ".sqlite"
 _USAGE_SUFFIX: Final = ".used"
-_BUILD_LOCK_RESOURCE: Final = ".build"
+# One build lock per index destination, beside the index; ``.evict`` is the directory-level guard
+# that orders publication and eviction only.
+_BUILD_LOCK_SUFFIX: Final = ".build"
+_EVICT_LOCK_RESOURCE: Final = ".evict"
 _BUILD_LOCK_WAIT_SECONDS: Final = 60
 _TEMP_NAME = re.compile(r"\.(?:[0-9a-f]{40}|[0-9a-f]{64})\.([1-9][0-9]*)\.[0-9]+\.tmp")
 _builds: dict[Path, Future[None]] = {}
@@ -102,6 +108,52 @@ def _open_cached_index(path: Path, key: str) -> KnowledgeIndex | None:
         return KnowledgeIndex(path, expected_key=key)
     except IndexMismatchError:
         return None
+
+
+def _git_tree_id(repository: Path, revision: str) -> str:
+    """The tree id ``revision`` names in ``repository``; a revision with no tree is refused here."""
+
+    resolved = run_git(
+        repository,
+        ["--no-replace-objects", "rev-parse", "--verify", "--quiet", f"{revision}^{{tree}}"],
+    )
+    if resolved.returncode != 0:
+        raise MemoryTreeError(f"{revision!r} names no Git tree in {repository}")
+    return resolved.stdout.strip()
+
+
+def _build_lock_path(destination: Path) -> Path:
+    """The one build lock of one index destination: the resource beside the index it writes.
+
+    :func:`exclusive_file_lock` guards a resource through its ``.lock`` sibling, so a destination
+    ``<namespace>--<key>.sqlite`` builds under ``.<namespace>--<key>.build.lock``. The name derives
+    from the destination, so two destinations never share a lock and a later build of one
+    destination takes the same lock again.
+    """
+
+    return destination.with_name(f".{destination.stem}{_BUILD_LOCK_SUFFIX}")
+
+
+@contextlib.contextmanager
+def _directory_guard(directory: Path) -> Iterator[None]:
+    """Order publication and eviction across destinations without serializing their builds.
+
+    Each build does its expensive work under its own destination lock; only the rename into place
+    and the pruning take this guard, so one build's eviction never runs beside another's
+    publication. An ineffective guard leaves both safe to run on their own, exactly as an
+    unavailable build lock does.
+    """
+
+    with contextlib.ExitStack() as lock:
+        with contextlib.suppress(LockCapabilityError):
+            lock.enter_context(
+                exclusive_file_lock(
+                    directory / _EVICT_LOCK_RESOURCE,
+                    "knowledge index eviction",
+                    deadline=time.monotonic() + _BUILD_LOCK_WAIT_SECONDS,
+                )
+            )
+        yield
 
 
 def _claim_build(destination: Path) -> tuple[Future[None], bool]:
@@ -176,17 +228,31 @@ class KnowledgeIndexCache:
     def for_git_tree(self, repository: Path, revision: str) -> KnowledgeIndex:
         """Open the index of the Git tree ``revision`` names, read through Git objects."""
 
-        resolved = run_git(
-            repository,
-            ["--no-replace-objects", "rev-parse", "--verify", "--quiet", f"{revision}^{{tree}}"],
-        )
-        if resolved.returncode != 0:
-            raise MemoryTreeError(f"{revision!r} names no Git tree in {repository}")
-        key = resolved.stdout.strip()
+        key = _git_tree_id(repository, revision)
         return self._lookup(key, partial(git_tree_snapshot, repository, key))
+
+    def misses_shared_index(self, repository: Path, revision: str) -> bool:
+        """Whether a build here could publish an index another reader reuses for this tree.
+
+        It asks the question ``for_git_tree`` asks first -- is there a valid file of this build's
+        namespace for the tree's key -- without capturing the tree, touching the usage marker or
+        building anything. A process without a loaded source digest reuses nothing (its namespace
+        is its own), so it answers False: there is no shared index to wait for.
+        """
+
+        key = _git_tree_id(repository, revision)
+        if self._build_digest is None:
+            return False
+        return _open_cached_index(self.path_for(key), key) is None
 
     def evict(self, *, keep: Path | None = None) -> list[Path]:
         """Remove unused and excess indexes, and prune abandoned build files."""
+
+        with _directory_guard(self.directory):
+            return self._evict(keep=keep)
+
+    def _evict(self, *, keep: Path | None = None) -> list[Path]:
+        """The pruning itself; its callers hold the directory guard that orders publication."""
 
         self._prune_usage()
         self._prune_temporary()
@@ -240,12 +306,13 @@ class KnowledgeIndexCache:
     def _build_cold(
         self, key: str, capture: Callable[[], MemoryTreeSnapshot]
     ) -> KnowledgeIndex | MemoryTreeSnapshot:
+        destination = self.path_for(key)
         with contextlib.ExitStack() as lock:
             # The timeout is a capability-error subclass. Both leave the local flight in charge.
             with contextlib.suppress(LockCapabilityError):
                 lock.enter_context(
                     exclusive_file_lock(
-                        self.directory / _BUILD_LOCK_RESOURCE,
+                        _build_lock_path(destination),
                         "knowledge index build",
                         deadline=time.monotonic() + _BUILD_LOCK_WAIT_SECONDS,
                     )
@@ -276,17 +343,22 @@ class KnowledgeIndexCache:
             _active_temps.add(temporary)
         try:
             report = build_index(snapshot, temporary)
-            os.replace(temporary, destination)
+            # The rename, the open and the pruning take turns across destinations: a build's
+            # eviction must never unlink another build's index between its publication and its
+            # open. The build's own work stays outside this guard.
+            with _directory_guard(self.directory):
+                os.replace(temporary, destination)
+                self.last_outcome = CacheOutcome(key=snapshot.key, reused=False, report=report)
+                _touch_usage(destination)
+                index = KnowledgeIndex(destination, expected_key=snapshot.key)
+                self._evict(keep=destination)
+                return index
         finally:
             try:
                 _unlink(temporary)
             finally:
                 with _active_temps_guard:
                     _active_temps.remove(temporary)
-        self.last_outcome = CacheOutcome(key=snapshot.key, reused=False, report=report)
-        _touch_usage(destination)
-        self.evict(keep=destination)
-        return KnowledgeIndex(destination, expected_key=snapshot.key)
 
     def _prune_usage(self) -> None:
         """A usage hint has no life after its index; deletion is safe for links too."""

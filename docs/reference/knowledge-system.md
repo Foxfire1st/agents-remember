@@ -381,8 +381,10 @@ only when both match, or rebuilds it; deleting the cache loses no authored knowl
 Do not stage or hand-edit it.
 
 On a cache miss, callers in one process wait for the build of the same index.
-One file lock per cache directory serializes cold builds, with process-local coordination
-if the file lock cannot exclude or the 60-second wait expires.
+One file lock per index destination serializes cold builds of that destination, so two
+different destinations build at once, with process-local coordination if the file lock
+cannot exclude or the 60-second wait expires. Publishing an index and evicting take one
+directory guard, which never covers a build.
 After a build, eviction removes temporary files whose builders are known to be gone.
 
 The build's identity is the package's source digest held by the process from its start,
