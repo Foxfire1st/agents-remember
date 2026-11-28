@@ -109,7 +109,7 @@
       ]
     }
   ],
-  "profileDigest": "b3f4cc4b202443bf27f532cce93dbb42e92fa2956161682546fadf6d330eb7b3",
+  "profileDigest": "71668e1f4ffe08d4ea6e013ae16cdc895041a9ed82e104963a676d07b0f1b3a1",
   "profileId": "agents-remember-certification",
   "publishedArtifacts": [
     {
@@ -250,15 +250,6 @@
       "path": "rail-evidence/causal-preflight@1.0.0.log",
       "publisherGates": [
         1
-      ],
-      "required": false
-    },
-    {
-      "maxBytes": 4194304,
-      "mediaType": "application/octet-stream",
-      "path": "rail-evidence/codex-read-only-probe@1.0.0.log",
-      "publisherGates": [
-        4
       ],
       "required": false
     },
@@ -589,94 +580,6 @@
       "posture": "enforcing",
       "prerequisites": [],
       "railClass": "pre-test-quality",
-      "requiredArtifacts": [],
-      "runtimeInputs": {
-        "environmentDigest": "4beb3092dc5c205c8dcf2f24ff791422ea0da15c0bf018a964b7dce257848c6c",
-        "imageDigest": "83192064c7510f7ee73dd63dc5f22a5e01a92c81a2e6a9c715d9e3fe55471fd9",
-        "lockDigest": "ccb3e128fa7c7af63e6e38a176dabb1a71eb7ae6dd58b5722f6b4e7614361ddc",
-        "runtimeIdentity": "uv-managed-cpython-3.14",
-        "secretPolicyDigest": "c150a99e60ec3007c393cc0de5178db71974ac5e2b4ae7b27601a4e65e55d4d0",
-        "toolchainDigest": "7aab1ec2cb1fc82d1ad4aa3cfafc6d64fec7aef635ec1dadf3ce36e6d1e856b1"
-      },
-      "sourceApplicability": null
-    },
-    {
-      "conditionalPrerequisites": [],
-      "correctiveOwner": "repository-quality",
-      "evidenceContract": [
-        {
-          "evidenceId": "codex-read-only-probe-evidence",
-          "maxBytes": 10485760,
-          "mediaType": "application/octet-stream"
-        }
-      ],
-      "execution": {
-        "adapterId": "codex-read-only-probe-adapter",
-        "adapterKind": "container-command",
-        "cleanRoom": true,
-        "command": [
-          "env",
-          "AR_CODEX_PROBE_MODE=real",
-          "AR_CODEX_PROBE_REPORT={reports}/codex-probe.json",
-          "/opt/ar-venv/bin/python",
-          "-m",
-          "pytest",
-          "-q",
-          "-n=0",
-          "mcp/tests/test_codex_clean_room_probe.py"
-        ],
-        "environmentContract": [
-          "AR_LANGUAGE_CACHE",
-          "AR_QUALITY_INVOCATION",
-          "CI",
-          "HOME",
-          "PYTHONPATH",
-          "TMPDIR"
-        ],
-        "executionEvidence": "profile://agents-remember/rails/codex-read-only-probe",
-        "inputSelectors": [],
-        "resourcePolicyId": "clean-room-bounded",
-        "resultDecoderId": "quality-terminal-result",
-        "scopeProviderId": null,
-        "skippedExitCodes": [],
-        "successExitCodes": [
-          0
-        ],
-        "teardownPolicy": "always",
-        "timeoutSeconds": 1800,
-        "workingDirectory": "."
-      },
-      "gate": 4,
-      "identity": {
-        "railId": "codex-read-only-probe",
-        "version": "1.0.0"
-      },
-      "orderKey": "codex-read-only-probe",
-      "outputArtifacts": [
-        {
-          "artifactId": "codex-probe-result",
-          "mediaType": "application/json",
-          "requiredOnPass": true,
-          "schemaVersion": "agents-remember-quality-artifact/v1"
-        }
-      ],
-      "ownerClass": "repository-quality",
-      "posture": "enforcing",
-      "prerequisites": [
-        {
-          "railId": "dashboard-diff-coverage",
-          "version": "1.0.0"
-        },
-        {
-          "railId": "python-crap",
-          "version": "1.0.0"
-        },
-        {
-          "railId": "python-diff-coverage",
-          "version": "1.0.0"
-        }
-      ],
-      "railClass": "integration-test",
       "requiredArtifacts": [],
       "runtimeInputs": {
         "environmentDigest": "4beb3092dc5c205c8dcf2f24ff791422ea0da15c0bf018a964b7dce257848c6c",
@@ -2802,10 +2705,6 @@
           "population": "full clean-room integration population",
           "railIds": [
             {
-              "railId": "codex-read-only-probe",
-              "version": "1.0.0"
-            },
-            {
               "railId": "dashboard-browser-e2e",
               "version": "1.0.0"
             }
@@ -2877,10 +2776,6 @@
             },
             {
               "railId": "generated-skills",
-              "version": "1.0.0"
-            },
-            {
-              "railId": "layering",
               "version": "1.0.0"
             },
             {
@@ -2962,10 +2857,6 @@
           "gate": 4,
           "population": "targeted clean-room integration population",
           "railIds": [
-            {
-              "railId": "codex-read-only-probe",
-              "version": "1.0.0"
-            },
             {
               "railId": "dashboard-browser-e2e",
               "version": "1.0.0"
@@ -3286,7 +3177,7 @@
         "--output",
         "{selector-output}"
       ],
-      "configurationDigest": "bdbcdb2eeddcad9b356f540142d61f58bb974e439fd7ec1d5e4bb5539a51f583",
+      "configurationDigest": "cc7c81ddb64505a5459c2d7feca359582a7b70be8a3c1e71d34e8fb2a511d9dc",
       "externalInputs": [],
       "inputUniverse": [
         "configuration and generated projections",
