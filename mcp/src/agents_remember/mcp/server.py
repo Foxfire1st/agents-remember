@@ -32,6 +32,7 @@ from agents_remember.application.tool_answer_log import (
     tool_call_context,
 )
 from agents_remember.application.tool_build_currentness import tool_build_currentness
+from agents_remember.application.tool_progress import CallProgress
 from agents_remember.canvas.explainer_answers import refusal
 from agents_remember.canvas.explainer_binding import LaunchedSeat, require_launched_seat
 from agents_remember.canvas.explainer_state import ExplainerRefused
@@ -69,6 +70,7 @@ from .thread_workers import (
     run_in_request_thread,
     track_worker_cancellation,
 )
+from .tool_progress import tool_progress_scope
 from .tool_results import build_early_refusal_result, structured_output_spec
 from .tool_wrapper import RegisteredToolPolicy, wrap_registered_tool
 
@@ -186,9 +188,15 @@ class AgentsRememberMCP(MCPServer[Any]):
         arguments: dict[str, Any],
         context: Context[Any, Any] | None = None,
     ) -> CallToolResult | InputRequiredResult:
+        progress = CallProgress()
         try:
             with request_memo_scope():
-                return await self._execute_tool_call(name, arguments, context)
+                # The progress reporter is drained inside the memo scope, before that scope
+                # closes and before the allocator trim runs after it.
+                async with tool_progress_scope(context, progress=progress):
+                    return await self._execute_tool_call(
+                        name, arguments, context, progress=progress
+                    )
         finally:
             from agents_remember.serving import heap_diag  # noqa: PLC0415
 
@@ -200,6 +208,8 @@ class AgentsRememberMCP(MCPServer[Any]):
         name: str,
         arguments: dict[str, Any],
         context: Context[Any, Any] | None = None,
+        *,
+        progress: CallProgress | None = None,
     ) -> CallToolResult | InputRequiredResult:
         # Fallback post-discovery start for a client that never lists tools; the once-only
         # latch runs the outside-scratch sweep and (when autoStart is true) dashboard
@@ -209,7 +219,7 @@ class AgentsRememberMCP(MCPServer[Any]):
         # Record every call (including raised dispatch refusals) to the daily tool log.
         with (
             definition_scope(),
-            tool_call_context(name, arguments, config=config),
+            tool_call_context(name, arguments, config=config, progress=progress),
             track_worker_cancellation(
                 partial(_log_raised_tool_call, name, arguments, config, request_cancelled=True),
                 partial(_log_cancelled_wait, name, arguments, config, "worker-thread"),
@@ -380,6 +390,7 @@ def _log_failed_tool_call(
                 keep_days=dest.keep_days,
                 max_bytes=dest.max_bytes,
                 enclosure_max_bytes=dest.enclosure_max_bytes,
+                phase_timings_ms=tuple(call.phase_timings_ms()) if call else (),
             )
         )
 

@@ -501,6 +501,7 @@ def complete_tool_response(
         keep_days=dest.keep_days,
         max_bytes=dest.max_bytes,
         enclosure_max_bytes=dest.enclosure_max_bytes,
+        phase_timings_ms=tuple(call.phase_timings_ms()) if call is not None else (),
     )
     logged: _LoggedAnswer | None = None
     if log_dir is not None:

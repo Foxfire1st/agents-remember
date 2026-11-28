@@ -677,6 +677,7 @@ unit-regression = [
   "mcp/tests/test_tool_entry_point_sweep_controls.py",
   "mcp/tests/test_tool_event_river.py",
   "mcp/tests/test_tool_log_budgets.py",
+  "mcp/tests/test_tool_progress.py",
   "mcp/tests/test_tool_refusal_conformance.py",
   "mcp/tests/test_tool_response_budgets.py",
   "mcp/tests/test_tool_schema_compaction.py",

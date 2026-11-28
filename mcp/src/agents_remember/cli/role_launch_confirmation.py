@@ -24,6 +24,7 @@ from agents_remember.application.agent_binding import (
     REQUEST_ID_VARIABLE,
     TOOL_SERVER_NAME,
 )
+from agents_remember.cli import role_launch_progress
 from agents_remember.cli.paseo_bridge import (
     AGENT_WITHOUT_MESSAGE_LOST,
     BRIDGE_REFUSED,
@@ -616,6 +617,7 @@ def execute_confirmed_launch(
             workspace_preparation=request.workspace_preparation,
             binding_confirmation={"status": "skipped", "reason": skip_reason, "provider": provider},
         )
+    role_launch_progress.confirming()
     has_prompt = isinstance(agent.get("prompt"), str) and bool(agent.get("prompt"))
     ctx = _AttemptContext(
         config=config,

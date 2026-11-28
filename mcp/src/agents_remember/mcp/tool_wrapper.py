@@ -22,6 +22,11 @@ from mcp.types import CallToolResult, InputRequiredResult, ToolAnnotations
 from pydantic import BaseModel
 
 from agents_remember.application.tool_build_currentness import current_tool_build_currentness
+from agents_remember.application.tool_progress import (
+    begin_phase,
+    end_phase,
+    report_tool_progress,
+)
 
 from .build_staleness import is_stale_build_write, stale_build_refusal
 from .thread_workers import run_in_detached_request_thread, run_in_request_thread
@@ -109,11 +114,16 @@ async def _run_sync_call(
     if nonwriting_call(policy.tool_name, policy.annotations, admitted):
         return await run_in_request_thread(invoke)
     lock = policy.acquire_write_lock(policy.tool_name, admitted)
+    # Only an actual queue wait is a measured phase; a free lock is taken without yielding.
+    waiting = begin_phase("waiting for write lock") if lock.locked() else None
     try:
         await lock.acquire()
     except asyncio.CancelledError:
+        end_phase(waiting)
         policy.on_write_lock_cancelled(policy.tool_name, admitted)
         raise
+    end_phase(waiting)
+    report_tool_progress(f"running: {policy.tool_name}")
     try:
         return await run_in_request_thread(invoke)
     finally:

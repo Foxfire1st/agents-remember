@@ -18,6 +18,7 @@ from agents_remember.application.review_final_output_receipt import (
 from agents_remember.application.review_sync_rebinding import rebinding_result_block
 from agents_remember.application.role_capsules.refusal_references import with_refusal_reference
 from agents_remember.application.task_docs.task_ref import TaskRef
+from agents_remember.application.tool_progress import phase
 from agents_remember.application.worktree_status import project_contract_status
 from agents_remember.kernel.authority import require_repo, require_within_coordination
 from agents_remember.kernel.direct_execution_grants import (
@@ -295,9 +296,10 @@ def worktree_sync_tool(
     resolution: SyncResolutionInput | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    configured = admit_configured_contract(config, contract_path, operation="worktree_sync")
-    if isinstance(configured, ConfiguredContractRefused):
-        return project_configured_contract_refusal(configured, operation="worktree_sync")
+    with phase("sync-admission"):
+        configured = admit_configured_contract(config, contract_path, operation="worktree_sync")
+        if isinstance(configured, ConfiguredContractRefused):
+            return project_configured_contract_refusal(configured, operation="worktree_sync")
     args = git_worktree_manager.WorktreeArgs(
         contract_path=configured.contract_path,
         memory_sync_choice=memory_sync_choice,
@@ -305,11 +307,14 @@ def worktree_sync_tool(
         resolution_action=resolution.action if resolution is not None else None,
         dry_run=dry_run,
     )
-    payload = _worktree_result("worktree_sync", git_worktree_manager.sync_result(args))
+    with phase("sync-tool"):
+        payload = _worktree_result("worktree_sync", git_worktree_manager.sync_result(args))
     # The sync has already finished its Git work and written its contract by this point, so the
     # rebinding measures what it resolved and never participates in the transaction's admission
     # (ICR-R22@v1): a sync that cannot be measured is returned unchanged, carrying the reason.
-    return rebinding_result_block(configured.contract, payload)
+    with phase("sync-review-rebinding"):
+        result = rebinding_result_block(configured.contract, payload)
+    return result
 
 
 def worktree_closeout_preview_tool(
@@ -805,30 +810,32 @@ def _worktree_closeout(
     messages: CloseoutCommitMessages,
     approval: CloseoutApproval,
 ) -> dict[str, Any]:
-    configured = admit_configured_contract(
-        config,
-        contract_path,
-        require_candidate_identity=False,
-        operation=operation,
-    )
-    address = LifecycleOperationPublicAddress(operation, "closeout")
-    if isinstance(configured, ConfiguredContractRefused):
-        return project_configured_contract_refusal(
-            configured,
+    with phase("closeout-admission"):
+        configured = admit_configured_contract(
+            config,
+            contract_path,
+            require_candidate_identity=False,
             operation=operation,
-            address=address,
         )
+        address = LifecycleOperationPublicAddress(operation, "closeout")
+        if isinstance(configured, ConfiguredContractRefused):
+            return project_configured_contract_refusal(
+                configured,
+                operation=operation,
+                address=address,
+            )
     confined_contract = configured.contract_path
     corrected_arguments = corrected_closeout_arguments(confined_contract.as_posix())
     if operation == "worktree_closeout_apply":
         corrected_arguments.update(intent_note="<developer intent>", dry_run=True)
     try:
-        effective_input = _normalize_worktree_closeout(
-            configured.contract,
-            messages,
-            tool_name=operation,
-            corrected_arguments=corrected_arguments,
-        )
+        with phase("closeout-input"):
+            effective_input = _normalize_worktree_closeout(
+                configured.contract,
+                messages,
+                tool_name=operation,
+                corrected_arguments=corrected_arguments,
+            )
     except CloseoutInputError as exc:
         return _closeout_input_refusal(operation, exc)
     args = git_worktree_manager.WorktreeArgs(
@@ -839,8 +846,10 @@ def _worktree_closeout(
         dry_run=approval.dry_run,
         gate_policy=config.orchestration.gate_policy,
     )
-    result = git_worktree_manager.closeout_result(args, configured.contract)
-    payload = _worktree_result(operation, result)
+    with phase("closeout-transaction"):
+        result = git_worktree_manager.closeout_result(args, configured.contract)
+    with phase("closeout-receipt"):
+        payload = _worktree_result(operation, result)
     # The raw-Git identity boundary is stated beside the receipt on both closeout results (ICR-R23@v1):
     # the preview says what the leaf's declared identities look like right now, and the applied result
     # says it about the work it just committed. It is an attached statement and never a gate -- the
