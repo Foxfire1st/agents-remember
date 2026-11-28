@@ -49,8 +49,9 @@ the exact value necessary; a change to one of them moves every carrier in one ch
   `mcr.microsoft.com/playwright:v1.60.0-noble@sha256:...`, and
   `mcp/certification-profile-v1.json` carries the same tag and digest in its `imageReference`,
   `imageDigest` and `node-playwright-*` runtime identity. The tag and digest move together; a
-  test compares the profile carriers with the module's image reference, so a one-carrier move
-  fails before it lands.
+  test reads the module's `PLAYWRIGHT_IMAGE` and compares its tag and digest with the profile's
+  `imageReference`, every `imageDigest` and every `node-playwright-*` identity, so a one-carrier
+  move fails before it lands.
 - **The Dagger toolchain.** `.dagger/src/agents_remember_quality/main.py` also declares
   `CODEX_VERSION`. It is an exact tool pin because the certified sandbox image and its protocol
   fixtures are measured against that release; it moves with the Dagger toolchain change owned by

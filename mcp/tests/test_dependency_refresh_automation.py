@@ -85,6 +85,41 @@ def test_the_profile_digest_and_runtime_identity_carriers_match_the_image_refere
     assert node_identities == {f"node-playwright-{tag}"}
 
 
+def _module_playwright_image() -> str:
+    """The concatenated ``PLAYWRIGHT_IMAGE`` constant from the Dagger quality module."""
+
+    text = MAIN.read_text(encoding="utf-8")
+    declaration = re.search(r"PLAYWRIGHT_IMAGE = \(\s*(.*?)\s*\)", text, re.DOTALL)
+    assert declaration is not None
+    parts = re.findall(r'"([^"]*)"', declaration.group(1))
+    assert parts
+    return "".join(parts)
+
+
+def test_the_module_and_profile_playwright_carriers_agree() -> None:
+    image = _module_playwright_image()
+    module = re.fullmatch(r"mcr\.microsoft\.com/playwright:([^@]+)@sha256:([0-9a-f]{64})", image)
+    assert module is not None
+    module_tag, module_digest = module.groups()
+
+    document = json.loads(PROFILE.read_text(encoding="utf-8"))
+    references = _values(document, "imageReference")
+    assert references == [image]
+    reference = re.fullmatch(
+        r"mcr\.microsoft\.com/playwright:([^@]+)@sha256:([0-9a-f]{64})", references[0]
+    )
+    assert reference is not None
+    tag, digest = reference.groups()
+    assert (module_tag, module_digest) == (tag, digest)
+    assert set(_values(document, "imageDigest")) == {module_digest}
+    node_identities = {
+        value
+        for value in _values(document, "runtimeIdentity")
+        if value.startswith("node-playwright-")
+    }
+    assert node_identities == {f"node-playwright-{module_tag}"}
+
+
 def test_every_label_the_fallback_uses_is_created_by_the_fallback() -> None:
     workflow = WORKFLOW.read_text(encoding="utf-8")
     created = set(re.findall(r"gh label create\s+([A-Za-z0-9:_-]+)", workflow))
