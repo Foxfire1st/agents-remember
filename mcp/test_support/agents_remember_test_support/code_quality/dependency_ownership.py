@@ -245,6 +245,7 @@ REPOSITORY_TEST_INPUT_CONSUMERS: dict[Path, frozenset[Path]] = {
             Path("mcp/tests/test_tool_answer_rows_quality.py"),
             Path("mcp/tests/test_tool_answer_table.py"),
             Path("mcp/tests/test_tool_entry_point_valid_progression.py"),
+            Path("mcp/tests/test_tool_progress.py"),
             Path("mcp/tests/test_tools.py"),
             Path("mcp/tests/test_transaction_only_worktree_delivery.py"),
             Path("mcp/tests/test_transaction_only_worktree_delivery_cache.py"),
