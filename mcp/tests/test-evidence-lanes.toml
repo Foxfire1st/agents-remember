@@ -544,6 +544,7 @@ unit-regression = [
   "mcp/tests/test_review_meaning_effects.py",
   "mcp/tests/test_review_memory_watch.py",
   "mcp/tests/test_review_open_observation.py",
+  "mcp/tests/test_review_open_stages.py",
   "mcp/tests/test_review_opening_answers.py",
   "mcp/tests/test_review_overview_precompute.py",
   "mcp/tests/test_review_persisted_answers.py",

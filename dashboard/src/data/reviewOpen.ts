@@ -150,6 +150,12 @@ export function openingFetch(url: string, init?: RequestInit): Promise<Response>
   return fetch(url, { ...init, headers });
 }
 
+// The page's last open: the id its stage table is keyed by, and the leaf it read. A line that shows
+// the open's stages (LRL-R03) names that table; it mints no open and sends no opening read.
+export function lastReviewOpen(): { id: string; leaf: string } | null {
+  return opened === null ? null : { id: opened.id, leaf: opened.leaf };
+}
+
 function flushDrawnOrder(): void {
   const pending = pendingOrder;
   if (!pending || !opened?.complete || opened.leaf !== pending.leaf) return;

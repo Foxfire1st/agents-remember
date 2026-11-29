@@ -18,6 +18,7 @@ from agents_remember.serving.changeset_cache import (
     cached_read,
     observe_inputs,
 )
+from agents_remember.serving.review_open_stages import stage_span
 
 type Inputs = tuple[ReadInput, ...]
 type Observe = Callable[[Inputs], None]
@@ -100,7 +101,8 @@ class IntentSummaryCache:
             ),
             additional_inputs=lambda: actual,
         )
-        return JSONResponse(result.model_dump(mode="json", exclude_none=True))
+        with stage_span("response"):
+            return JSONResponse(result.model_dump(mode="json", exclude_none=True))
 
     @property
     def retained_inputs(self) -> int:

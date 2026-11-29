@@ -14,6 +14,7 @@ import { movementRecord } from '../ReviewMovement';
 import { ReviewRecordIdentities } from '../ReviewRecordPanes';
 import { DeliveredFacts, ScopeRecords, type SubjectReadState } from '../ReviewScopeHeader';
 import { familyStateWords } from '../stateWords';
+import { StagesLine } from './StagesLine';
 
 // A disclosure, not a section: it sits directly under the reader's page as one line of small mono,
 // closed, and only what it opens costs height (F5 c — it used to start 2.2rem below the page with a
@@ -231,6 +232,7 @@ function DetailRecords(props: TechnicalDetailsProps) {
     {shown && status === null && props.subject && props.instead === null ? <SubjectProvenance payload={shown} /> : null}
     {shown ? <ReviewRecordIdentities payload={shown} /> : null}
     <EntryIdentifiers entries={props.entries} />
+    <StagesLine repo={props.repo} master={props.master} leaf={props.leaf} />
   </>;
 }
 
