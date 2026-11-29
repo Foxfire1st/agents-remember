@@ -32,6 +32,7 @@ from agents_remember.application.review_comparison_generation import (
     read_generation_refs,
     read_manifest,
 )
+from agents_remember.application.review_master_claim import master_claim
 from agents_remember.application.review_tree_comparison import (
     ReviewTrees,
     TreeSideUnreadable,
@@ -196,7 +197,7 @@ def _recorded_trees(
         converted_base=converted,
         recorded_at="recorded-committed-range",
     )
-    return reopened_trees(config.coordination_root, record, None)
+    return reopened_trees(config.coordination_root, record, None, master=master_claim(contract))
 
 
 def _legacy(

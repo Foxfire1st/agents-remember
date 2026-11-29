@@ -262,11 +262,18 @@ memory text tree. It is cached by memory-tree identity, the index format and a r
 revision, outside Git working trees, by default in
 `<coordination-root>/runtime/knowledge-index/`. A code change reuses the index; a format or
 record-model change rebuilds it in a new namespace. The serving build's source digest is
-recorded as metadata and reported, not used to name the file. One eviction by age and size
-covers all SQLite cache files, whether named by tree key alone, by a serving digest, or by
-the current format and record model: after a build, a file unused for 14 days is removed,
-then the oldest files until the folder holds at most 1 GiB. Knowledge writers change the text;
-they do not write or merge this index.
+recorded as metadata and reported, not used to name the file. The cache holds at most 16 GiB
+and gives each active master a 2 GiB guarantee and a 4 GiB ceiling. A review open records the
+master it serves -- qualified by repository, so same-named masters of two repositories stay
+distinct -- and a tree two masters read counts once in the total and for both in their usage. An
+operator or reader open states no master: its files are reported as unattributed and are the
+first a pass reclaims. One eviction by age and budget covers all SQLite cache files, whether
+named by tree key alone, by a serving digest, or by the current format and record model: a file
+unused for 14 days is removed, then files only retired or completed masters hold, then the least
+recently used files of masters above their ceiling, then the least recently used files across
+masters -- never below an active master's guarantee. A pass that cannot fit those guarantees
+reports the shortfall instead of breaking them. `agents-remember knowledge-index` prints the
+cache's report. Knowledge writers change the text; they do not write or merge this index.
 
 ## Role agents and the host
 

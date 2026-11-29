@@ -27,6 +27,10 @@ class LockCapabilityError(AgentsRememberError):
     """The resource filesystem cannot provide the required exclusive file lock."""
 
 
+class IndexBudgetError(AgentsRememberError):
+    """The knowledge-index cache's total, per-master guarantee and ceiling do not fit together."""
+
+
 class CertificationContractError(AgentsRememberError):
     """A rail registry, plan, or result manifest failed closed validation."""
 
