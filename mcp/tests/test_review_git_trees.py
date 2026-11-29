@@ -22,7 +22,11 @@ from unittest import mock
 
 import apsw
 import pytest
-from agents_remember.application import review_tree_comparison, review_tree_entries
+from agents_remember.application import (
+    review_side_open,
+    review_tree_comparison,
+    review_tree_entries,
+)
 from agents_remember.application.knowledge_currentness import CodeTree
 from agents_remember.application.knowledge_currentness.observe import OpenedCodeTree
 from agents_remember.application.knowledge_reader.marks import open_weakness_counts_in
@@ -40,11 +44,18 @@ from agents_remember.application.review_candidate_resolution import (
     ReviewCandidateResolution,
     resolve_review_candidate,
 )
+from agents_remember.application.review_side_build import SideBuildError, SideOutcome
+from agents_remember.application.review_side_open import open_side, open_side_pair
 from agents_remember.application.review_source_content import read_review_source_content
 from agents_remember.application.review_tree_knowledge import read_review_trees
 from agents_remember.application.reviewer_worklist_child import isolated_leaf_worklist
 from agents_remember.memory.knowledge.read_anchor_memo import BoundedMemo
-from agents_remember.memory.knowledge_index import KnowledgeIndex, MemoryTreeError, text_uuid
+from agents_remember.memory.knowledge_index import (
+    KnowledgeIndex,
+    KnowledgeIndexCache,
+    MemoryTreeError,
+    text_uuid,
+)
 from agents_remember.models.knowledge.read import InvariantIdentitySeed
 from agents_remember.models.knowledge.review import ReviewRefusal
 from agents_remember.models.knowledge.review_source_content import ReviewSourceContentRequest
@@ -474,6 +485,10 @@ def test_live_sides_share_one_constructed_cache(world: World) -> None:
         def __init__(self, directory: object) -> None:
             self.directory = directory
 
+        def misses_shared_index(self, _repository: object, _tree: str) -> bool:
+            # A warm pair is opened here, exactly as before the cold-pair child exists.
+            return False
+
         def for_git_tree(self, _repository: object, tree: str) -> Any:
             asked.append(tree)
 
@@ -497,13 +512,87 @@ def test_live_sides_share_one_constructed_cache(world: World) -> None:
             world.config.coordination_root, record, world.memory, None
         )
     assert len(made) == 1
-    assert asked == ["0" * 40, "1" * 40]
+    # The two live sides open concurrently, so which asks first is not a property; that both
+    # ask the one constructed cache is (F19).
+    assert sorted(asked) == ["0" * 40, "1" * 40]
     assert trees.before.wire.state == "available"
     assert trees.before.wire.tree == "0" * 40
     assert trees.before.wire.index_state == "complete"
     assert trees.after.wire.state == "available"
     assert trees.after.wire.tree == "1" * 40
     assert real is not None
+
+
+def test_an_unavailable_child_answer_is_that_sides_named_state(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One side's typed failure is that side's named state; the other side's index still stands."""
+
+    tree = git(world.memory, "rev-parse", "HEAD^{tree}")
+    outcomes = {
+        "before": SideOutcome(kind="unavailable", detail="the index could not be written"),
+        "after": SideOutcome(kind="built", state="complete", database=tmp_path / "after.sqlite"),
+    }
+    monkeypatch.setattr(review_side_open, "build_side_pair", lambda *_arguments: outcomes)
+    cache = KnowledgeIndexCache(tmp_path / "cache")
+    opened = open_side_pair(cache, world.memory, {"before": tree, "after": tree}, {}, None)
+    assert opened["before"].wire.state == "unavailable-history"
+    assert opened["before"].wire.detail == (
+        f"the memory tree {tree} cannot be indexed: the index could not be written"
+    )
+    assert opened["before"].database is None
+    assert opened["after"].wire.state == "available"
+    assert opened["after"].wire.index_state == "complete"
+    assert opened["after"].database == tmp_path / "after.sqlite"
+
+
+def test_a_two_side_open_re_raises_the_first_failure_in_side_order(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The before side's unexpected failure is the one reported, never the other side's."""
+
+    tree = git(world.memory, "rev-parse", "HEAD^{tree}")
+    monkeypatch.setattr(
+        review_side_open,
+        "build_side_pair",
+        lambda *_arguments: {
+            "before": SideOutcome(kind="failed", detail="before broke second"),
+            "after": SideOutcome(kind="failed", detail="after broke first"),
+        },
+    )
+    cache = KnowledgeIndexCache(tmp_path / "cache")
+    with pytest.raises(SideBuildError, match="before broke second"):
+        open_side_pair(cache, world.memory, {"before": tree, "after": tree}, {}, None)
+
+
+def test_a_cold_pair_is_built_in_two_children_and_answers_the_sequential_reply(
+    world: World, tmp_path: Path
+) -> None:
+    """Both indexes absent: two bounded children build them and the reply is the in-process one.
+
+    The children are the production path (each one spawns the package's own child entry); the
+    in-process open of the same two trees is what the reply must equal, field for field.
+    """
+
+    before_tree = git(world.memory, "rev-parse", "HEAD^{tree}")
+    (world.memory / "after-the-base.txt").write_text("After the base tree.\n", encoding="utf-8")
+    git(world.memory, "add", "-A")
+    git(world.memory, "commit", "-q", "-m", "second memory tree")
+    after_tree = git(world.memory, "rev-parse", "HEAD^{tree}")
+    record = _side_record(before_tree, after_tree)
+    trees = review_tree_comparison._open_sides(tmp_path / "cold", record, world.memory, None)
+    assert trees.before.wire.state == "available" and trees.after.wire.state == "available"
+    assert trees.before.wire.index_state == "complete"
+    assert trees.after.wire.index_state == "complete"
+    assert trees.before.database is not None and trees.before.database.is_file()
+    assert trees.after.database is not None and trees.after.database.is_file()
+    warm = KnowledgeIndexCache(tmp_path / "warm-cache")
+    expected = {
+        side: open_side(warm, world.memory, side, tree, None)
+        for side, tree in (("before", before_tree), ("after", after_tree))
+    }
+    assert trees.before.wire == expected["before"].wire
+    assert trees.after.wire == expected["after"].wire
 
 
 def _without_keep(world: World) -> str:

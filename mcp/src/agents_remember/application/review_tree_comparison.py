@@ -24,7 +24,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Final
 
 from pydantic import ValidationError
 
@@ -49,6 +49,7 @@ from agents_remember.application.review_comparison_records import (
     numbered_record,
     record_bytes,
 )
+from agents_remember.application.review_side_open import SIDES, open_side_pair
 from agents_remember.kernel.canonical_json import canonical_json_bytes
 from agents_remember.kernel.git_command import (
     GIT_METADATA_TIMEOUT_SECONDS,
@@ -72,7 +73,6 @@ from agents_remember.models.knowledge.review_trees import (
     REVIEW_REF_NAMESPACE,
     ReviewCodeSide,
     ReviewConvertedBase,
-    ReviewKnowledgeSide,
     ReviewTreeComparisonRecord,
     ReviewTrees,
     ReviewTreeSide,
@@ -130,7 +130,6 @@ _ZERO_OBJECT: Final = "0" * 40
 _RECORDING: Final = threading.Lock()
 _PIN_ATTEMPTS: Final = 5
 _PIN_RETRY_SECONDS: Final = 0.02
-_SIDES: Final = ("before", "after")
 _VERIFIED_CODE_TREES: ContextVar[frozenset[tuple[str, str]]] = ContextVar(
     "_VERIFIED_CODE_TREES", default=frozenset()
 )
@@ -870,7 +869,7 @@ def _open_sides(
     )
     trees = {"before": before_tree, "after": record.memory_candidate.tree}
     sides_states = states or {}
-    live = [side for side in _SIDES if side not in sides_states]
+    live = [side for side in SIDES if side not in sides_states]
     cache: KnowledgeIndexCache | None = None
     fault: Exception | None = None
     if live:
@@ -882,12 +881,7 @@ def _open_sides(
             cache = KnowledgeIndexCache(default_cache_directory(coordination_root))
         except (MemoryTreeError, OSError, ValueError) as error:
             fault = error
-    opened = {
-        side: _open_side(
-            cache, memory_repository, side, trees[side], sides_states.get(side), fault=fault
-        )
-        for side in _SIDES
-    }
+    opened = open_side_pair(cache, memory_repository, trees, sides_states, fault)
     code_sides = (
         _code_sides(record)
         if getattr(record, "code_base", None) is not None
@@ -901,64 +895,6 @@ def _open_sides(
         before=opened["before"],
         after=opened["after"],
         code_sides=code_sides,
-    )
-
-
-def _open_side(  # noqa: PLR0913 -- the fault rides beside the side's own open inputs
-    cache: KnowledgeIndexCache | None,
-    repository: Path,
-    side: Literal["before", "after"] | str,
-    tree: str,
-    unavailable: tuple[ReviewTreeSideState, str] | None,
-    *,
-    fault: Exception | None = None,
-) -> TreeKnowledge:
-    wire_side: Literal["before", "after"] = "before" if side == "before" else "after"
-    if unavailable is not None:
-        # A predeclared side keeps its own state and detail even when the shared
-        # cache construction failed beside it (F19): the fault never overwrites it.
-        state, detail = unavailable
-        return TreeKnowledge(
-            wire=ReviewKnowledgeSide(side=wire_side, state=state, tree=tree, detail=detail),
-            database=None,
-        )
-    if fault is not None:
-        # The shared construction failed: this live side reports exactly what two
-        # failed per-side constructions reported on BASE (F19) — its own tree and
-        # the constructor's error, not a shared wording.
-        return TreeKnowledge(
-            wire=ReviewKnowledgeSide(
-                side=wire_side,
-                state="unavailable-history",
-                tree=tree,
-                detail=f"the memory tree {tree} cannot be indexed: {fault}",
-            ),
-            database=None,
-        )
-    assert cache is not None  # Live sides with no fault share one built cache.
-    try:
-        with cache.for_git_tree(repository, tree) as index:
-            state = index.state
-            database = index.database_path
-    except (MemoryTreeError, OSError, ValueError) as error:
-        return TreeKnowledge(
-            wire=ReviewKnowledgeSide(
-                side=wire_side,
-                state="unavailable-history",
-                tree=tree,
-                detail=f"the memory tree {tree} cannot be indexed: {error}",
-            ),
-            database=None,
-        )
-    return TreeKnowledge(
-        wire=ReviewKnowledgeSide(
-            side=wire_side,
-            state="available",
-            tree=tree,
-            index_state=state.state,
-            problems=state.problems,
-        ),
-        database=database,
     )
 
 
