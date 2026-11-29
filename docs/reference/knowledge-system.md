@@ -385,7 +385,11 @@ One file lock per index destination serializes cold builds of that destination, 
 different destinations build at once, with process-local coordination if the file lock
 cannot exclude or the 60-second wait expires. Publishing an index and evicting take one
 directory guard, which never covers a build.
-After a build, eviction removes temporary files whose builders are known to be gone.
+After a build, eviction removes temporary files whose builders are known to be gone. It also
+enforces the cache's working-set budget -- 16 GiB in total, with a 2 GiB guarantee and a
+4 GiB ceiling for each active master whose memory trees a file serves -- evicting the files of
+retired or completed masters first and never taking an active master below its guarantee; a
+pass that cannot fit the guarantees reports the shortfall.
 
 The build's identity is the package's source digest held by the process from its start,
 including for an installed package, a clean checkout or a checkout with uncommitted changes.
@@ -396,7 +400,7 @@ change that leaves the index format and record model unchanged reuses every inde
 tree under two serving builds shares one file. A process whose identity is unknown builds an
 index for its own use, takes no other process's cache file and leaves none that another process
 can reuse. A cache file named only by the memory-tree key, or by a serving digest, is neither
-reused nor written by this build; the age and size eviction removes such files along with the
+reused nor written by this build; the age and budget eviction removes such files along with the
 current format and record-model names.
 
 MCP `knowledge_read` queries a selected memory tree across 11 views: `impact`

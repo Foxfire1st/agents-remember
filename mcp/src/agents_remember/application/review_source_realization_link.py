@@ -58,6 +58,7 @@ from agents_remember.application.review_comparison_generation import (
     read_manifest,
     task_root_for_review,
 )
+from agents_remember.application.review_master_claim import master_claim
 from agents_remember.application.review_tree_comparison import (
     comparison_directory,
     comparison_records,
@@ -228,7 +229,10 @@ def _bound_knowledge(
             ):
                 continue
             trees = reopened_trees(
-                config.coordination_root, record, comparison_directory(task_root, resolved.leaf_id)
+                config.coordination_root,
+                record,
+                comparison_directory(task_root, resolved.leaf_id),
+                master=master_claim(resolved.contract),
             )
             return _BoundKnowledge(
                 resolution=tree_resolution(resolved.repository_id, resolved.contract, trees),

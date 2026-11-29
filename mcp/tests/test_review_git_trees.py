@@ -55,7 +55,9 @@ from agents_remember.memory.knowledge.read_anchor_memo import BoundedMemo
 from agents_remember.memory.knowledge_index import (
     KnowledgeIndex,
     KnowledgeIndexCache,
+    MasterClaim,
     MemoryTreeError,
+    attribution,
     index_namespace,
     text_uuid,
 )
@@ -170,6 +172,13 @@ def test_a_live_review_is_four_trees_with_its_uncommitted_candidates_pinned_and_
     assert (
         resolved.candidate_database == cache / f"{namespace}--{record.memory_candidate.tree}.sqlite"
     )
+    # Each built side names the master this review serves, in the cache's own bounded sidecar:
+    # a cold pair's children carry the same claim a warm reuse would record (LRL-R04), qualified
+    # by repository and carrying the document a later pass re-derives the state from (F5).
+    for tree in (record.memory_base.tree, record.memory_candidate.tree):
+        (claim,) = attribution.read(cache / f"{namespace}--{tree}.sqlite")
+        assert (claim.name, claim.repository) == (MASTER, REPO)
+        assert claim.document == (world.task_root / "task.json").as_posix()
     # The landed composition reads the index unchanged (rule 6), and declares the tree comparison.
     review = compose_review(resolved, world.review(selector=_seed()))
     assert review.state == "review" and review.payload is not None, review.refusal
@@ -506,7 +515,7 @@ def test_live_sides_share_one_constructed_cache(world: World) -> None:
     made: list[_FakeCache] = []
     real = review_tree_comparison.KnowledgeIndexCache
 
-    def _construct(directory: object) -> _FakeCache:
+    def _construct(directory: object, *, master: object | None = None) -> _FakeCache:
         cache = _FakeCache(directory)
         made.append(cache)
         return cache
@@ -537,7 +546,9 @@ def test_an_unavailable_child_answer_is_that_sides_named_state(
         "before": SideOutcome(kind="unavailable", detail="the index could not be written"),
         "after": SideOutcome(kind="built", state="complete", database=tmp_path / "after.sqlite"),
     }
-    monkeypatch.setattr(review_side_open, "build_side_pair", lambda *_arguments: outcomes)
+    monkeypatch.setattr(
+        review_side_open, "build_side_pair", lambda *_arguments, **_keywords: outcomes
+    )
     cache = KnowledgeIndexCache(tmp_path / "cache")
     opened = open_side_pair(cache, world.memory, {"before": tree, "after": tree}, {}, None)
     assert opened["before"].wire.state == "unavailable-history"
@@ -559,7 +570,7 @@ def test_a_two_side_open_re_raises_the_first_failure_in_side_order(
     monkeypatch.setattr(
         review_side_open,
         "build_side_pair",
-        lambda *_arguments: {
+        lambda *_arguments, **_keywords: {
             "before": SideOutcome(kind="failed", detail="before broke second"),
             "after": SideOutcome(kind="failed", detail="after broke first"),
         },
@@ -699,10 +710,12 @@ def test_a_held_side_build_still_answers_and_reports_its_span(
     started = threading.Event()
     release = threading.Event()
 
-    def held_spawn(cache_directory: Path, repository: Path, tree: str) -> subprocess.Popen[bytes]:
+    def held_spawn(
+        cache_directory: Path, repository: Path, tree: str, master: MasterClaim | None
+    ) -> subprocess.Popen[bytes]:
         started.set()
         assert release.wait(HANG_GUARD_SECONDS), "the test never released the side build"
-        return spawn(cache_directory, repository, tree)
+        return spawn(cache_directory, repository, tree, master)
 
     monkeypatch.setattr(review_side_build, "_spawn", held_spawn)
     _registry, table = _stage_table()

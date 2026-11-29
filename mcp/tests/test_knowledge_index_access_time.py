@@ -1,6 +1,7 @@
 """Index access bookkeeping preserves immutable dataset witnesses and eviction policy."""
 
 import hashlib
+import json
 import os
 import time
 from pathlib import Path
@@ -8,10 +9,21 @@ from typing import Literal
 
 import apsw
 import pytest
+from agents_remember.errors import IndexBudgetError
 from agents_remember.memory.knowledge import logical
 from agents_remember.memory.knowledge.dataset_identity_memo import DatasetIdentityMemo
 from agents_remember.memory.knowledge.schema import SchemaGeneration
+from agents_remember.memory.knowledge_index import attribution
 from agents_remember.memory.knowledge_index import cache as module
+from agents_remember.memory.knowledge_index.attribution import (
+    MAX_ATTRIBUTED_MASTERS,
+    MasterClaim,
+)
+from agents_remember.memory.knowledge_index.budget import (
+    DEFAULT_PER_MASTER_CEILING_BYTES,
+    DEFAULT_PER_MASTER_GUARANTEE_BYTES,
+    WorkingSetBudget,
+)
 from agents_remember.memory.knowledge_index.build import build_index
 from agents_remember.memory.knowledge_index.cache import KnowledgeIndexCache
 from agents_remember.memory.knowledge_index.query import KnowledgeIndex
@@ -22,6 +34,33 @@ from agents_remember.models.knowledge.repository import RepositoryIdentity
 
 def marker(path: Path) -> Path:
     return path.with_name(f"{path.name}.used")
+
+
+def budget(max_bytes: int, *, guarantee: int = 0, ceiling: int | None = None) -> WorkingSetBudget:
+    """A literal test budget: no master guarantee unless a case states one."""
+    return WorkingSetBudget(
+        max_bytes=max_bytes,
+        per_master_guarantee_bytes=guarantee,
+        per_master_ceiling_bytes=max_bytes if ceiling is None else ceiling,
+    )
+
+
+def entry(
+    cache: KnowledgeIndexCache,
+    key: str,
+    claim: MasterClaim | None = None,
+    *,
+    age: float = 0,
+) -> Path:
+    """One ten-byte cache file with a usage marker, attributed to ``claim`` and ``age`` old."""
+    path = cache.path_for(key)
+    path.write_bytes(b"x" * 10)
+    marker(path).touch()
+    if age:
+        old(marker(path), age)
+    if claim is not None:
+        attribution.record(path, claim)
+    return path
 
 
 def native(cache: KnowledgeIndexCache, key: str) -> Path:
@@ -47,6 +86,25 @@ def stamp(path: Path) -> tuple[int, ...]:
 def old(path: Path, seconds: float) -> None:
     value = time.time() - seconds
     os.utime(path, (value, value))
+
+
+def master_status(document: Path, status: str) -> None:
+    """A master task document at ``status``; its repo is the tasks directory above the master."""
+    document.write_text(
+        json.dumps(
+            {
+                "schema": "ar-task-document/v1",
+                "id": "261128-LRL",
+                "slug": document.parent.name,
+                "title": "Sample master",
+                "kind": "master",
+                "status": status,
+                "repo": document.parent.parent.name,
+                "createdAt": "2026-11-28T16:00:00+01:00",
+            }
+        ),
+        encoding="utf-8",
+    )
 
 
 def test_access_changes_only_usage_and_preserves_identity_memo(
@@ -102,11 +160,11 @@ def test_byte_eviction_orders_by_usage_and_keeps_the_protected_pair(tmp_path: Pa
     old(marker(first), 200)
     old(marker(second), 100)
     old(second, 500)  # A newer use outranks an older physical content timestamp.
-    cache.max_bytes = second.stat().st_size
+    cache.budget = budget(second.stat().st_size)
     assert cache.evict() == [first]
     assert not marker(first).exists()
     assert second.exists() and marker(second).exists()
-    cache.max_bytes = 1
+    cache.budget = budget(1)
     assert cache.evict(keep=second) == []
     assert second.exists() and marker(second).exists()
 
@@ -135,10 +193,12 @@ def test_stale_legacy_index_and_orphan_markers_are_removed(tmp_path: Path) -> No
     old(stale, 7200)
     orphan = marker(cache.path_for("7" * 40))
     orphan.touch()
+    orphan_attribution = attribution.attribution_path(cache.path_for("8" * 40))
+    orphan_attribution.touch()
     unrelated = cache.directory / "not-an-index.used"
     unrelated.touch()
     assert cache.evict() == [stale]
-    assert not orphan.exists() and unrelated.exists()
+    assert not orphan.exists() and not orphan_attribution.exists() and unrelated.exists()
 
 
 def test_rebuild_replaces_stale_access_hint(tmp_path: Path) -> None:
@@ -242,7 +302,7 @@ def test_fifo_usage_marker_never_waits_for_a_reader(
 def test_one_eviction_counts_legacy_and_all_build_namespaces(
     tmp_path: Path, population: int
 ) -> None:
-    cache = KnowledgeIndexCache(tmp_path / "indexes", max_bytes=10)
+    cache = KnowledgeIndexCache(tmp_path / "indexes", budget=budget(10))
     paths = [
         cache.directory / ("legacy.sqlite" if i == 0 else f"build-{i}--tree.sqlite")
         for i in range(population)
@@ -253,3 +313,161 @@ def test_one_eviction_counts_legacy_and_all_build_namespaces(
     assert cache.evict() == paths[:-1]
     assert list(cache.directory.glob("*.sqlite")) == paths[-1:]
     assert sum(path.stat().st_size for path in cache.directory.glob("*.sqlite")) == 10
+
+
+# -- the working-set budget ------------------------------------------------------------------------
+
+
+def test_the_budget_refuses_a_triple_that_cannot_hold_together() -> None:
+    with pytest.raises(IndexBudgetError, match="guarantees each active master"):
+        WorkingSetBudget(max_bytes=100, per_master_guarantee_bytes=60, per_master_ceiling_bytes=50)
+    with pytest.raises(IndexBudgetError, match="caps each active master"):
+        WorkingSetBudget(max_bytes=100, per_master_guarantee_bytes=10, per_master_ceiling_bytes=200)
+    with pytest.raises(IndexBudgetError, match="never negative"):
+        WorkingSetBudget(max_bytes=-1, per_master_guarantee_bytes=0, per_master_ceiling_bytes=0)
+    # The developer's triple is the default, and a cache loaded with it reports its own budget.
+    assert (
+        WorkingSetBudget().max_bytes,
+        WorkingSetBudget().per_master_guarantee_bytes,
+        WorkingSetBudget().per_master_ceiling_bytes,
+    ) == (16 * 1024**3, 2 * 1024**3, 4 * 1024**3)
+
+
+def test_a_retired_masters_file_is_evicted_before_an_active_masters(tmp_path: Path) -> None:
+    cache = KnowledgeIndexCache(tmp_path / "indexes", budget=budget(10))
+    active = entry(cache, "1" * 40, MasterClaim("live"), age=300)
+    retired = entry(cache, "2" * 40, MasterClaim("done", active=False), age=100)
+    # The retired file is the newer one, so plain LRU would keep it; the budget's own order goes
+    # first, and the sidecar leaves with its file.
+    assert cache.evict() == [retired]
+    assert active.exists() and not retired.exists()
+    assert not attribution.attribution_path(retired).exists()
+
+
+def test_a_master_that_completes_after_its_files_are_cached_is_evicted_first(
+    tmp_path: Path,
+) -> None:
+    document = tmp_path / "tasks" / "repo-one" / "master-done" / "task.json"
+    document.parent.mkdir(parents=True)
+    master_status(document, "inProgress")
+    stale = MasterClaim(
+        name="master-done", repository="repo-one", document=document.as_posix(), active=True
+    )
+    live = MasterClaim(name="live", repository="repo-one")
+    cache = KnowledgeIndexCache(tmp_path / "indexes", budget=budget(10), master=live)
+    retired = entry(cache, "1" * 40, stale, age=100)
+    active = entry(cache, "2" * 40, live, age=300)
+    # The sidecar's claim was written while the master was active; the master completes after its
+    # file was cached. The pass re-derives the state, so the completed master's file goes first
+    # even though the live master's file is the older one -- and the live master keeps its floor.
+    master_status(document, "Completed")
+    assert cache.evict() == [retired]
+    assert active.exists() and not retired.exists()
+    (usage,) = cache.report().masters
+    assert (usage.master, usage.active) == ("repo-one/live", True)
+
+
+def test_an_active_master_above_its_ceiling_loses_its_least_recently_used_files(
+    tmp_path: Path,
+) -> None:
+    cache = KnowledgeIndexCache(tmp_path / "indexes", budget=budget(35, guarantee=10, ceiling=20))
+    oldest = entry(cache, "1" * 40, MasterClaim("live"), age=400)
+    entry(cache, "2" * 40, MasterClaim("live"), age=300)
+    entry(cache, "3" * 40, MasterClaim("live"), age=200)
+    entry(cache, "4" * 40, MasterClaim("other"), age=100)
+    # live holds 30 bytes against a 20-byte ceiling; its oldest file goes and the pass stops
+    # under the budget, never below live's guarantee.
+    assert cache.evict() == [oldest]
+    assert cache.report().over_budget_bytes == 0
+
+
+def test_an_active_master_is_never_evicted_below_its_guarantee(tmp_path: Path) -> None:
+    cache = KnowledgeIndexCache(tmp_path / "indexes", budget=budget(30, guarantee=15, ceiling=30))
+    first = entry(cache, "1" * 40, MasterClaim("live"), age=500)
+    entry(cache, "2" * 40, MasterClaim("live"), age=400)
+    entry(cache, "3" * 40, MasterClaim("live"), age=300)
+    entry(cache, "4" * 40, MasterClaim("other"), age=200)
+    entry(cache, "5" * 40, MasterClaim("other"), age=100)
+    # One file fits: the next removal would put a master under its 15-byte floor, so the pass
+    # keeps the floor and reports what is left over.
+    assert cache.evict() == [first]
+    report = cache.report()
+    assert report.over_budget_bytes == 10
+    assert report.shortfall_bytes == 0
+    assert {one.master: one.bytes for one in report.masters} == {"live": 20, "other": 20}
+
+
+def test_a_guarantee_shortfall_is_reported_and_no_master_is_evicted_below_its_floor(
+    tmp_path: Path,
+) -> None:
+    cache = KnowledgeIndexCache(tmp_path / "indexes", budget=budget(20, guarantee=10, ceiling=10))
+    files = [entry(cache, str(number) * 40, MasterClaim(f"master-{number}")) for number in range(4)]
+    assert cache.evict() == []
+    report = cache.report()
+    assert report.total_bytes == 40
+    assert report.over_budget_bytes == 20
+    # Four 10-byte guarantees against a 20-byte budget: the shortfall is stated, not hidden.
+    assert report.shortfall_bytes == 20
+    assert all(path.exists() for path in files)
+
+
+def test_a_shared_tree_counts_once_in_the_total_and_for_both_masters(tmp_path: Path) -> None:
+    first = KnowledgeIndexCache(tmp_path / "indexes", master=MasterClaim("master-one"))
+    path = native(first, "1" * 40)
+    assert attribution.read(path) == (MasterClaim("master-one"),)
+    second = KnowledgeIndexCache(first.directory, master=MasterClaim("master-two"))
+    reused = second._reuse("1" * 40)
+    assert reused is not None
+    with reused as index:
+        assert index.database_path == path
+    assert attribution.read(path) == (MasterClaim("master-one"), MasterClaim("master-two"))
+    report = first.report()
+    size = path.stat().st_size
+    assert report.total_bytes == size
+    assert {
+        one.master: (one.bytes, one.guarantee_bytes, one.ceiling_bytes, one.active)
+        for one in report.masters
+    } == {
+        "master-one": (
+            size,
+            DEFAULT_PER_MASTER_GUARANTEE_BYTES,
+            DEFAULT_PER_MASTER_CEILING_BYTES,
+            True,
+        ),
+        "master-two": (
+            size,
+            DEFAULT_PER_MASTER_GUARANTEE_BYTES,
+            DEFAULT_PER_MASTER_CEILING_BYTES,
+            True,
+        ),
+    }
+    assert report.unattributed_bytes == 0
+
+
+def test_the_report_names_the_budget_each_master_and_the_last_decisions(tmp_path: Path) -> None:
+    cache = KnowledgeIndexCache(tmp_path / "indexes", budget=budget(10, guarantee=4, ceiling=10))
+    oldest = entry(cache, "1" * 40, MasterClaim("live"), age=300)
+    entry(cache, "2" * 40, MasterClaim("live"), age=200)
+    assert cache.evict() == [oldest]
+    report = cache.report()
+    assert (report.total_bytes, report.budget_bytes) == (10, 10)
+    assert (report.guarantee_bytes, report.ceiling_bytes) == (4, 10)
+    (usage,) = report.masters
+    assert (usage.master, usage.bytes, usage.active) == ("live", 10, True)
+    assert (usage.guarantee_bytes, usage.ceiling_bytes) == (4, 10)
+    (decision,) = report.recent_decisions
+    assert (decision.path, decision.reason, decision.bytes) == (oldest.name, "ceiling", 10)
+
+
+def test_a_shared_files_attribution_stays_bounded(tmp_path: Path) -> None:
+    index = tmp_path / "indexes" / "shared.sqlite"
+    index.parent.mkdir()
+    index.write_bytes(b"x")
+    for number in range(MAX_ATTRIBUTED_MASTERS + 3):
+        attribution.record(index, MasterClaim(f"master-{number}"))
+    claims = attribution.read(index)
+    assert len(claims) == MAX_ATTRIBUTED_MASTERS
+    # The stalest claims drop first; the file itself is never rewritten unboundedly.
+    assert [one.name for one in claims] == [
+        f"master-{number}" for number in range(3, MAX_ATTRIBUTED_MASTERS + 3)
+    ]

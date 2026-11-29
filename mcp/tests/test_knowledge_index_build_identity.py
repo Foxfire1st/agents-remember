@@ -23,6 +23,7 @@ from agents_remember.kernel.file_lock import LockAcquisitionTimeout, lock_path_f
 from agents_remember.memory.knowledge_index import build as builder
 from agents_remember.memory.knowledge_index import cache as module
 from agents_remember.memory.knowledge_index import query as query_module
+from agents_remember.memory.knowledge_index.budget import WorkingSetBudget
 from agents_remember.memory.knowledge_index.build import BuildReport, build_index
 from agents_remember.memory.knowledge_index.cache import KnowledgeIndexCache
 from agents_remember.memory.knowledge_index.query import KnowledgeIndex
@@ -602,7 +603,9 @@ def test_unknown_build_private_files_support_real_reads_and_are_not_shared(
     with second.for_directory(memory) as other:
         assert other.database_path != first.path_for(key)
     assert len(list(first.directory.glob("*.sqlite"))) == 3
-    first.max_bytes = 0
+    first.budget = WorkingSetBudget(
+        max_bytes=0, per_master_guarantee_bytes=0, per_master_ceiling_bytes=0
+    )
     first.evict()
     assert not list(first.directory.glob("*.sqlite"))
     # A lock file is never removed: another caller may hold its descriptor, so only the empty

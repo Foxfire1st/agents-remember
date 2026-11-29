@@ -21,14 +21,30 @@
 * **Freshness.** A lookup against a working tree recomputes the tree's key first
   (:meth:`KnowledgeIndexCache.for_directory`); the index opened is the one for that key and is
   checked against it on open, so an answer built for different content is never served.
-* **Eviction.** After a build, files unused for longer than ``max_age`` are removed, then the oldest
-  until the directory fits ``max_bytes``. Reuse refreshes a zero-byte ``.sqlite.used`` marker,
-  preserving the index bytes and timestamps for readers. Existing markerless indexes retain
-  their recorded mtime until first reuse creates the marker. The file just built or opened is
-  never evicted; the byte budget still counts the SQLite files.
-  Eviction also prunes temporary files whose builders are known to be gone. If a builder's
-  process cannot be checked or another live process has taken its PID, its file stays until
-  that process is known to have ended.
+* **Budget.** The cache holds at most ``max_bytes`` (16 GiB by default) and states a per-master
+  guarantee (2 GiB) and ceiling (4 GiB) for every active master; a combination that cannot hold
+  together (a guarantee above the ceiling, a ceiling above the total) is refused when the cache is
+  built. A master is identified as ``<repo>/<master>``, so same-named masters of two repositories
+  never share a usage, guarantee or ceiling. A file two masters read counts once in the total and
+  once in each master's usage. When the total exceeds the budget: files no active master holds go
+  first (those of retired or completed masters), least recently used first; then the least recently
+  used files of active masters above their ceiling; then the least recently used files across active
+  masters -- never below an active master's guarantee. A pass that cannot fit the guarantees keeps
+  them and reports the shortfall. :meth:`KnowledgeIndexCache.report` states the total, the budget,
+  each master's usage, guarantee and ceiling, and the last pass's decisions.
+* **Current state.** The sidecar records the state its writer knew at the last hit or build; a pass
+  or report re-derives each distinct master's state from the master's own document when it plans,
+  so a master that completes after its indexes were cached is reclaimed first and keeps no
+  guarantee. A master document that cannot be read keeps the master active: reclaiming a live
+  master's files is the failure this state must not cause.
+* **Eviction.** After a build, files unused for longer than ``max_age`` are removed before the
+  budget's own order runs. Reuse refreshes a zero-byte ``.sqlite.used`` marker and records the
+  serving master on a small bounded ``.sqlite.masters`` sidecar, preserving the index bytes and
+  timestamps for readers. Existing markerless indexes retain their recorded mtime until first reuse
+  creates the marker. The file just built or opened is never evicted; the byte budget still counts
+  the SQLite files. Eviction also prunes temporary files whose builders are known to be gone. If a
+  builder's process cannot be checked or another live process has taken its PID, its file stays
+  until that process is known to have ended.
 
 SQLite indexes can be rebuilt from their source trees. Keep the cache directory and its empty
 ``.<destination>.build.lock`` and ``.evict.lock`` files in place while any process can use the
@@ -38,6 +54,7 @@ cache: removing a lock file would let two callers hold two different files for o
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import re
 import stat
@@ -54,6 +71,18 @@ from uuid import uuid4
 from agents_remember.errors import LockCapabilityError
 from agents_remember.kernel.file_lock import exclusive_file_lock
 from agents_remember.kernel.git_command import run_git
+from agents_remember.memory.knowledge_index import attribution
+from agents_remember.memory.knowledge_index.attribution import MasterClaim
+from agents_remember.memory.knowledge_index.budget import (
+    RECENT_DECISION_LIMIT,
+    BudgetReport,
+    EvictionDecision,
+    EvictionPass,
+    IndexEntry,
+    WorkingSetBudget,
+    plan_eviction,
+)
+from agents_remember.memory.knowledge_index.budget import report as budget_report
 from agents_remember.memory.knowledge_index.build import BuildReport, build_index
 from agents_remember.memory.knowledge_index.query import IndexMismatchError, KnowledgeIndex
 from agents_remember.memory.knowledge_index.schema import INDEX_FORMAT, RECORD_MODEL_REVISION
@@ -66,13 +95,15 @@ from agents_remember.memory.knowledge_index.tree import (
 )
 from agents_remember.serving.build_info import process_serving_build
 
+logger = logging.getLogger(__name__)
+
 # The cache location under the coordination root: ``runtime/knowledge-index`` (a chosen spelling,
 # beside the runtime's other untracked state; the coordination root is not a Git working tree).
 CACHE_DIRECTORY_PARTS: Final = ("runtime", "knowledge-index")
-# Eviction defaults (chosen): a file unused for 14 days goes first, then the oldest files until the
-# directory holds at most 1 GiB of SQLite indexes.
+# The age policy's default: a file unused for 14 days goes first. The working-set budget's own
+# defaults (16 GiB total, 2 GiB guarantee, 4 GiB ceiling per active master) live in :mod:`.budget`.
 DEFAULT_MAX_AGE_SECONDS: Final = 14 * 24 * 60 * 60
-DEFAULT_MAX_BYTES: Final = 1024 * 1024 * 1024
+DEFAULT_BUDGET: Final = WorkingSetBudget()
 _SUFFIX: Final = ".sqlite"
 _USAGE_SUFFIX: Final = ".used"
 # One build lock per index destination, beside the index; ``.evict`` is the directory-level guard
@@ -215,7 +246,8 @@ class KnowledgeIndexCache:
         directory: Path,
         *,
         max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS,
-        max_bytes: int = DEFAULT_MAX_BYTES,
+        budget: WorkingSetBudget = DEFAULT_BUDGET,
+        master: MasterClaim | None = None,
     ) -> None:
         # The location is probed at its nearest existing ancestor *before* anything is created, so
         # a refused cache leaves no directory behind in a working tree.
@@ -231,7 +263,12 @@ class KnowledgeIndexCache:
         directory.mkdir(parents=True, exist_ok=True)
         self.directory = directory.resolve()
         self.max_age_seconds = max_age_seconds
-        self.max_bytes = max_bytes
+        self.budget = budget
+        # The master this cache serves, when the caller knows one. A cache opened for no task
+        # context (the operator command, a reader) records no attribution, so its files are the
+        # first a budget pass reclaims; they are rebuildable and never protect anything else.
+        self.master = master
+        self._recent_decisions: tuple[EvictionDecision, ...] = ()
         self.last_outcome: CacheOutcome | None = None
         self._build_digest = process_serving_build().source_digest
         # One namespace serves every loaded build that shares the format and record model; a
@@ -274,29 +311,55 @@ class KnowledgeIndexCache:
         with _directory_guard(self.directory):
             return self._evict(keep=keep)
 
+    def report(self) -> BudgetReport:
+        """The budget state, read from the directory alone: no index is opened, built or evicted."""
+
+        resolve = self._resolver()
+        entries = [_entry(path, resolve) for path in sorted(self.directory.glob(f"*{_SUFFIX}"))]
+        return budget_report(entries, self.budget, self._recent_decisions)
+
+    def _resolver(self) -> Callable[[MasterClaim], MasterClaim]:
+        """One pass's resolved claims: every distinct master's document is read once, bounded."""
+
+        resolved: dict[str, MasterClaim] = {}
+
+        def resolve(claim: MasterClaim) -> MasterClaim:
+            if claim.identity not in resolved:
+                resolved[claim.identity] = attribution.current(claim)
+            return resolved[claim.identity]
+
+        return resolve
+
     def _evict(self, *, keep: Path | None = None) -> list[Path]:
         """The pruning itself; its callers hold the directory guard that orders publication."""
 
         self._prune_usage()
+        self._prune_attribution()
         self._prune_temporary()
+        resolve = self._resolver()
         now = time.time()
-        files = sorted(
-            (path for path in self.directory.glob(f"*{_SUFFIX}") if path != keep),
-            key=_last_used,
-        )
         removed: list[Path] = []
-        for path in list(files):
+        aged: list[EvictionDecision] = []
+        survivors: list[Path] = []
+        for path in sorted(self.directory.glob(f"*{_SUFFIX}"), key=_last_used):
+            if path == keep:
+                continue
             if now - _last_used(path) > self.max_age_seconds:
+                size = _size(path)
                 _remove_index(path)
                 removed.append(path)
-                files.remove(path)
-        total = sum(_size(path) for path in files) + (_size(keep) if keep is not None else 0)
-        for path in files:
-            if total <= self.max_bytes:
-                break
-            total -= _size(path)
-            _remove_index(path)
-            removed.append(path)
+                aged.append(EvictionDecision(path.name, "age", size))
+            else:
+                survivors.append(path)
+        entries = [_entry(path, resolve) for path in survivors]
+        if keep is not None:
+            entries.append(_entry(keep, resolve))
+        eviction = plan_eviction(entries, self.budget, keep=keep)
+        for entry in eviction.removed:
+            _remove_index(entry.path)
+            removed.append(entry.path)
+        self._recent_decisions = (*aged, *eviction.decisions)[-RECENT_DECISION_LIMIT:]
+        _log_pass(self.budget, eviction, removed=len(removed), aged=len(aged))
         return removed
 
     # -- internals -------------------------------------------------------------------------------
@@ -356,6 +419,7 @@ class KnowledgeIndexCache:
         if index is None:
             return None
         _touch_usage(path)
+        _attribute(path, self.master)
         self.last_outcome = self._outcome(key, reused=True, report=None)
         return index
 
@@ -384,6 +448,7 @@ class KnowledgeIndexCache:
                 os.replace(temporary, destination)
                 self.last_outcome = self._outcome(snapshot.key, reused=False, report=report)
                 _touch_usage(destination)
+                _attribute(destination, self.master)
                 index = KnowledgeIndex(destination, expected_key=snapshot.key)
                 self._evict(keep=destination)
                 return index
@@ -398,6 +463,14 @@ class KnowledgeIndexCache:
         """A usage hint has no life after its index; deletion is safe for links too."""
         for marker in self.directory.glob(f"*{_SUFFIX}{_USAGE_SUFFIX}"):
             index = marker.with_name(marker.name.removesuffix(_USAGE_SUFFIX))
+            if not index.is_file():
+                with contextlib.suppress(OSError):
+                    _unlink(marker)
+
+    def _prune_attribution(self) -> None:
+        """An attribution sidecar has no life after its index; deletion is safe for links too."""
+        for marker in self.directory.glob(f"*{_SUFFIX}{attribution.MARKER_SUFFIX}"):
+            index = marker.with_name(marker.name.removesuffix(attribution.MARKER_SUFFIX))
             if not index.is_file():
                 with contextlib.suppress(OSError):
                     _unlink(marker)
@@ -449,8 +522,40 @@ def _touch_usage(path: Path) -> None:
 
 def _remove_index(path: Path) -> None:
     _unlink(path)
+    attribution.forget(path)
     with contextlib.suppress(OSError):
         _unlink(_usage_path(path))
+
+
+def _entry(path: Path, resolve: Callable[[MasterClaim], MasterClaim]) -> IndexEntry:
+    """One index file for one eviction pass or report: bytes, recency, current master claims."""
+
+    return IndexEntry(
+        path=path,
+        bytes=_size(path),
+        last_used=_last_used(path),
+        masters=tuple(resolve(claim) for claim in attribution.read(path)),
+    )
+
+
+def _attribute(path: Path, claim: MasterClaim | None) -> None:
+    """Record the cache's master on the file; a cache opened for no master records nothing."""
+    if claim is not None:
+        attribution.record(path, claim)
+
+
+def _log_pass(budget: WorkingSetBudget, eviction: EvictionPass, *, removed: int, aged: int) -> None:
+    """One structured line per eviction pass: what it removed and what it could not fit."""
+    logger.info(
+        "knowledge index eviction pass",
+        extra={
+            "removed": removed,
+            "aged": aged,
+            "budgetBytes": budget.max_bytes,
+            "overBudgetBytes": eviction.over_budget_bytes,
+            "shortfallBytes": eviction.shortfall_bytes,
+        },
+    )
 
 
 def _last_used(path: Path) -> float:

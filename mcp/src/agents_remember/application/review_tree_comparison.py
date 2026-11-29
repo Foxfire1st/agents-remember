@@ -49,6 +49,7 @@ from agents_remember.application.review_comparison_records import (
     numbered_record,
     record_bytes,
 )
+from agents_remember.application.review_master_claim import master_claim
 from agents_remember.application.review_side_open import SIDES, open_side_pair
 from agents_remember.kernel.canonical_json import canonical_json_bytes
 from agents_remember.kernel.git_command import (
@@ -65,6 +66,7 @@ from agents_remember.memory.conversion.base import own_paired_code_commit
 from agents_remember.memory.conversion.code_objects import CodeObjects
 from agents_remember.memory.knowledge_index import (
     KnowledgeIndexCache,
+    MasterClaim,
     MemoryTreeError,
     default_cache_directory,
 )
@@ -208,7 +210,9 @@ def live_review_trees(
     if isinstance(recorded, ReviewRefusal):
         return recorded
     record, path = recorded
-    return _opened_live(coordination_root, record, memory_repository, worktree, path)
+    return _opened_live(
+        coordination_root, record, memory_repository, worktree, path, master_claim(contract)
+    )
 
 
 def drafted_review_trees(
@@ -220,15 +224,18 @@ def drafted_review_trees(
     memory_repository = contract.memory_repo_path or worktree
     if worktree is None or memory_repository is None:
         return None
-    return _opened_live(coordination_root, record, memory_repository, worktree, None)
+    return _opened_live(
+        coordination_root, record, memory_repository, worktree, None, master_claim(contract)
+    )
 
 
-def _opened_live(
+def _opened_live(  # noqa: PLR0913, PLR0917 -- the master claim rides the record's open inputs
     coordination_root: Path,
     record: ReviewTreeComparisonRecord,
     memory_repository: Path,
     worktree: Path,
     path: Path | None,
+    master: MasterClaim,
 ) -> ReviewTrees:
     verified = [(Path(record.code_base.repository).as_posix(), record.code_base.tree)]
     if record.code_candidate.commit is not None or record.code_candidate.ref is not None:
@@ -237,7 +244,7 @@ def _opened_live(
         )
     token = _VERIFIED_CODE_TREES.set(frozenset(verified))
     try:
-        trees = _open_sides(coordination_root, record, memory_repository, path)
+        trees = _open_sides(coordination_root, record, memory_repository, path, master=master)
     finally:
         _VERIFIED_CODE_TREES.reset(token)
     return replace(trees, live=True, memory_worktree=worktree, coordination_root=coordination_root)
@@ -860,13 +867,14 @@ def _pin_refusal(repository: str, ref: str, reason: str) -> ReviewRefusal:
 # -- opening the knowledge sides --------------------------------------------------------------------
 
 
-def _open_sides(
+def _open_sides(  # noqa: PLR0913 -- the states and master claim ride the record's own open inputs
     coordination_root: Path,
     record: ReviewTreeComparisonRecord,
     memory_repository: Path,
     record_path: Path | None,
     *,
     states: Mapping[str, tuple[ReviewTreeSideState, str]] | None = None,
+    master: MasterClaim | None = None,
 ) -> ReviewTrees:
     before_tree = (
         record.converted_base.tree if record.converted_base is not None else record.memory_base.tree
@@ -890,7 +898,7 @@ def _open_sides(
         # both sides are already known-unavailable the directory is never
         # constructed (F19) — there is nothing to index for either side.
         try:
-            cache = KnowledgeIndexCache(default_cache_directory(coordination_root))
+            cache = KnowledgeIndexCache(default_cache_directory(coordination_root), master=master)
         except (MemoryTreeError, OSError, ValueError) as error:
             fault = error
     opened = open_side_pair(cache, memory_repository, trees, sides_states, fault)
@@ -941,12 +949,19 @@ def reopen_review_trees(
         if chosen is None:
             return None
     return reopened_trees(
-        coordination_root, chosen, comparison_directory(contract.task_root, leaf_id)
+        coordination_root,
+        chosen,
+        comparison_directory(contract.task_root, leaf_id),
+        master=master_claim(contract),
     )
 
 
 def reopened_trees(
-    coordination_root: Path, record: ReviewTreeComparisonRecord, directory: Path | None
+    coordination_root: Path,
+    record: ReviewTreeComparisonRecord,
+    directory: Path | None,
+    *,
+    master: MasterClaim | None = None,
 ) -> ReviewTrees:
     """Open one record's knowledge sides, marking each tree Git can no longer produce."""
 
@@ -959,7 +974,9 @@ def reopened_trees(
     if after is not None:
         states["after"] = ("unavailable-history", after)
     path = None if directory is None else directory / f"{record.number}.json"
-    return _open_sides(coordination_root, record, memory_repository, path, states=states)
+    return _open_sides(
+        coordination_root, record, memory_repository, path, states=states, master=master
+    )
 
 
 def _tree_id(side: object | None) -> str | None:

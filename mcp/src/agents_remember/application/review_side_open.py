@@ -189,7 +189,7 @@ def _misses_shared_index(cache: KnowledgeIndexCache, repository: Path, tree: str
 def _open_cold_pair(
     cache: KnowledgeIndexCache, repository: Path, trees: Mapping[str, str]
 ) -> dict[str, TreeKnowledge]:
-    outcomes = build_side_pair(cache.directory, repository, trees)
+    outcomes = build_side_pair(cache.directory, repository, trees, master=cache.master)
     opened: dict[str, TreeKnowledge] = {}
     failure: SideBuildError | None = None
     for side in SIDES:

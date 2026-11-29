@@ -27,6 +27,9 @@ prunes once its builder is gone; a published index is renamed into place whole.
 **Identity.** The child refuses to build for a dashboard it does not share: it verifies the package
 root, its own interpreter and the loaded source digest, so an index is never served from a build
 other than the one this process reports (INV-AYMK61).
+
+**The master.** A child is told which master its side serves, exactly as the parent's own cache is,
+so a cold-built index carries the same working-set attribution as a warm reuse (LRL-R04).
 """
 
 from __future__ import annotations
@@ -49,7 +52,7 @@ from agents_remember.kernel.side_build_process import (
     arm_side_build_child,
     stop_side_build_group,
 )
-from agents_remember.memory.knowledge_index import KnowledgeIndexCache, MemoryTreeError
+from agents_remember.memory.knowledge_index import KnowledgeIndexCache, MasterClaim, MemoryTreeError
 from agents_remember.serving.build_info import process_serving_build, runtime_source_digest
 
 __all__ = ["CHILD_MODULE", "SideBuildError", "SideOutcome", "build_side_pair", "main"]
@@ -57,6 +60,10 @@ __all__ = ["CHILD_MODULE", "SideBuildError", "SideOutcome", "build_side_pair", "
 OPERATION: Final = "review-side-build/v1"
 CHILD_MODULE: Final = "agents_remember.application.review_side_build"
 EXIT_BUILD_MISMATCH: Final = 75
+# The master state the parent states on the child's command line; anything but the terminal word
+# is read as active, so an unfamiliar spelling can never retire a live master's files.
+_MASTER_ACTIVE: Final = "active"
+_MASTER_TERMINAL: Final = "terminal"
 # The parent looks at its children's pipes this often; the read's token is checked on every turn.
 _POLL_SECONDS: Final = 0.05
 _MAX_DETAIL_CHARS: Final = 400
@@ -87,7 +94,11 @@ class SideOutcome:
 
 
 def build_side_pair(
-    cache_directory: Path, repository: Path, trees: Mapping[str, str]
+    cache_directory: Path,
+    repository: Path,
+    trees: Mapping[str, str],
+    *,
+    master: MasterClaim | None = None,
 ) -> dict[str, SideOutcome]:
     """Build one child per named side at once and answer each side's outcome.
 
@@ -104,7 +115,7 @@ def build_side_pair(
         # Spawn inside the guard: a side that cannot start still stops the child already running.
         for side, tree in trees.items():
             started[side] = time.monotonic()
-            children[side] = _spawn(cache_directory, repository, tree)
+            children[side] = _spawn(cache_directory, repository, tree, master)
         with selectors.DefaultSelector() as ready:
             for side, child in children.items():
                 assert child.stdout is not None  # _spawn always pipes it
@@ -133,17 +144,38 @@ def main(arguments: list[str] | None = None) -> int:
     """The child's entry: build the one side it was given and answer it on one JSON line."""
 
     argv = sys.argv[1:] if arguments is None else arguments
-    if len(argv) != 6:
+    if len(argv) != 10:
         _say(
             {
                 "operation": OPERATION,
                 "ok": False,
                 "kind": "failed",
-                "detail": "six arguments are required",
+                "detail": "ten arguments are required",
             }
         )
         return 2
-    cache_directory, repository, tree, package_root, python_executable, source_digest = argv
+    (
+        cache_directory,
+        repository,
+        tree,
+        package_root,
+        python_executable,
+        source_digest,
+        master_repository,
+        master_name,
+        master_document,
+        master_state,
+    ) = argv
+    master = (
+        None
+        if not master_name
+        else MasterClaim(
+            name=master_name,
+            repository=master_repository,
+            document=master_document or None,
+            active=master_state != _MASTER_TERMINAL,
+        )
+    )
     arm_side_build_child()
     mismatch = _identity_mismatch(package_root, python_executable, source_digest)
     if mismatch is not None:
@@ -158,7 +190,7 @@ def main(arguments: list[str] | None = None) -> int:
         )
         return EXIT_BUILD_MISMATCH
     try:
-        with KnowledgeIndexCache(Path(cache_directory)).for_git_tree(
+        with KnowledgeIndexCache(Path(cache_directory), master=master).for_git_tree(
             Path(repository), tree
         ) as index:
             answer = {
@@ -208,10 +240,12 @@ def _identity_mismatch(package_root: str, python_executable: str, source_digest:
     return None
 
 
-def _spawn(cache_directory: Path, repository: Path, tree: str) -> subprocess.Popen[bytes]:
+def _spawn(
+    cache_directory: Path, repository: Path, tree: str, master: MasterClaim | None
+) -> subprocess.Popen[bytes]:
     try:
         return subprocess.Popen(
-            _child_command(cache_directory, repository, tree),
+            _child_command(cache_directory, repository, tree, master),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -223,7 +257,9 @@ def _spawn(cache_directory: Path, repository: Path, tree: str) -> subprocess.Pop
         raise SideBuildError(f"the side build child could not start: {error}") from error
 
 
-def _child_command(cache_directory: Path, repository: Path, tree: str) -> list[str]:
+def _child_command(
+    cache_directory: Path, repository: Path, tree: str, master: MasterClaim | None
+) -> list[str]:
     digest = process_serving_build().source_digest
     if digest is None:
         raise SideBuildError(
@@ -240,6 +276,10 @@ def _child_command(cache_directory: Path, repository: Path, tree: str) -> list[s
         _import_root().as_posix(),
         Path(sys.executable).resolve().as_posix(),
         digest,
+        "" if master is None else master.repository,
+        "" if master is None else master.name,
+        "" if master is None or master.document is None else master.document,
+        _MASTER_ACTIVE if master is None or master.active else _MASTER_TERMINAL,
     ]
 
 
