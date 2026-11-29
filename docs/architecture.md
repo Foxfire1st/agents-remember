@@ -187,8 +187,9 @@ modes, scenarios, diagnostics, terms, weaknesses and dependents. The
 records own their members and routes. The derived
 [knowledge index](concepts.md#knowledge-index) is a disposable SQLite cache under
 `<coordination-root>/runtime/knowledge-index/`, outside Git working trees. Reads reuse
-an index only for the selected text tree and the source digest held by their loaded
-build, or rebuild it; it is not a second source of truth.
+an index only for the selected text tree, the index format and the parsed record-model
+revision, or rebuild it; the serving build's source digest is metadata on the file, not
+part of its key. It is not a second source of truth.
 
 Within one MCP tool call, one finite command-line command or one background
 quality-check worker, anchor lookups parse each distinct path, content and grammar

@@ -5,7 +5,8 @@ import os
 import select
 import subprocess
 import sys
-from collections.abc import Callable, Iterator
+import time
+from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
@@ -13,6 +14,7 @@ from pathlib import Path
 from threading import Barrier, Event, Semaphore, local
 from time import monotonic_ns
 
+import apsw
 import pytest
 from agents_remember.application.knowledge_read import open_read_context, read_knowledge_scope
 from agents_remember.application.review_side_open import open_side
@@ -20,16 +22,18 @@ from agents_remember.errors import LockCapabilityError
 from agents_remember.kernel.file_lock import LockAcquisitionTimeout, lock_path_for
 from agents_remember.memory.knowledge_index import build as builder
 from agents_remember.memory.knowledge_index import cache as module
+from agents_remember.memory.knowledge_index import query as query_module
 from agents_remember.memory.knowledge_index.build import BuildReport, build_index
 from agents_remember.memory.knowledge_index.cache import KnowledgeIndexCache
 from agents_remember.memory.knowledge_index.query import KnowledgeIndex
+from agents_remember.memory.knowledge_index.schema import RECORD_MODEL_REVISION
 from agents_remember.memory.knowledge_index.tree import MemoryTreeError, MemoryTreeSnapshot
 from agents_remember.models.knowledge.read import (
     KnowledgeReadBudget,
     KnowledgeReadRequest,
     PathSeed,
 )
-from agents_remember.serving.build_info import process_serving_build, runtime_source_digest
+from agents_remember.serving.build_info import process_serving_build
 from agents_remember.serving.review_open_stages import ReviewStageRegistry, stage_read
 from agents_remember_test_support.testing.waits import HANG_GUARD_SECONDS
 from knowledge_index_test_support import (
@@ -45,42 +49,61 @@ from knowledge_index_test_support import (
 def loaded(monkeypatch: pytest.MonkeyPatch, digest: str | None) -> None:
     stamp = replace(process_serving_build(), source_digest=digest)
     monkeypatch.setattr(module, "process_serving_build", lambda: stamp)
+    monkeypatch.setattr(builder, "process_serving_build", lambda: stamp)
 
 
-def test_another_build_rebuilds_a_partial_index_and_the_same_build_reuses_it(
+def _meta(path: Path) -> dict[str, str]:
+    """The index file's own metadata rows, as the build wrote them."""
+    connection = apsw.Connection(str(path), flags=apsw.SQLITE_OPEN_READONLY)
+    try:
+        return dict(connection.execute("SELECT name, value FROM ix_meta"))
+    finally:
+        connection.close()
+
+
+def record_model(monkeypatch: pytest.MonkeyPatch, revision: int) -> None:
+    """Stand in for one edit of the record-model constant in every module that imports it."""
+
+    for holder in (module, builder, query_module):
+        monkeypatch.setattr(holder, "RECORD_MODEL_REVISION", revision)
+
+
+def test_a_code_change_reuses_the_index_and_a_model_bump_rebuilds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     memory = tmp_path / "memory"
     init_repository(memory)
     write_review_tree(memory)
-    original = builder._parse_file
-
-    def older_reader(
-        parsed: builder.ParsedTree,
-        path: str,
-        text: str,
-        read: Callable[[str], builder.FileModel],
-    ) -> None:
-        if REVIEW_INVARIANT in path:
-            raise ValueError("record unsupported by the older build")
-        original(parsed, path, text, read)
 
     loaded(monkeypatch, "sha256:" + "1" * 64)
     first = KnowledgeIndexCache(tmp_path / "cache")
-    with monkeypatch.context() as patch:
-        patch.setattr(builder, "_parse_file", older_reader)
-        with first.for_directory(memory) as partial:
-            assert not partial.state.complete
-            assert partial.record(REVIEW_INVARIANT).value is None
-            first_path = partial.database_path
+    with first.for_directory(memory) as built:
+        first_path = built.database_path
+        assert built.state.complete
+        assert first.last_outcome is not None and not first.last_outcome.reused
+    assert list(first.directory.glob("*.sqlite")) == [first_path]
+
+    # A code change moves the loaded digest and nothing else: the existing file answers, a hit.
     loaded(monkeypatch, "sha256:" + "2" * 64)
     second = KnowledgeIndexCache(first.directory)
-    with second.for_directory(memory) as complete:
-        assert complete.state.complete
-        assert complete.record(REVIEW_INVARIANT).value is not None
-        assert complete.database_path != first_path
-    with second.for_directory(memory):
+    with second.for_directory(memory) as reused:
+        assert reused.database_path == first_path
         assert second.last_outcome is not None and second.last_outcome.reused
+    assert list(first.directory.glob("*.sqlite")) == [first_path]
+
+    # A record-model change starts a new namespace and rebuilds; the old file stays evictable.
+    record_model(monkeypatch, RECORD_MODEL_REVISION + 1)
+    third = KnowledgeIndexCache(first.directory)
+    with third.for_directory(memory) as rebuilt:
+        rebuilt_path = rebuilt.database_path
+        assert rebuilt_path != first_path
+        assert rebuilt.state.complete
+        assert third.last_outcome is not None and not third.last_outcome.reused
+    assert first_path.is_file()
+    assert {path.name for path in first.directory.glob("*.sqlite")} == {
+        first_path.name,
+        rebuilt_path.name,
+    }
 
 
 def test_the_stage_table_reports_the_cache_state_the_build_recorded(
@@ -478,40 +501,73 @@ def test_eviction_keeps_registered_and_ambiguous_current_pid_temps(
     assert ambiguous.is_file()
 
 
-def test_identity_uses_loaded_source_and_package_changes_but_not_documents(
+def test_the_serving_digest_is_metadata_and_never_the_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    package = tmp_path / "package"
-    package.mkdir()
-    source = package / "builder.py"
-    source.write_text("VALUE = 1\n")
-    first = runtime_source_digest(package)
+    memory = _memory_fixture(tmp_path)
+    first = "sha256:" + "1" * 64
     loaded(monkeypatch, first)
-    before = KnowledgeIndexCache(tmp_path / "cache")
-    source.write_text("VALUE = 2\n")
-    second = runtime_source_digest(package)
-    assert first != second
-    # The already-loaded process keeps its identity after disk bytes move.
-    assert KnowledgeIndexCache(before.directory).path_for("tree") == before.path_for("tree")
+    cache = KnowledgeIndexCache(tmp_path / "cache")
+    with cache.for_directory(memory) as index:
+        outcome = cache.last_outcome
+        assert outcome is not None and not outcome.reused
+        assert outcome.namespace == module.index_namespace()
+        assert outcome.serving_digest == first
+        assert index.database_path.name == f"{outcome.namespace}--{index.state.key}.sqlite"
+        # The digest is metadata: in the file's own rows, never in its name.
+        assert first.removeprefix("sha256:") not in index.database_path.name
+        assert _meta(index.database_path)["servingDigest"] == first
+        assert _meta(index.database_path)["modelRevision"] == str(RECORD_MODEL_REVISION)
+    # Another serving build reports its own digest as its entry's metadata; the file it hits
+    # still records the build that wrote it.
+    second = "sha256:" + "2" * 64
     loaded(monkeypatch, second)
-    changed = KnowledgeIndexCache(before.directory)
-    assert changed.path_for("tree") != before.path_for("tree")
-    (package / "README.md").write_text("A document edit\n")
-    assert runtime_source_digest(package) == second
+    other = KnowledgeIndexCache(cache.directory)
+    with other.for_directory(memory) as reused:
+        assert other.last_outcome is not None and other.last_outcome.reused
+        assert other.last_outcome.serving_digest == second
+        assert _meta(reused.database_path)["servingDigest"] == first
 
 
-def test_legacy_and_new_builds_never_find_each_others_file(tmp_path: Path) -> None:
+def test_files_under_an_old_name_are_never_read_and_are_evictable(tmp_path: Path) -> None:
     cache = KnowledgeIndexCache(tmp_path / "cache")
     key = "a" * 40
     snapshot = MemoryTreeSnapshot(key, "git", "native", {})
-    legacy = cache.directory / f"{key}.sqlite"
-    build_index(snapshot, legacy)
-    assert cache._reuse(key) is None
+    old_names = (cache.directory / f"{key}.sqlite", cache.directory / f"{'1' * 64}--{key}.sqlite")
+    for old_name in old_names:
+        build_index(snapshot, old_name)
+        assert cache._reuse(key) is None
     with cache._build(snapshot) as index:
-        assert index.database_path != legacy
-    legacy.unlink()
-    assert not legacy.exists()
-    assert cache.path_for(key).is_file()
+        assert index.state.key == key
+        assert index.database_path not in old_names
+        assert index.database_path.is_file()
+    # Nothing migrates an old-name file; the ordinary age eviction removes it.
+    aged = time.time() - 7200
+    for old_name in old_names:
+        assert old_name.is_file()
+        os.utime(old_name, (aged, aged))
+    cache.max_age_seconds = 3600
+    assert set(cache.evict()) == set(old_names)
+
+
+def test_a_file_at_the_destination_with_another_record_model_is_rebuilt(
+    tmp_path: Path,
+) -> None:
+    memory = _memory_fixture(tmp_path)
+    cache = KnowledgeIndexCache(tmp_path / "cache")
+    with cache.for_directory(memory) as index:
+        path = index.database_path
+    connection = apsw.Connection(str(path))
+    try:
+        connection.execute("UPDATE ix_meta SET value = '999' WHERE name = 'modelRevision'")
+    finally:
+        connection.close()
+    # A file at this build's own name whose record model is not this build's is not served.
+    with cache.for_directory(memory) as rebuilt:
+        assert rebuilt.database_path == path
+        assert rebuilt.state.complete
+        assert cache.last_outcome is not None and not cache.last_outcome.reused
+    assert _meta(path)["modelRevision"] == str(RECORD_MODEL_REVISION)
 
 
 def test_unknown_build_private_files_support_real_reads_and_are_not_shared(

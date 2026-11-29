@@ -6,9 +6,11 @@
 ``--memory-root`` indexes a working tree's current captured state; ``--repository``/``--revision``
 indexes a Git tree read through Git objects. The index lands in ``--cache-dir``, or in
 ``<coordination-root>/runtime/knowledge-index``. The command prints one JSON object: the tree key,
-whether the file was reused, its path, its state (``complete`` or ``partial``) with every problem,
-and the build's counts and time. The index is a derived SQLite file, never a source of truth: the
-text files in Git are, and the read tools build or reuse the index of the tree they are asked about.
+whether the file was reused, its path, its namespace (from the index format and record model), the
+loaded build's source digest as metadata, its state (``complete`` or ``partial``) with every
+problem, and the build's counts and time. The index is a derived SQLite file, never a source of
+truth: the text files in Git are, and the read tools build or reuse the index of the tree they are
+asked about.
 
 A tree without ``knowledge/layout.json`` is not a converted memory tree: the command prints
 ``state: "legacy-format"`` with the cutover lock's sentence and exits 2 (MIK-R73 rule 6), never
@@ -76,6 +78,8 @@ def run(args: argparse.Namespace) -> int:
     with index:
         outcome = cache.last_outcome
         report = None if outcome is None else outcome.report
+        namespace = None if outcome is None else outcome.namespace
+        serving_digest = None if outcome is None else outcome.serving_digest
         if not index.state.converted:
             # MIK-R73 rule 6: an unconverted tree is never answered "complete".
             print(
@@ -108,6 +112,8 @@ def run(args: argparse.Namespace) -> int:
                     "key": index.state.key,
                     "path": str(index.database_path),
                     "reused": bool(outcome and outcome.reused),
+                    "namespace": namespace,
+                    "servingDigest": serving_digest,
                     "state": index.state.state,
                     "converted": index.state.converted,
                     "problems": [{"path": p, "detail": d} for p, d in index.state.problems],
