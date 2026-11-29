@@ -340,19 +340,14 @@ def test_plan_reuses_exact_cache_and_removes_scratch_after_builder_refusal(tmp_p
     assert "injected refusal" in plan["candidates"][0]["reason"]
 
 
-@pytest.mark.parametrize("digest", ["sha256:" + "b" * 64, None])
+@pytest.mark.parametrize("foreign", ["old-name", "wrong-record-model", None])
 def test_plan_ignores_foreign_and_legacy_partial_indexes_without_writing_cache(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, digest: str | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, foreign: str | None
 ) -> None:
     fixture, contract, selection = _converted_world(tmp_path)
     roots = (Path(selection.source_memory), contract.memory_worktree)
     assert roots[1] is not None
     stamp = process_serving_build()
-    monkeypatch.setattr(
-        cache_module,
-        "process_serving_build",
-        lambda: replace(stamp, source_digest="sha256:" + "a" * 64),
-    )
     cache = KnowledgeIndexCache(default_cache_directory(fixture.cfg.coordination_root))
     keys = []
     for root in roots:
@@ -362,16 +357,24 @@ def test_plan_ignores_foreign_and_legacy_partial_indexes_without_writing_cache(
             path = index.database_path
         connection = apsw.Connection(str(path))
         try:
-            connection.execute("UPDATE ix_meta SET value='partial' WHERE name='state'")
+            if foreign == "wrong-record-model":
+                # A file at this build's own name, but built for another record model.
+                connection.execute("UPDATE ix_meta SET value='999' WHERE name='modelRevision'")
+            else:
+                connection.execute("UPDATE ix_meta SET value='partial' WHERE name='state'")
         finally:
             connection.close()
-        shutil.copyfile(path, cache.directory / f"{keys[-1]}.sqlite")
+        if foreign == "old-name":
+            # Only an old-name file exists: this build neither reads nor writes that name.
+            shutil.move(path, cache.directory / f"{keys[-1]}.sqlite")
     before = {
         path: (path.read_bytes(), path.stat().st_mtime_ns) for path in cache.directory.iterdir()
     }
-    monkeypatch.setattr(
-        cache_module, "process_serving_build", lambda: replace(stamp, source_digest=digest)
-    )
+    if foreign is None:
+        # A process without a loaded identity reuses no file at all.
+        monkeypatch.setattr(
+            cache_module, "process_serving_build", lambda: replace(stamp, source_digest=None)
+        )
     built = []
 
     def counted(snapshot, destination):

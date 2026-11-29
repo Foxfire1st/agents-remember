@@ -17,15 +17,18 @@ import pytest
 from agents_remember.cli.__main__ import build_parser
 from agents_remember.memory.knowledge_index import (
     INDEX_FORMAT,
+    RECORD_MODEL_REVISION,
     KnowledgeIndex,
     KnowledgeIndexCache,
     MemoryTreeError,
     directory_key,
     directory_snapshot,
     git_tree_snapshot,
+    index_namespace,
     is_indexed_path,
 )
 from agents_remember.models.knowledge_files import canonical_text
+from agents_remember.serving.build_info import process_serving_build
 from knowledge_index_test_support import (
     DECISION,
     FAMILY,
@@ -620,6 +623,7 @@ def test_the_index_file_declares_its_format_and_key(
         meta = dict(connection.execute("SELECT name, value FROM ix_meta"))
         connection.close()
     assert meta["format"] == INDEX_FORMAT
+    assert meta["modelRevision"] == str(RECORD_MODEL_REVISION)
     assert meta["key"] == git(memory, "rev-parse", "HEAD^{tree}")
     assert meta["source"] == "directory" and meta["state"] == "complete"
 
@@ -639,6 +643,10 @@ def test_the_command_reports_the_index_and_exits_by_state(
     assert args.func(args) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["state"] == "complete" and report["records"] == 6 and report["entries"] == 6
+    # The report names the namespace and the loaded digest as metadata, not as the file key.
+    assert report["namespace"] == index_namespace()
+    assert report["servingDigest"] == process_serving_build().source_digest
+    assert report["servingDigest"] is None or report["servingDigest"] not in report["path"]
 
     (memory / "knowledge" / "families" / "FAM-BRKN01-x.json").write_text("{", encoding="utf-8")
     args = parser.parse_args(arguments)

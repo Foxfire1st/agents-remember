@@ -49,7 +49,7 @@ from agents_remember.memory.knowledge_index.record_standing import (
     RecordStanding,
     RecordWriter,
 )
-from agents_remember.memory.knowledge_index.schema import INDEX_FORMAT
+from agents_remember.memory.knowledge_index.schema import INDEX_FORMAT, RECORD_MODEL_REVISION
 from agents_remember.memory.knowledge_index.writer_table import LiveRevision, NamedRevision
 from agents_remember.models.knowledge_files.sidecars import ROOT_ROUTE_PATH
 
@@ -176,6 +176,12 @@ class KnowledgeIndex:
         if meta.get("format") != INDEX_FORMAT:
             self._connection.close()
             raise IndexMismatchError(f"{path} is not an {INDEX_FORMAT} file")
+        if meta.get("modelRevision") != str(RECORD_MODEL_REVISION):
+            self._connection.close()
+            raise IndexMismatchError(
+                f"{path} holds record model {meta.get('modelRevision')!r}, "
+                f"not this build's model {RECORD_MODEL_REVISION}"
+            )
         if expected_key is not None and meta.get("key") != expected_key:
             self._connection.close()
             raise IndexMismatchError(

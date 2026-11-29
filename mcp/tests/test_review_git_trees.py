@@ -56,6 +56,7 @@ from agents_remember.memory.knowledge_index import (
     KnowledgeIndex,
     KnowledgeIndexCache,
     MemoryTreeError,
+    index_namespace,
     text_uuid,
 )
 from agents_remember.models.knowledge.read import InvariantIdentitySeed
@@ -163,9 +164,8 @@ def test_a_live_review_is_four_trees_with_its_uncommitted_candidates_pinned_and_
     assert json.loads(trees.record_path.read_text())["schema"] == "ar-review-tree-comparison/v1"
     # Each memory side is read through the index of its own tree -- never a dataset copy.
     cache = world.config.coordination_root / "runtime" / "knowledge-index"
-    source_digest = process_serving_build().source_digest
-    assert source_digest is not None
-    namespace = source_digest.removeprefix("sha256:")
+    assert process_serving_build().source_digest is not None
+    namespace = index_namespace()
     assert resolved.baseline_database == cache / f"{namespace}--{record.memory_base.tree}.sqlite"
     assert (
         resolved.candidate_database == cache / f"{namespace}--{record.memory_candidate.tree}.sqlite"

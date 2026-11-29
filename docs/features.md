@@ -258,11 +258,13 @@ The [enclosure](concepts.md#enclosure) of a task isolates its changes: its code 
 memory worktree lie in it.
 
 The [knowledge index](concepts.md#knowledge-index) is an SQLite view derived from a selected
-memory text tree. It is cached by memory-tree identity and the source digest held by the
-loaded build, outside Git working trees, by default in
-`<coordination-root>/runtime/knowledge-index/`. Each build reuses only its own index for a
-tree, or builds one. One eviction by age and size covers all SQLite cache files, whether named
-by tree key alone or by build and tree: after a build, a file unused for 14 days is removed,
+memory text tree. It is cached by memory-tree identity, the index format and a record-model
+revision, outside Git working trees, by default in
+`<coordination-root>/runtime/knowledge-index/`. A code change reuses the index; a format or
+record-model change rebuilds it in a new namespace. The serving build's source digest is
+recorded as metadata and reported, not used to name the file. One eviction by age and size
+covers all SQLite cache files, whether named by tree key alone, by a serving digest, or by
+the current format and record model: after a build, a file unused for 14 days is removed,
 then the oldest files until the folder holds at most 1 GiB. Knowledge writers change the text;
 they do not write or merge this index.
 
