@@ -15,6 +15,7 @@ from time import monotonic_ns
 
 import pytest
 from agents_remember.application.knowledge_read import open_read_context, read_knowledge_scope
+from agents_remember.application.review_side_open import open_side
 from agents_remember.errors import LockCapabilityError
 from agents_remember.kernel.file_lock import LockAcquisitionTimeout, lock_path_for
 from agents_remember.memory.knowledge_index import build as builder
@@ -29,6 +30,7 @@ from agents_remember.models.knowledge.read import (
     PathSeed,
 )
 from agents_remember.serving.build_info import process_serving_build, runtime_source_digest
+from agents_remember.serving.review_open_stages import ReviewStageRegistry, stage_read
 from agents_remember_test_support.testing.waits import HANG_GUARD_SECONDS
 from knowledge_index_test_support import (
     REVIEW_INVARIANT,
@@ -79,6 +81,28 @@ def test_another_build_rebuilds_a_partial_index_and_the_same_build_reuses_it(
         assert complete.database_path != first_path
     with second.for_directory(memory):
         assert second.last_outcome is not None and second.last_outcome.reused
+
+
+def test_the_stage_table_reports_the_cache_state_the_build_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cold side reports a miss with its span; the reused one reports a hit and no span."""
+
+    memory = _memory_fixture(tmp_path)
+    commit_all(memory)
+    loaded(monkeypatch, "sha256:" + "4" * 64)
+    cache = KnowledgeIndexCache(tmp_path / "cache")
+    tree = git(memory, "rev-parse", "HEAD^{tree}")
+    registry = ReviewStageRegistry()
+    table = registry.begin("open-1")
+    with stage_read(table, "/api/review/trees", close_after=False):
+        first = open_side(cache, memory, "after", tree, None)
+        second = open_side(cache, memory, "after", tree, None)
+    assert first.wire.state == "available" and second.wire.state == "available"
+    assert cache.last_outcome is not None and cache.last_outcome.reused  # the second open reused it
+    body = table.as_json()
+    assert [row["cache"] for row in body["stages"] if row["stage"] == "side"] == ["miss", "hit"]
+    assert body["sides"][0]["cache"] == "miss" and body["sides"][0]["buildSeconds"] > 0
 
 
 def test_known_build_reuses_after_a_process_restart(tmp_path: Path) -> None:

@@ -36,8 +36,9 @@ import os
 import selectors
 import subprocess
 import sys
+import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Final, Literal
 
@@ -69,13 +70,20 @@ class SideBuildError(RuntimeError):
 
 @dataclass(frozen=True)
 class SideOutcome:
-    """One side's child answer: its index, that side's own failure, or an unexpected one."""
+    """One side's child answer: its index, that side's own failure, or an unexpected one.
+
+    ``started_at``/``finished_at`` are the parent's monotonic readings of the child's spawn and its
+    answer. They are the child build's published span (the request reports them to its open's stage
+    table); an outcome assembled by hand carries none and reports no span.
+    """
 
     kind: OutcomeKind
     state: Literal["complete", "partial"] | None = None
     problems: tuple[tuple[str, str], ...] = ()
     database: Path | None = None
     detail: str = ""
+    started_at: float | None = None
+    finished_at: float | None = None
 
 
 def build_side_pair(
@@ -90,10 +98,12 @@ def build_side_pair(
 
     raise_if_read_cancelled()
     children: dict[str, subprocess.Popen[bytes]] = {}
+    started: dict[str, float] = {}
     outcomes: dict[str, SideOutcome] = {}
     try:
         # Spawn inside the guard: a side that cannot start still stops the child already running.
         for side, tree in trees.items():
+            started[side] = time.monotonic()
             children[side] = _spawn(cache_directory, repository, tree)
         with selectors.DefaultSelector() as ready:
             for side, child in children.items():
@@ -102,7 +112,11 @@ def build_side_pair(
             while len(outcomes) < len(children):
                 for key, _events in ready.select(_POLL_SECONDS):
                     side = key.data
-                    outcomes[side] = _outcome(children[side], trees[side])
+                    outcomes[side] = replace(
+                        _outcome(children[side], trees[side]),
+                        started_at=started[side],
+                        finished_at=time.monotonic(),
+                    )
                     ready.unregister(key.fileobj)
                 raise_if_read_cancelled()
     finally:

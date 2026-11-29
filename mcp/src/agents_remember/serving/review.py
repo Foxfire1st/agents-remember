@@ -15,6 +15,10 @@ instead of serving an empty surface.
 **The candidate is never addressed by path.** The route accepts a repository, a master, a leaf id and
 one recorded subject selector. No filesystem path is accepted, so a browser cannot choose which
 dataset is reviewed; the resolution behind the port owns that decision.
+
+**The stage table is a separate read.** ``/api/review/intent/stages`` returns the observation an open
+recorded of its own boundaries (:mod:`agents_remember.serving.review_open_stages`), never a field on
+a review payload: the entries, trees, intent and summary payloads keep every byte they had.
 """
 
 from __future__ import annotations
@@ -51,11 +55,14 @@ from agents_remember.models.knowledge.review_source_content import (
     ReviewSourceContentResult,
 )
 from agents_remember.serving.read_disconnect import read_while_connected
+from agents_remember.serving.review_open_observation import OPEN_OBSERVATIONS
+from agents_remember.serving.review_open_stages import ReviewStageRegistry, stage_span
 
 __all__ = [
     "KNOWLEDGE_REVIEW_ENTRIES_ROUTE",
     "KNOWLEDGE_REVIEW_ROUTE",
     "KNOWLEDGE_REVIEW_SOURCE_CONTENT_ROUTE",
+    "KNOWLEDGE_REVIEW_STAGES_ROUTE",
     "NO_PAGING",
     "NO_SELECTOR",
     "RECORDED_HISTORY",
@@ -96,6 +103,12 @@ KNOWLEDGE_REVIEW_ENTRIES_ROUTE = "/api/review/intent/entries"
 # row a reader opened, naming the generation the listing published. Like the other two it is GET-only
 # and it accepts no filesystem path: the repository is resolved from canonical task context.
 KNOWLEDGE_REVIEW_SOURCE_CONTENT_ROUTE = "/api/review/intent/source-content"
+
+# The stages route: the stage table of one open, or the process's recent opens. It is a separate
+# read because the table is an observation of the open, never a field on a review payload: adding it
+# to one would move that payload's bytes (LRL-R03). An in-memory read of a bounded registry, so it
+# builds nothing, reads no tree and cannot lengthen the open it describes.
+KNOWLEDGE_REVIEW_STAGES_ROUTE = "/api/review/intent/stages"
 
 # The digest shape the previous-binding parameter is admitted against, compiled from the models'
 # own published pattern rather than re-spelled here: one definition, so the transport cannot come
@@ -628,12 +641,13 @@ def _status_for(
     return 400
 
 
-def register_review_routes(
+def register_review_routes(  # noqa: PLR0913, PLR0917 -- one route per composed port
     app: FastAPI,
     config: McpRuntimeConfig,
     port: KnowledgeReviewPort | None,
     entries_port: KnowledgeReviewEntriesPort | None = None,
     source_content_port: ReviewSourceContentPort | None = None,
+    stages: ReviewStageRegistry | None = None,
 ) -> None:
     """Register the read-only reviewer routes. Must be called BEFORE the greedy static mount.
 
@@ -641,9 +655,17 @@ def register_review_routes(
     a port may need; the routes themselves resolve nothing from it, because resolution belongs to
     the port's own tier. Every port is the composition root's, so a process that wires none of them
     refuses by name instead of serving a surface with nothing behind it.
+
+    ``stages`` is the registry the open-observation middleware keeps, so the table a page's opens
+    record is the table this route lists; the module's own instance is the live composition's.
     """
 
     del config
+    registry = OPEN_OBSERVATIONS.stages if stages is None else stages
+
+    @app.get(KNOWLEDGE_REVIEW_STAGES_ROUTE)
+    def api_review_intent_stages(open: str | None = None) -> Response:
+        return _stages_response(registry, open)
 
     @app.get(KNOWLEDGE_REVIEW_ENTRIES_ROUTE)
     async def api_review_intent_entries(
@@ -721,9 +743,10 @@ def _entries_response(
     """One entry catalogue's port call and serialization, run on the read's worker thread."""
 
     result = port(repo, master, leaf, comparison)
-    return JSONResponse(
-        _json(result), status_code=200 if result.state == "entries" else _status_for(result)
-    )
+    with stage_span("response"):
+        return JSONResponse(
+            _json(result), status_code=200 if result.state == "entries" else _status_for(result)
+        )
 
 
 def _review_response(port: KnowledgeReviewPort, request: ReviewSurfaceRequest) -> Response:
@@ -732,7 +755,42 @@ def _review_response(port: KnowledgeReviewPort, request: ReviewSurfaceRequest) -
     result = _port_outcome(port, request)
     if isinstance(result, Response):
         return result
-    return JSONResponse(_json(result), status_code=_status_for(result))
+    with stage_span("response"):
+        return JSONResponse(_json(result), status_code=_status_for(result))
+
+
+def _stages_response(registry: ReviewStageRegistry, open_id: str | None) -> Response:
+    """One open's stage table, or every recent open: an in-memory read of a bounded registry.
+
+    ``open`` names one open by the id its page's reads carry; an absent or empty spelling lists
+    what this process still remembers, newest first. A table is never re-derived here -- a miss is
+    the honest ``not-found``, because the registry is the last opens and not a history.
+    """
+
+    if not open_id:
+        opens = [table.as_json() for table in registry.recent()]
+        return JSONResponse({"status": "stages", "count": len(opens), "opens": opens})
+    table = registry.get(open_id)
+    if table is None:
+        return JSONResponse(_unknown_open(open_id), status_code=404)
+    return JSONResponse({"status": "stages", "open": table.as_json()})
+
+
+def _unknown_open(open_id: str) -> dict[str, Any]:
+    """The 404 body for an open this process no longer keeps, in this route's own vocabulary."""
+
+    return {
+        "status": "not-found",
+        "detail": (
+            "no open with that id has a stage table in this process; the tables are a bounded "
+            "recent memory of the last opens, never a stored history"
+        ),
+        "offendingInput": open_id,
+        "nextAction": (
+            "read this route without an open id to list the opens the process remembers, then name "
+            "one of them; an older open is read from the server log line it published"
+        ),
+    }
 
 
 def _negative_comparison(comparison: int) -> dict[str, Any]:

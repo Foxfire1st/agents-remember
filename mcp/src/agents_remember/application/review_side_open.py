@@ -27,17 +27,23 @@ instead of growing that module.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Final, Literal
 
-from agents_remember.application.review_side_build import SideBuildError, build_side_pair
+from agents_remember.application.review_side_build import (
+    SideBuildError,
+    SideOutcome,
+    build_side_pair,
+)
 from agents_remember.memory.knowledge_index import KnowledgeIndexCache, MemoryTreeError
 from agents_remember.models.knowledge.review_trees import (
     ReviewKnowledgeSide,
     ReviewTreeSideState,
     TreeKnowledge,
 )
+from agents_remember.serving.review_open_stages import SideReport, note_side
 
 __all__ = ["SIDES", "open_side", "open_side_pair"]
 
@@ -59,6 +65,7 @@ def open_side(  # noqa: PLR0913 -- the fault rides beside the side's own open in
         # A predeclared side keeps its own state and detail even when the shared
         # cache construction failed beside it (F19): the fault never overwrites it.
         state, detail = unavailable
+        note_side(SideReport(side, cache="unavailable", state=state, tree=tree))
         return TreeKnowledge(
             wire=ReviewKnowledgeSide(side=wire_side, state=state, tree=tree, detail=detail),
             database=None,
@@ -67,6 +74,7 @@ def open_side(  # noqa: PLR0913 -- the fault rides beside the side's own open in
         # The shared construction failed: this live side reports exactly what two
         # failed per-side constructions reported on BASE (F19) — its own tree and
         # the constructor's error, not a shared wording.
+        note_side(SideReport(side, cache="unavailable", state="unavailable-history", tree=tree))
         return TreeKnowledge(
             wire=ReviewKnowledgeSide(
                 side=wire_side,
@@ -77,11 +85,13 @@ def open_side(  # noqa: PLR0913 -- the fault rides beside the side's own open in
             database=None,
         )
     assert cache is not None  # Live sides with no fault share one built cache.
+    begin = time.monotonic()
     try:
         with cache.for_git_tree(repository, tree) as index:
             state = index.state
             database = index.database_path
     except (MemoryTreeError, OSError, ValueError) as error:
+        note_side(SideReport(side, cache="unavailable", state="unavailable-history", tree=tree))
         return TreeKnowledge(
             wire=ReviewKnowledgeSide(
                 side=wire_side,
@@ -91,6 +101,19 @@ def open_side(  # noqa: PLR0913 -- the fault rides beside the side's own open in
             ),
             database=None,
         )
+    # The cache's own answer decides hit/miss; the index's own state decides partial. A reused
+    # index carries no build span, so a warm open can never be reported as a build.
+    reused = bool(getattr(cache, "last_outcome", None) and cache.last_outcome.reused)
+    note_side(
+        SideReport(
+            side,
+            cache=_cache_state(state.state, reused),
+            state="available",
+            tree=tree,
+            build_started=None if reused else begin,
+            build_finished=None if reused else time.monotonic(),
+        )
+    )
     return TreeKnowledge(
         wire=ReviewKnowledgeSide(
             side=wire_side,
@@ -101,6 +124,30 @@ def open_side(  # noqa: PLR0913 -- the fault rides beside the side's own open in
         ),
         database=database,
     )
+
+
+def _cache_state(index_state: str, reused: bool) -> str:
+    """One side's cache state, in the table's own vocabulary."""
+
+    if index_state == "partial":
+        return "partial"
+    return "hit" if reused else "miss"
+
+
+def _child_cache(outcome: SideOutcome) -> str:
+    """One child-built side's cache state: it was cold, and its answer says how it ended."""
+
+    if outcome.kind == "unavailable":
+        return "unavailable"
+    return "partial" if outcome.state == "partial" else "miss"
+
+
+def _child_state(outcome: SideOutcome) -> str:
+    """One child-built side's final state, as the reply words it."""
+
+    if outcome.kind == "built":
+        return "available"
+    return "unavailable-history" if outcome.kind == "unavailable" else "failed"
 
 
 def open_side_pair(
@@ -147,6 +194,19 @@ def _open_cold_pair(
     failure: SideBuildError | None = None
     for side in SIDES:
         outcome = outcomes[side]
+        # Both sides were cold before the spawn, so each side's cache state is the child's own
+        # outcome: a built index is a miss (or a partial build), a typed failure is unavailable,
+        # and the span is the parent's reading of that child's spawn and its answer.
+        note_side(
+            SideReport(
+                side,
+                cache=_child_cache(outcome),
+                state=_child_state(outcome),
+                tree=trees[side],
+                build_started=outcome.started_at,
+                build_finished=outcome.finished_at,
+            )
+        )
         if outcome.kind == "built":
             if outcome.state is None or outcome.database is None:
                 # Unreachable for a well-formed child answer; a child is untrusted input.

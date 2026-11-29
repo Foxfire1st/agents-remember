@@ -81,6 +81,7 @@ from agents_remember.models.knowledge.review_trees import (
 )
 from agents_remember.models.knowledge_files.canonical import parse_json
 from agents_remember.models.knowledge_files.documents import LAYOUT_MARKER_PATH
+from agents_remember.serving.review_open_stages import note_trees, stage_span
 from agents_remember.worktrees.knowledge_validation import LayoutProbeError, has_layout_marker
 from agents_remember.worktrees.modules.capture_baseline import (
     begin_capture_baseline,
@@ -200,7 +201,10 @@ def live_review_trees(
         return _unresolved("memory base", str(error))
     except TreeSideUnreadable as error:
         return _unresolved(error.side, error.detail)
-    recorded = _record(contract, drafted, matches=ReviewTreeComparisonRecord.same_live_comparison)
+    with stage_span("comparison", detail="recorded"):
+        recorded = _record(
+            contract, drafted, matches=ReviewTreeComparisonRecord.same_live_comparison
+        )
     if isinstance(recorded, ReviewRefusal):
         return recorded
     record, path = recorded
@@ -868,6 +872,14 @@ def _open_sides(
         record.converted_base.tree if record.converted_base is not None else record.memory_base.tree
     )
     trees = {"before": before_tree, "after": record.memory_candidate.tree}
+    # The comparison's four tree ids are part of the open's stage table: the memory trees the side
+    # spans belong to, and the code trees the review's source inventory was read at.
+    note_trees(
+        codeBase=_tree_id(getattr(record, "code_base", None)),
+        codeCandidate=_tree_id(getattr(record, "code_candidate", None)),
+        memoryBefore=before_tree,
+        memoryAfter=record.memory_candidate.tree,
+    )
     sides_states = states or {}
     live = [side for side in SIDES if side not in sides_states]
     cache: KnowledgeIndexCache | None = None
@@ -914,7 +926,8 @@ def reopen_review_trees(
 
     leaf_id = contract.leaf_id or contract.task_name
     if number is not None:
-        chosen = numbered_record(contract.task_root, leaf_id, number)
+        with stage_span("comparison", detail="reopened"):
+            chosen = numbered_record(contract.task_root, leaf_id, number)
         if chosen is None:
             return ReviewRefusal(
                 code="candidate_unresolved",
@@ -923,7 +936,8 @@ def reopen_review_trees(
                 offending_input=str(number),
             )
     else:
-        chosen = latest_record(contract.task_root, leaf_id)
+        with stage_span("comparison", detail="reopened"):
+            chosen = latest_record(contract.task_root, leaf_id)
         if chosen is None:
             return None
     return reopened_trees(
@@ -946,6 +960,13 @@ def reopened_trees(
         states["after"] = ("unavailable-history", after)
     path = None if directory is None else directory / f"{record.number}.json"
     return _open_sides(coordination_root, record, memory_repository, path, states=states)
+
+
+def _tree_id(side: object | None) -> str | None:
+    """The tree id one recorded code or memory side names, when it names one."""
+
+    tree = getattr(side, "tree", None)
+    return tree if isinstance(tree, str) else None
 
 
 def _code_sides(record: ReviewTreeComparisonRecord) -> tuple[ReviewCodeSide, ...]:

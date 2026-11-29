@@ -27,6 +27,7 @@ from agents_remember.serving.changeset_cache import (
     observe_repository_capture,
 )
 from agents_remember.serving.intent_summary_cache import Observe, ReviewIntentSummaryPort
+from agents_remember.serving.review_open_stages import stage_span
 from agents_remember.worktrees.modules.capture_baseline import memo_capture_baselines
 
 if TYPE_CHECKING:
@@ -102,7 +103,8 @@ def review_intent_summary_port(
             replay_reads(selection_reads)
 
             def produce():
-                return summarize_review(lambda: resolved, repo, master, leaf)
+                with stage_span("summary"):
+                    return summarize_review(lambda: resolved, repo, master, leaf)
 
             if isinstance(resolved, ReviewRefusal):
                 return produce()

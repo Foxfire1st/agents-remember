@@ -59,6 +59,7 @@ from agents_remember.models.knowledge.review import (
     ReviewRefusal,
     ReviewRefusalCode,
 )
+from agents_remember.serving.review_open_stages import stage_span
 from agents_remember.worktrees.modules.capture_baseline import capture_baseline_unchanged
 from agents_remember.worktrees.modules.future_code_candidate import (
     FutureCodeCandidateIdentity,
@@ -170,7 +171,25 @@ def resolve_review_candidate(
     there is one. A leaf whose enclosure is **closed** resolves from its records either way, because
     there is no live candidate to resolve; that fallback is what the intake defect needed, and it is
     a resolution rather than a refusal so the same comparison stays openable after cleanup.
+
+    The call is the open's ``candidate`` stage: it reads the contract, captures the candidate and
+    records or reopens its tree comparison, so the comparison and side rows a review open reports
+    fall inside this span rather than beside it.
     """
+
+    with stage_span("candidate"):
+        return _resolve_review_candidate(config, repository_id, master, leaf_id, recorded=recorded)
+
+
+def _resolve_review_candidate(
+    config: McpRuntimeConfig,
+    repository_id: str,
+    master: str,
+    leaf_id: str,
+    *,
+    recorded: bool,
+) -> ReviewCandidateResolution | ReviewRefusal:
+    """The resolution itself; the public function owns its stage row, this one only decides."""
 
     invalid = review_context_refusal(repository_id, master, leaf_id)
     if invalid is not None:

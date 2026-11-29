@@ -40,6 +40,7 @@ from agents_remember.models.knowledge.review_tree_overview import ReviewInvarian
 from agents_remember.models.knowledge.review_trees import ReviewTreesResult
 from agents_remember.serving.read_disconnect import read_while_connected
 from agents_remember.serving.review_open_observation import MAX_OPEN_ID
+from agents_remember.serving.review_open_stages import stage_span
 
 __all__ = [
     "KNOWLEDGE_REVIEW_TREES_ROUTE",
@@ -194,7 +195,8 @@ def _trees_response(port: ReviewTreesPort, query: ReviewTreesQuery) -> Response:
 
     with worklist_request():
         result = port(query)
-    return JSONResponse(result.model_dump(mode="json", by_alias=True, exclude_none=True))
+    with stage_span("response"):
+        return JSONResponse(result.model_dump(mode="json", by_alias=True, exclude_none=True))
 
 
 def register_review_invariant_changes_route(
