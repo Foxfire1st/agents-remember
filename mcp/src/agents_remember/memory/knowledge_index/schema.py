@@ -11,12 +11,20 @@ The index file holds two table sets side by side:
 
 Nothing here is authored: every row is a join over recorded fields of one tree's files, and deleting
 the file loses nothing (the preservation boundary). ``INDEX_FORMAT`` names this layout; a cached
-file of another format is treated as absent and rebuilt.
+file of another format is treated as absent and rebuilt. ``RECORD_MODEL_REVISION`` names what the
+build writes into that layout: it moves only when the parsed record model changes, never when the
+serving code changes.
 """
 
 from __future__ import annotations
 
 from typing import Final
+
+# The parsed record-model revision: bump it when the shape of what a build reads from a record
+# document or writes from it into the ix_* tables changes without a change to INDEX_DDL. It is not
+# derived from the serving build's source digest: a code change that leaves both constants
+# unchanged reuses every index, while a change here creates a new cache namespace and a rebuild.
+RECORD_MODEL_REVISION: Final = 1
 
 # v8: an ``ix_revision`` row carries what a consolidation pass did with the revision it read.
 # v5: ``ix_revision`` holds every revision a file of the tree names, with its writer and whether it

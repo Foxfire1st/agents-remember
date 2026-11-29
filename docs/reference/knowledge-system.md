@@ -374,11 +374,11 @@ history), `deferral_orphaned` (an open deferral targeting a terminal task), and 
 ## Derived index and reads
 
 The [knowledge index](../concepts.md#knowledge-index), an SQLite file, is derived from the
-selected memory text tree and keyed by its content and the source digest held by the loaded
-build. Its default cache is `<coordination-root>/runtime/knowledge-index/`, outside Git
-working trees, with separate files for each memory tree and build. A read reuses an index
-only when both match, or rebuilds it; deleting the cache loses no authored knowledge.
-Do not stage or hand-edit it.
+selected memory text tree and keyed by that tree's content, the index format and a
+record-model revision. Its default cache is `<coordination-root>/runtime/knowledge-index/`,
+outside Git working trees, with separate files for each memory tree and format/model pair.
+A read reuses an index only when they match, or rebuilds it; deleting the cache loses no
+authored knowledge. Do not stage or hand-edit it.
 
 On a cache miss, callers in one process wait for the build of the same index.
 One file lock per index destination serializes cold builds of that destination, so two
@@ -390,11 +390,14 @@ After a build, eviction removes temporary files whose builders are known to be g
 The build's identity is the package's source digest held by the process from its start,
 including for an installed package, a clean checkout or a checkout with uncommitted changes.
 It stays the same after a restart of the same build. A change to package source changes the
-identity; a change to a document outside that source does not. A process whose identity is
-unknown builds an index for its own use, takes no other process's cache file and leaves none
-that another process can reuse. A cache file named only by the memory-tree key is neither
-reused nor written by this build; the age and size eviction removes such files along with
-files named by build and tree.
+identity; a change to a document outside that source does not. The identity is recorded in the
+index as metadata and reported with the cache entry, but it does not name the file: a code
+change that leaves the index format and record model unchanged reuses every index, and the same
+tree under two serving builds shares one file. A process whose identity is unknown builds an
+index for its own use, takes no other process's cache file and leaves none that another process
+can reuse. A cache file named only by the memory-tree key, or by a serving digest, is neither
+reused nor written by this build; the age and size eviction removes such files along with the
+current format and record-model names.
 
 MCP `knowledge_read` queries a selected memory tree across 11 views: `impact`
 (multi-file or folder blast radius) and `search` (FTS5 keyword search) return

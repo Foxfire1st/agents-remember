@@ -398,8 +398,10 @@ that the anchored test demonstrates one facet of an invariant. The review page p
 
 The knowledge index is an SQLite cache that Agents Remember derives from the text of one memory
 tree and keeps outside Git, by default under `<coordination-root>/runtime/knowledge-index/`.
-A build reuses only the index for its own loaded source digest and the selected memory tree,
-or builds one; a write of knowledge changes the text and never the index.
+A build reuses the index of the selected memory tree built for the same index format and
+record-model revision, or builds one; a code change reuses it, while a format or model change
+rebuilds. The serving build's source digest is recorded in the file as metadata, not used as its
+key. A write of knowledge changes the text and never the index.
 `agents-remember knowledge-index` builds or reuses it and reports it.
 
 ### Knowledge foundation

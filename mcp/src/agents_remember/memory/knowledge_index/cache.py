@@ -1,12 +1,15 @@
-"""The index cache: one SQLite file per loaded build and tree key, rebuilt when absent.
+"""The index cache: one SQLite file per index format, record-model revision and tree key.
 
 * **Where.** One directory under the coordination runtime, by default
   ``<coordination-root>/runtime/knowledge-index/`` (:func:`default_cache_directory`). A cache
   directory inside any Git working tree is refused, so an index file can never be staged or
   committed in a repository -- the code repository, the memory repository or any other.
-* **What.** ``<loaded-source-digest>--<tree-key>.sqlite``, one per build and key.
-  A file present for the key, of this index format and
-  built for that key, is reused; any other file at that name is rebuilt. A build writes a temporary
+* **What.** ``<format>+<model-revision>--<tree-key>.sqlite``: the index format and the parsed
+  record model name the namespace, never the serving build. A code change reuses every index; a
+  format or record-model change starts a new namespace and rebuilds. A file present for the key,
+  of this index format and model, is reused; any other file at that name is rebuilt. The loaded
+  build's source digest is written into the index metadata when a file is built and reported with
+  the cache entry -- it is provenance, not a key. A build writes a temporary
   file in the same directory and renames it into place, so a reader never sees a half-built index.
   On a miss, callers in one process share the result of one build per destination. Cold lookups
   take one lock per index destination and recheck for reuse after entering it, so two destinations
@@ -53,6 +56,7 @@ from agents_remember.kernel.file_lock import exclusive_file_lock
 from agents_remember.kernel.git_command import run_git
 from agents_remember.memory.knowledge_index.build import BuildReport, build_index
 from agents_remember.memory.knowledge_index.query import IndexMismatchError, KnowledgeIndex
+from agents_remember.memory.knowledge_index.schema import INDEX_FORMAT, RECORD_MODEL_REVISION
 from agents_remember.memory.knowledge_index.tree import (
     MemoryTreeError,
     MemoryTreeSnapshot,
@@ -90,15 +94,26 @@ def default_cache_directory(coordination_root: Path) -> Path:
 
 
 def open_cached_index(directory: Path, key: str) -> KnowledgeIndex | None:
-    """Open only this loaded build's existing index, without writing cache bookkeeping."""
+    """Open only this build's existing index, without writing cache bookkeeping."""
     digest = process_serving_build().source_digest
     if digest is None:
         return None
-    return _open_cached_index(_cache_path(directory, key, digest), key)
+    return _open_cached_index(_cache_path(directory, key, index_namespace()), key)
+
+
+def index_namespace() -> str:
+    """The shared index namespace: the index format and the parsed record-model revision.
+
+    Both parts are fixed for one build and neither is derived from the serving code, so a code
+    change that leaves them unchanged reuses every index file. ``/`` is replaced because the
+    format's version spelling contains one and must not create a subdirectory.
+    """
+
+    return f"{INDEX_FORMAT.replace('/', '-')}+{RECORD_MODEL_REVISION}"
 
 
 def _cache_path(directory: Path, key: str, namespace: str) -> Path:
-    return directory / f"{namespace.removeprefix('sha256:')}--{key}{_SUFFIX}"
+    return directory / f"{namespace}--{key}{_SUFFIX}"
 
 
 def _open_cached_index(path: Path, key: str) -> KnowledgeIndex | None:
@@ -179,11 +194,17 @@ def _complete_build(
 
 @dataclass(frozen=True)
 class CacheOutcome:
-    """How one lookup was served: the key, whether the file was reused, and the build report."""
+    """How one lookup was served: the key, reuse, the build report, and the build's metadata.
+
+    ``namespace`` names the file family (index format plus record-model revision) and
+    ``serving_digest`` is the loaded build's source digest. Neither is part of the key.
+    """
 
     key: str
     reused: bool
     report: BuildReport | None
+    namespace: str
+    serving_digest: str | None
 
 
 class KnowledgeIndexCache:
@@ -213,8 +234,10 @@ class KnowledgeIndexCache:
         self.max_bytes = max_bytes
         self.last_outcome: CacheOutcome | None = None
         self._build_digest = process_serving_build().source_digest
+        # One namespace serves every loaded build that shares the format and record model; a
+        # process that cannot name itself gets a private one, so it never reuses another's file.
         self._namespace = (
-            self._build_digest if self._build_digest is not None else f"private-{uuid4().hex}"
+            index_namespace() if self._build_digest is not None else f"private-{uuid4().hex}"
         )
 
     def path_for(self, key: str) -> Path:
@@ -333,8 +356,19 @@ class KnowledgeIndexCache:
         if index is None:
             return None
         _touch_usage(path)
-        self.last_outcome = CacheOutcome(key=key, reused=True, report=None)
+        self.last_outcome = self._outcome(key, reused=True, report=None)
         return index
+
+    def _outcome(self, key: str, *, reused: bool, report: BuildReport | None) -> CacheOutcome:
+        """One cache entry: its key plus the namespace and loaded digest it was served under."""
+
+        return CacheOutcome(
+            key=key,
+            reused=reused,
+            report=report,
+            namespace=self._namespace,
+            serving_digest=self._build_digest,
+        )
 
     def _build(self, snapshot: MemoryTreeSnapshot) -> KnowledgeIndex:
         destination = self.path_for(snapshot.key)
@@ -348,7 +382,7 @@ class KnowledgeIndexCache:
             # open. The build's own work stays outside this guard.
             with _directory_guard(self.directory):
                 os.replace(temporary, destination)
-                self.last_outcome = CacheOutcome(key=snapshot.key, reused=False, report=report)
+                self.last_outcome = self._outcome(snapshot.key, reused=False, report=report)
                 _touch_usage(destination)
                 index = KnowledgeIndex(destination, expected_key=snapshot.key)
                 self._evict(keep=destination)

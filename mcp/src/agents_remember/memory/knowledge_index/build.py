@@ -1,9 +1,10 @@
 """Build one index file from one memory tree's files (MIK-R23 rules 1, 3 and Failure).
 
-The builder reads a :class:`.tree.MemoryTreeSnapshot` and nothing else: no database, no working
-directory, no second tree. It parses every knowledge file through the MIK-R21/R07 models, then
-writes one row per recorded relationship into the ``ix_*`` tables and the reusable logical tables
-(:mod:`.projection`).
+The builder reads a :class:`.tree.MemoryTreeSnapshot` and nothing else of the memory: no database,
+no working directory, no second tree. It parses every knowledge file through the MIK-R21/R07
+models, then writes one row per recorded relationship into the ``ix_*`` tables and the reusable
+logical tables (:mod:`.projection`). The loaded serving build's source digest and the build time
+are recorded as metadata; neither decides which file is reused.
 
 **A file that fails its schema is reported, never guessed at.** Its path and the reason are written
 to ``ix_problem`` and the index is marked ``partial``; the rest of the tree is indexed. The same
@@ -32,7 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -47,7 +48,11 @@ from agents_remember.memory.knowledge.read_anchor_memo import BoundedMemo
 from agents_remember.memory.knowledge_index import projection
 from agents_remember.memory.knowledge_index.fts import populate_fts
 from agents_remember.memory.knowledge_index.record_standing import RecordStanding, StandingDeriver
-from agents_remember.memory.knowledge_index.schema import INDEX_DDL, INDEX_FORMAT
+from agents_remember.memory.knowledge_index.schema import (
+    INDEX_DDL,
+    INDEX_FORMAT,
+    RECORD_MODEL_REVISION,
+)
 from agents_remember.memory.knowledge_index.tree import MemoryTreeSnapshot
 from agents_remember.memory.knowledge_index.writer_table import NamedRevision, named_revisions
 from agents_remember.memory.reviewed_content import reviewed_content
@@ -97,6 +102,7 @@ from agents_remember.models.knowledge_files.sidecars import (
     RealizationEntry,
     RouteSidecar,
 )
+from agents_remember.serving.build_info import process_serving_build
 
 _DIRECTORY_KINDS: dict[str, RecordKind] = {
     directory: kind for kind, directory in RECORD_DIRECTORIES.items()
@@ -575,15 +581,27 @@ def _revision_row(one: NamedRevision) -> tuple[str | int | None, ...]:
 
 
 def _write_meta(
-    connection: apsw.Connection, snapshot: MemoryTreeSnapshot, parsed: ParsedTree
+    connection: apsw.Connection,
+    snapshot: MemoryTreeSnapshot,
+    parsed: ParsedTree,
 ) -> None:
-    rows: Iterable[tuple[str, str]] = (
+    """The facts an open checks (format, record model, key) and the build's own provenance.
+
+    ``servingDigest`` is metadata: two served builds of one tree share the file, and the row says
+    which build wrote it. A process with no loaded identity writes no row rather than a guess.
+    """
+
+    serving_digest = process_serving_build().source_digest
+    rows: list[tuple[str, str]] = [
         ("format", INDEX_FORMAT),
+        ("modelRevision", str(RECORD_MODEL_REVISION)),
         ("key", snapshot.key),
         ("source", snapshot.source),
         ("location", snapshot.location),
         ("state", parsed.state),
         ("converted", "true" if parsed.layout is not None else "false"),
         ("builtAt", datetime.now(UTC).isoformat()),
-    )
+    ]
+    if serving_digest is not None:
+        rows.append(("servingDigest", serving_digest))
     connection.executemany("INSERT INTO ix_meta (name, value) VALUES (?, ?)", rows)
