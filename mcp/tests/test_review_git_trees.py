@@ -12,6 +12,7 @@ import json
 import sqlite3
 import subprocess
 import tempfile
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager as _contextmanager
 from dataclasses import replace
@@ -22,7 +23,12 @@ from unittest import mock
 
 import apsw
 import pytest
-from agents_remember.application import review_tree_comparison, review_tree_entries
+from agents_remember.application import (
+    review_side_build,
+    review_side_open,
+    review_tree_comparison,
+    review_tree_entries,
+)
 from agents_remember.application.knowledge_currentness import CodeTree
 from agents_remember.application.knowledge_currentness.observe import OpenedCodeTree
 from agents_remember.application.knowledge_reader.marks import open_weakness_counts_in
@@ -40,11 +46,18 @@ from agents_remember.application.review_candidate_resolution import (
     ReviewCandidateResolution,
     resolve_review_candidate,
 )
+from agents_remember.application.review_side_build import SideBuildError, SideOutcome
+from agents_remember.application.review_side_open import open_side, open_side_pair
 from agents_remember.application.review_source_content import read_review_source_content
 from agents_remember.application.review_tree_knowledge import read_review_trees
 from agents_remember.application.reviewer_worklist_child import isolated_leaf_worklist
 from agents_remember.memory.knowledge.read_anchor_memo import BoundedMemo
-from agents_remember.memory.knowledge_index import KnowledgeIndex, MemoryTreeError, text_uuid
+from agents_remember.memory.knowledge_index import (
+    KnowledgeIndex,
+    KnowledgeIndexCache,
+    MemoryTreeError,
+    text_uuid,
+)
 from agents_remember.models.knowledge.read import InvariantIdentitySeed
 from agents_remember.models.knowledge.review import ReviewRefusal
 from agents_remember.models.knowledge.review_source_content import ReviewSourceContentRequest
@@ -56,6 +69,7 @@ from agents_remember.models.knowledge.review_trees import ReviewTreeSideState
 from agents_remember.models.knowledge_files import canonical_text
 from agents_remember.serving.build_info import process_serving_build
 from agents_remember.serving.review_answer_reuse import RecordedAnswerReuse
+from agents_remember.serving.review_open_stages import ReviewStageRegistry, stage_read
 from agents_remember.serving.review_trees import ReviewTreesQuery, register_review_trees_route
 from agents_remember.worktrees.modules.capture_baseline import (
     begin_capture_baseline,
@@ -88,6 +102,7 @@ from agents_remember_test_support.testing.review_git_trees import (
     history_file,
     invariant,
 )
+from agents_remember_test_support.testing.waits import HANG_GUARD_SECONDS
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -474,6 +489,10 @@ def test_live_sides_share_one_constructed_cache(world: World) -> None:
         def __init__(self, directory: object) -> None:
             self.directory = directory
 
+        def misses_shared_index(self, _repository: object, _tree: str) -> bool:
+            # A warm pair is opened here, exactly as before the cold-pair child exists.
+            return False
+
         def for_git_tree(self, _repository: object, tree: str) -> Any:
             asked.append(tree)
 
@@ -497,13 +516,237 @@ def test_live_sides_share_one_constructed_cache(world: World) -> None:
             world.config.coordination_root, record, world.memory, None
         )
     assert len(made) == 1
-    assert asked == ["0" * 40, "1" * 40]
+    # The two live sides open concurrently, so which asks first is not a property; that both
+    # ask the one constructed cache is (F19).
+    assert sorted(asked) == ["0" * 40, "1" * 40]
     assert trees.before.wire.state == "available"
     assert trees.before.wire.tree == "0" * 40
     assert trees.before.wire.index_state == "complete"
     assert trees.after.wire.state == "available"
     assert trees.after.wire.tree == "1" * 40
     assert real is not None
+
+
+def test_an_unavailable_child_answer_is_that_sides_named_state(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One side's typed failure is that side's named state; the other side's index still stands."""
+
+    tree = git(world.memory, "rev-parse", "HEAD^{tree}")
+    outcomes = {
+        "before": SideOutcome(kind="unavailable", detail="the index could not be written"),
+        "after": SideOutcome(kind="built", state="complete", database=tmp_path / "after.sqlite"),
+    }
+    monkeypatch.setattr(review_side_open, "build_side_pair", lambda *_arguments: outcomes)
+    cache = KnowledgeIndexCache(tmp_path / "cache")
+    opened = open_side_pair(cache, world.memory, {"before": tree, "after": tree}, {}, None)
+    assert opened["before"].wire.state == "unavailable-history"
+    assert opened["before"].wire.detail == (
+        f"the memory tree {tree} cannot be indexed: the index could not be written"
+    )
+    assert opened["before"].database is None
+    assert opened["after"].wire.state == "available"
+    assert opened["after"].wire.index_state == "complete"
+    assert opened["after"].database == tmp_path / "after.sqlite"
+
+
+def test_a_two_side_open_re_raises_the_first_failure_in_side_order(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The before side's unexpected failure is the one reported, never the other side's."""
+
+    tree = git(world.memory, "rev-parse", "HEAD^{tree}")
+    monkeypatch.setattr(
+        review_side_open,
+        "build_side_pair",
+        lambda *_arguments: {
+            "before": SideOutcome(kind="failed", detail="before broke second"),
+            "after": SideOutcome(kind="failed", detail="after broke first"),
+        },
+    )
+    cache = KnowledgeIndexCache(tmp_path / "cache")
+    with pytest.raises(SideBuildError, match="before broke second"):
+        open_side_pair(cache, world.memory, {"before": tree, "after": tree}, {}, None)
+
+
+def test_a_cold_pair_is_built_in_two_children_and_answers_the_sequential_reply(
+    world: World, tmp_path: Path
+) -> None:
+    """Both indexes absent: two bounded children build them and the reply is the in-process one.
+
+    The children are the production path (each one spawns the package's own child entry); the
+    in-process open of the same two trees is what the reply must equal, field for field.
+    """
+
+    before_tree = git(world.memory, "rev-parse", "HEAD^{tree}")
+    (world.memory / "after-the-base.txt").write_text("After the base tree.\n", encoding="utf-8")
+    git(world.memory, "add", "-A")
+    git(world.memory, "commit", "-q", "-m", "second memory tree")
+    after_tree = git(world.memory, "rev-parse", "HEAD^{tree}")
+    record = _side_record(before_tree, after_tree)
+    trees = review_tree_comparison._open_sides(tmp_path / "cold", record, world.memory, None)
+    assert trees.before.wire.state == "available" and trees.after.wire.state == "available"
+    assert trees.before.wire.index_state == "complete"
+    assert trees.after.wire.index_state == "complete"
+    assert trees.before.database is not None and trees.before.database.is_file()
+    assert trees.after.database is not None and trees.after.database.is_file()
+    warm = KnowledgeIndexCache(tmp_path / "warm-cache")
+    expected = {
+        side: open_side(warm, world.memory, side, tree, None)
+        for side, tree in (("before", before_tree), ("after", after_tree))
+    }
+    assert trees.before.wire == expected["before"].wire
+    assert trees.after.wire == expected["after"].wire
+
+
+def _two_memory_trees(world: World) -> tuple[Any, str, str]:
+    """A comparison record naming the base tree and one committed after it."""
+
+    before_tree = git(world.memory, "rev-parse", "HEAD^{tree}")
+    (world.memory / "after-the-base.txt").write_text("After the base tree.\n", encoding="utf-8")
+    git(world.memory, "add", "-A")
+    git(world.memory, "commit", "-q", "-m", "second memory tree")
+    after_tree = git(world.memory, "rev-parse", "HEAD^{tree}")
+    return _side_record(before_tree, after_tree), before_tree, after_tree
+
+
+def _stage_table() -> tuple[ReviewStageRegistry, Any]:
+    registry = ReviewStageRegistry()
+    return registry, registry.begin("cold-open", leaf=(REPO, MASTER, LEAF))
+
+
+def test_a_cold_pairs_stage_table_names_both_build_spans_and_their_overlap(
+    world: World, tmp_path: Path
+) -> None:
+    """The two children's spans, their offsets and their overlap, as the open's table reports them."""
+
+    record, before_tree, after_tree = _two_memory_trees(world)
+    _registry, table = _stage_table()
+    with stage_read(table, "/api/review/intent/entries", close_after=False):
+        trees = review_tree_comparison._open_sides(tmp_path / "cold", record, world.memory, None)
+    body = table.as_json()
+    assert trees.before.wire.state == "available" and trees.after.wire.state == "available"
+    sides = {side["side"]: side for side in body["sides"]}
+    assert set(sides) == {"before", "after"}
+    assert all(side["cache"] == "miss" and side["state"] == "available" for side in sides.values())
+    assert all(side["buildSeconds"] > 0 for side in sides.values())
+    assert all(side["buildStartSeconds"] >= 0 for side in sides.values())
+    assert body["buildOverlap"] is True
+    assert body["trees"]["memoryBefore"] == before_tree
+    assert body["trees"]["memoryAfter"] == after_tree
+    assert [row["side"] for row in body["stages"] if row["stage"] == "side"] == ["before", "after"]
+
+
+def test_a_warm_pairs_stage_table_reports_hits_and_no_build_span(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A warm open opens both sides here: both report a hit, no span, and no child is spawned."""
+
+    record, _before_tree, _after_tree = _two_memory_trees(world)
+    review_tree_comparison._open_sides(tmp_path / "warm", record, world.memory, None)
+
+    def no_child(*_arguments: object, **_keywords: object) -> None:
+        pytest.fail("a warm open spawned a side build child")
+
+    monkeypatch.setattr(review_side_open, "build_side_pair", no_child)
+    _registry, table = _stage_table()
+    with stage_read(table, "/api/review/trees", close_after=False):
+        trees = review_tree_comparison._open_sides(tmp_path / "warm", record, world.memory, None)
+    body = table.as_json()
+    assert trees.before.wire.state == "available" and trees.after.wire.state == "available"
+    assert [side["cache"] for side in body["sides"]] == ["hit", "hit"]
+    assert all("buildSeconds" not in side for side in body["sides"])
+    assert body["buildOverlap"] is None
+
+
+def test_a_half_cold_pairs_stage_table_reports_one_hit_and_one_span(
+    world: World, tmp_path: Path
+) -> None:
+    """One side cached, one cold: the warm side says hit with no span, the cold side its span."""
+
+    record, before_tree, _after_tree = _two_memory_trees(world)
+    cache = tmp_path / "half"
+    review_tree_comparison._open_sides(cache, record, world.memory, None)
+    (world.memory / "after-the-after.txt").write_text("Third memory tree.\n", encoding="utf-8")
+    git(world.memory, "add", "-A")
+    git(world.memory, "commit", "-q", "-m", "third memory tree")
+    after_again = git(world.memory, "rev-parse", "HEAD^{tree}")
+    _registry, table = _stage_table()
+    with stage_read(table, "/api/review/trees", close_after=False):
+        trees = review_tree_comparison._open_sides(
+            cache, _side_record(before_tree, after_again), world.memory, None
+        )
+    body = table.as_json()
+    assert trees.before.wire.state == "available"
+    assert trees.after.wire.state == "available"
+    sides = {side["side"]: side for side in body["sides"]}
+    assert set(sides) == {"before", "after"}
+    assert sides["before"]["cache"] == "hit" and "buildSeconds" not in sides["before"]
+    assert sides["after"]["cache"] == "miss" and sides["after"]["buildSeconds"] > 0
+    assert body["buildOverlap"] is None
+    side_rows = [row for row in body["stages"] if row["stage"] == "side"]
+    assert [row["side"] for row in side_rows] == ["before", "after"]
+    assert side_rows[0]["seconds"] == 0.0 and side_rows[1]["seconds"] > 0
+
+
+def test_a_held_side_build_still_answers_and_reports_its_span(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No timing gate: a spawn the test holds open still answers, and only its span is reported."""
+
+    record, _before_tree, _after_tree = _two_memory_trees(world)
+    spawn = review_side_build._spawn
+    started = threading.Event()
+    release = threading.Event()
+
+    def held_spawn(cache_directory: Path, repository: Path, tree: str) -> subprocess.Popen[bytes]:
+        started.set()
+        assert release.wait(HANG_GUARD_SECONDS), "the test never released the side build"
+        return spawn(cache_directory, repository, tree)
+
+    monkeypatch.setattr(review_side_build, "_spawn", held_spawn)
+    _registry, table = _stage_table()
+    results: list[Any] = []
+
+    def run() -> None:
+        with stage_read(table, "/api/review/trees", close_after=False):
+            results.append(
+                review_tree_comparison._open_sides(tmp_path / "held", record, world.memory, None)
+            )
+
+    reader = threading.Thread(target=run, name="held-side-build")
+    reader.start()
+    assert started.wait(HANG_GUARD_SECONDS), "the side build never started"
+    release.set()
+    reader.join(timeout=HANG_GUARD_SECONDS)
+    trees = results[0]
+    body = table.as_json()
+    assert trees.before.wire.state == "available" and trees.after.wire.state == "available"
+    assert all(side["cache"] == "miss" for side in body["sides"])
+    assert all(side["buildSeconds"] > 0 for side in body["sides"])
+
+
+def test_the_stage_table_leaves_the_review_reply_byte_identical(
+    world: World, tmp_path: Path
+) -> None:
+    """The table is a separate observation: the reply's own models serialize to the same bytes."""
+
+    record, _before_tree, _after_tree = _two_memory_trees(world)
+    plain = review_tree_comparison._open_sides(tmp_path / "same", record, world.memory, None)
+    _registry, table = _stage_table()
+    with stage_read(table, "/api/review/trees", close_after=False):
+        staged = review_tree_comparison._open_sides(tmp_path / "same", record, world.memory, None)
+
+    def reply(trees: Any) -> list[str]:
+        return [
+            trees.before.wire.model_dump_json(by_alias=True),
+            trees.after.wire.model_dump_json(by_alias=True),
+        ]
+
+    assert reply(plain) == reply(staged)
+    assert plain.record == staged.record
+    assert "stages" not in "".join(reply(staged))
+    assert table.as_json()["sides"], "the table carries what the reply does not"
 
 
 def _without_keep(world: World) -> str:

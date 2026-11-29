@@ -117,6 +117,7 @@ from agents_remember.models.knowledge.review_meaning_effects import MeaningRecor
 from agents_remember.models.knowledge.view import (
     MAX_VIEW_ROWS,
 )
+from agents_remember.serving.review_open_stages import stage_span
 from agents_remember.worktrees.modules.capture_baseline import memo_capture_baselines
 
 __all__ = [
@@ -257,7 +258,8 @@ def _entries_of(
     if pair is not None:
         return _entry_refused(repository_id, master, leaf_id, pair)
     try:
-        entries = read_subject_catalogue(resolved)
+        with stage_span("catalogue"):
+            entries = read_subject_catalogue(resolved)
     except KnowledgeStorageError as error:
         # The preflight above reads the same bytes; this guard exists so that a candidate record which
         # moves between the two reads is still the same typed refusal rather than a traceback.
@@ -268,6 +270,8 @@ def _entries_of(
             unreadable_candidate_refusal(resolved, str(error)),
         )
     invariant_total = sum(1 for entry in entries if entry.selector_kind == "invariant")
+    with stage_span("outline"):
+        outline = read_review_outline(resolved)
     return ReviewEntryListResult(
         state="entries",
         repository_id=repository_id,
@@ -277,7 +281,7 @@ def _entries_of(
         total_subjects=len(entries),
         invariant_total=invariant_total,
         family_total=len(entries) - invariant_total,
-        outline=read_review_outline(resolved),
+        outline=outline,
         comparison=None if resolved.trees is None else resolved.trees.record.number,
     )
 

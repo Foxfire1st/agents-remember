@@ -527,7 +527,8 @@ def test_the_cache_reuses_rebuilds_and_loses_nothing_when_deleted(
     with cache.for_directory(memory) as from_nothing:
         assert from_nothing.invariant(REVIEW_INVARIANT).value == answer
     assert {p.name for p in cache.directory.iterdir()} == {
-        ".build.lock",
+        ".evict.lock",
+        f".{path.stem}.build.lock",
         path.name,
         f"{path.name}.used",
     }

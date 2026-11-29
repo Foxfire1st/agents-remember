@@ -15,6 +15,7 @@ from time import monotonic_ns
 
 import pytest
 from agents_remember.application.knowledge_read import open_read_context, read_knowledge_scope
+from agents_remember.application.review_side_open import open_side
 from agents_remember.errors import LockCapabilityError
 from agents_remember.kernel.file_lock import LockAcquisitionTimeout, lock_path_for
 from agents_remember.memory.knowledge_index import build as builder
@@ -22,17 +23,20 @@ from agents_remember.memory.knowledge_index import cache as module
 from agents_remember.memory.knowledge_index.build import BuildReport, build_index
 from agents_remember.memory.knowledge_index.cache import KnowledgeIndexCache
 from agents_remember.memory.knowledge_index.query import KnowledgeIndex
-from agents_remember.memory.knowledge_index.tree import MemoryTreeSnapshot
+from agents_remember.memory.knowledge_index.tree import MemoryTreeError, MemoryTreeSnapshot
 from agents_remember.models.knowledge.read import (
     KnowledgeReadBudget,
     KnowledgeReadRequest,
     PathSeed,
 )
 from agents_remember.serving.build_info import process_serving_build, runtime_source_digest
+from agents_remember.serving.review_open_stages import ReviewStageRegistry, stage_read
 from agents_remember_test_support.testing.waits import HANG_GUARD_SECONDS
 from knowledge_index_test_support import (
     REVIEW_INVARIANT,
     REVIEW_PATH,
+    commit_all,
+    git,
     init_repository,
     write_review_tree,
 )
@@ -77,6 +81,28 @@ def test_another_build_rebuilds_a_partial_index_and_the_same_build_reuses_it(
         assert complete.database_path != first_path
     with second.for_directory(memory):
         assert second.last_outcome is not None and second.last_outcome.reused
+
+
+def test_the_stage_table_reports_the_cache_state_the_build_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cold side reports a miss with its span; the reused one reports a hit and no span."""
+
+    memory = _memory_fixture(tmp_path)
+    commit_all(memory)
+    loaded(monkeypatch, "sha256:" + "4" * 64)
+    cache = KnowledgeIndexCache(tmp_path / "cache")
+    tree = git(memory, "rev-parse", "HEAD^{tree}")
+    registry = ReviewStageRegistry()
+    table = registry.begin("open-1")
+    with stage_read(table, "/api/review/trees", close_after=False):
+        first = open_side(cache, memory, "after", tree, None)
+        second = open_side(cache, memory, "after", tree, None)
+    assert first.wire.state == "available" and second.wire.state == "available"
+    assert cache.last_outcome is not None and cache.last_outcome.reused  # the second open reused it
+    body = table.as_json()
+    assert [row["cache"] for row in body["stages"] if row["stage"] == "side"] == ["miss", "hit"]
+    assert body["sides"][0]["cache"] == "miss" and body["sides"][0]["buildSeconds"] > 0
 
 
 def test_known_build_reuses_after_a_process_restart(tmp_path: Path) -> None:
@@ -124,6 +150,12 @@ def _read_index(directory: Path, memory: Path) -> Path:
     cache = KnowledgeIndexCache(directory)
     with cache.for_directory(memory) as index:
         assert index.invariant(REVIEW_INVARIANT).value is not None
+        return index.database_path
+
+
+def _read_tree(cache: KnowledgeIndexCache, repository: Path, tree: str) -> Path:
+    with cache.for_git_tree(repository, tree) as index:
+        assert index.state.complete
         return index.database_path
 
 
@@ -178,7 +210,69 @@ def test_eight_cold_callers_share_one_build(
     _assert_build_quiescent(directory)
     assert len(builds) == 1
     if lock_failure is not None:
-        assert len(lock_attempts) == 1
+        # One builder takes its own destination lock and then the one directory guard; the
+        # seven callers that join it add no attempt of their own.
+        destination = KnowledgeIndexCache(directory).path_for(module.directory_key(memory))
+        assert [path.name for path in lock_attempts] == [
+            module._build_lock_path(destination).name,
+            module._EVICT_LOCK_RESOURCE,
+        ]
+
+
+def test_two_destinations_build_at_once_under_their_own_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two cold destinations overlap: neither build waits for the other's lock.
+
+    The two sides are two trees of one repository, as a review's before/after pair is. The barrier
+    turns a shared lock into a broken barrier: a build that has to wait for the other destination's
+    lock never reaches it, so the test fails instead of only running slower.
+    """
+
+    memory = _memory_fixture(tmp_path)
+    first_tree = git(memory, "rev-parse", f"{commit_all(memory)}^{{tree}}")
+    (memory / "after.txt").write_text("After the first tree.\n", encoding="utf-8")
+    second_tree = git(memory, "rev-parse", f"{commit_all(memory)}^{{tree}}")
+    trees = (first_tree, second_tree)
+    directory = tmp_path / "cache"
+    both_building = Barrier(2, timeout=HANG_GUARD_SECONDS)
+    events: list[tuple[str, str]] = []
+
+    def overlapping_build(snapshot: MemoryTreeSnapshot, path: Path) -> BuildReport:
+        events.append(("start", snapshot.key))
+        # A broken barrier (one side never arrived) raises, so a shared lock fails this test.
+        both_building.wait(HANG_GUARD_SECONDS)
+        try:
+            return build_index(snapshot, path)
+        finally:
+            events.append(("end", snapshot.key))
+
+    monkeypatch.setattr(module, "build_index", overlapping_build)
+    cache = KnowledgeIndexCache(directory)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reads = [pool.submit(_read_tree, cache, memory, tree) for tree in trees]
+        databases = [read.result(timeout=HANG_GUARD_SECONDS) for read in reads]
+    _assert_build_quiescent(directory)
+    assert [phase for phase, _key in events] == ["start", "start", "end", "end"]
+    assert {path.name for path in databases} == {cache.path_for(tree).name for tree in trees}
+    assert {path.name for path in directory.iterdir() if path.name.endswith(".build.lock")} == {
+        lock_path_for(module._build_lock_path(cache.path_for(tree))).name for tree in trees
+    }
+
+
+def test_misses_shared_index_answers_without_building_anything(tmp_path: Path) -> None:
+    """The cold/warm question is answered before any build, so a warm pair costs no child."""
+
+    memory = _memory_fixture(tmp_path)
+    tree = git(memory, "rev-parse", f"{commit_all(memory)}^{{tree}}")
+    cache = KnowledgeIndexCache(tmp_path / "cache")
+    assert cache.misses_shared_index(memory, tree) is True
+    assert not list(cache.directory.glob("*.sqlite"))
+    with cache.for_git_tree(memory, tree) as index:
+        assert index.state.complete
+    assert cache.misses_shared_index(memory, tree) is False
+    with pytest.raises(MemoryTreeError, match="names no Git tree"):
+        cache.misses_shared_index(memory, "0" * 40)
 
 
 def test_failed_build_reaches_all_waiters_and_a_later_lookup_rebuilds(
@@ -454,6 +548,7 @@ def test_unknown_build_private_files_support_real_reads_and_are_not_shared(
     assert len(list(first.directory.glob("*.sqlite"))) == 3
     first.max_bytes = 0
     first.evict()
-    assert list(first.directory.iterdir()) == [
-        lock_path_for(first.directory / module._BUILD_LOCK_RESOURCE)
-    ]
+    assert not list(first.directory.glob("*.sqlite"))
+    # A lock file is never removed: another caller may hold its descriptor, so only the empty
+    # per-destination build locks and the directory guard stay behind.
+    assert all(path.name.endswith(".lock") for path in first.directory.iterdir())

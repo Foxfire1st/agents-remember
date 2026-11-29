@@ -24,7 +24,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Final
 
 from pydantic import ValidationError
 
@@ -49,6 +49,7 @@ from agents_remember.application.review_comparison_records import (
     numbered_record,
     record_bytes,
 )
+from agents_remember.application.review_side_open import SIDES, open_side_pair
 from agents_remember.kernel.canonical_json import canonical_json_bytes
 from agents_remember.kernel.git_command import (
     GIT_METADATA_TIMEOUT_SECONDS,
@@ -72,7 +73,6 @@ from agents_remember.models.knowledge.review_trees import (
     REVIEW_REF_NAMESPACE,
     ReviewCodeSide,
     ReviewConvertedBase,
-    ReviewKnowledgeSide,
     ReviewTreeComparisonRecord,
     ReviewTrees,
     ReviewTreeSide,
@@ -81,6 +81,7 @@ from agents_remember.models.knowledge.review_trees import (
 )
 from agents_remember.models.knowledge_files.canonical import parse_json
 from agents_remember.models.knowledge_files.documents import LAYOUT_MARKER_PATH
+from agents_remember.serving.review_open_stages import note_trees, stage_span
 from agents_remember.worktrees.knowledge_validation import LayoutProbeError, has_layout_marker
 from agents_remember.worktrees.modules.capture_baseline import (
     begin_capture_baseline,
@@ -130,7 +131,6 @@ _ZERO_OBJECT: Final = "0" * 40
 _RECORDING: Final = threading.Lock()
 _PIN_ATTEMPTS: Final = 5
 _PIN_RETRY_SECONDS: Final = 0.02
-_SIDES: Final = ("before", "after")
 _VERIFIED_CODE_TREES: ContextVar[frozenset[tuple[str, str]]] = ContextVar(
     "_VERIFIED_CODE_TREES", default=frozenset()
 )
@@ -201,7 +201,10 @@ def live_review_trees(
         return _unresolved("memory base", str(error))
     except TreeSideUnreadable as error:
         return _unresolved(error.side, error.detail)
-    recorded = _record(contract, drafted, matches=ReviewTreeComparisonRecord.same_live_comparison)
+    with stage_span("comparison", detail="recorded"):
+        recorded = _record(
+            contract, drafted, matches=ReviewTreeComparisonRecord.same_live_comparison
+        )
     if isinstance(recorded, ReviewRefusal):
         return recorded
     record, path = recorded
@@ -869,8 +872,16 @@ def _open_sides(
         record.converted_base.tree if record.converted_base is not None else record.memory_base.tree
     )
     trees = {"before": before_tree, "after": record.memory_candidate.tree}
+    # The comparison's four tree ids are part of the open's stage table: the memory trees the side
+    # spans belong to, and the code trees the review's source inventory was read at.
+    note_trees(
+        codeBase=_tree_id(getattr(record, "code_base", None)),
+        codeCandidate=_tree_id(getattr(record, "code_candidate", None)),
+        memoryBefore=before_tree,
+        memoryAfter=record.memory_candidate.tree,
+    )
     sides_states = states or {}
-    live = [side for side in _SIDES if side not in sides_states]
+    live = [side for side in SIDES if side not in sides_states]
     cache: KnowledgeIndexCache | None = None
     fault: Exception | None = None
     if live:
@@ -882,12 +893,7 @@ def _open_sides(
             cache = KnowledgeIndexCache(default_cache_directory(coordination_root))
         except (MemoryTreeError, OSError, ValueError) as error:
             fault = error
-    opened = {
-        side: _open_side(
-            cache, memory_repository, side, trees[side], sides_states.get(side), fault=fault
-        )
-        for side in _SIDES
-    }
+    opened = open_side_pair(cache, memory_repository, trees, sides_states, fault)
     code_sides = (
         _code_sides(record)
         if getattr(record, "code_base", None) is not None
@@ -901,64 +907,6 @@ def _open_sides(
         before=opened["before"],
         after=opened["after"],
         code_sides=code_sides,
-    )
-
-
-def _open_side(  # noqa: PLR0913 -- the fault rides beside the side's own open inputs
-    cache: KnowledgeIndexCache | None,
-    repository: Path,
-    side: Literal["before", "after"] | str,
-    tree: str,
-    unavailable: tuple[ReviewTreeSideState, str] | None,
-    *,
-    fault: Exception | None = None,
-) -> TreeKnowledge:
-    wire_side: Literal["before", "after"] = "before" if side == "before" else "after"
-    if unavailable is not None:
-        # A predeclared side keeps its own state and detail even when the shared
-        # cache construction failed beside it (F19): the fault never overwrites it.
-        state, detail = unavailable
-        return TreeKnowledge(
-            wire=ReviewKnowledgeSide(side=wire_side, state=state, tree=tree, detail=detail),
-            database=None,
-        )
-    if fault is not None:
-        # The shared construction failed: this live side reports exactly what two
-        # failed per-side constructions reported on BASE (F19) — its own tree and
-        # the constructor's error, not a shared wording.
-        return TreeKnowledge(
-            wire=ReviewKnowledgeSide(
-                side=wire_side,
-                state="unavailable-history",
-                tree=tree,
-                detail=f"the memory tree {tree} cannot be indexed: {fault}",
-            ),
-            database=None,
-        )
-    assert cache is not None  # Live sides with no fault share one built cache.
-    try:
-        with cache.for_git_tree(repository, tree) as index:
-            state = index.state
-            database = index.database_path
-    except (MemoryTreeError, OSError, ValueError) as error:
-        return TreeKnowledge(
-            wire=ReviewKnowledgeSide(
-                side=wire_side,
-                state="unavailable-history",
-                tree=tree,
-                detail=f"the memory tree {tree} cannot be indexed: {error}",
-            ),
-            database=None,
-        )
-    return TreeKnowledge(
-        wire=ReviewKnowledgeSide(
-            side=wire_side,
-            state="available",
-            tree=tree,
-            index_state=state.state,
-            problems=state.problems,
-        ),
-        database=database,
     )
 
 
@@ -978,7 +926,8 @@ def reopen_review_trees(
 
     leaf_id = contract.leaf_id or contract.task_name
     if number is not None:
-        chosen = numbered_record(contract.task_root, leaf_id, number)
+        with stage_span("comparison", detail="reopened"):
+            chosen = numbered_record(contract.task_root, leaf_id, number)
         if chosen is None:
             return ReviewRefusal(
                 code="candidate_unresolved",
@@ -987,7 +936,8 @@ def reopen_review_trees(
                 offending_input=str(number),
             )
     else:
-        chosen = latest_record(contract.task_root, leaf_id)
+        with stage_span("comparison", detail="reopened"):
+            chosen = latest_record(contract.task_root, leaf_id)
         if chosen is None:
             return None
     return reopened_trees(
@@ -1010,6 +960,13 @@ def reopened_trees(
         states["after"] = ("unavailable-history", after)
     path = None if directory is None else directory / f"{record.number}.json"
     return _open_sides(coordination_root, record, memory_repository, path, states=states)
+
+
+def _tree_id(side: object | None) -> str | None:
+    """The tree id one recorded code or memory side names, when it names one."""
+
+    tree = getattr(side, "tree", None)
+    return tree if isinstance(tree, str) else None
 
 
 def _code_sides(record: ReviewTreeComparisonRecord) -> tuple[ReviewCodeSide, ...]:

@@ -38,6 +38,11 @@ reads, ``page`` on its ``/api/stream``) and the hold is released on whichever co
 * **the page's last stream closing** (:meth:`OpenObservations.page_stream`): the page left;
 * and, as the table's own backstop, **eviction** at capacity and :meth:`OpenObservations.clear`.
 
+**An open also keeps its stage table** (LRL-R03). A review read of the open binds the table its
+boundaries are recorded on (:mod:`agents_remember.serving.review_open_stages`), and the open's end
+closes and publishes it; a review read that named no open id records a table of its own. The table
+is a read-only observation of the open, kept beside the stamps, and it changes none of them.
+
 An open that never ends with its page still there (one of its six reads never sent) stays held;
 the background's own deadline bounds that, counted and logged
 (``review_overview_precompute.DETAIL_OPEN_WAIT_SECONDS``).
@@ -61,6 +66,12 @@ from fastapi import FastAPI
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from agents_remember.kernel.read_cancellation import PAGE_READS, PageReads
+from agents_remember.serving.review_open_stages import (
+    OpenStages,
+    ReviewStageRegistry,
+    stage_read,
+    stages_recorded_for,
+)
 
 __all__ = [
     "LAST_MARK",
@@ -111,6 +122,16 @@ class _Open:
     ended: bool = False
     #: Each answer the open's reads asked for: its name, how it was had, and how long that took.
     answers: list[tuple[str, str, float]] = field(default_factory=list)
+    #: The open's stage table, made by its first staged read; the open id is its key.
+    stages: OpenStages | None = None
+
+    def stage_table(self, registry: ReviewStageRegistry, leaf: Leaf | None) -> OpenStages:
+        """This open's stage table, made once by its first review read."""
+
+        with self.lock:
+            if self.stages is None:
+                self.stages = registry.begin(self.open_id, leaf=leaf)
+            return self.stages
 
     def leave(self) -> bool:
         """One read of the open finished; True when the open ended and this was its last read."""
@@ -179,6 +200,8 @@ class OpenObservations:
         self._reads = reads
         self._page_opens: dict[str, str] = {}  # each page's open being served
         self._page_streams: dict[str, int] = {}  # each page's connected streams
+        # The recent opens' stage tables, bounded; the same instance every reader lists.
+        self.stages = ReviewStageRegistry()
 
     def bind_opened(self, opened: Callable[[Leaf], None] | None) -> None:
         """Tell ``opened`` the leaf of each open, from its first read (none: tell nobody)."""
@@ -206,6 +229,8 @@ class OpenObservations:
                 _evicted_id, evicted = self._opens.popitem(last=False)
                 self._forget(evicted)
                 self.evicted += 1
+                if evicted.stages is not None:
+                    evicted.stages.close()
                 logger.info(
                     "review open %s evicted at capacity %d after %d reads (%d evicted so far); "
                     "its later reads observe again",
@@ -239,8 +264,11 @@ class OpenObservations:
             return False
         if why is not None:
             logger.info("review open %s released: %s", open_id, why)
+        # The table closes only when the open's last active read has finished: the request the
+        # page marked last may end while another read of the open is still running, and that
+        # read's later boundaries and its true total belong to the table.
         if ended.close():
-            _log_ended(ended)
+            _finish(ended)
         return True
 
     def held(self) -> int:
@@ -255,6 +283,7 @@ class OpenObservations:
             self._page_streams.clear()
             self.evicted = 0
             self._opened = None
+        self.stages.clear()
 
     @contextmanager
     def page_stream(self, page: str | None) -> Iterator[None]:
@@ -281,16 +310,27 @@ class OpenObservations:
 
     @contextmanager
     def reading(
-        self, open_id: str | None, leaf: Leaf | None = None, page: str | None = None
+        self,
+        open_id: str | None,
+        leaf: Leaf | None = None,
+        page: str | None = None,
+        path: str | None = None,
     ) -> Iterator[None]:
         """One request of the open ``open_id`` (none: the request observes for itself) of the page
         ``page`` (none: an open no page names, released by its end or eviction only).
 
-        The open's first read tells the bound callback the ``leaf`` it reads.
+        The open's first read tells the bound callback the ``leaf`` it reads. A review read on
+        ``path`` also binds its open's stage table; a review read that named no open id records its
+        own table, closed when that read ends.
         """
 
+        staged = path is not None and stages_recorded_for(path)
         if not open_id:
-            yield
+            if not staged:
+                yield
+                return
+            with stage_read(self.stages.begin(None, leaf=leaf), path or "", close_after=True):
+                yield
             return
         opened, first = self._entry(open_id, page)
         if first and leaf is not None:
@@ -300,11 +340,16 @@ class OpenObservations:
             opened.active += 1
         token = _current.set(opened)
         try:
-            yield
+            if not staged:
+                yield
+            else:
+                table = opened.stage_table(self.stages, leaf)
+                with stage_read(table, path or "", close_after=False):
+                    yield
         finally:
             _current.reset(token)
             if opened.leave():
-                _log_ended(opened)
+                _finish(opened)
 
     def _tell_opened(self, leaf: Leaf) -> None:
         told = self._opened
@@ -314,6 +359,14 @@ class OpenObservations:
             told(leaf)
         except Exception:  # the open's reads never fail for it; they compute as before
             logger.exception("telling the leaf build of the open of %s failed", "/".join(leaf))
+
+
+def _finish(opened: _Open) -> None:
+    """The open ended and its last active read finished: close its stage table, then log it."""
+
+    if opened.stages is not None:
+        opened.stages.close()
+    _log_ended(opened)
 
 
 def _log_ended(opened: _Open) -> None:
@@ -414,11 +467,15 @@ class ReviewOpenMiddleware:
         self._observations = observations
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        open_id, last = _open_of(scope) if scope["type"] == "http" else (None, False)
-        leaf = _leaf_of(scope) if open_id is not None else None
+        http = scope["type"] == "http"
+        open_id, last = _open_of(scope) if http else (None, False)
+        path = (scope.get("path") or "") if http else ""
+        # A review read records its stages even when it named no open id; a read of any other path
+        # names none, so the table never collects unrelated requests.
+        leaf = _leaf_of(scope) if open_id is not None or stages_recorded_for(path) else None
         page = _page_of(scope) if open_id is not None else None
         try:
-            with self._observations.reading(open_id, leaf, page):
+            with self._observations.reading(open_id, leaf, page, path):
                 await self._app(scope, receive, send)
         finally:
             if open_id is not None and last:
