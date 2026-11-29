@@ -15,6 +15,7 @@ from agents_remember.application.review_final_output_receipt import (
     attach_integration_receipt,
     attach_prepared_selection,
 )
+from agents_remember.application.review_prewarm import request_landed_base_prewarm
 from agents_remember.application.review_sync_rebinding import rebinding_result_block
 from agents_remember.application.role_capsules.refusal_references import with_refusal_reference
 from agents_remember.application.task_docs.task_ref import TaskRef
@@ -393,6 +394,11 @@ def worktree_integrate_tool(
         # preview as well as the landing: an attached measurement, never a gate -- it refuses nothing
         # and the integration's own admission has already run by here.
         result = external_git_movement_result_block(configured.contract, result)
+    if result.get("ok") and not dry_run:
+        # The landed master memory tip is the next leaf's base (LRL-R05): ask for that one index
+        # now. The request only records it -- the build runs off this process -- so the landing's
+        # own timing and result never depend on it.
+        request_landed_base_prewarm(config, configured.contract)
     return result
 
 

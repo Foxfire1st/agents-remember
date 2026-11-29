@@ -273,7 +273,11 @@ unused for 14 days is removed, then files only retired or completed masters hold
 recently used files of masters above their ceiling, then the least recently used files across
 masters -- never below an active master's guarantee. A pass that cannot fit those guarantees
 reports the shortfall instead of breaking them. `agents-remember knowledge-index` prints the
-cache's report. Knowledge writers change the text; they do not write or merge this index.
+cache's report. A landing prewarms the next leaf's base -- the master's new memory tip -- through
+the same build path, in a bounded child, admitting the entry only when it fits the cache's free
+room; a warm entry, a budget refusal or a master with no next leaf is a reported skip, and the
+landing never waits on it. Knowledge writers change the text; they do not write or merge this
+index.
 
 ## Role agents and the host
 

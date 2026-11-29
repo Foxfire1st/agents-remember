@@ -403,7 +403,10 @@ record-model revision, or builds one; a code change reuses it, while a format or
 rebuilds. The serving build's source digest is recorded in the file as metadata, not used as its
 key. The cache holds at most 16 GiB and gives each active master whose memory trees it serves a
 2 GiB guarantee and a 4 GiB ceiling; it evicts retired masters' files first and never takes an
-active master below its guarantee. A write of knowledge changes the text and never the index.
+active master below its guarantee. A landing prewarms the base index of the master's next leaf,
+out of band, so that leaf's first open reuses it; a warm entry, a full budget or a master with no
+next leaf is a reported skip, and the landing never waits on the prewarm. A write of knowledge
+changes the text and never the index.
 `agents-remember knowledge-index` builds or reuses it and reports it, including the cache's
 budget and each master's usage.
 
