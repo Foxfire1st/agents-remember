@@ -158,7 +158,7 @@ export function StagesLine({ repo, master, leaf }: { repo: string; master: strin
       });
   };
   return (
-    <details className={line} data-testid="review-stages">
+    <details className={line} data-disclosure="identifiers" data-testid="review-stages">
       <summary onClick={load}>Stages · this open&apos;s stage table</summary>
       {state.kind === 'loading' ? <p>Reading the stage table…</p> : null}
       {state.kind === 'absent' ? <p data-testid="review-stages-absent">{state.detail}</p> : null}
