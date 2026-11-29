@@ -401,8 +401,11 @@ tree and keeps outside Git, by default under `<coordination-root>/runtime/knowle
 A build reuses the index of the selected memory tree built for the same index format and
 record-model revision, or builds one; a code change reuses it, while a format or model change
 rebuilds. The serving build's source digest is recorded in the file as metadata, not used as its
-key. A write of knowledge changes the text and never the index.
-`agents-remember knowledge-index` builds or reuses it and reports it.
+key. The cache holds at most 16 GiB and gives each active master whose memory trees it serves a
+2 GiB guarantee and a 4 GiB ceiling; it evicts retired masters' files first and never takes an
+active master below its guarantee. A write of knowledge changes the text and never the index.
+`agents-remember knowledge-index` builds or reuses it and reports it, including the cache's
+budget and each master's usage.
 
 ### Knowledge foundation
 

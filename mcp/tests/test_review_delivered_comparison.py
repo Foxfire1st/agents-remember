@@ -36,7 +36,7 @@ from agents_remember.application.review_tree_comparison import (
     comparison_records,
 )
 from agents_remember.application.review_tree_knowledge import read_review_trees
-from agents_remember.memory.knowledge_index import text_uuid
+from agents_remember.memory.knowledge_index import attribution, index_namespace, text_uuid
 from agents_remember.models.knowledge.read import InvariantIdentitySeed
 from agents_remember.models.knowledge.review import ReviewRefusal
 from agents_remember.serving.review_trees import ReviewTreesQuery
@@ -130,6 +130,11 @@ def test_a_landed_leaf_opens_the_pair_it_delivered_and_keeps_its_earlier_record(
 
     # The earlier record keeps its number, its four trees and its bytes, and is still readable.
     assert _record_bytes(world, 1) == stale_bytes
+    # F2: the delivered open states its master, so its built sides are that master's working set.
+    cache = world.config.coordination_root / "runtime" / "knowledge-index"
+    for tree in (record.memory_base.tree, record.memory_candidate.tree):
+        claims = attribution.read(cache / f"{index_namespace()}--{tree}.sqlite")
+        assert [(one.name, one.repository) for one in claims] == [(MASTER, REPO)]
     stale = resolve_review_comparison(world.config, REPO, MASTER, LEAF, 1)
     assert isinstance(stale, ReviewCandidateResolution)
     assert stale.trees is not None

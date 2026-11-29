@@ -8,9 +8,10 @@ indexes a Git tree read through Git objects. The index lands in ``--cache-dir``,
 ``<coordination-root>/runtime/knowledge-index``. The command prints one JSON object: the tree key,
 whether the file was reused, its path, its namespace (from the index format and record model), the
 loaded build's source digest as metadata, its state (``complete`` or ``partial``) with every
-problem, and the build's counts and time. The index is a derived SQLite file, never a source of
-truth: the text files in Git are, and the read tools build or reuse the index of the tree they are
-asked about.
+problem, the build's counts and time, and the cache's working-set budget: its total, the
+per-master guarantee and ceiling, every master's usage, the last eviction decisions and any
+shortfall. The index is a derived SQLite file, never a source of truth: the text files in Git are,
+and the read tools build or reuse the index of the tree they are asked about.
 
 A tree without ``knowledge/layout.json`` is not a converted memory tree: the command prints
 ``state: "legacy-format"`` with the cutover lock's sentence and exits 2 (MIK-R73 rule 6), never
@@ -30,6 +31,7 @@ import time
 from pathlib import Path
 
 from agents_remember.memory.knowledge_index import (
+    BudgetReport,
     KnowledgeIndexCache,
     MemoryTreeError,
     default_cache_directory,
@@ -121,8 +123,37 @@ def run(args: argparse.Namespace) -> int:
                     "entries": None if report is None else report.entry_count,
                     "historyRows": None if report is None else report.history_row_count,
                     "seconds": round(elapsed, 4),
+                    "budget": budget_block(cache.report()),
                 },
                 indent=2,
             )
         )
         return 0 if index.state.complete else 1
+
+
+def budget_block(report: BudgetReport) -> dict[str, object]:
+    """The cache report as the command's own JSON: its budget, each master, and the last pass."""
+    return {
+        "totalBytes": report.total_bytes,
+        "budgetBytes": report.budget_bytes,
+        "perMasterGuaranteeBytes": report.guarantee_bytes,
+        "perMasterCeilingBytes": report.ceiling_bytes,
+        "unattributedBytes": report.unattributed_bytes,
+        "shortfallBytes": report.shortfall_bytes,
+        "overBudgetBytes": report.over_budget_bytes,
+        "masters": [
+            {
+                "master": one.master,
+                "repository": one.repository,
+                "bytes": one.bytes,
+                "active": one.active,
+                "guaranteeBytes": one.guarantee_bytes,
+                "ceilingBytes": one.ceiling_bytes,
+            }
+            for one in report.masters
+        ],
+        "recentDecisions": [
+            {"path": one.path, "reason": one.reason, "bytes": one.bytes}
+            for one in report.recent_decisions
+        ],
+    }

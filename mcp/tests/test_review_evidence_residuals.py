@@ -219,7 +219,7 @@ def test_f16_failed_cache_build_keeps_the_owners_reason(world, tmp_path, monkeyp
     def parent_build(*_args, **_kwargs):
         pytest.fail("a cold pair is built in its children, never in this interpreter")
 
-    def failed_pair(_cache_directory, _repository, trees):
+    def failed_pair(_cache_directory, _repository, trees, **_kwargs):
         return {
             side: SideOutcome(kind="unavailable", detail="fixture index build failed")
             for side in trees

@@ -41,6 +41,7 @@ from agents_remember.application.review_candidate_resolution import (
     ReviewCandidateResolution,
     refusal,
 )
+from agents_remember.application.review_master_claim import master_claim
 from agents_remember.application.review_tree_comparison import (
     ReviewTrees,
     TreeSideUnreadable,
@@ -422,7 +423,7 @@ def _opened(
     """That comparison opened from its tree ids, with each side's state named as Git answers now."""
 
     where = directory or comparison_directory(contract.task_root, record.leaf_id)
-    return reopened_trees(contract.coordination_root, record, where)
+    return reopened_trees(contract.coordination_root, record, where, master=master_claim(contract))
 
 
 def delivered_default(

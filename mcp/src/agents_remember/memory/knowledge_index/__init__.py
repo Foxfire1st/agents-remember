@@ -14,13 +14,23 @@ memory tree and nothing else.
 * :mod:`.query` answers the lookups; every answer carries the index state.
 * :mod:`.cache` keeps one file per index format, record-model revision and tree key under the
   coordination runtime, never inside a Git working tree, rebuilt when absent and evicted by age
-  and size; the serving build's source digest is metadata on the file, not part of its name.
+  and a per-master working-set budget (a total with a guarantee and a ceiling per active master);
+  the serving build's source digest is metadata on the file, not part of its name.
 
 No knowledge writer writes the index, and the index is never merged: it is rebuilt from the tree.
 """
 
 from __future__ import annotations
 
+from agents_remember.memory.knowledge_index.attribution import MasterClaim
+from agents_remember.memory.knowledge_index.budget import (
+    DEFAULT_MAX_BYTES,
+    DEFAULT_PER_MASTER_CEILING_BYTES,
+    DEFAULT_PER_MASTER_GUARANTEE_BYTES,
+    BudgetReport,
+    MasterUsage,
+    WorkingSetBudget,
+)
 from agents_remember.memory.knowledge_index.build import BuildReport, build_index, parse_tree
 from agents_remember.memory.knowledge_index.cache import (
     CacheOutcome,
@@ -66,12 +76,16 @@ from agents_remember.memory.knowledge_index.tree import (
 
 __all__ = [
     "ALLOWED_SEARCH_KINDS",
+    "DEFAULT_MAX_BYTES",
+    "DEFAULT_PER_MASTER_CEILING_BYTES",
+    "DEFAULT_PER_MASTER_GUARANTEE_BYTES",
     "DEFAULT_SEARCH_KINDS",
     "INDEX_AUTHORITY_HOME",
     "INDEX_FORMAT",
     "INDEX_REPOSITORY_ID",
     "RECORD_MODEL_REVISION",
     "Answer",
+    "BudgetReport",
     "BuildReport",
     "CacheOutcome",
     "EntriesAtPath",
@@ -85,11 +99,14 @@ __all__ = [
     "KnowledgeIndex",
     "KnowledgeIndexCache",
     "Link",
+    "MasterClaim",
+    "MasterUsage",
     "MemoryTreeError",
     "MemoryTreeSnapshot",
     "Record",
     "RecordStanding",
     "RecordWriter",
+    "WorkingSetBudget",
     "build_index",
     "default_cache_directory",
     "directory_key",

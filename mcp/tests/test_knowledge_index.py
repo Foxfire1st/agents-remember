@@ -21,6 +21,7 @@ from agents_remember.memory.knowledge_index import (
     KnowledgeIndex,
     KnowledgeIndexCache,
     MemoryTreeError,
+    WorkingSetBudget,
     directory_key,
     directory_snapshot,
     git_tree_snapshot,
@@ -538,7 +539,13 @@ def test_the_cache_reuses_rebuilds_and_loses_nothing_when_deleted(
 
 
 def test_old_and_excess_index_files_are_evicted(memory: Path, tmp_path: Path) -> None:
-    cache = KnowledgeIndexCache(tmp_path / "evicting", max_age_seconds=3600, max_bytes=10**9)
+    cache = KnowledgeIndexCache(
+        tmp_path / "evicting",
+        max_age_seconds=3600,
+        budget=WorkingSetBudget(
+            max_bytes=10**9, per_master_guarantee_bytes=0, per_master_ceiling_bytes=10**9
+        ),
+    )
     stale = cache.directory / f"{'a' * 40}.sqlite"
     stale.write_bytes(b"x" * 10)
     old = time.time() - 7200
@@ -549,7 +556,12 @@ def test_old_and_excess_index_files_are_evicted(memory: Path, tmp_path: Path) ->
         kept = index.database_path
     assert not stale.exists() and kept.exists()
 
-    small = KnowledgeIndexCache(tmp_path / "small", max_bytes=1)
+    small = KnowledgeIndexCache(
+        tmp_path / "small",
+        budget=WorkingSetBudget(
+            max_bytes=1, per_master_guarantee_bytes=0, per_master_ceiling_bytes=1
+        ),
+    )
     extra = small.directory / f"{'b' * 40}.sqlite"
     extra.write_bytes(b"y" * 10)
     with small.for_directory(memory) as index:
@@ -647,6 +659,13 @@ def test_the_command_reports_the_index_and_exits_by_state(
     assert report["namespace"] == index_namespace()
     assert report["servingDigest"] == process_serving_build().source_digest
     assert report["servingDigest"] is None or report["servingDigest"] not in report["path"]
+    # The report carries the cache's own budget; the operator command serves no task context,
+    # so what it built is the unattributed share.
+    assert report["budget"]["budgetBytes"] == 16 * 1024**3
+    assert report["budget"]["perMasterGuaranteeBytes"] == 2 * 1024**3
+    assert report["budget"]["perMasterCeilingBytes"] == 4 * 1024**3
+    assert report["budget"]["unattributedBytes"] == report["budget"]["totalBytes"]
+    assert report["budget"]["shortfallBytes"] == 0
 
     (memory / "knowledge" / "families" / "FAM-BRKN01-x.json").write_text("{", encoding="utf-8")
     args = parser.parse_args(arguments)
