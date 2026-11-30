@@ -60,3 +60,33 @@ def test_the_stall_clock_leaves_a_waiting_seat_alone_until_its_check_passes(tmp_
     assert lapsed.stall_clocks == {key: after.isoformat()}, (
         "the clock starts when the check has passed"
     )
+
+
+def test_a_wait_on_another_agent_shows_waiting_and_does_not_hold_the_stall_clock(tmp_path) -> None:
+    """A request nobody answers is caught by the ordinary stall rules: the wait has no check."""
+
+    home = tmp_path / "host"
+    config = runtime_config(tmp_path, home)
+    _publication(home, {})
+    reader = ProjectionInputState(
+        host_activity_reconcile=lambda _config: {"publication": {"bootId": "boot-a"}},
+        host_supervisor_armed=lambda: True,
+    )._native_attention_reader
+    seat = PublishedAgentActivity.model_validate(
+        {
+            "state": "idle",
+            "eventAt": NOW,
+            "declaredWait": {"waitsFor": ["agent"], "since": NOW, "awaits": [{"agent": "manager"}]},
+        }
+    )
+    key = "repo/master/leaf.json"
+    host = HostActivitySnapshot(
+        known=True,
+        agents=(TaskAgentActivity(key, seat, agent_id="seat", role="worker"),),
+        boot_id="boot-a",
+    )
+    at = NOW + timedelta(minutes=1)
+    entries = build_task_entries([_source()], [], host, at)
+    facts = reader.read(config, host=host, task_entries=entries, now=at)
+    assert entries.tasks[0].activity == "waiting"
+    assert facts.stall_clocks == {key: at.isoformat()}, "the agent wait counts no busy time"

@@ -215,8 +215,8 @@ _MANAGER_STOPS_AND_REPAIR = (
     "outside effects."
 )
 _MANAGER_NOTICE = (
-    "While a child works or awaiting an already-sent developer question, record wait locally "
-    "in end line and status file without sending a second wait message."
+    "While a child works or a sent developer question waits, record it in status file and "
+    "`WAITING FOR <child|developer>:`; no second wait message."
 )
 
 STAGE_CONTRACTS = {
@@ -453,7 +453,7 @@ STAGE_CONTRACTS = {
             "role",
             "## Leaf notices, reporting, and boundaries",
             _MANAGER_NOTICE,
-            "record wait locally in end line and status file without sending a second wait message.",
+            "`WAITING FOR <child|developer>:`; no second wait message.",
         ),
         "You stop for an open permission prompt": (
             "role",

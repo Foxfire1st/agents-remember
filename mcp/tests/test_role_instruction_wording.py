@@ -159,13 +159,15 @@ class InstructionFileWordingTests(unittest.TestCase):
                     "Collect helpers and continue ordinary work.",
                     "end a turn that waits for your helpers with `WAITING FOR SUBAGENTS:`",
                     "a turn that waits for a process you started with `WAITING FOR BACKGROUND:`",
+                    "The host checks a helper or background wait at most three times in a row and then tells your parent instead.",
+                    "send your request to it with `role_message` first, then end the turn with `WAITING FOR <agent>:`",
                 ),
             ),
             (
                 "core/every-role.md",
                 "Parallel work and waiting",
                 (
-                    "End waits with `WAITING FOR SUBAGENTS:` or `WAITING FOR BACKGROUND:` (process, id/log, expected end), sending no parent progress `role_message`.",
+                    "End waits with `WAITING FOR SUBAGENTS:` or `WAITING FOR BACKGROUND:` (process, id/log, expected end; each ≤3 checks) or, after your request, `WAITING FOR <agent>:`, sending no parent progress `role_message`.",
                     "Continue ended child turns with unfinished work and no valid wait/stop.",
                 ),
             ),
@@ -905,7 +907,7 @@ class InstructionFileWordingTests(unittest.TestCase):
             (
                 "manager",
                 "coordination",
-            ): "While a child works or awaiting an already-sent developer question, record wait locally in end line and status file without sending a second wait message.",
+            ): "While a child works or a sent developer question waits, record it in status file and `WAITING FOR <child|developer>:`; no second wait message.",
             (
                 "reviewer",
                 "review",

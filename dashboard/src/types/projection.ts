@@ -59,6 +59,13 @@ export interface AttentionItem {
   waitSeconds?: number;
 }
 
+export interface AwaitedAgent {
+  /** JSON Schema refinements: {"minLength":1} */
+  agent: string;
+  /** JSON Schema refinements: {"maxLength":300} */
+  detail?: string;
+}
+
 export interface BuildCurrentness {
   firstSeenAt?: string;
   installedDigest?: string;
@@ -697,13 +704,14 @@ export interface ToolReportNode {
 
 export interface WaitingSeat {
   agentId: string;
+  awaits?: AwaitedAgent[];
   /** JSON Schema refinements: {"format":"date-time"} */
   checkDueAt?: string;
   detail?: string;
   role?: string;
   /** JSON Schema refinements: {"format":"date-time"} */
   since: string;
-  waitsFor: ("subagent" | "background")[];
+  waitsFor: ("subagent" | "background" | "agent")[];
 }
 
 export interface WatcherHealth {
