@@ -47,7 +47,7 @@ describe('one served task entry across row, page and counts', () => {
     const row = ui.getByTestId('subtask-open-1');
     expect(row.tagName).toBe('SPAN');
     fireEvent.click(row);
-    const option = ui.getByRole('option', { name: /L0 Addressless plan/ });
+    const option = ui.getByRole('option', { name: /L0\s*Addressless plan/ });
     expect(option.getAttribute('aria-disabled')).toBe('true');
     fireEvent.click(option);
     expect(jump).not.toHaveBeenCalled();

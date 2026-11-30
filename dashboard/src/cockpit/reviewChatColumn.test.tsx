@@ -210,7 +210,7 @@ describe('the review page keeps the one chat frame (rule 12, evidence 14)', () =
     expect([...body.children].map((node) => node.tagName)).toEqual(['ASIDE', 'MAIN', 'MAIN', 'ASIDE']);
     expect(chatColumn(view).style.display).toBe('none');
     expect(chatColumn(view).getAttribute('aria-hidden')).toBe('true');
-    expect(body.style.gridTemplateColumns).toBe('minmax(0, 1fr) 0px');
+    expect(body.style.gridTemplateColumns).toBe('minmax(0px, 1fr) 0px');
     expect(body.style.columnGap).toBe('14px');
     // The column is the task's chat only: no River|Chat switch and no river on the review page.
     expect(view.queryByTestId('rail-toggle')).toBeNull();
@@ -219,7 +219,7 @@ describe('the review page keeps the one chat frame (rule 12, evidence 14)', () =
 
     fireEvent.click(view.getByTestId('review-chat-toggle'));
     expect(chatColumn(view).style.display).toBe('flex');
-    expect(body.style.gridTemplateColumns).toBe('minmax(0, 1fr) 500px');
+    expect(body.style.gridTemplateColumns).toBe('minmax(0px, 1fr) 500px');
     expect(view.getByTestId('rail-chat-keepalive').getAttribute('aria-hidden')).toBe('false');
     await waitFor(() => expect(opens(plugin.posts)).toContain('a-exp'));
     await plugin.answer();
@@ -421,7 +421,7 @@ describe('the review chat column’s widths (rules 1 and 11, W26)', () => {
     expect(column.style.position).toBe('absolute');
     expect(column.style.width).toBe('420px');
     // The grid keeps the closed track: the reading column keeps its width under the overlay.
-    expect(body.style.gridTemplateColumns).toBe('minmax(0, 1fr) 0px');
+    expect(body.style.gridTemplateColumns).toBe('minmax(0px, 1fr) 0px');
     // The column covers the review's own toggle, so it brings one at its edge.
     fireEvent.click(view.getByTestId('review-chat-close'));
     expect(column.style.display).toBe('none');
@@ -438,9 +438,9 @@ describe('the review chat column’s widths (rules 1 and 11, W26)', () => {
     const column = chatColumn(view);
     expect(column.style.position).toBe('fixed');
     expect(column.style.width).toBe('420px');
-    expect(column.style.maxWidth).toBe('calc(100vw - 1.6rem)');
+    expect(column.style.maxWidth).toBe('calc(-1.6rem + 100vw)');
     expect(view.container.querySelector<HTMLElement>('.shell__body')!.style.gridTemplateColumns).toBe(
-      'minmax(0, 1fr)',
+      'minmax(0px, 1fr)',
     );
   });
 

@@ -359,9 +359,12 @@ describe('Changes only | Full context (rule 4)', () => {
     node.style.paddingLeft = '10px';
     node.style.paddingRight = '10px';
     Object.defineProperty(node, 'clientWidth', { configurable: true, value: SIDE_BY_SIDE_MIN_PX + 20 });
+    // jsdom resolves computed style only for a connected element.
+    document.body.append(node);
     expect(contentWidth(node)).toBe(SIDE_BY_SIDE_MIN_PX);
     expect(layoutForWidth(contentWidth(node))).toBe('split');
     expect(layoutForWidth(SIDE_BY_SIDE_MIN_PX - 1)).toBe('inline');
+    node.remove();
     vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(function (this: HTMLElement) {
       return this.hasAttribute('data-review-scroller') ? 1400 : 0;
     });

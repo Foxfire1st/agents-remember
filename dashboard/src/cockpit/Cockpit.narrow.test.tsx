@@ -22,7 +22,7 @@ it('stacks Operations at 40rem without gutters and restores the stored rail widt
   vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ repos: [] }) })));
   const view = render(<CockpitShell initialView="operations" />);
   const body = view.container.querySelector<HTMLElement>('.shell__body')!;
-  expect(body.style.gridTemplateColumns).toBe('minmax(0, 1fr)');
+  expect(body.style.gridTemplateColumns).toBe('minmax(0px, 1fr)');
   expect([...body.children].map((node) => node.tagName)).toEqual(['ASIDE', 'MAIN', 'ASIDE']);
   expect(view.queryByTestId('rail-resize-left')).toBeNull();
   expect(view.queryByTestId('rail-resize-right')).toBeNull();

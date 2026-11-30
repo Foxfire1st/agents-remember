@@ -24,6 +24,12 @@ if (jsdomWindow) {
 
 configure({ asyncUtilTimeout: 20_000 });
 
+// jsdom omits object URLs. Vitest's compat shim for them reads a private Blob field that jsdom 31
+// renamed, so createObjectURL throws for a jsdom Blob; the tray's thumbnail needs only a stable URL.
+let objectUrlCount = 0;
+URL.createObjectURL = () => `blob:jsdom/${(objectUrlCount += 1)}`;
+URL.revokeObjectURL = () => {};
+
 // Identical reads in flight are shared process-wide (data/abortableRead.ts `sharedRead`). A test's
 // unsettled stub must never be joined by the next test's read of the same URL.
 afterEach(() => detachInFlightReads());
