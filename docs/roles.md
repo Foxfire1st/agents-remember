@@ -315,8 +315,9 @@ A role agent sends a message to another role agent with `role_message`. It names
 
 A role agent's own chat text reaches no other role agent. A role agent's results, and what it
 waits for, travel by `role_message`, except that a Manager waiting on a working child or on an
-already-sent developer question records that wait in its end line and status file and sends no
-`role_message` for the wait; that end line declares a valid named wait.
+already-sent developer question records that wait in its status file and ends its turn with a line
+that starts `WAITING FOR <child>:` or `WAITING FOR developer:`, and sends no `role_message` for
+the wait.
 
 ### How a long message travels
 
@@ -465,12 +466,29 @@ A role agent that ends its turn to wait says so in the last message of the turn:
 - A line that starts `WAITING FOR SUBAGENTS:` declares a wait for helpers of its harness.
 - A line that starts `WAITING FOR BACKGROUND:` declares a wait for a process that the role agent
   started.
+- A line that starts `WAITING FOR <agent>:`, where `<agent>` is a role or an agent ID, declares a
+  wait on another agent's answer. The role agent sends its request to that agent with
+  `role_message` first. `WAITING FOR developer:` declares a wait on an answer from the developer.
 
-Such an end is not an end without a hand-off, and the parent receives no line for it. The plug-in
-asks the role agent for progress three minutes later, or after the minutes that the line names
-with `check in <N> minutes`, from 1 to 30. The check begins `[ar-plugin] subagent wait:` or
-`[ar-plugin] background wait:`. While the wait is open, the dashboard shows the task with the
-status `waiting for subagents` or `waiting for background`.
+Such an end is not an end without a hand-off, and the parent receives no line for it.
+
+For a helper or background wait, the plug-in asks the role agent for progress three minutes later,
+or after the minutes that the line names with `check in <N> minutes`, from 1 to 30. The check
+begins `[ar-plugin] subagent wait:` or `[ar-plugin] background wait:`. A role agent that answers
+the check by declaring the wait again is checked again, at most three times in a row. After the
+third check, the plug-in sends the role agent nothing more and gives the parent one line that says
+the wait was checked three times. The count starts again after a hand-off, a message from another
+agent, or an end without a declaration.
+
+For a wait on another agent, the plug-in sends no check: the role agent continues when its next
+message arrives. A message from the awaited agent ends the wait on that agent, and a new wait on it
+needs a new request. When the role agent has sent the named agent nothing in the open wait, the
+parent receives one line that says so. No such line goes out for a wait on the role agent's own
+child or on the developer. A role name means that role's agents on the role agent's task;
+`manager` means the parent, or the current Manager when the parent is archived or missing.
+
+While the wait is open, the dashboard shows the task with the status `waiting for subagents`,
+`waiting for background` or `waiting for <agent>`.
 
 ## Close a role agent
 

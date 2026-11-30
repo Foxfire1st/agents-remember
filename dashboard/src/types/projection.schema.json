@@ -304,6 +304,35 @@
       ],
       "type": "string"
     },
+    "AwaitedAgent": {
+      "additionalProperties": false,
+      "description": "One agent a seat waits on: the role or agent id its declaration named, and what for.",
+      "properties": {
+        "agent": {
+          "minLength": 1,
+          "title": "Agent",
+          "type": "string"
+        },
+        "detail": {
+          "anyOf": [
+            {
+              "maxLength": 300,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Detail"
+        }
+      },
+      "required": [
+        "agent"
+      ],
+      "title": "AwaitedAgent",
+      "type": "object"
+    },
     "CloseoutCandidateNode": {
       "additionalProperties": false,
       "description": "One exact-current member of the disposable scheduling projection.",
@@ -3985,6 +4014,21 @@
           "title": "Agentid",
           "type": "string"
         },
+        "awaits": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/AwaitedAgent"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Awaits"
+        },
         "checkDueAt": {
           "anyOf": [
             {
@@ -4031,7 +4075,8 @@
           "items": {
             "enum": [
               "subagent",
-              "background"
+              "background",
+              "agent"
             ],
             "type": "string"
           },

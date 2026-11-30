@@ -802,7 +802,8 @@ SHARED_SHORT_RULE_CLAUSES = (
         "AU10.3",
         "core/authority.md",
         "End waits with `WAITING FOR SUBAGENTS:` or `WAITING FOR BACKGROUND:` "
-        "(process, id/log, expected end), sending no parent progress `role_message`.",
+        "(process, id/log, expected end; each ≤3 checks) or, after your request, "
+        "`WAITING FOR <agent>:`, sending no parent progress `role_message`.",
         (
             "architect",
             "orchestrator",

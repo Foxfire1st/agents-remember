@@ -527,6 +527,37 @@ def test_a_wait_past_its_check_no_wait_and_an_ended_seat_are_paused_and_work_win
     assert (both.activity, both.waitingSeats) == ("works", None)
 
 
+def test_a_wait_on_another_agent_waits_with_no_check_and_names_the_agent() -> None:
+    since = NOW - timedelta(hours=2)
+    activity = PublishedAgentActivity.model_validate(
+        {
+            "state": "idle",
+            "eventAt": since,
+            "declaredWait": {
+                "waitsFor": ["background", "agent"],
+                "since": since,
+                "checkDueAt": NOW - timedelta(minutes=30),
+                "awaits": [{"agent": "manager", "detail": "the go"}],
+            },
+        }
+    )
+    seat = TaskAgentActivity("repo/master/leaf.json", activity, agent_id="seat-1", role="worker")
+    state = _state_of(seat)
+    assert (state.activity, state.eventAt) == ("waiting", since.isoformat())
+    [waiting] = state.waitingSeats or []
+    assert waiting.waitsFor == ("background", "agent")
+    assert [(awaited.agent, awaited.detail) for awaited in waiting.awaits or ()] == [
+        ("manager", "the go")
+    ]
+    assert waiting.checkDueAt is None, "a spent or capped check is not shown as due"
+    closed = TaskAgentActivity(
+        "repo/master/leaf.json",
+        activity.model_copy(update={"state": "closed"}),
+        agent_id="seat-1",
+    )
+    assert _state_of(closed).activity == "paused", "a closed seat waits on no one"
+
+
 def test_waiting_is_counted_on_its_own() -> None:
     state = _state_of(_waiting_seat(NOW + timedelta(minutes=1)))
     entry = TaskEntry(**state.model_dump(), key="k", id="leaf-1", title="Leaf")

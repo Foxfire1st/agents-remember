@@ -15,6 +15,7 @@ import pytest
 from agents_remember.controlplane.attention_dismissals import AttentionDismissalRecord
 from agents_remember.controlplane.attention_notices import TerminalNotice
 from agents_remember.models.task_document_ref import TaskDocumentRef
+from agents_remember.observer.host_activity import AwaitedAgent, WaitingSeat
 from agents_remember.observer.native_attention import (
     STALL_SECONDS,
     HeldMessage,
@@ -569,6 +570,29 @@ def _take(fixtures: dict, *names: str) -> dict:
 
 
 # --- E. a declared wait is not a stall ----------------------------------------
+
+
+def test_a_task_that_waits_only_on_an_agent_stalls_and_names_it() -> None:
+    seat = WaitingSeat(
+        agentId="seat-1",
+        role="worker",
+        waitsFor=("agent",),
+        since=datetime.fromisoformat(_ago(STALL_SECONDS * 2)),
+        awaits=(AwaitedAgent(agent="manager", detail="the go"),),
+    )
+    task = _task(activity=None, event_at=_ago(STALL_SECONDS * 2)).model_copy(
+        update={"activity": "waiting", "waitingSeats": [seat]}
+    )
+    facts = NativeAttentionFacts(stall_clocks={LEAF_KEY: _ago(STALL_SECONDS * 2)})
+
+    [row] = _queue(facts, [task])
+    assert row.kind == "task-stalled"
+    assert row.detail == (
+        "no bound agent has held a turn for the settled interval; worker seat-1 waits on manager"
+    )
+    pending = seat.model_copy(update={"checkDueAt": NOW + timedelta(minutes=1)})
+    checked = task.model_copy(update={"waitingSeats": [pending]})
+    assert _queue(facts, [checked]) == [], "a check still to come holds the stall"
 
 
 def test_a_waiting_task_does_not_stall_whatever_its_clock() -> None:

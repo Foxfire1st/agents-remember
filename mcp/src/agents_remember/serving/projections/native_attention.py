@@ -53,7 +53,7 @@ from agents_remember.observer.native_attention import (
     PermissionWait,
     task_lineage,
 )
-from agents_remember.observer.task_entries import TaskEntries, agent_waits, agent_works
+from agents_remember.observer.task_entries import TaskEntries, agent_check_pending, agent_works
 from agents_remember.worktrees.terminal_notice_recovery import verify_pending_notice
 from pydantic import ValidationError
 
@@ -447,7 +447,8 @@ class NativeAttentionInput:
         The interval is broken -- and starts again from this observation -- when the station
         that owns it changes: an unknown host observation, a different native boot, bound work
         appearing on the task, a bound seat's declared wait whose check is still to come, or an
-        explicit pause anywhere on its lineage. Only an interval
+        explicit pause anywhere on its lineage. A wait on another agent has no check and does not
+        break the interval, so a request nobody answers still stalls. Only an interval
         this reader itself watched, end to end, can reach the settled deadline.
         """
 
@@ -460,7 +461,7 @@ class NativeAttentionInput:
             self._stall_boot = host.boot_id
         working: dict[str, bool] = {}
         for seat in host.agents:
-            busy = agent_works(seat.activity) or agent_waits(seat.activity, now)
+            busy = agent_works(seat.activity) or agent_check_pending(seat.activity, now)
             working[seat.task_key] = working.get(seat.task_key, False) or busy
         # The canonical relation, not the authored one: a listed child that names no master is
         # bound to the master whose listing holds it, and a pause on that master must break the

@@ -31,7 +31,7 @@ Admitted notices: skeleton, Reviewer-at-freeze, Curator-at-PASS, closeout-ready,
 
 Message recorded recipient, else parent's role with its task references (or parent ID for developer questions), else own chat via `role_message` (dashboard Managers have no parent; invent no ID); route Architect matters via Orchestrator except direct skeletons; send closeout notices & final report path (no status-only notices). When launching Architect names an Orchestrator ID on a 2nd master, record it and switch recipient (launch parent stays fixed). Report blocked starts upward; log undelivered messages in status file.
 
-Repair own mistakes and name repairs in the report; stop for open permissions, standing refusals (except covered-write recovery), out-of-authority questions, or outside effects. While a child works or awaiting an already-sent developer question, record wait locally in end line and status file without sending a second wait message. Never substitute shell commits/turns for acceptance; no memory edits, self-review, or unperformed-landing claims. Report refs/IDs/reports/findings/checks/3 notes/recipient switch/blockers/pending Qs.
+Repair own mistakes and name repairs in the report; stop for open permissions, standing refusals (except covered-write recovery), out-of-authority questions, or outside effects. While a child works or a sent developer question waits, record it in status file and `WAITING FOR <child|developer>:`; no second wait message. Never substitute shell commits/turns for acceptance; no memory edits, self-review, or unperformed-landing claims. Report refs/IDs/reports/findings/checks/3 notes/recipient switch/blockers/pending Qs.
 
 ## Reference index
 

@@ -5266,7 +5266,7 @@
           100,
           100
         ],
-        "sha256": "0913980800c5707c218b23ba901de845ba986937b6933ced1c758b42c6817db3"
+        "sha256": "bfd25f481d9063addec496380ffd71ba8971be74ec28081bf3fbc09b97156475"
       },
       "AU10.2": {
         "lines": [
@@ -5291,7 +5291,7 @@
           104,
           104
         ],
-        "sha256": "c9d0bad5954ffce4206bdd91846cc6f288689c49ce98b871966d55c37b2ed8d5",
+        "sha256": "f147ed0693aadec78e7f334bc79edd955e8028a11a91a2b9d870de4a930c7185",
         "audience": [
           "architect",
           "manager",
@@ -5303,7 +5303,7 @@
           106,
           106
         ],
-        "sha256": "1d0432683c3936509cb776025a0538473fce5d0cd10825fe3d8ef666a26ba1e1",
+        "sha256": "5f2cad706638ead4da6b7c10cf34bf129e1defecd43a7eb4fb80b0b76861d152",
         "audience": [
           "architect",
           "bootstrap",
@@ -6638,8 +6638,8 @@
       }
     },
     "digest": {
-      "sha256": "fda58cd22dac9080d0ff8dcb93b49a20985c84c54c780be64d5a1045790dfabd",
-      "sizeWords": 342
+      "sha256": "3d50abf896d33c9b23a855fdc5e41d7db598bb06fc848cbd8698ae2568bb2ac6",
+      "sizeWords": 352
     },
     "places": {
       "place-01": {
@@ -6726,14 +6726,14 @@
           15,
           15
         ],
-        "sha256": "5769042dc55d8a1ff7502eaf1ff491cb40ef7d6066911770dbd126dfc7823bca",
+        "sha256": "63b4b29f21e418040a60d01e713154b15695730f17f602b9509e359e86cbcc30",
         "clauses": [
           {
             "lines": [
               15,
               15
             ],
-            "sha256": "5769042dc55d8a1ff7502eaf1ff491cb40ef7d6066911770dbd126dfc7823bca",
+            "sha256": "63b4b29f21e418040a60d01e713154b15695730f17f602b9509e359e86cbcc30",
             "audience": [
               "architect",
               "bootstrap",
@@ -6754,14 +6754,14 @@
           17,
           17
         ],
-        "sha256": "0ab6263faebcf43bc26dbc576e28e28b3d6ff1a353f0ac4ebf9ff59624b0ee8c",
+        "sha256": "94a314776e1e32ffb3e850f89d14e7f8734177eaa5f3343e630af944710051ad",
         "clauses": [
           {
             "lines": [
               17,
               17
             ],
-            "sha256": "0ab6263faebcf43bc26dbc576e28e28b3d6ff1a353f0ac4ebf9ff59624b0ee8c",
+            "sha256": "94a314776e1e32ffb3e850f89d14e7f8734177eaa5f3343e630af944710051ad",
             "audience": [
               "architect",
               "manager",
