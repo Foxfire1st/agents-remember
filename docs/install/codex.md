@@ -1,56 +1,22 @@
 # Install for Codex
 
-This page adds to the common install steps what holds for Codex only: how you register the tool
-server, which role agents the host starts on Codex, and which settings Codex needs.
+This page adds to the common install steps what holds for Codex only: which role agents the host
+starts on Codex, and which settings Codex needs. Agents Remember registers no tool server in Codex:
+every seat is launched with its own bound server.
 
 ## Install steps
 
-These are the five install steps. [Getting started](../getting-started.md) tells them in full, and
+These are the four install steps. [Getting started](../getting-started.md) tells them in full, and
 the page [Install](README.md) names them for every harness.
 
 1. **Install the package.** Install the published package `agents-remember-mcp` with uv.
 2. **Write the settings file.** Create `~/.config/agents-remember/agents-remember-settings.json`. It
    names the workspace root, the coordination root and your code repositories.
-3. **Register the tool server in your harness.**
-   [Register the tool server in Codex](#register-the-tool-server-in-codex) shows the file
-   and the form of the declaration.
-4. **Start the setup.** In a chat of Codex, ask the agent to make this call:
-   `role_start(role="bootstrap", request_id="<a new UUID>")`.
-   [Role agents on this harness](#role-agents-on-this-harness) says what the call does from
-   Codex.
-5. **Open the dashboard.** Open the address that the answer names, by default
-   `http://127.0.0.1:8765/`.
-
-## Register the tool server in Codex
-
-Step 3 of the install steps is one table in the configuration of Codex. Codex keeps the
-registration in `~/.codex/config.toml`. Where the variable `CODEX_HOME` is set, the file is
-`$CODEX_HOME/config.toml`.
-
-```toml
-[mcp_servers.agents-remember]
-command = "agents-remember-mcp"
-args = ["--config", "/home/<you>/.config/agents-remember/agents-remember-settings.json"]
-```
-
-`--config` takes an absolute path, so write your home folder in full instead of `~`.
-
-Codex also has a command that adds an MCP server:
-
-```bash
-codex mcp add agents-remember -- agents-remember-mcp --config /home/<you>/.config/agents-remember/agents-remember-settings.json
-```
-
-The vendor describes the table and the command in [Codex: MCP](https://developers.openai.com/codex/mcp).
-The file and the table were read on Codex 0.166.0.
-
-The registration is the only change to Codex. The tool server serves its
-[skill](../concepts.md#skill), the instructions of the roles, as MCP resources. In its answer to
-the harness's `initialize` request it declares the MCP skills extension
-`io.modelcontextprotocol/skills`, through which a harness can load a served skill as one of its
-own skills. Codex 0.166.0 contains that extension. Whether it loads the served skill as a skill is
-not verified. The setup needs no read of the skill: a role agent receives its part of the
-instructions with its first message.
+3. **Start the dashboard.** Run `agents-remember dashboard` and open the address it prints, by
+   default `http://127.0.0.1:8765/`.
+4. **Start Bootstrap from the dashboard.** Choose the role Bootstrap in the role launcher and
+   press "Start". [Role agents on this harness](#role-agents-on-this-harness) says what the start
+   does with Codex.
 
 ## Role agents on this harness
 
@@ -58,12 +24,11 @@ The host has a built-in [host provider](../concepts.md#host-provider) for Codex;
 `codex`. Every role can run on Codex. You choose it for a role with `"harness": "codex"` under
 `orchestration.roles.<role>` in the user settings file, `~/.config/agents-remember/settings.json`.
 `<role>` is the id of a role, for example `worker`;
-[The keys of a role row](../reference/harnesses.md#the-keys-of-a-role-row) lists the ids. A
-`role_start` call chooses it with `agent="codex"`.
+[The keys of a role row](../reference/harnesses.md#the-keys-of-a-role-row) lists the ids. The role
+launcher's agent selector chooses it for the chat it starts.
 
-The call of step 4, `role_start` with `role="bootstrap"`, starts the Bootstrap role agent on the
-harness of the chat that makes the call. Made in a Codex chat, it starts the Bootstrap role agent
-on Codex.
+A machine where the host does not run yet lists no harness. The first Bootstrap start then takes
+the host's default harness and model; once the host runs, the launcher lists Codex and its models.
 
 ## What this harness needs
 
@@ -128,17 +93,12 @@ settings file is `~/.config/agents-remember/agents-remember-settings.json`.
     `harness-home-would-change`.
   - Checked: the entry, the report and the refusal, in the code of Agents Remember. No host was
     restarted for it.
-- **A role agent also carries the tools of the tool server that you registered under the name
-  `agents-remember`.** This holds when the configuration of Codex that the agent reads,
-  `config.toml` in the folder that `CODEX_HOME` names for the agent or else `~/.codex/config.toml`,
-  registers that tool server. The bound `agents-remember-task` server serves only the seat's
-  role-scoped tool list (`ROLE_TOOL_ALLOWLISTS[role]`), while the user-registered `agents-remember`
-  server loads the full unbound tool roster, so the seat's role tools appear on both servers. The
-  whole result of `role_start`, in the file that `log` names, says `"secondCopyLoaded": true` for
-  every start on Codex, also when no such registration exists.
-  - Setting: none. The host offers no setting that keeps one tool server out of one start on
-    Codex. A role agent's instructions name the tool server `agents-remember-task` for every tool
-    call.
+- **A role agent lists the tools of Agents Remember once, under its bound server
+  `agents-remember-task`.** The host hands the seat that one server. A registration of an older
+  installation is not needed; when the start finds that a seat may also load an AR server from the
+  harness configuration, it warns that the registration should be removed.
+  - Setting: none. A role agent's instructions name the tool server `agents-remember-task` for
+    every tool call.
   - Who: Agents Remember.
   - Checked: in the code of Agents Remember. No role agent was started on Codex for it.
 - **A reason you give when you deny a permission prompt does not reach the agent.** The host hands

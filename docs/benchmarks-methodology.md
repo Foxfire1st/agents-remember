@@ -78,11 +78,13 @@ with two environments:
 | Environment | Contents |
 | --- | --- |
 | `source-only/` | The pinned source checkout under `repos/`, a marker file `.benchmark-root` and an `AGENTS.md` made from a template. No memory. |
-| `with-memory/` | The same source checkout under `repos/`, the marker file and an `AGENTS.md`. In addition: a coordination root `ar-coordination/` with the pinned memory repository under `ar-coordination/memory-repos/`, and a file `.codex/config.toml` that registers the tool server of this package for the environment. |
+| `with-memory/` | The same source checkout under `repos/`, the marker file and an `AGENTS.md`. In addition: a coordination root `ar-coordination/` with the pinned memory repository under `ar-coordination/memory-repos/`, and a file `.codex/config.toml` that names the tool server of this package for the benchmark's own `codex exec` prompts. This fixture is the benchmark's, not an installation step: a user installation registers no tool server in a harness. |
 
 The marker file makes Codex take the environment as the project root: `run` names it in the
-Codex setting `project_root_markers`, whose default is `.git`. `run` passes the registration of
-`.codex/config.toml` to `codex exec` as explicit `-c mcp_servers...` options.
+Codex setting `project_root_markers`, whose default is `.git`. `run` passes the fixture's
+`.codex/config.toml` entry to `codex exec` as explicit `-c mcp_servers...` options. Those options
+serve the benchmark's prompts; they are not a supported way to run Agents Remember's roles, which
+start from the dashboard.
 
 The tool server of the memory-enabled environment serves the skills of the package. Its resource
 `skill://index.json` lists them.

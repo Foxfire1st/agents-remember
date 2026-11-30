@@ -1,4 +1,4 @@
-"""A role agent started through the host carries the product's tools once (MIK-R132).
+"""A role agent started through the host carries the product's tools once.
 
 The role start hands the host, for the one launch, what keeps the product's other server
 ``agents-remember`` out of the agent. The pinned host offers that for Claude alone: the
@@ -46,6 +46,7 @@ from agents_remember.cli.role_launch_preparation import (
     _AR_TOOL_SERVER_USAGE,
     _ar_tool_server_usage,
 )
+from agents_remember.cli.role_launch_receipts import SECOND_COPY_WARNING, second_copy_warning
 from agents_remember.serving.paseo.paseo_daemon_config import provider_denied_tools
 
 # Providers the role settings name on the developer's installation beside Claude, and one
@@ -131,7 +132,7 @@ class SingleServerTests(unittest.TestCase):
         self.assertNotIn("*", CLAUDE_OTHER_SERVER_RULE)
 
     def test_no_tool_of_the_task_server_and_no_server_of_a_user_is_matched(self) -> None:
-        """MIK-R132 rule 3: exactly the product's other server."""
+        """Exactly the product's other server."""
         rule = CLAUDE_OTHER_SERVER_RULE
         for tool in ("role_start", "role_message", "server_info", "task_doc"):
             self.assertTrue(_harness_denies(rule, f"mcp__agents-remember__{tool}"), tool)
@@ -198,7 +199,7 @@ class SingleServerTests(unittest.TestCase):
         self.assertNotIn("serverExclusion", call)
 
     def test_what_the_host_s_configuration_denies_stays_denied(self) -> None:
-        """MIK-R132 rules 2 and 3: the user's rules stay in force, one rule is added."""
+        """The user's rules stay in force, one rule is added."""
         configured = {"disallowedTools": ["Bash", "mcp__user-server"], "sandbox": {"enabled": True}}
         with tempfile.TemporaryDirectory() as folder:
             home = Path(folder)
@@ -243,7 +244,7 @@ class SingleServerTests(unittest.TestCase):
         )
 
     def test_a_supplied_map_loses_the_other_server_s_entry_and_nothing_else(self) -> None:
-        """The filter of MIK-R112 on a map of servers that a launch call is supplied with."""
+        """The filter on a map of servers that a launch call is supplied with."""
         supplied = {
             TOOL_SERVER_NAME: _stdio("x"),
             "user-server": {"type": "stdio", "command": "u", "args": ["--x"], "env": {"K": "V"}},
@@ -301,7 +302,6 @@ class SingleServerTests(unittest.TestCase):
         self.assertNotIn("serverExclusion", applied_to_agent(_launch_call("codex")))
 
     def test_the_answer_says_loaded_unless_the_record_of_the_host_s_mode_is_there(self) -> None:
-        """MIK-R132 rule 5: derived from what was applied, never from the harness's name."""
         applied = {"toolServer": {"applied": True}}
         record = launch_server_exclusion("claude")
         self.assertFalse(
@@ -312,6 +312,20 @@ class SingleServerTests(unittest.TestCase):
         self.assertFalse(
             second_copy_loaded({**applied, **applied_to_agent(_launch_call("claude"))})
         )
+        # An ACP session is given the request's servers and nothing else; the receipt's
+        # instruction record says so even though no exclusion record was needed.
+        self.assertFalse(
+            second_copy_loaded(
+                {
+                    **applied,
+                    "acpInstruction": {
+                        "provider": "hermes",
+                        "acp": True,
+                        "instruction": "added",
+                    },
+                }
+            )
+        )
         # No record: nothing was handed over, whatever the harness is called.
         self.assertTrue(second_copy_loaded({**applied, "agent": {"id": "claude"}}))
         self.assertTrue(second_copy_loaded(applied_to_agent(_launch_call("codex"))))
@@ -321,9 +335,17 @@ class SingleServerTests(unittest.TestCase):
         self.assertTrue(second_copy_loaded({"replayRequest": {"serverExclusion": earlier}}))
         # An agent that was given no task server carries no second copy.
         self.assertFalse(second_copy_loaded({"toolServer": {"applied": False}}))
+        # The warning is the same finding, or nothing.
+        self.assertEqual(
+            second_copy_warning({**applied, **applied_to_agent(_launch_call("codex"))}),
+            SECOND_COPY_WARNING,
+        )
+        self.assertIsNone(
+            second_copy_warning({**applied, **applied_to_agent(_launch_call("claude"))})
+        )
 
     def test_the_first_message_keeps_the_choice_sentence_unless_the_copy_is_kept_out(self) -> None:
-        """MIK-R132 rule 5: derived from the same record as the launch call."""
+        """Derived from the same record as the launch call."""
         servers = (TOOL_SERVER_NAME,)
         kept_out = _ar_tool_server_usage("claude", servers=servers)
         self.assertNotIn(_AR_OTHER_SERVER_CHOICE, kept_out)

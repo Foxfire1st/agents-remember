@@ -44,6 +44,28 @@ it("steps up from one row control with a reason and shows the execution model", 
   expect(status.queryByText("Stepped-up · host default")).toBeNull();
 });
 
+it("shows a receipt warning without an alarm", () => {
+  const view = render(
+    <RoleExecutionStatus
+      className="status"
+      execution={{ status: "running", warning: "Remove the registration.", canStart: false, canRevive: false }}
+    />,
+  );
+  const warning = view.getByRole("status");
+  expect(warning.textContent).toContain("Remove the registration.");
+  expect(view.queryByRole("alert")).toBeNull();
+});
+
+it("shows the one host-install step on a cold launcher view", () => {
+  const view = render(<RoleLauncher tasks={[]} roleDefaults={{ available: true, coldStart: true }} agents={[]}
+    catalogDiscovery={{ source: "unknown", readAt: null }} coldStart selection={{ role: "bootstrap" }}
+    optionsReady optionsLoading={false} busy={false} optionsError={null} executionError={null}
+    onSelectionChange={vi.fn()} onLaunch={vi.fn()} onRevive={vi.fn()} onRetry={vi.fn()}
+    onRefreshOptions={vi.fn()} onRefreshCatalog={vi.fn()} onRefreshResult={vi.fn()} />);
+  expect(view.getByTestId("role-launcher-cold-start").textContent).toContain("installed and started");
+  expect((view.getByRole("button", { name: "Start role" }) as HTMLButtonElement).disabled).toBe(false);
+});
+
 const AGENTS: RoleAgentChoice[] = [
   {
     id: 'codex',
@@ -123,6 +145,18 @@ function roleDefaultsFixture(extra: Record<string, unknown> = {}) {
     ...extra,
   };
 }
+
+it("shows the host's real choices after the cold install", () => {
+  const view = render(<RoleLauncher tasks={[]} roleDefaults={roleDefaultsFixture({ coldStart: true })}
+    agents={AGENTS} catalogDiscovery={{ source: "fresh", readAt: "2026-11-30T17:00:00Z" }}
+    coldStart selection={{ role: "bootstrap" }} optionsReady optionsLoading={false} busy={false}
+    optionsError={null} executionError={null} onSelectionChange={vi.fn()} onLaunch={vi.fn()}
+    onRevive={vi.fn()} onRetry={vi.fn()} onRefreshOptions={vi.fn()} onRefreshCatalog={vi.fn()}
+    onRefreshResult={vi.fn()} />);
+  const agent = view.getByLabelText("Role agent override") as HTMLSelectElement;
+  expect([...agent.options].map((option) => option.textContent)).toContain("Codex");
+  expect(view.getByTestId("role-launcher-cold-start").textContent).toContain("installed and started");
+});
 
 const SPRINT = taskEntry({
   id: 'SPRINT-1',

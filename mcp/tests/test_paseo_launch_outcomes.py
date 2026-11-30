@@ -32,6 +32,7 @@ from fastapi import HTTPException
 from paseo_role_tools_test_support import OTHER_MASTER
 from test_paseo_launch import (
     ANTIGRAVITY_CATALOG,
+    CATALOG,
     LEAF_REF,
     MASTER_REF,
     NO_ANSWER_CODES,
@@ -104,6 +105,47 @@ class LaunchOutcomeTests(PaseoLaunchTestCase):
             self.assertEqual((status, public["status"]), (200, "running"))
             self.assertIn("the first prompt was not accepted", public["warning"])
             self.assertIn(self.receipt(request)["agentId"], self.runtime.agents)
+
+    def test_a_pi_seat_warns_that_the_users_registered_server_may_be_loaded(self) -> None:
+        """A start that carries the product's other server says the registration is not needed."""
+
+        pi = {
+            "id": "pi",
+            "label": "Pi",
+            "modes": [],
+            "models": [
+                {
+                    "id": "pi-a",
+                    "label": "Pi A",
+                    "features": [],
+                    "serviceTiers": [],
+                    "efforts": [{"id": "low", "label": "Low"}],
+                }
+            ],
+            "acceptsToolServers": True,
+        }
+        self.replace(
+            self.runtime,
+            "_catalog",
+            return_value={**CATALOG, "providers": [*CATALOG["providers"], pi]},
+        )
+        request = self.request("architect", agentId="pi", modelId="pi-a")
+        status, public = self.dispatch(request)
+
+        self.assertEqual((status, public["status"]), (200, "running"))
+        self.assertIn("registered in your harness configuration", public["warning"])
+        self.assertIn("may also load", public["warning"])
+        self.assertIs(public["secondCopyLoaded"], True)
+        self.assertIn("Remove the registration.", self.receipt(request)["warning"])
+        self.assertIs(self.receipt(request)["secondCopyLoaded"], True)
+
+    def test_a_seat_without_a_task_server_does_not_claim_a_loaded_registration(self) -> None:
+        request = self.request("architect", agentId="eve")
+        status, public = self.dispatch(request)
+
+        self.assertEqual((status, public["status"]), (200, "running"))
+        self.assertIs(public.get("secondCopyLoaded"), False)
+        self.assertNotIn("registered in your harness configuration", public.get("warning") or "")
 
     def test_a_launch_without_a_usable_answer_stays_retryable(self) -> None:
         no_answers = [("agent-create", code) for code in NO_ANSWER_CODES]

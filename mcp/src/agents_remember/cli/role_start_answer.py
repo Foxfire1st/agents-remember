@@ -6,13 +6,17 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from agents_remember.application.agent_binding import exclusion_keeps_copy_out
 from agents_remember.cli.dashboard_address import chat_address_for, dashboard_address_for
 from agents_remember.cli.paseo_role_caller import _host_unreachable
 from agents_remember.cli.paseo_status import read_agent
 from agents_remember.cli.role_instructions import launch_choice_metadata
 from agents_remember.cli.role_launch_preparation import ROLE_START_TOOL
-from agents_remember.cli.role_launch_receipts import _public_execution, _read_receipt, _receipt_path
+from agents_remember.cli.role_launch_receipts import (
+    _public_execution,
+    _read_receipt,
+    _receipt_path,
+    second_copy_loaded,
+)
 from agents_remember.cli.role_message_delivery import _Refused
 from agents_remember.cli.role_step_up import step_up_note
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
@@ -149,27 +153,6 @@ def _started_agent_id(receipt: dict[str, Any]) -> str | None:
             return agent_id
     agent_id = receipt.get("agentId")
     return agent_id if isinstance(agent_id, str) and agent_id else None
-
-
-def second_copy_loaded(receipt: dict[str, Any]) -> bool:
-    """Whether the started agent carries the product's tools a second time.
-
-    It follows from what the launch handed the host (MIK-R132 rule 5), never from the
-    harness's name: the copy is kept out only by a record of the mode the host reads. A
-    receipt without a record, and one with a record of an earlier build, which handed the
-    host nothing, read as loaded. An agent that was given no task server carries no second
-    copy. The record is read from the receipt, so a repeat answered from its receipt makes
-    no new call.
-    """
-
-    replay = receipt.get("replayRequest")
-    applied = replay.get("serverExclusion") if isinstance(replay, dict) else None
-    if applied is None:
-        # The receipt drops replayRequest after the launch; the record survives at its top.
-        applied = receipt.get("serverExclusion")
-    tool_server = receipt.get("toolServer")
-    carries_task_server = not isinstance(tool_server, dict) or bool(tool_server.get("applied"))
-    return carries_task_server and not exclusion_keeps_copy_out(applied)
 
 
 def _refuse_agent_that_is_gone(config: McpRuntimeConfig, agent_id: str, execution: str) -> None:

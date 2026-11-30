@@ -1,8 +1,9 @@
 <h1 align="center">Agents Remember MCP</h1>
 
 `agents-remember-mcp` is the package of Agents Remember. It installs two commands: the tool server
-`agents-remember-mcp`, which a coding harness starts, and `agents-remember`, which starts and stops
-the dashboard and the host.
+`agents-remember-mcp`, which a role seat receives as its bound `agents-remember-task` server, and
+`agents-remember`, which starts and stops the dashboard and the host. Agents Remember registers no
+tool server in a harness.
 
 Agents Remember gives a code repository a memory in a Git repository of its own: a note at the
 path of each file, records that tie each rule to all the code that expresses it, and role agents
@@ -21,8 +22,7 @@ The site https://foxfire1st.github.io/agents-remember/ shows the folder `docs/` 
 
 - A Linux x86_64 machine. WSL 2 on Windows counts as Linux.
 - [uv](https://docs.astral.sh/uv/) and Git. uv supplies Python 3.14 during installation.
-- One harness, installed and logged in: Claude Code, Codex, Cursor, Hermes, Pi or OpenClaw. The
-  host starts no role agent on Cursor or OpenClaw.
+- One harness, installed and logged in: Claude Code, Codex, Hermes or Pi.
 - Network access during the setup, and the free ports 8765 and 8766 on the loopback address.
 
 Docker is not needed.
@@ -30,7 +30,7 @@ Docker is not needed.
 ## Install steps
 
 [Getting started](https://github.com/Foxfire1st/agents-remember/blob/main/docs/getting-started.md)
-tells these five steps in full.
+tells these four steps in full.
 
 1. **Install the package.** Install the published package with one command:
 
@@ -55,25 +55,17 @@ tells these five steps in full.
    The [Settings Reference](https://github.com/Foxfire1st/agents-remember/blob/main/docs/reference/settings-json.md)
    describes the other sections that the file can hold, among them `dashboard`, `toolLog` and
    `paseoRuntime`.
-3. **Register the tool server in your harness.** The harness starts the command
-   `agents-remember-mcp` with the arguments `--config` and the full path of the settings file.
-   Restart the harness. Each harness has a page that shows its file and its form:
+3. **Start the dashboard.** Run `agents-remember dashboard` and open the address it prints, by
+   default `http://127.0.0.1:8765/`.
+4. **Start Bootstrap from the dashboard.** On the tab "Chats", choose the role Bootstrap in the
+   role launcher and press "Start". The start creates the coordination root, installs and starts
+   the host, and starts one role agent in the role Bootstrap. Continue the setup in that agent's
+   chat below the launcher. The page of each harness says what its role seats need:
    [Install for Claude Code](https://github.com/Foxfire1st/agents-remember/blob/main/docs/install/claude-code.md),
    [Install for Codex](https://github.com/Foxfire1st/agents-remember/blob/main/docs/install/codex.md),
-   [Install for Cursor](https://github.com/Foxfire1st/agents-remember/blob/main/docs/install/cursor.md),
-   [Install for Hermes](https://github.com/Foxfire1st/agents-remember/blob/main/docs/install/hermes.md),
-   [Install for Pi](https://github.com/Foxfire1st/agents-remember/blob/main/docs/install/pi.md) and
-   [Install for OpenClaw](https://github.com/Foxfire1st/agents-remember/blob/main/docs/install/openclaw.md).
-4. **Start the setup.** In a chat of that harness, ask the agent to make one call:
-
-   ```text
-   role_start(role="bootstrap", request_id="<a new UUID>")
-   ```
-
-   The call creates the coordination root, installs and starts the host, starts one role agent
-   in the role Bootstrap and starts the dashboard.
-5. **Open the dashboard.** Open the address that the answer names, by default
-   `http://127.0.0.1:8765/`, and continue the setup in the chat of the Bootstrap role agent.
+   [Install for Hermes](https://github.com/Foxfire1st/agents-remember/blob/main/docs/install/hermes.md)
+   and
+   [Install for Pi](https://github.com/Foxfire1st/agents-remember/blob/main/docs/install/pi.md).
 
 ## Start and stop the dashboard and the host
 
@@ -116,8 +108,8 @@ The group names use terms that the page Concepts defines:
 [review page](https://github.com/Foxfire1st/agents-remember/blob/main/docs/concepts.md#review-page).
 
 The tool server of an explainer, the agent that answers your requests on the review page,
-registers four more tools: `render`, `define_category`, `remove_category` and `grade`. The tool
-server that you register in a harness does not register them.
+registers four more tools: `render`, `define_category`, `remove_category` and `grade`. The bound
+`agents-remember-task` server of a role seat does not register them.
 
 The tool server also serves the
 [skill](https://github.com/Foxfire1st/agents-remember/blob/main/docs/concepts.md#skill)
