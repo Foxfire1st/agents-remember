@@ -2376,32 +2376,113 @@ test("L181-C1-F07: the exact captured rows drive the required cases", async (t) 
 
 // L181 CODE R2 residuals: the five IDs the fixed-list verification kept open.
 
-test("L181-C1-F02 (R2): a boundary during the send writes no seat row and restores no count", async () => {
-  const rows: LogRow[] = [];
-  const tracker = recordingTracker(rows);
-  const clock = fakeClock();
-  let sendGate!: () => void;
-  const sending = new Promise<void>((resolve) => {
-    sendGate = resolve;
+test("L181-C1-F02 (R2): a boundary during the send writes no seat row and restores no count", async (t) => {
+  const boundaries: ReadonlyArray<readonly [string, (tracker: TurnEndedTracker, clock: Clock) => void]> = [
+    ["a close", (tracker, clock) => noteAgentClosed("seat", tracker, clock.now)],
+    ["a second turn start", (tracker, clock) => {
+      noteTurnStarted(SEAT_AGENT, tracker, clock.now);
+      noteTurnStarted(SEAT_AGENT, tracker, clock.now);
+    }],
+  ];
+  for (const [name, boundary] of boundaries) {
+    await t.test(name, async () => {
+      const rows: LogRow[] = [];
+      const tracker = recordingTracker(rows);
+      const clock = fakeClock();
+      let sendGate!: () => void;
+      const sending = new Promise<void>((resolve) => {
+        sendGate = resolve;
+      });
+      const sender: TurnEndedSender = {
+        async sendMessage() {
+          await sending; // the send is on the wire while the boundary lands
+        },
+      };
+      await runSeat(tracker, sender, clock, [{ type: "assistant_message", text: "next" }], {
+        readHost: async () => [hostState({ id: "seat" })],
+      });
+      const wait = pendingSeatWake(tracker, "seat");
+      assert.ok(wait !== undefined);
+      const fired = clock.fire();
+      boundary(tracker, clock);
+      sendGate();
+      await fired;
+      await wait!.done;
+      assert.equal(tracker.silentEnds.size, 0, "no count is restored after the boundary");
+      assert.equal(rows.filter((row) => row.kind === "seat-message").length, 0, "no seat-message row");
+    });
+  }
+});
+
+test("live order: a wake whose own send starts the seat's turn is counted and logged, and the third end goes to the parent", async (t) => {
+  /** A sender that starts the seat's turn before it resolves, as the host does. */
+  function hostOrderSender(tracker: TurnEndedTracker, clock: Clock): TurnEndedSender & { sent: SentMessage[] } {
+    const sent: SentMessage[] = [];
+    return {
+      sent,
+      async sendMessage(agentId: string, text: string) {
+        sent.push({ agentId, text });
+        if (agentId === "seat") noteTurnStarted(SEAT_AGENT, tracker, clock.now);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      },
+    };
+  }
+
+  /** Ends the pending wait and lets its delivery finish. */
+  async function endWait(tracker: TurnEndedTracker, clock: Clock): Promise<void> {
+    const wait = pendingSeatWake(tracker, "seat");
+    assert.ok(wait !== undefined, "a wait is pending");
+    await clock.fire();
+    await wait!.done;
+  }
+
+  await t.test("two wakes, then the parent's counted line and nothing to the seat", async () => {
+    const rows: LogRow[] = [];
+    const tracker = recordingTracker(rows);
+    const clock = fakeClock();
+    const sender = hostOrderSender(tracker, clock);
+    const first = await runSeat(tracker, sender, clock, [{ type: "assistant_message", text: "nothing yet" }]);
+    assert.equal(first.kind, "waiting");
+    await endWait(tracker, clock);
+    assert.equal(tracker.silentEnds.get("seat"), 1, "the first wake is counted although its send started the turn");
+    for (const text of ["still nothing", "nothing still"]) {
+      const wake = seatMessages(sender.sent).at(-1)!.text;
+      const ended = await runSeat(tracker, sender, clock, [
+        { type: "user_message", text: wake },
+        { type: "assistant_message", text },
+      ]);
+      assert.equal(ended.kind, "waiting");
+      await endWait(tracker, clock);
+    }
+    assert.equal(seatMessages(sender.sent).length, 2, "two wakes, then none");
+    assert.deepEqual(
+      rows.filter((row) => row.kind === "seat-message").map((row) => row.count),
+      [1, 2],
+      "each wake writes its row",
+    );
+    const toParent = sender.sent.filter((sent) => sent.agentId === "parent");
+    assert.equal(toParent.length, 1);
+    assert.match(toParent[0].text, /marked: silent end 3 in a row/);
+    assert.deepEqual(
+      rows.filter((row) => row.kind === "marked-parent-line").map((row) => row.count),
+      [3],
+    );
   });
-  const sender: TurnEndedSender = {
-    async sendMessage() {
-      await sending; // the send is on the wire while the boundary lands
-    },
-  };
-  await runSeat(tracker, sender, clock, [{ type: "assistant_message", text: "next" }], {
-    readHost: async () => [hostState({ id: "seat" })],
+
+  await t.test("a turn the wake started but another agent's message opened still resets the run", async () => {
+    const tracker = recordingTracker([]);
+    const clock = fakeClock();
+    const sender = hostOrderSender(tracker, clock);
+    await runSeat(tracker, sender, clock, [{ type: "assistant_message", text: "one" }]);
+    await endWait(tracker, clock);
+    assert.equal(tracker.silentEnds.get("seat"), 1);
+    await runSeat(tracker, sender, clock, [
+      { type: "user_message", text: "From manager · 260928-MIK · agent someone-else\n\nL181: go on with S1" },
+      { type: "assistant_message", text: "two" },
+    ]);
+    await endWait(tracker, clock);
+    assert.equal(tracker.silentEnds.get("seat"), 1, "the run starts over");
   });
-  const wait = pendingSeatWake(tracker, "seat");
-  assert.ok(wait !== undefined);
-  const fired = clock.fire();
-  // The seat starts a real turn while the send awaits.
-  noteTurnStarted(SEAT_AGENT, tracker, clock.now);
-  sendGate();
-  await fired;
-  await wait!.done;
-  assert.equal(tracker.silentEnds.size, 0, "no count is restored after the boundary");
-  assert.equal(rows.filter((row) => row.kind === "seat-message").length, 0, "no seat-message row");
 });
 
 test("L181-C1-F03 (R2): permission wins over a hand-off and over a failed outcome", async (t) => {

@@ -326,8 +326,8 @@ def test_manager_records_an_already_sent_developer_question_wait_locally(tmp_pat
     question_text = " ".join(section[1].split())
     assert "Via `role_message`, state the question" in question_text
     assert (
-        "When idle, record the wait (Manager: end line & status file; others: `role_message`)."
-        in question_text
+        "When idle, record the wait (Manager: status file & `WAITING FOR developer:`; "
+        "others: `role_message`, then `WAITING FOR <recipient>:`)." in question_text
     )
     assert "record your state in your report and send what you await" not in question_text
 

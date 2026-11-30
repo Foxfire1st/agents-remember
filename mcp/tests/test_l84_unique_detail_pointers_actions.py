@@ -266,14 +266,14 @@ ARCHITECT_ACTION_CLAUSES = {
     "never from a message.",
     "20:2": "When every agent of a leaf is idle, read each agent's last lines. If a turn ended silently while "
     "helpers or a process it started still run, tell that seat to collect its results and finish. A valid "
-    "declared helper or background wait (`WAITING FOR SUBAGENTS:` or `WAITING FOR BACKGROUND:`) remains a "
-    "wait until its next undeclared end.",
+    "declared helper, background or agent wait (`WAITING FOR SUBAGENTS:`, `WAITING FOR BACKGROUND:` or "
+    "`WAITING FOR <agent>:`) remains a wait until its next undeclared end.",
     "21:0": "In the same turn as each start, role handover and landing, update the master document's parts "
     "changed by that act: its status note, counts, order state and **In work now** section. Include the "
     "task, stage, agents and time since that state began. Leave product-mirrored stage fields with "
     "their existing owner; do not write a contradictory second status.",
     "40:3": "Continue ended child turns with unfinished work and no valid wait/stop. "
-    "A Manager's end line naming the working child and awaited stage declares a named wait.",
+    "A Manager's `WAITING FOR <child>:` end line naming the awaited stage declares a named wait.",
     "10:0": "If your harness offers helpers (sub-agents), they run on your own seat's model unless the developer names another.",
     "40:0": "At each status read, compare the master page with the Manager's last handover, renew lagging "
     "parts and tell the Manager. Identify stalls from task progress: fifteen minutes without an active "
@@ -327,8 +327,8 @@ def test_architect_named_action_reads_and_pointer_removal(scenario_id, spec, det
             authority = (root / "core/authority.md").read_text(encoding="utf-8")
             full_clause = (
                 "Check report senders\u2019 turns. Send continuations immediately for ended turns "
-                "with unfinished authorized work and no valid wait or stop. A Manager\u2019s end "
-                "line naming the working child and awaited stage declares a named wait."
+                "with unfinished authorized work and no valid wait or stop. A Manager\u2019s "
+                "`WAITING FOR <child>:` end line naming the awaited stage declares a named wait."
             )
             _assert_moved_action_pointer(authority, full_clause)
             continue
