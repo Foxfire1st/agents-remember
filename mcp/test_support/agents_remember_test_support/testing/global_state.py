@@ -184,6 +184,12 @@ PROCESS_MUTABLE_STATES = (
         _clear_cache,
     ),
     _row(
+        "application.review_prewarm",
+        "_PREWARM",
+        "Forget the landed-base prewarm worker a preceding module's landing request made; the "
+        "module's own reset closes its thread and child, so the row only drops the reference.",
+    ),
+    _row(
         "application.role_capsules.wire_budget",
         "_wire_encoding",
         "Forget the cached vendored tiktoken encoding between test modules.",

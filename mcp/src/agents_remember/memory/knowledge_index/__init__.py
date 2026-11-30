@@ -35,6 +35,7 @@ from agents_remember.memory.knowledge_index.build import BuildReport, build_inde
 from agents_remember.memory.knowledge_index.cache import (
     CacheOutcome,
     KnowledgeIndexCache,
+    PrewarmOutcome,
     default_cache_directory,
     index_namespace,
     open_cached_index,
@@ -103,6 +104,7 @@ __all__ = [
     "MasterUsage",
     "MemoryTreeError",
     "MemoryTreeSnapshot",
+    "PrewarmOutcome",
     "Record",
     "RecordStanding",
     "RecordWriter",

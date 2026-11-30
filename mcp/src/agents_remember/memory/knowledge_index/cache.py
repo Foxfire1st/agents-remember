@@ -32,6 +32,11 @@
   masters -- never below an active master's guarantee. A pass that cannot fit the guarantees keeps
   them and reports the shortfall. :meth:`KnowledgeIndexCache.report` states the total, the budget,
   each master's usage, guarantee and ceiling, and the last pass's decisions.
+* **Ahead of a read.** :meth:`KnowledgeIndexCache.prewarm` builds one Git tree's index before any
+  reader asks for it, through the same destination lock, temporary-file-then-rename and eviction a
+  cold read takes. It is admitted only when its bytes fit the budget's free room, so a speculative
+  build never evicts another entry, never breaks a guarantee and never leaves the cache over its
+  total; a warm entry, a missing build identity and a refusal are answered as skips with reasons.
 * **Current state.** The sidecar records the state its writer knew at the last hit or build; a pass
   or report re-derives each distinct master's state from the master's own document when it plans,
   so a master that completes after its indexes were cached is reclaimed first and keeps no
@@ -65,7 +70,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 from uuid import uuid4
 
 from agents_remember.errors import LockCapabilityError
@@ -238,6 +243,23 @@ class CacheOutcome:
     serving_digest: str | None
 
 
+@dataclass(frozen=True)
+class PrewarmOutcome:
+    """One speculative build ahead of a read: whether it ran, why it was skipped, or how it failed.
+
+    ``bytes`` is the entry's size when the outcome left one behind, and ``seconds`` is the whole
+    attempt (resolution, lock wait, build and publication) so a skip for an entry another builder
+    published first still states what it cost.
+    """
+
+    state: Literal["ran", "skipped", "failed"]
+    reason: str | None
+    key: str | None
+    bytes: int
+    seconds: float
+    detail: str | None = None
+
+
 class KnowledgeIndexCache:
     """The cache directory and its policy. Lookups return an opened :class:`KnowledgeIndex`."""
 
@@ -304,6 +326,72 @@ class KnowledgeIndexCache:
         if self._build_digest is None:
             return False
         return _open_cached_index(self.path_for(key), key) is None
+
+    def prewarm(self, repository: Path, revision: str) -> PrewarmOutcome:
+        """Build one Git tree's index ahead of its first read; a skip or a failure is an answer.
+
+        The build is the cold path a read takes -- the per-destination lock, a temporary file in
+        this directory renamed into place under the directory guard, and the same eviction pass --
+        and the published entry carries this cache's master attribution exactly as a read's build
+        does, so the cache's own report counts it under that master.
+
+        Speculative work is admitted only when its bytes fit the budget's free room: a prewarm
+        never evicts another entry to make room, never breaks an active master's guarantee and
+        never leaves the cache over its total, and the read that follows still builds on its own
+        when this attempt is refused. A process that cannot name its build reuses nothing, so its
+        private namespace makes a built file unreadable to every reader: that case is
+        ``skipped: no-servable-build`` before any build starts.
+        """
+
+        started = time.monotonic()
+        try:
+            key = _git_tree_id(repository, revision)
+        except (MemoryTreeError, OSError, ValueError) as error:
+            return _failed("base-unreadable", None, started, str(error))
+        try:
+            return self._prewarm(key, repository, started)
+        except (MemoryTreeError, OSError, ValueError) as error:
+            return _failed("build-failed", key, started, str(error))
+        except Exception as error:  # A speculative build reports its failure; it never raises.
+            return _failed("build-failed", key, started, f"{type(error).__name__}: {error}")
+
+    def _prewarm(self, key: str, repository: Path, started: float) -> PrewarmOutcome:
+        """One resolved key: warm, locked, built aside, admitted, published (or skipped)."""
+
+        if self._build_digest is None:
+            return _skipped("no-servable-build", key, 0, started)
+        destination = self.path_for(key)
+        if _open_cached_index(destination, key) is not None:
+            return _skipped("present", key, _size(destination), started)
+        with contextlib.ExitStack() as lock:
+            with contextlib.suppress(LockCapabilityError):
+                lock.enter_context(
+                    exclusive_file_lock(
+                        _build_lock_path(destination),
+                        "knowledge index prewarm",
+                        deadline=time.monotonic() + _BUILD_LOCK_WAIT_SECONDS,
+                    )
+                )
+            if _open_cached_index(destination, key) is not None:
+                return _skipped("present", key, _size(destination), started)
+            snapshot = git_tree_snapshot(repository, key)
+            temporary, report = self._build_temporary(snapshot)
+            try:
+                with _directory_guard(self.directory):
+                    size = _size(temporary)
+                    if not self._admits(size):
+                        return _skipped("budget", key, size, started)
+                    index = self._publish_locked(snapshot.key, temporary, report)
+                    index.close()
+                    return _ran(key, _size(destination), started)
+            finally:
+                self._release_temporary(temporary)
+
+    def _admits(self, size: int) -> bool:
+        """Whether an entry of ``size`` fits the budget's free room without evicting anything."""
+
+        used = sum(_size(path) for path in self.directory.glob(f"*{_SUFFIX}"))
+        return size <= self.budget.max_bytes - used
 
     def evict(self, *, keep: Path | None = None) -> list[Path]:
         """Remove unused and excess indexes, and prune abandoned build files."""
@@ -435,29 +523,46 @@ class KnowledgeIndexCache:
         )
 
     def _build(self, snapshot: MemoryTreeSnapshot) -> KnowledgeIndex:
-        destination = self.path_for(snapshot.key)
-        temporary = self.directory / f".{snapshot.key}.{os.getpid()}.{time.monotonic_ns()}.tmp"
-        with _active_temps_guard:
-            _active_temps.add(temporary)
+        temporary, report = self._build_temporary(snapshot)
         try:
-            report = build_index(snapshot, temporary)
             # The rename, the open and the pruning take turns across destinations: a build's
             # eviction must never unlink another build's index between its publication and its
             # open. The build's own work stays outside this guard.
             with _directory_guard(self.directory):
-                os.replace(temporary, destination)
-                self.last_outcome = self._outcome(snapshot.key, reused=False, report=report)
-                _touch_usage(destination)
-                _attribute(destination, self.master)
-                index = KnowledgeIndex(destination, expected_key=snapshot.key)
-                self._evict(keep=destination)
-                return index
+                return self._publish_locked(snapshot.key, temporary, report)
         finally:
-            try:
-                _unlink(temporary)
-            finally:
-                with _active_temps_guard:
-                    _active_temps.remove(temporary)
+            self._release_temporary(temporary)
+
+    def _build_temporary(self, snapshot: MemoryTreeSnapshot) -> tuple[Path, BuildReport]:
+        """Build one snapshot into a temporary file in this directory, tracked while it exists."""
+
+        temporary = self.directory / f".{snapshot.key}.{os.getpid()}.{time.monotonic_ns()}.tmp"
+        with _active_temps_guard:
+            _active_temps.add(temporary)
+        try:
+            return temporary, build_index(snapshot, temporary)
+        except BaseException:
+            self._release_temporary(temporary)
+            raise
+
+    def _publish_locked(self, key: str, temporary: Path, report: BuildReport) -> KnowledgeIndex:
+        """Rename a built temporary into place under the held directory guard, then evict."""
+
+        destination = self.path_for(key)
+        os.replace(temporary, destination)
+        self.last_outcome = self._outcome(key, reused=False, report=report)
+        _touch_usage(destination)
+        _attribute(destination, self.master)
+        index = KnowledgeIndex(destination, expected_key=key)
+        self._evict(keep=destination)
+        return index
+
+    def _release_temporary(self, temporary: Path) -> None:
+        try:
+            _unlink(temporary)
+        finally:
+            with _active_temps_guard:
+                _active_temps.discard(temporary)
 
     def _prune_usage(self) -> None:
         """A usage hint has no life after its index; deletion is safe for links too."""
@@ -485,6 +590,24 @@ class KnowledgeIndexCache:
 
 def _captured_snapshot(snapshot: MemoryTreeSnapshot) -> MemoryTreeSnapshot:
     return snapshot
+
+
+def _ran(key: str, size: int, started: float) -> PrewarmOutcome:
+    """One prewarm that published its entry, with the attempt's own duration."""
+
+    return PrewarmOutcome("ran", None, key, size, time.monotonic() - started)
+
+
+def _skipped(reason: str, key: str | None, size: int, started: float) -> PrewarmOutcome:
+    """One prewarm that left nothing behind, naming why."""
+
+    return PrewarmOutcome("skipped", reason, key, size, time.monotonic() - started)
+
+
+def _failed(reason: str, key: str | None, started: float, detail: str) -> PrewarmOutcome:
+    """One prewarm that could not build, naming the failure a maintainer can act on."""
+
+    return PrewarmOutcome("failed", reason, key, 0, time.monotonic() - started, detail=detail)
 
 
 def _builder_is_gone(temporary: Path, pid: int) -> bool:
