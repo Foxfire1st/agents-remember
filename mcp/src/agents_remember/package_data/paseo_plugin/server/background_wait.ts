@@ -57,7 +57,7 @@ export const BACKGROUND_WAKE_SENTENCE =
  * markers `*`, `_`, `>`, `-` and `#`, and the quoting marks `` ` `` and `"`, also
  * where they wrap the keyword itself. The helper wait reads its keyword the same way.
  */
-const KEYWORD_LEAD = /^[ \t*_>#`"-]*/;
+export const KEYWORD_LEAD = /^[ \t*_>#`"-]*/;
 
 /** `check in <N> minutes`, anywhere from the declaration line on; N is an integer. */
 const CHECK_IN = /\bcheck in\s+(-?\d+)\s+minutes?\b/i;
@@ -132,26 +132,37 @@ export function backgroundDeclaredReason(declaration: BackgroundDeclaration, eff
   return `declared a background wait; ${source}${earlier}`;
 }
 
-/** The two declared waits a check may cover, as their rows name them. */
-export type DeclaredWaitName = "subagent" | "background";
+/**
+ * The declared waits, as their rows name them: the two a check may cover, and the
+ * wait on another agent (`agent_wait.ts`), which no check covers.
+ */
+export type DeclaredWaitName = "subagent" | "background" | "agent";
+
+/** One agent a seat waits on, as the host-activity record publishes it: the role or id, and what for. */
+export interface PublishedAwaitedAgent {
+  readonly agent: string;
+  readonly detail?: string;
+}
 
 /**
  * An open declared wait as the host-activity record publishes it, so AR's
  * surfaces can show the seat as waiting rather than inactive: what it waits for,
  * since when the wait has been open, the plugin's next check while one is armed,
- * and the background declaration's own words.
+ * the background declaration's own words, and each agent the seat waits on.
  */
 export interface PublishedDeclaredWait {
   readonly waitsFor: readonly DeclaredWaitName[];
   readonly since: string;
   readonly checkDueAt?: string;
   readonly detail?: string;
+  readonly awaits?: readonly PublishedAwaitedAgent[];
 }
 
 /** The one value a publication compares, so an unchanged wait writes nothing. */
 export function declaredWaitSignature(wait: PublishedDeclaredWait | undefined): string {
   if (wait === undefined) return "";
-  return [wait.waitsFor.join("+"), wait.since, wait.checkDueAt ?? "", wait.detail ?? ""].join("|");
+  const awaits = (wait.awaits ?? []).map((awaited) => `${awaited.agent}=${awaited.detail ?? ""}`).join(",");
+  return [wait.waitsFor.join("+"), wait.since, wait.checkDueAt ?? "", wait.detail ?? "", awaits].join("|");
 }
 
 /** The kinds of a pending check, by the waits it covers. */
@@ -179,7 +190,7 @@ export function isWaitCheck(kind: string): boolean {
 /** A declared wait's row kind: `<wait>-wait-<event>`, as the helper wait's rows already are. */
 export function waitRowKind(
   name: DeclaredWaitName,
-  event: "declared" | "check-sent" | "check-skipped" | "ended",
+  event: "declared" | "check-sent" | "check-skipped" | "capped" | "unrequested" | "ended",
 ): string {
   return `${name}-wait-${event}`;
 }

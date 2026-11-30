@@ -14,22 +14,34 @@ from agents_remember.observer.provider_limits import ProviderLimits
 HOST_ACTIVITY_FILE = "host-activity.json"
 
 
+class AwaitedAgent(BaseModel):
+    """One agent a seat waits on: the role or agent id its declaration named, and what for."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    agent: str = Field(min_length=1)
+    detail: str | None = Field(default=None, max_length=300)
+
+
 class DeclaredWait(BaseModel):
     """A seat's open declared wait, as the plugin publishes it beside the host's own state.
 
     A seat that ends its turn with ``WAITING FOR SUBAGENTS:`` or ``WAITING FOR BACKGROUND:``
-    waits for its helpers or for a process it started. The host still reports it idle, so
-    the plugin publishes what it waits for, since when the wait has been open, the plugin's
-    next check while one is armed, and the background declaration's own words. The wait never
-    moves ``state`` or ``eventAt``.
+    waits for its helpers or for a process it started; one that ends with
+    ``WAITING FOR <agent>:`` waits on another agent's answer, which the plugin never checks.
+    The host still reports it idle, so the plugin publishes what it waits for, since when the
+    wait has been open, the plugin's next check while one is armed, the background
+    declaration's own words and each agent it waits on. The wait never moves ``state`` or
+    ``eventAt``.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    waitsFor: tuple[Literal["subagent", "background"], ...] = Field(min_length=1)
+    waitsFor: tuple[Literal["subagent", "background", "agent"], ...] = Field(min_length=1)
     since: datetime
     checkDueAt: datetime | None = None
     detail: str | None = Field(default=None, max_length=300)
+    awaits: tuple[AwaitedAgent, ...] = ()
 
     @field_validator("since", "checkDueAt")
     @classmethod
@@ -46,10 +58,11 @@ class WaitingSeat(BaseModel):
 
     agentId: str
     role: str | None = None
-    waitsFor: tuple[Literal["subagent", "background"], ...]
+    waitsFor: tuple[Literal["subagent", "background", "agent"], ...]
     since: datetime
     checkDueAt: datetime | None = None
     detail: str | None = None
+    awaits: tuple[AwaitedAgent, ...] | None = None
 
 
 class PublishedAgentActivity(BaseModel):

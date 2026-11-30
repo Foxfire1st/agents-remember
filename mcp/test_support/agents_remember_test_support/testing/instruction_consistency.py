@@ -108,6 +108,10 @@ UNDOCUMENTED_COMMANDS = frozenset(
         "knowledge-census inventory",
         "knowledge-census report",
         "knowledge-copies",
+        # People run the grammar-cache command at the installation; no role does.
+        "languages",
+        "languages scan",
+        "languages warm",
         "memory-backfill",
         "upgrade-user-settings",
         "removed-stores",

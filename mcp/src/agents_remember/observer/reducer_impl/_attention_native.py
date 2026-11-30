@@ -146,7 +146,9 @@ def _stall_candidates(
     parent_of = {task.key: task.parent for task in tasks}
     candidates: list[tuple[TaskEntry, str]] = []
     for task in tasks:
-        if task.stage != "started" or task.activity != "paused":
+        if task.stage != "started" or not (
+            task.activity == "paused" or _waits_on_agents_only(task)
+        ):
             continue
         if _paused(task_lineage(task.key, parent_of), facts.paused_task_keys):
             continue
@@ -167,7 +169,8 @@ def _stall_items(
     observation is known (an unknown observation resolves nothing), and only while no bound
     agent works -- a permission wait and a running subagent both count as work, so neither
     duplicates a stall row. A task whose seat waits on a declared wait still to be checked is
-    ``waiting``, not ``paused``, so it is no candidate either. An explicit pause suppresses the master the developer stopped and
+    ``waiting``, not ``paused``, so it is no candidate either. A task that waits only on other
+    agents has no check to come and stalls like a paused one; its row names whom it waits on. An explicit pause suppresses the master the developer stopped and
     every started child bound to it by the canonical parent chain, and nothing else.
 
     The 900 seconds are counted from the reader's own watch (L190-R1-F04), while the occurrence
@@ -193,7 +196,8 @@ def _stall_items(
                 title=f"{task.title or task.id} has no agent in a turn",
                 # L190-R1-F12: the cause is what this row is about, so its words do not move
                 # as the minute count does. Age travels in the volatile `waitSeconds` only.
-                detail="no bound agent has held a turn for the settled interval",
+                detail="no bound agent has held a turn for the settled interval"
+                + _awaited_words(task),
                 waitSeconds=idle,
                 itemClass="action",
                 dismissible=True,
@@ -202,6 +206,29 @@ def _stall_items(
             )
         )
     return items
+
+
+def _waits_on_agents_only(task: TaskEntry) -> bool:
+    """A waiting task none of whose waiting seats has a check to come: it waits on agents only."""
+
+    seats = task.waitingSeats or []
+    return (
+        task.activity == "waiting"
+        and bool(seats)
+        and all(seat.checkDueAt is None and bool(seat.awaits) for seat in seats)
+    )
+
+
+def _awaited_words(task: TaskEntry) -> str:
+    """The stall row's naming of each seat's awaited agents, empty when no seat waits on one."""
+
+    named = [
+        f"{seat.role or 'seat'} {seat.agentId} waits on "
+        + ", ".join(awaited.agent for awaited in seat.awaits or ())
+        for seat in task.waitingSeats or []
+        if seat.awaits
+    ]
+    return "; " + "; ".join(named) if named else ""
 
 
 def _notice_items(

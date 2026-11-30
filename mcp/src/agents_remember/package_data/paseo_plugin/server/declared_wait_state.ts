@@ -10,6 +10,7 @@
 import { backgroundDeclaredReason, isWaitCheck, waitNamesOf, waitRowKind } from "./background_wait.ts";
 import type { BackgroundDeclaration, DeclaredWaitName, PublishedDeclaredWait } from "./background_wait.ts";
 import { isoWithOffset, turnEndRow } from "./turn_log.ts";
+import type { AwaitedAgent } from "./agent_wait.ts";
 import type { DeclaredWait, PendingSeatWake, TurnEndedFacts, TurnEndedTracker } from "./turn_ended.ts";
 
 /** The parts of a wait its skip rows name; a check that was never armed has no more. */
@@ -21,6 +22,8 @@ export interface DeclaringEnd {
   readonly facts: TurnEndedFacts;
   readonly subagents: boolean;
   readonly background: BackgroundDeclaration | null;
+  /** The agents this end waits on, with what the open wait already knew of them. */
+  readonly agents: readonly AwaitedAgent[];
   readonly archived: boolean;
 }
 
@@ -62,7 +65,18 @@ export function declaredNames(declared: DeclaredWait): DeclaredWaitName[] {
   const names: DeclaredWaitName[] = [];
   if (declared.subagents) names.push("subagent");
   if (declared.background !== null) names.push("background");
+  if (declared.agents.length > 0) names.push("agent");
   return names;
+}
+
+/** Whether an open declaration holds a wait the plugin checks: helpers or a background process. */
+export function holdsCheckedWait(declared: Pick<DeclaredWait, "subagents" | "background">): boolean {
+  return declared.subagents || declared.background !== null;
+}
+
+/** The checked waits an open declaration holds, in row order; never the agent wait. */
+export function checkedNames(declared: DeclaredWait): DeclaredWaitName[] {
+  return declaredNames(declared).filter((name) => name !== "agent");
 }
 
 /** The seat's open declared wait as the host-activity record shows it, or `null`. */
@@ -72,11 +86,16 @@ export function openDeclaredWait(tracker: TurnEndedTracker, seat: string): Publi
   const check = tracker.waits.get(seat);
   const due = check !== undefined && isWaitCheck(check.kind) ? new Date(check.dueAt).toISOString() : undefined;
   const detail = open.background === null || open.background.named === "" ? undefined : open.background.named;
+  const awaits = open.agents.map((awaited) => ({
+    agent: awaited.agent,
+    ...(awaited.detail === "" ? {} : { detail: awaited.detail }),
+  }));
   return {
     waitsFor: declaredNames(open),
     since: open.since,
     ...(due === undefined ? {} : { checkDueAt: due }),
     ...(detail === undefined ? {} : { detail }),
+    ...(awaits.length === 0 ? {} : { awaits }),
   };
 }
 
@@ -145,7 +164,7 @@ export function judgeDeclaredEnd(
   end: DeclaringEnd,
   bounds: DeclaredEndBounds,
 ): DeclaredWait | null {
-  const declares = end.subagents || end.background !== null;
+  const declares = holdsCheckedWait(end) || end.agents.length > 0;
   if (!declares || end.archived) {
     const wasOpen = tracker.declarations.has(end.seat);
     const reason = declares ? "the seat was archived" : undefined;
@@ -161,7 +180,17 @@ export function judgeDeclaredEnd(
     const effectiveMinutes = checkDelayMs(wait, bounds.helperCheckMs) / 60_000;
     tracker.append(row("background", backgroundDeclaredReason(end.background, effectiveMinutes)));
   }
+  if (end.agents.length > 0) tracker.append(row("agent", agentDeclaredReason(end.agents)));
   return wait;
+}
+
+/** The agent wait's declared row: each agent named, whether the open wait has asked it, and what for. */
+function agentDeclaredReason(agents: readonly AwaitedAgent[]): string {
+  const named = agents.map((awaited) => {
+    const asked = awaited.requested ? "asked" : "not asked";
+    return awaited.detail === "" ? `${awaited.agent} (${asked})` : `${awaited.agent} (${asked}): ${awaited.detail}`;
+  });
+  return `declared a wait on ${named.join("; ")}; no check`;
 }
 
 /**
@@ -173,11 +202,11 @@ export function judgeDeclaredEnd(
  * wait goes with it.
  */
 function rememberDeclaration(tracker: TurnEndedTracker, end: DeclaringEnd, bounds: DeclaredEndBounds): DeclaredWait {
-  const { seat, facts, subagents, background } = end;
+  const { seat, facts, subagents, background, agents } = end;
   const { now } = bounds;
   const previous = tracker.declarations.get(seat);
   const since = previous?.since ?? new Date(now().getTime()).toISOString();
-  const declared: DeclaredWait = { ordinal: (previous?.ordinal ?? 0) + 1, facts, subagents, background, since };
+  const declared: DeclaredWait = { ordinal: (previous?.ordinal ?? 0) + 1, facts, subagents, background, agents, since };
   if (previous !== undefined) {
     const dropped = declaredNames(previous).filter((name) => !declaredNames(declared).includes(name));
     appendEndedRows(tracker, seat, { ...previous, facts }, dropped, "a turn of the seat ended without this declaration", now);

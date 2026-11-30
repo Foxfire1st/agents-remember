@@ -95,7 +95,7 @@ CURATOR_STOPS_AND_UNFINISHED_CLAUSES = (
 SHARED_CONTINUATION_KERNEL = (
     "Parallelize independent work (serial landing, no cap).",
     "Never poll, watch, or timer-loop; answer wakes first.",
-    "End waits with `WAITING FOR SUBAGENTS:` or `WAITING FOR BACKGROUND:` (process, id/log, expected end), sending no parent progress `role_message`.",
+    "End waits with `WAITING FOR SUBAGENTS:` or `WAITING FOR BACKGROUND:` (process, id/log, expected end; each ≤3 checks) or, after your request, `WAITING FOR <agent>:`, sending no parent progress `role_message`.",
 )
 
 AUTHORITY_CONTINUATION_REFERENCE = (

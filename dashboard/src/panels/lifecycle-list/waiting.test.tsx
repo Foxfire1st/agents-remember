@@ -75,6 +75,23 @@ it('says both waits when a seat declared both', () => {
   expect(taskStatusKey(entry)).toBe('waiting');
 });
 
+it('names the agent a seat waits on, with no check', () => {
+  const seat: WaitingSeat = {
+    agentId: SEAT.agentId,
+    role: 'worker',
+    waitsFor: ['agent'],
+    since: SEAT.since,
+    awaits: [{ agent: 'manager', detail: 'the go for the freeze' }],
+  };
+  const entry = waiting('A', { waitingSeats: [seat] });
+  dashboardStore.getState().applySnapshot(projection({ tasks: [entry] }));
+  const row = render(<LifecycleList selectedId={null} onSelect={vi.fn()} />);
+  expect(row.getByTestId('task-word').textContent).toMatch(/^waiting for manager/);
+  expect(waitLines([seat])).toEqual([
+    `worker · ${SEAT.agentId} · waits for manager since ${formatLimitTime(SEAT.since)} · manager: the go for the freeze`,
+  ]);
+});
+
 it('groups the task under waiting, not paused, and the header counts it as waiting', () => {
   const entry = waiting('W');
   const counts = { planned: 0, started: 1, completed: 0, aborted: 0, works: 0, waiting: 1, paused: 0, unknown: 0 };
