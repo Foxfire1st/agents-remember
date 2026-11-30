@@ -227,7 +227,6 @@ class HandoverTextWordingTests(unittest.TestCase):
         role: str,
         started_by: StartingAgent | None,
         *,
-        chat_started: bool = False,
         owning_architect_id: str | None = None,
     ) -> dict[str, Any]:
         context, workspace = self.launch_of(role)
@@ -242,7 +241,6 @@ class HandoverTextWordingTests(unittest.TestCase):
                 ar_mcp_context=_ar_mcp_context(self.config, context, workspace),
                 request_id=request_id,
                 started_by=started_by,
-                chat_started=chat_started,
                 owning_architect_id=owning_architect_id,
             )
         )
@@ -272,27 +270,24 @@ class HandoverTextWordingTests(unittest.TestCase):
             "2f3c2f0e-6a57-4f0b-9d4e-0c8f1a2b3c4d", "orchestrator", "SPRINT"
         )
         manager = StartingAgent("3f3c2f0e-6a57-4f0b-9d4e-0c8f1a2b3c4d", "manager", "MASTER")
-        for role, parent, routed, chat_started in (
-            ("orchestrator", architect, True, False),
-            ("orchestrator", None, False, False),
-            ("manager", architect, True, False),
-            ("manager", orchestrator, True, False),
-            ("manager", None, False, False),
-            ("manager", None, False, True),
-            ("architect", None, False, True),
-            ("worker", architect, True, False),
-            ("worker", orchestrator, True, False),
-            ("worker", manager, True, False),
-            ("reviewer", architect, True, False),
-            ("curator", architect, True, False),
-            ("investigator", architect, True, False),
+        for role, parent, routed in (
+            ("orchestrator", architect, True),
+            ("orchestrator", None, False),
+            ("manager", architect, True),
+            ("manager", orchestrator, True),
+            ("manager", None, False),
+            ("worker", architect, True),
+            ("worker", orchestrator, True),
+            ("worker", manager, True),
+            ("reviewer", architect, True),
+            ("curator", architect, True),
+            ("investigator", architect, True),
         ):
             with self.subTest(
                 role=role,
                 parent=parent.role if parent else None,
-                chat_started=chat_started,
             ):
-                prepared = self.prepared(role, parent, chat_started=chat_started)
+                prepared = self.prepared(role, parent)
                 prompt, handover = prepared["prompt"], prepared["handover"]
                 complete = json.loads(prepared["handoverFileContent"])
                 projection = self._wire_projection(prompt)
@@ -347,7 +342,7 @@ class HandoverTextWordingTests(unittest.TestCase):
                     self.assertEqual(question.encode(), ordinary.encode())
                     self.assertEqual(
                         complete["host"]["entryMode"],
-                        "chat-role-start" if chat_started else "dashboard-role-start",
+                        "dashboard-role-start",
                     )
                     self.assertEqual(
                         projection["host"],

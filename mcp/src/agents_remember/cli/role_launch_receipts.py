@@ -20,7 +20,6 @@ from fastapi import HTTPException
 from fastapi.responses import JSONResponse
 
 from agents_remember.application.role_launch_context import (
-    RoleLaunchContext,
     selection_binding,
 )
 from agents_remember.cli import role_receipt_files
@@ -68,7 +67,16 @@ from agents_remember.cli.role_instruction_details import validate_instruction_de
 from agents_remember.cli.role_launch_choices import (
     observe_launch_choices as _observe_launch_choices,
 )
+from agents_remember.cli.role_launch_digest import digest
 from agents_remember.cli.role_launch_outcome import publish_launch_outcome
+from agents_remember.cli.role_launch_request_digest import (
+    request_digest as _request_digest,  # noqa: F401
+)
+from agents_remember.cli.role_launch_second_copy import (  # noqa: F401
+    SECOND_COPY_WARNING,
+    second_copy_loaded,
+    second_copy_warning,
+)
 from agents_remember.cli.role_receipt_files import (
     RECEIPT_SCHEMA as RECEIPT_SCHEMA,  # noqa: PLC0414 - receipt caller surface
 )
@@ -131,14 +139,6 @@ __all__ = [
 REPORT_ACCESS_LINK = LEGACY_ROLE_REPORT_ALIAS
 
 
-def digest(value: Any) -> str:
-    """The SHA-256 of a value's canonical JSON text: sorted keys, no spaces, UTF-8."""
-
-    return hashlib.sha256(
-        json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-
-
 @dataclass(frozen=True, slots=True)
 class _TasklessLegacyReceiptMove:
     source: Path
@@ -182,7 +182,7 @@ def _prepare_saved_launch(path: Path, current: dict[str, Any]) -> dict[str, Any]
         )
     # A receipt that carries the complete hand-over must be restored through it even when its
     # sibling text reference is missing or mistyped: absence of the pair is the legacy case, not
-    # damage to one of its references (MIK-R193 rule 4).
+    # damage to one of its references.
     if isinstance(current.get("handoverArtifact"), dict) or "handoverFile" in current:
         try:
             _restore_launch_handover(path, current, launch_call)
@@ -256,7 +256,7 @@ def _restore_launch_handover(
 
     A held seat has no first message yet: its stored opening handover stands in. A launch of
     this leaf names two files, and both are checked before either is written, so a refusal leaves
-    them as they are (MIK-R193 rule 4). A receipt from a start before this leaf has no
+    them as they are. A receipt from a start before this leaf has no
     ``handoverFile`` and is restored by today's rules alone. Every refusal is a ``ValueError``:
     the held-seat opener converts it into a plain cannot-open answer.
     """
@@ -677,31 +677,6 @@ def _receipt_address_matches(
     return matches_selection(receipt, selection) and request_matches
 
 
-def _request_digest(
-    context: RoleLaunchContext | RoleSelection,
-    request: RoleDispatchRequest,
-    *,
-    role_name: str | None = None,
-) -> str:
-    override = (
-        request.agent_override.model_dump(mode="json", by_alias=True, exclude_none=True)
-        if request.agent_override
-        else None
-    )
-    if override is not None and not override.get("featureValues"):
-        override.pop("featureValues", None)
-    return digest(
-        {
-            "selection": {
-                **selection_binding(context),
-                **({"role": role_name} if role_name else {}),
-            },
-            "agentOverride": override,
-            **({"stepUp": request.step_up} if request.step_up is not None else {}),
-        }
-    )
-
-
 def _public_execution(receipt: dict[str, Any]) -> dict[str, Any]:
     status = receipt.get("status")
     public = {
@@ -717,6 +692,7 @@ def _public_execution(receipt: dict[str, Any]) -> dict[str, Any]:
                 "revivedAt",
                 "detail",
                 "warning",
+                "secondCopyLoaded",
                 "result",
                 "capsuleOperation",
                 "arMcpContext",
@@ -788,7 +764,7 @@ def _public_execution(receipt: dict[str, Any]) -> dict[str, Any]:
 
 
 def _apply_leaf_holder(public: dict[str, Any], receipt: dict[str, Any], status: Any) -> None:
-    """Name the leaf seat's holder while it holds the seat (MIK-R100 rule 9)."""
+    """Name the leaf seat's holder while it holds the seat."""
     _apply_leaf_holder_fields(public, receipt, status, _replaced_agent_id(receipt))
 
 

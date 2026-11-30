@@ -1,9 +1,9 @@
 """Two request rules a role launch applies before it writes anything.
 
-MIK-R196 rule 1 puts the free seat on the caller's own harness, and MIK-R111 rule 3 keeps a start
-succeeding while naming requirement files the leaf does not hold. Both are rules about the request
-and its answer, not about routing, so they live here and the route module keeps the calls — which
-is also what keeps that already-large module from growing.
+One puts the free seat on the caller's own harness; the other keeps a start succeeding while
+naming requirement files the leaf does not hold. Both are rules about the request and its answer,
+not about routing, so they live here and the route module keeps the calls — which is also what
+keeps that already-large module from growing.
 """
 
 from __future__ import annotations
@@ -38,11 +38,10 @@ def missing_copies_receipt_warning(
 ) -> dict[str, str]:
     """The receipt warning for requirement files the leaf names but lacks.
 
-    MIK-R111 rule 3, failure behavior: the start succeeds, and INDEX.json, the answer and the
-    handover name the missing file. The handover names it through
-    ``taskDocumentFiles.missingCopies``; this carries it onto the receipt, from which the start
-    answer reads its warning. The missing names precede any step-up notice so the short answer
-    sees them first.
+    The start succeeds, and INDEX.json, the answer and the handover name the missing file. The
+    handover names it through ``taskDocumentFiles.missingCopies``; this carries it onto the
+    receipt, from which the start answer reads its warning. The missing names precede any step-up
+    notice so the short answer sees them first.
     """
 
     missing = document_files.get("missingCopies") if isinstance(document_files, dict) else None
@@ -62,14 +61,14 @@ def with_caller_harness(
 ) -> RoleDispatchRequest:
     """Give the free seat the caller's own harness, or refuse with the harnesses it can run.
 
-    MIK-R196 rule 1: the seat starts on the harness of the chat that made the call, at that
-    harness's default model and effort, unless the call names an agent itself. The identity comes
-    from the MCP client's own name (:mod:`agents_remember.application.caller_harness`); a client
-    that names nothing, or a harness the host does not offer, is refused rather than replaced by
-    the first provider the host lists.
+    The seat starts on the harness of the chat that made the call, at that harness's default
+    model and effort, unless the call names an agent itself. The identity comes from the MCP
+    client's own name (:mod:`agents_remember.application.caller_harness`); a client that names
+    nothing, or a harness the host does not offer, is refused rather than replaced by the first
+    provider the host lists.
     """
 
-    if canonical_role(request.role) != "bootstrap" or not request.chat_started:
+    if canonical_role(request.role) != "bootstrap" or not request.caller_harness:
         return request
     override: Any = request.agent_override
     if override is not None and override.agent_id:

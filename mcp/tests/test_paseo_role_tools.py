@@ -1,8 +1,8 @@
-"""PNT-R06: role start by role agents, against a fake bridge; the fixture of both role tools.
+"""PNT-R06: unbound-start refusal and the role-start cases of the role tools.
 
-The cases of role messaging are in ``test_paseo_role_messages.py``; the parentless chat
-starts and the role-start cases are in ``test_paseo_role_tools_start.py``, and the fixture
-both modules share is in ``paseo_role_tools_test_support.py``.
+The cases of role messaging are in ``test_paseo_role_messages.py``; the unbound-start refusal
+and the role-start cases are in ``test_paseo_role_tools_start.py``, and the fixture both modules
+share is in ``paseo_role_tools_test_support.py``.
 """
 
 from __future__ import annotations
@@ -389,9 +389,9 @@ class RegisteredRoleToolTests(RoleToolsTestCase):
         )
         leaf = {key: ref.model_dump(mode="json") for key, ref in selection_of("worker").items()}
         start = {"role": "worker", "request_id": str(uuid.uuid4()), **leaf}
-        # This process was not started by a launch: a canonical selection starts with
-        # no parent (MIK-R113 rule 6), whatever the settings hold.
-        _loop, started = self.call("role_start", start)
+        # A bound role agent starts the seat; a tool server outside AR starts nothing.
+        with patch.dict(os.environ, self.architect.environment()):
+            _loop, started = self.call("role_start", start)
         whole = json.loads(Path(started["log"]).read_text(encoding="utf-8"))
         self.assertEqual(
             (started["ok"], whole["status"]),
@@ -401,7 +401,7 @@ class RegisteredRoleToolTests(RoleToolsTestCase):
         with self.assertRaisesRegex(ValidationError, "unrelated"):
             RoleEnvironmentPreparation.model_validate({**whole["preparation"], "unrelated": True})
         created = next(p for command, p in self.runtime.calls if command == "agent-create")
-        self.assertNotIn("parentAgentId", created)
+        self.assertEqual(created["parentAgentId"], self.architect.agent_id)
         message = {"text": "hello", "agent_id": str(uuid.uuid4())}
         # MIK-R108: the answer carries no envelope field; the operation repeats the tool.
         _loop, refused = self.call("role_message", message)
@@ -469,7 +469,6 @@ class RegisteredRoleToolTests(RoleToolsTestCase):
         self.assertIsNone(read_agent_binding())
 
     def test_fresh_catalog_wait_leaves_registered_reads_responsive(self) -> None:
-        self.unbound()
         entered, release = threading.Event(), threading.Event()
 
         def slow_catalog(config: Any, command: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -494,9 +493,13 @@ class RegisteredRoleToolTests(RoleToolsTestCase):
                 refs = {
                     key: ref.model_dump(mode="json") for key, ref in selection_of("worker").items()
                 }
+                environment = patch.dict(os.environ, self.architect.environment())
+                environment.start()
+                self.addCleanup(environment.stop)
                 start = asyncio.create_task(
                     client.call_tool(
-                        "role_start", {"role": "worker", "request_id": str(uuid.uuid4()), **refs}
+                        "role_start",
+                        {"role": "worker", "request_id": str(uuid.uuid4()), **refs},
                     )
                 )
                 try:
@@ -522,65 +525,21 @@ class RegisteredRoleToolTests(RoleToolsTestCase):
 
         asyncio.run(invoke())
 
-    def test_a_chat_without_a_role_starts_an_architect_through_the_registered_tool(self) -> None:
-        """MIK-R113 rule 6: no binding and no document reference start a parentless Architect."""
+    def test_a_chat_without_a_role_is_refused_and_pointed_at_the_dashboard(self) -> None:
+        """A tool server that is not an AR seat cannot start a role."""
 
         self.unbound()
-        handovers: list[RoleHandoverRequest] = []
-
-        def compiled(request: RoleHandoverRequest) -> dict[str, Any]:
-            handovers.append(request)
-            return self.compile_handover(request)
-
-        self.replace(role_launch_preparation, "_compile_handover", compiled)
         request_id = uuid.uuid4()
-        _loop, started = self.call(
+        _loop, refused = self.call(
             "role_start", {"role": "architect", "request_id": str(request_id)}
         )
-        whole = json.loads(Path(started["log"]).read_text(encoding="utf-8"))
-        self.assertEqual(whole["agentId"], started["agentId"])
-        self.assertEqual(
-            (started["ok"], whole["status"], whole["role"]), (True, "running", "architect")
-        )
-        self.assertIsNone(whole.get("parentAgentId"))
-        # The launch record is compiled from this: a chat without a role started the agent.
-        self.assertEqual(
-            [(handover.chat_started, handover.started_by) for handover in handovers],
-            [(True, None)],
-        )
-        request = RoleDispatchRequest.model_validate({"role": "architect", "requestId": request_id})
-        receipt = self.receipt(request)
-        self.assertEqual(receipt["agentId"], started["agentId"])
-        self.assertEqual(
-            receipt["selection"],
-            {
-                "role": "architect",
-                "sprintDocumentRef": None,
-                "masterDocumentRef": None,
-                "taskDocumentRef": None,
-            },
-        )
-        self.assertNotIn("parentAgentId", receipt)
-        created = [p for command, p in self.runtime.calls if command == "agent-create"]
-        self.assertEqual(
-            [payload["agentId"] for payload in created],
-            [started["agentId"], started["agentId"]],
-        )
-        self.assertNotIn("parentAgentId", created[0])
-        # The same chat may not message the agent it started; the developer speaks with it
-        # in the dashboard.
-        _loop, refused = self.call(
-            "role_message", {"text": "hello", "agent_id": started["agentId"]}
-        )
-        self.assertEqual(
-            (refused["ok"], refused["status"], refused["refusal"]),
-            (False, "refused", "caller-has-no-binding"),
-        )
-        self.assertIn("the developer speaks with the agent in the dashboard", refused["nextAction"])
-        self.assertEqual(self.received(started["agentId"]), [])
+        result = self.refusal(refused, "caller-has-no-binding")
+        self.assertIn("dashboard", result["nextAction"])
+        self.assertEqual(self.receipt_files(), [])
+        self.assertEqual(self.runtime.launch_calls(), [])
 
-    def test_the_registered_tool_refuses_what_the_dashboard_refuses_in_the_same_words(self) -> None:
-        """MIK-R113 rule 6: a selection the launcher's routes refuse, the tool refuses alike."""
+    def test_the_registered_tool_never_starts_outside_a_seat(self) -> None:
+        """The tool path refuses before a selection, while the dashboard keeps its own refusal."""
 
         self.unbound()
         # The table is read before any document is, so the real resolver answers the
@@ -619,11 +578,8 @@ class RegisteredRoleToolTests(RoleToolsTestCase):
                             **{CALL_REFS[key]: ref for key, ref in selection.items()},
                         },
                     )
-                    self.assertEqual(
-                        (refused["ok"], refused["status"], refused["refusal"]),
-                        (False, "refused", "launch-refused"),
-                    )
-                    self.assertEqual(refused["detail"], dispatch.json()["detail"])
+                    result = self.refusal(refused, "caller-has-no-binding")
+                    self.assertIn("dashboard", result["nextAction"])
         self.assertEqual(self.receipt_files(), [])
         self.assertEqual(self.runtime.launch_calls(), [])
 

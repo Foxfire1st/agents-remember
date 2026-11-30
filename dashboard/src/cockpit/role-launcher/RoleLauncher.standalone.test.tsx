@@ -187,10 +187,21 @@ describe('the launcher on a master that no sprint commands', () => {
     );
   });
 
+  it('offers Bootstrap with no document selector and starts it as the free agent', () => {
+    const { view } = renderRig('bootstrap');
+    expect(view.queryByLabelText('AR sprint')).toBeNull();
+    expect(view.queryByLabelText('AR master')).toBeNull();
+    expect(view.queryByLabelText('AR task')).toBeNull();
+    expect(
+      (view.getByRole('button', { name: 'Start role' }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+  });
+
   it('lists the Consolidator after the Worker and gives it its master and task as a Worker', () => {
     const { view, lastSelection } = renderRig('consolidator');
     expect(optionTexts(view.getByLabelText('Role') as HTMLSelectElement)).toEqual([
       'Architect',
+      'Bootstrap',
       'Investigator',
       'Orchestrator',
       'Manager',

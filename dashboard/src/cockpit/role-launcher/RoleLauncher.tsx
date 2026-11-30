@@ -5,6 +5,7 @@ import { sameTaskDocumentRef } from '../../data/taskIdentity';
 import { RoleExecutionStatus, RoleReviveControl } from '../RoleExecutionStatus';
 import { RoleLaunchDefaults, RoleLaunchFeatures } from '../RoleLaunchFeatures';
 import { ModeOverrideSelect } from './ModeOverrideSelect';
+import { ColdStartNotice } from './ColdStartNotice';
 import { roleLauncherField, roleLauncherOverrideField } from './roleLauncherFields';
 import { StepUpControl, StepUpStatus } from './StepUpControl';
 
@@ -1048,6 +1049,9 @@ export interface RoleLauncherProps {
   agents: RoleAgentChoice[];
   catalogDiscovery?: CatalogDiscoveryState;
   catalogOrigin?: string;
+  /** The host is absent or unreachable; a Bootstrap start provisions it. */
+  coldStart?: boolean;
+  coldStartDetail?: string;
   selection: RoleLaunchSelection;
   currentScopedExecution?: RoleScopedExecution;
   failureExecution?: RoleScopedExecution;
@@ -1154,6 +1158,7 @@ export function RoleLauncher(props: RoleLauncherProps) {
         retryRequestId={retryRequestId}
         startLabel={row.startLabel}
       />
+      {props.coldStart ? <ColdStartNotice className={roleLauncherMeta} /> : null}
     </div>
   );
 }

@@ -68,7 +68,6 @@ def start_execution(
         agent_override=request.agent_override,
         request_id=request.request_id,
         started_by=started_by,
-        chat_started=request.chat_started,
         **handover_args,
     )
     request = step_up_request(request, role_handover.session_options, route._read_receipt(path))

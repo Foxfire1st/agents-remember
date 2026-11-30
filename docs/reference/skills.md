@@ -63,7 +63,7 @@ when running from a non-filesystem archive). Core MCP refusal payloads across si
 also emit Poka-Yoke `See skill://agents-remember/skills/l-01-agent-lifecycles/...#<anchor>.`
 pointers so a role agent can open the exact recovery procedure on demand.
 
-For the first-run path, a chat without a role needs one tool call — `role_start(role="bootstrap",
-request_id=<uuid>)` — and no skill read at all: the launched Bootstrap role agent receives its
-role capsule with its first message. You make the setup decisions with that role agent in its
-chat in the dashboard; at the end it names the Architect as your next step.
+For the first-run path, the role launcher of the dashboard starts Bootstrap with no tool call and
+no skill read at all: the launched Bootstrap role agent receives its role capsule with its first
+message. You make the setup decisions with that role agent in its chat in the dashboard; at the
+end it names the Architect as your next step.

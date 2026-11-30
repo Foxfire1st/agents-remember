@@ -112,7 +112,7 @@ never writes it. It never restarts a running host: a needed restart is deferred 
 outside the host. That restart ends agent sessions and running turns. A preview
 (`dry_run`) observes only and reports what would change (`wouldInstallHost`,
 `wouldStart`). A settings file without a `paseoRuntime` block answers `configured: false` with a
-message that the [Bootstrap call](concepts.md#bootstrap-call) writes the block.
+message that the [Bootstrap start](concepts.md#bootstrap-start) writes the block.
 
 After the host part, the install looks at the dashboard. A running dashboard whose version or
 Python source digest differs from the installed build is restarted; a dashboard that does not run

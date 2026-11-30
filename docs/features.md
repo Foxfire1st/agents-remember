@@ -36,7 +36,7 @@ In short:
 11. [Direct execution](#direct-execution)
 12. [The tool server](#the-tool-server)
 13. [The repository's own instructions: the `system/` folder](#the-repositorys-own-instructions-the-system-folder)
-14. [Setup in a harness](#setup-in-a-harness)
+14. [Setup from the dashboard](#setup-from-the-dashboard)
 15. [Operational guardrails](#operational-guardrails)
 16. [How the parts fit](#how-the-parts-fit)
 17. [Learn more](#learn-more)
@@ -303,10 +303,11 @@ Curator or Bootstrap. [Roles and role agents](roles.md) describes each role.
   Architect's chat.
 
 The host runs the role agents and shows their chats. It is Paseo; Agents Remember installs a pinned
-version and starts it. The tool `role_start` starts a role agent, and so does the
-[role launcher](concepts.md#role-launcher), a row of the dashboard's tab "Chats". Role agents send
-each other messages with the tool `role_message`. The user settings
-file names the harness, the model and the effort of each role.
+version and starts it. A role agent starts another role agent with the tool `role_start`; the
+[role launcher](concepts.md#role-launcher), a row of the dashboard's tab "Chats", starts every
+role, and a tool server outside a role launch is refused. Role agents send each other messages
+with the tool `role_message`. The user settings file names the harness, the model and the effort
+of each role.
 
 Each role start compiles a three-tier progressive-disclosure
 [role capsule](reference/role-capsules.md): a cacheable static Tier-1 prefix (role-filtered shared
@@ -474,35 +475,31 @@ holds an example of each file except `skill-writing-guidelines.md`; the installe
 the same folder at `agents_remember/package_data/runtime/system/defaults/examples/memory-repo/`.
 The [settings reference](reference/settings-json.md) lists the keys of `settings.json`.
 
-## Setup in a harness
+## Setup from the dashboard
 
-The user registers the tool server in Claude Code, Codex, Cursor, Hermes, Pi or OpenClaw as the
-page [Install](install/README.md) tells for that harness.
-The tool server serves the skill `l-01-agent-lifecycles`, which holds the instructions of the
-roles, from its package.
+The dashboard starts every seat, the first Bootstrap included. Agents Remember registers no tool
+server in a harness: each start hands the host one bound `agents-remember-task` server that serves
+exactly that role's tools. The tool server serves the skill `l-01-agent-lifecycles`, which holds
+the instructions of the roles, from its package.
 
-One call from a chat then starts the setup:
-
-```text
-role_start(role="bootstrap", request_id="<UUID>")
-```
-
-`request_id` is a UUID that the calling chat generates for this start. A call repeated with the
-same `request_id` reconciles the same role agent and starts no second one.
-
-This [Bootstrap call](concepts.md#bootstrap-call) prepares the coordination root and writes the
-host block `paseoRuntime` into the [settings file](concepts.md#settings-file),
+The role launcher's Bootstrap start begins the setup. It prepares the coordination root and writes
+the host block `paseoRuntime` into the [settings file](concepts.md#settings-file),
 `~/.config/agents-remember/agents-remember-settings.json`, unless the file has one. It installs and
-starts the host, and starts the Bootstrap role agent on the harness of the calling chat. Its answer
-names the address of the dashboard, where the setup continues in the chat of that role agent. The
+starts the host, and starts the Bootstrap role agent on the harness and model the launcher names.
+On a machine whose host does not run yet, that first start takes the host's default harness and
+model; once the host runs, the launcher lists every harness and model it offers. The setup continues in the chat of that role agent in the dashboard. The
 Bootstrap role agent asks the user before each change. It creates the user settings file,
 initializes the memory repository and adopts its first baseline. It creates no task and starts no
 other role; the user starts an Architect for the first work.
 [Getting started](getting-started.md) tells the steps in full.
 
+An old user registration of the tool server in a harness configuration is not needed. When a start
+finds that a seat may also load the AR server registered there, the start's answer and the
+dashboard warn that the registration should be removed; no start is refused.
+
 Two contributors can use different harnesses on one repository. Both resolve the same committed
-memory, the same `system/` rules and the same tools. The harness changes how the tool server is
-registered; it does not change what the repository asks of the agent.
+memory, the same `system/` rules and the same tools. The harness changes which provider runs a
+seat; it does not change what the repository asks of the agent.
 
 ## Operational guardrails
 
@@ -557,7 +554,7 @@ and checks around it exist to keep stale or speculative content out of that memo
 - [Concepts](concepts.md): the terms.
 - [Architecture](architecture.md): the parts and who owns what.
 - [Getting started](getting-started.md): the setup in your own workspace.
-- [Install](install/README.md): registration of the tool server in each harness.
+- [Install](install/README.md): the four steps and what each harness needs for AR's own seats.
 - [The dashboard](dashboard.md): the four tabs.
 - [Roles and role agents](roles.md): the nine roles.
 - [The host](host.md): checking, stopping and provisioning the host.

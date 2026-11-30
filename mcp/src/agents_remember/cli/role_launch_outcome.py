@@ -33,6 +33,12 @@ def publish_launch_outcome(
     _record_predecessor_debt(receipt, launch_call, outcome)
     effective_call = outcome.effective_launch_call or launch_call
     _apply_confirmation_fields(receipt, outcome)
+    if outcome.kind == "created" and isinstance(receipt.get("toolServer"), dict):
+        loaded = receipts.second_copy_loaded(receipt)
+        receipt["secondCopyLoaded"] = loaded
+        second_copy = receipts.second_copy_warning(receipt) if loaded else None
+        if second_copy:
+            receipt["warning"] = " ".join(filter(None, (receipt.get("warning"), second_copy)))
     if outcome.kind == "created":
         receipt["execution"] = outcome.execution
         receipt["agent"] = outcome.applied

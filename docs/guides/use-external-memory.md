@@ -38,7 +38,7 @@ root.
 ## Set Up
 
 Install Agents Remember as [Getting started](../getting-started.md) describes. Its step 4, the
-[Bootstrap call](../concepts.md#bootstrap-call), starts the Bootstrap role agent, which then
+[Bootstrap start](../concepts.md#bootstrap-start), starts the Bootstrap role agent, which then
 creates the memory repository in a chat with you; see
 [Set up a repository with Bootstrap](../getting-started.md#set-up-a-repository-with-bootstrap).
 

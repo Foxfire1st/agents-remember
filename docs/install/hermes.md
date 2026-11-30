@@ -1,57 +1,34 @@
 # Install for Hermes
 
-This page adds to the common install steps what holds for Hermes only: how you register the tool
-server, the [provider entry](../concepts.md#host-provider) the host needs before it starts role
-agents on Hermes, and which settings Hermes needs. The program names itself Hermes Agent; this
-documentation calls it Hermes.
+This page adds to the common install steps what holds for Hermes only: the
+[provider entry](../concepts.md#host-provider) the host needs before it starts role agents on
+Hermes, and which settings Hermes needs. The program names itself Hermes Agent; this documentation
+calls it Hermes. Agents Remember registers no tool server in Hermes: every seat is launched with
+its own bound server.
 
 ## Install steps
 
-These are the five install steps. [Getting started](../getting-started.md) tells them in full, and
+These are the four install steps. [Getting started](../getting-started.md) tells them in full, and
 the page [Install](README.md) names them for every harness.
 
 1. **Install the package.** Install the published package `agents-remember-mcp` with uv.
 2. **Write the settings file.** Create `~/.config/agents-remember/agents-remember-settings.json`. It
    names the workspace root, the coordination root and your code repositories.
-3. **Register the tool server in your harness.**
-   [Register the tool server in Hermes](#register-the-tool-server-in-hermes) shows the file
-   and the form of the declaration.
-4. **Start the setup.** In a chat of Hermes, ask the agent to make this call:
-   `role_start(role="bootstrap", request_id="<a new UUID>")`.
-   [Role agents on this harness](#role-agents-on-this-harness) says what the call does from
-   Hermes.
-5. **Open the dashboard.** Open the address that the answer names, by default
-   `http://127.0.0.1:8765/`.
-
-## Register the tool server in Hermes
-
-Step 3 of the install steps is one entry in `~/.hermes/config.yaml`, under `mcp_servers`:
-
-```yaml
-mcp_servers:
-  agents-remember:
-    command: "agents-remember-mcp"
-    args: ["--config", "/home/<you>/.config/agents-remember/agents-remember-settings.json"]
-```
-
-`--config` takes an absolute path, so write your home folder in full instead of `~`.
-
-Start a new Hermes session after the change, or run `/reload-mcp` in a running one. Hermes
-describes the entry, its other keys and the reload in
-[Hermes: MCP](https://hermes-agent.nousresearch.com/docs/user-guide/features/mcp/).
-
-The registration is the only change to Hermes that the install asks of you. The tool server serves
-its [skill](../concepts.md#skill) as MCP resources and declares the MCP skills extension
-`io.modelcontextprotocol/skills`, through which a harness can ask a tool server for the list of its
-skills and for each skill. Hermes v0.21.7 does not contain that extension. It offers its agent the
-served files as plain MCP resources, through its tools `list_resources` and `read_resource`.
+3. **Start the dashboard.** Run `agents-remember dashboard` and open the address it prints, by
+   default `http://127.0.0.1:8765/`.
+4. **Start Bootstrap from the dashboard.** Choose the role Bootstrap in the role launcher. On a
+   machine where the host does not run yet, the launcher installs it first and then shows its
+   harness, model, effort and mode choices. Choose them and press "Start". [Role agents on this
+   harness](#role-agents-on-this-harness) says what the start does with Hermes.
 
 ## Role agents on this harness
 
 The host has no built-in host provider for Hermes. It runs Hermes over the Agent Client Protocol
 (ACP) once the settings file, `~/.config/agents-remember/agents-remember-settings.json`, names
-Hermes under `paseoRuntime.providers`. Put this provider entry into the object
-`paseoRuntime.providers` of that file:
+Hermes under `paseoRuntime.providers`. The cold launcher writes that entry itself when the `hermes`
+command is installed, as part of the one host-install step before it shows the choices. A machine
+whose only harness is Hermes completes the cold first start in the four install steps. The entry it
+writes is:
 
 ```json
 {
@@ -62,35 +39,17 @@ Hermes under `paseoRuntime.providers`. Put this provider entry into the object
 In the entry, `"extends": "acp"` has the host drive the harness over ACP, `label` is the name that
 the host shows for it, and `command` is the program with its arguments that the host starts.
 
-The block `paseoRuntime` exists after the first call of step 4. That call writes the block, with
-an empty `providers`, when the settings file holds none. So make the call of step 4 first, then
-add the entry and run:
-
-```bash
-agents-remember paseo provision --config /home/<you>/.config/agents-remember/agents-remember-settings.json
-```
-
-The command writes the entry into the configuration of the host, and a running host reloads it.
 Hermes documents an extra install step for `hermes acp`, the installation of its extra `acp` with
 the package `agent-client-protocol`, and the check `hermes acp --check` in
-[Hermes: ACP](https://hermes-agent.nousresearch.com/docs/user-guide/features/acp/).
+[Hermes: ACP](https://hermes-agent.nousresearch.com/docs/user-guide/features/acp/). Install that
+extra before the first Bootstrap start, so the command the host starts answers.
 
 With the entry, every role can run on Hermes. You choose it for a role with `"harness": "hermes"`
 under `orchestration.roles.<role>` in the user settings file,
-`~/.config/agents-remember/settings.json`. `<role>` is the id of a role, for example `worker`. A
-`role_start` call chooses it with `agent="hermes"`.
+`~/.config/agents-remember/settings.json`. `<role>` is the id of a role, for example `worker`. The
+role launcher's agent selector chooses it for the chat it starts.
 
-Without the entry, the host starts no agent on Hermes. The call of step 4, `role_start` with
-`role="bootstrap"`, starts the Bootstrap role agent on the harness of the chat that makes the call.
-Made in a Hermes chat without the entry, a first call still prepares the coordination root and
-installs and starts the host. The call then starts no agent and is refused. The answer says "This
-host cannot be given the caller's own harness", lists the harnesses the host can run, and ends
-with "Name one with `agent` on this call, or install that harness's CLI and retry." Add the entry
-and repeat the call, or name a harness from that list that is installed, for example:
-
-```text
-role_start(role="bootstrap", agent="claude", request_id="<a new UUID>")
-```
+No registration in Hermes is needed in any case.
 
 ## What this harness needs
 
@@ -206,16 +165,12 @@ The keys of Agents Remember stand in the user settings file. That file can be re
   - Who: nobody sets anything. Hermes chooses that folder; Agents Remember only names the role
     agent's own scratch folder.
   - Checked: the default folder, in the source of Hermes v0.21.7.
-- **A role agent also carries the tools of the tool server that you registered under the name
-  `agents-remember`.** This holds when `~/.hermes/config.yaml` registers that tool server, as this
-  page tells you to; the bound `agents-remember-task` server serves only the seat's role-scoped
-  tool list (`ROLE_TOOL_ALLOWLISTS[role]`), while the user-registered `agents-remember` server
-  loads the full unbound tool roster, so the seat's role tools appear on both servers. The whole
-  result of `role_start`, in the file that `log` names, says `"secondCopyLoaded": true` for every
-  start on Hermes, also when no such registration exists.
-  - Setting: none. The host offers no setting that keeps one tool server out of one start on
-    Hermes. A role agent's instructions name the tool server `agents-remember-task` for every tool
-    call.
+- **A role agent lists the tools of Agents Remember once, under its bound server
+  `agents-remember-task`.** The host hands the seat that one server. A registration of an older
+  installation is not needed; when the start finds that a seat may also load an AR server from the
+  harness configuration, it warns that the registration should be removed.
+  - Setting: none. A role agent's instructions name the tool server `agents-remember-task` for
+    every tool call.
   - Who: Agents Remember.
   - Checked: in the code of Agents Remember. No role agent was started on Hermes for it.
 - **In Hermes, `write_file` refuses to overwrite a file that the agent has not read from its first
