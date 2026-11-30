@@ -12,13 +12,11 @@ export default defineConfig({
   },
   resolve: {
     alias: {
-      // Under vitest, the package's `node` export condition resolves to an "edge-light" build
-      // that skips layout effects — panels then never receive their initial layout and the
-      // imperative collapse/expand API asserts. Alias to the browser development build: the
-      // code path the real app runs.
+      // v4 ships one ESM build (no conditional export builds); point Vitest at the same file the
+      // browser build imports so tests run the code path the real app runs.
       "react-resizable-panels": fileURLToPath(
         new URL(
-          "./node_modules/react-resizable-panels/dist/react-resizable-panels.browser.development.js",
+          "./node_modules/react-resizable-panels/dist/react-resizable-panels.js",
           import.meta.url,
         ),
       ),
