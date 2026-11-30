@@ -38,7 +38,7 @@ dependencies = [
   # dependencies. Every grammar resolves uniformly from the bundled hash-pinned catalog
   # lock (`package_data/citations/language_catalog.lock.json`) into the isolated
   # `AR_LANGUAGE_CACHE` directory without mutating this environment.
-  "tree-sitter>=0.26,<0.27",
+  "tree-sitter>=0.27,<0.28",
 ]
 
 [project.optional-dependencies]
