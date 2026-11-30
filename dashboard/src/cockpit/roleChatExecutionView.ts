@@ -169,7 +169,7 @@ function shownCatalog(
   settledOptions: RoleLauncherOptions | null,
   savedCatalog: SavedRoleCatalog | undefined,
   rememberedDefaults: RoleDefaults | undefined,
-): { catalog?: SavedRoleCatalog; roleDefaults: RoleDefaults; savedShown: boolean } {
+): { catalog?: SavedRoleCatalog & Pick<RoleLauncherOptions, 'coldStart' | 'coldStartDetail'>; roleDefaults: RoleDefaults; savedShown: boolean } {
   if (settledOptions) return { catalog: settledOptions, roleDefaults: settledOptions.roleDefaults, savedShown: false };
   if (savedCatalog) return { catalog: savedCatalog, roleDefaults: rememberedDefaults ?? {}, savedShown: true };
   return { roleDefaults: {}, savedShown: false };
@@ -191,6 +191,8 @@ export function resolveLauncherCatalog(
     agents: shown.catalog?.agents ?? [],
     catalogDiscovery: shown.catalog?.catalogDiscovery,
     catalogOrigin: shown.catalog?.catalogOrigin,
+    coldStart: shown.catalog?.coldStart,
+    coldStartDetail: shown.catalog?.coldStartDetail,
     optionsReady: Boolean(shown.catalog),
     savedShown: shown.savedShown,
   };

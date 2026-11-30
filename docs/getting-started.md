@@ -2,7 +2,7 @@
 
 This page takes you from the install of the package to a running dashboard, a running host and
 one repository that is set up for work. It is the one page that tells the install steps in full.
-Every other page names the same five steps and links here.
+Every other page names the same four steps and links here.
 
 The terms this page uses, such as tool server, host, role agent and memory repository, are defined
 in [Concepts](concepts.md).
@@ -12,7 +12,7 @@ in [Concepts](concepts.md).
 - **A Linux x86_64 machine.** WSL 2 on Windows counts as Linux. The package declares Linux and
   macOS as its platforms. The host, which runs the role agents, supports Linux x86_64 only: on
   another platform step 4 installs no host and refuses, and no role agent starts.
-  [Platforms without a host](host.md#platforms-without-a-host) tells what the call does there.
+  [Platforms without a host](host.md#platforms-without-a-host) tells what the start does there.
 - **[uv](https://docs.astral.sh/uv/).** It supplies Python 3.14 and installs the package. The
   package supports `>=3.14,<3.15`.
 - **Git.** Memory repositories and worktrees are Git repositories. Set `user.name` and
@@ -23,10 +23,10 @@ in [Concepts](concepts.md).
   22.13 or a later 22 release, and Node.js 24 or later, meet every version range that the
   packages in `dashboard/package-lock.json` declare. The host runs on a Node of its own, which
   Agents Remember downloads in step 4.
-- **One harness, installed and logged in.** The tool server is registered in it, and the host
-  starts role agents with it. Agents Remember asks for no minimum version of a harness. The page
-  of each harness, which the page [Install](install/README.md) lists, says whether the host can
-  start role agents with that harness and what the harness needs.
+- **One harness, installed and logged in.** The host starts role agents with it. Agents Remember
+  registers nothing in the harness: every seat is launched with its own bound tool server. Agents
+  Remember asks for no minimum version of a harness. The page of each harness, which the page
+  [Install](install/README.md) lists, says what the host needs on that harness.
 - **Network access in steps 1 and 4.** Step 1 downloads the package and Python if uv needs it.
   In step 4 Agents Remember downloads Node from `nodejs.org` and installs the host from the
   npm registry.
@@ -108,90 +108,64 @@ Both roots are absolute paths. The settings file itself lies outside the coordin
 file is plain JSON and takes no comments. When `XDG_CONFIG_HOME` is set, the folder is
 `$XDG_CONFIG_HOME/agents-remember/` instead.
 
-The tool server reads the roots and the repositories when it starts. After you change one of
-them, restart the harness. The [Settings Reference](reference/settings-json.md) describes the
-other sections that the file can hold, among them `dashboard`, `toolLog` and `paseoRuntime`.
+The tool server reads the roots and the repositories from the settings file. After you change one
+of them, restart the dashboard and every role seat that runs. The
+[Settings Reference](reference/settings-json.md) describes the other sections that the file can
+hold, among them `dashboard`, `toolLog` and `paseoRuntime`.
 
-### 3. Register the tool server in your harness
+### 3. Start the dashboard
 
-The harness starts the tool server. Give it this command and these two arguments:
+Run:
 
-```text
-command:    agents-remember-mcp
-arguments:  --config  /home/<you>/.config/agents-remember/agents-remember-settings.json
+```bash
+agents-remember dashboard
 ```
 
-Write the path of the settings file in full. A harness does not expand `~` inside a list of
-arguments. If the harness does not find the command, give the command's full path;
-`uv tool dir --bin` prints its folder.
+It starts the dashboard in the foreground and prints its address, by default
+`http://127.0.0.1:8765/`. Open that address in a browser on the same machine. The dashboard opens
+on the tab "Chats". Its [role launcher](concepts.md#role-launcher) is the row above the chat frame;
+it offers every role, Bootstrap included.
 
-Each harness keeps this declaration in a file and a form of its own. The page of your harness
-shows both: [Install for Claude Code](install/claude-code.md),
-[Install for Codex](install/codex.md), [Install for Cursor](install/cursor.md),
-[Install for Hermes](install/hermes.md), [Install for Pi](install/pi.md) and
-[Install for OpenClaw](install/openclaw.md).
+The [host](concepts.md#host) may not be installed yet. The launcher then says above its row that
+the host is not installed or not running and that a Bootstrap start installs it.
 
-Restart the harness so that it starts the tool server. To check the registration, ask the agent
-in a chat of the harness to call the tool `server_info`. The answer names the version, the
-workspace root, the coordination root and the repositories. While the folder of the settings
-file is open to writing, the answer also holds `openUserSettings` with a `closeCommand` and an
-`editCommand`. Leave the folder open during the install: Bootstrap creates the user settings
-file in it.
-[Closing the user's file to writing](reference/settings-json.md#closing-the-users-file-to-writing)
-tells what the two commands do.
+### 4. Start Bootstrap from the dashboard
 
-The tool server serves the [skill](concepts.md#skill) `l-01-agent-lifecycles` to the harness as
-MCP resources.
-
-### 4. Start the setup
-
-In a chat of that harness, ask the agent to make this call with a UUID that it generates. It is
-the [Bootstrap call](concepts.md#bootstrap-call):
-
-```text
-role_start(role="bootstrap", request_id="<a new UUID>")
-```
-
-The call needs the network and can take several minutes. It does this, in this order:
+In the role selector of the [role launcher](concepts.md#role-launcher) choose "Bootstrap", then
+press "Start". The start needs the network and can take several minutes. It does this, in this
+order:
 
 - It creates the coordination root with its folders, unless they exist.
 - It writes the block `paseoRuntime` into the settings file, unless the file has one. The block
   names the folder of the host's install, by default
   `~/.local/share/agents-remember/paseo/prefix`, the host's home, by default
-  `~/.local/state/agents-remember/paseo`, and the address `127.0.0.1:8766`.
+  `~/.local/state/agents-remember/paseo`, the address `127.0.0.1:8766`, and a provider entry for
+  each ACP harness whose command is installed, such as Hermes.
 - It downloads Node, installs the host and starts it. The host is Paseo.
-- It starts one role agent in the role Bootstrap, on the harness of the chat that made the call.
-- It starts the dashboard, unless it runs, and reads its address.
+- It starts one role agent in the role Bootstrap, on the harness and model the row names.
+- It starts the dashboard unless it runs, and reads its address.
 
-The answer carries `ok: true`, the `agentId` of the role agent, the `dashboardAddress`, the
-`chatAddress` of the role agent's chat and a `nextAction`. The call starts no task and no other
-role.
+On a machine where the host does not run yet, the launcher's first view runs the same install:
+the scaffold, the `paseoRuntime` block once, then the host. That one step is what the cold notice
+names. When it finishes, Bootstrap shows the host's real harness, model, effort and mode choices
+like every role. Choose them and press "Start"; the start takes those choices, not a host default.
+On later views the choices come straight from the running host.
 
-The first four entries of the list are the stages of the call. When a stage fails, the answer
-carries `ok: false`, `status: "refused"`, `refusal: "launch-refused"`, a `preparationStatus` and a
-`nextAction`. The reason is the `detail`. It names the stage that failed, the stages that are done
-and the state of the host. It calls the first entry of the list the stage `scaffold`, the second
-`host-authority`, the third `host` or `host-verify`, and the fourth the role launch. A `detail`
-that is too long for the answer is left out of it: the answer then holds `overflow: true` and
-`log`, and the `detail` stands in the file that `log` names.
-[Tool answers](reference/mcp-tools.md#tool-answers) describes this short form. The call undoes
-nothing. Resolve the reason that the `detail` names, then make the call again with the same
-`request_id`: stages that are done are not repeated.
+The start creates no task and starts no other role. The first four entries of the list above are
+the stages of the start. When a stage fails, the row shows the reason under it. The reason names the
+stage that failed, the stages that are done and the state of the host: the stage `scaffold`, then
+`host-authority`, then `host` or `host-verify`, then the role launch. The start undoes nothing.
+Resolve the reason and press "Start" again: stages that are done are not repeated.
 
-The role launch also fails when the host cannot match the harness of your chat with a harness
-that it knows. The `detail` then lists the [harness ids](concepts.md#harness) that the host
-knows, for example `claude` for Claude Code. The list does not say which of these harnesses are
-installed: `agents-remember paseo status --config <settings file>` shows under `providers` which
-of them are available. Make the call again and name an available harness in the argument `agent`.
-The page of your harness names its id.
+An old registration of the tool server in your harness configuration is not needed. When the
+start finds that a role seat may also load the AR server registered there, the row warns that the
+registration should be removed. No refusal is involved. Agents Remember reads and writes no
+harness configuration file.
 
-### 5. Open the dashboard
+## Continue in the Bootstrap chat
 
-Open the address that `dashboardAddress` names in a browser on the same machine. By default it is
-`http://127.0.0.1:8765/`. The dashboard opens on the tab "Chats". Its
-[chat frame](concepts.md#chat-frame) shows the chats of the host, among them the chat of the
-Bootstrap role agent. The row above the chat frame is the
-[role launcher](concepts.md#role-launcher); the setup does not use it.
+The dashboard's [chat frame](concepts.md#chat-frame) shows the chats of the host, among them the
+chat of the Bootstrap role agent. The setup continues in that chat.
 
 On the first visit of a browser, the chat frame can show the host's page "Welcome to Paseo"
 instead of the chats. After about 20 seconds the dashboard then shows the notice "embedded chat

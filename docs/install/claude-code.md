@@ -1,64 +1,22 @@
 # Install for Claude Code
 
-This page adds to the common install steps what holds for Claude Code only: how you register the
-tool server, which role agents the host starts on Claude Code, and which settings Claude Code needs.
+This page adds to the common install steps what holds for Claude Code only: which role agents the
+host starts on Claude Code, and which settings Claude Code needs. Agents Remember registers no
+tool server in Claude Code: every seat is launched with its own bound server.
 
 ## Install steps
 
-These are the five install steps. [Getting started](../getting-started.md) tells them in full, and
+These are the four install steps. [Getting started](../getting-started.md) tells them in full, and
 the page [Install](README.md) names them for every harness.
 
 1. **Install the package.** Install the published package `agents-remember-mcp` with uv.
 2. **Write the settings file.** Create `~/.config/agents-remember/agents-remember-settings.json`. It
    names the workspace root, the coordination root and your code repositories.
-3. **Register the tool server in your harness.**
-   [Register the tool server in Claude Code](#register-the-tool-server-in-claude-code) shows the file
-   and the form of the declaration.
-4. **Start the setup.** In a chat of Claude Code, ask the agent to make this call:
-   `role_start(role="bootstrap", request_id="<a new UUID>")`.
-   [Role agents on this harness](#role-agents-on-this-harness) says what the call does from
-   Claude Code.
-5. **Open the dashboard.** Open the address that the answer names, by default
-   `http://127.0.0.1:8765/`.
-
-## Register the tool server in Claude Code
-
-Step 3 of the install steps is one command in Claude Code. Run it in a shell:
-
-```bash
-claude mcp add --scope user agents-remember -- agents-remember-mcp --config /home/<you>/.config/agents-remember/agents-remember-settings.json
-```
-
-`--config` takes an absolute path, so write your home folder in full instead of `~`.
-
-Claude Code keeps a user-level registration in `~/.claude.json`, as the entry
-`mcpServers.agents-remember` with the keys `type`, `command`, `args` and `env`:
-
-```json
-{
-  "mcpServers": {
-    "agents-remember": {
-      "type": "stdio",
-      "command": "agents-remember-mcp",
-      "args": ["--config", "/home/<you>/.config/agents-remember/agents-remember-settings.json"],
-      "env": {}
-    }
-  }
-}
-```
-
-Claude Code knows the scopes `local`, `user` and `project` for a registration, and `local` is its
-default. Its vendor documents `user` as the scope that holds for all your projects; see
-[Claude Code: MCP](https://code.claude.com/docs/en/mcp). The file, the entry and the scopes were
-read on Claude Code 2.1.321; `claude mcp add --help` prints the scopes and the default.
-
-The registration is the only change to Claude Code. The tool server serves its
-[skill](../concepts.md#skill), the instructions of the roles, as MCP resources. In its answer to
-the harness's `initialize` request it declares the MCP skills extension
-`io.modelcontextprotocol/skills`, through which a harness can list a served skill among its own
-skills. Claude Code 2.1.321 contains that extension. Whether it lists the served skill among its
-own skills is not verified. The setup needs no read of the skill: a role agent receives its part
-of the instructions with its first message.
+3. **Start the dashboard.** Run `agents-remember dashboard` and open the address it prints, by
+   default `http://127.0.0.1:8765/`.
+4. **Start Bootstrap from the dashboard.** Choose the role Bootstrap in the role launcher and
+   press "Start". [Role agents on this harness](#role-agents-on-this-harness) says what the start
+   does with Claude Code.
 
 ## Role agents on this harness
 
@@ -66,17 +24,17 @@ The host has a built-in [host provider](../concepts.md#host-provider) for Claude
 `claude`. Every role can run on Claude Code. You choose it for a role with `"harness": "claude"`
 under `orchestration.roles.<role>` in the user settings file,
 `~/.config/agents-remember/settings.json`. `<role>` is the id of a role, for example `worker`;
-[The keys of a role row](../reference/harnesses.md#the-keys-of-a-role-row) lists the ids. A
-`role_start` call chooses it with `agent="claude"`.
+[The keys of a role row](../reference/harnesses.md#the-keys-of-a-role-row) lists the ids. The role
+launcher's agent selector chooses it for the chat it starts.
 
 Agents Remember asks for no minimum version of Claude Code. The host offers some models of its
 list only when Claude Code has at least the version that the list names for the model. A role
 with a model that the host does not offer is refused with `model_not_offered` (see
 [What this harness needs](#what-this-harness-needs)).
 
-The call of step 4, `role_start` with `role="bootstrap"`, starts the Bootstrap role agent on the
-harness of the chat that makes the call. Made in a Claude Code chat, it starts the Bootstrap role
-agent on Claude Code.
+A machine where the host does not run yet lists no harness. The first Bootstrap start then takes
+the host's default harness and model; once the host runs, the launcher lists Claude Code and its
+models.
 
 ## What this harness needs
 
@@ -109,14 +67,13 @@ The keys of Agents Remember stand in the user settings file. That file can be re
   - Who: you. Agents Remember does not write the settings of Claude Code.
   - Checked: the key, its range and the threshold, in the settings schema and the texts that
     Claude Code 2.1.321 carries.
-- **A role agent lists the tools of Agents Remember once, under the name of its own tool server,
-  `agents-remember-task`.** Your registration names your tool server `agents-remember`, and the
-  start keeps the tools of that tool server out of the role agent. The whole result of
-  `role_start`, in the file that `log` names, then says `"secondCopyLoaded": false`.
-  - Setting: none. At each start, Agents Remember hands the host one denied-tool rule for that
-    agent, `mcp__agents-remember`, together with the rules that the entry `claude` of the host's
-    configuration `config.json`, in the [host's home](../host.md#where-it-lives-on-disk), already
-    denies. Your registration and your own chats stay as they are.
+- **A role agent lists the tools of Agents Remember once, under the name of its bound tool server,
+  `agents-remember-task`.** Agents Remember hands the host one denied-tool rule for that agent,
+  `mcp__agents-remember`, so a user registration of an older installation would not load a second
+  copy.
+  - Setting: none. At each start, Agents Remember hands the host the rule together with the rules
+    that the entry `claude` of the host's configuration `config.json`, in the
+    [host's home](../host.md#where-it-lives-on-disk), already denies.
   - Who: Agents Remember.
 - **A role's model is refused with `model_not_offered`.** Agents Remember refuses a model that the
   host's list for Claude Code does not hold. The host offers the models of its own list and the

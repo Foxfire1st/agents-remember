@@ -10,15 +10,13 @@ Related pages: [Settings Reference](settings-json.md) describes the four setting
 
 ## What a harness is
 
-A harness is a coding-agent program: Claude Code, Codex, Cursor, Hermes, Pi or OpenClaw. Agents
-Remember meets a harness in two places:
-
-- **The harness you work in.** You register the tool server in it, and its chat calls the tools.
-- **The harness of a role agent.** The host (Paseo) runs each role agent as a chat of a harness.
-  The host's catalog names the harnesses it can start, their models and their efforts. The role
-  launcher of the dashboard shows that catalog, and `agents-remember paseo status` lists its
-  [host providers](../concepts.md#host-provider) under `providers`. Whether a harness of an id
-  exists is the host's answer.
+A harness is a coding-agent program: Claude Code, Codex, Hermes or Pi. Agents Remember meets a
+harness in one place: the host (Paseo) runs each role agent as a chat of a harness. Agents Remember
+registers no tool server in a harness, and a chat of your own outside Agents Remember calls none of
+its tools. The host's catalog names the harnesses it can start, their models and their efforts. The
+role launcher of the dashboard shows that catalog, and `agents-remember paseo status` lists its
+[host providers](../concepts.md#host-provider) under `providers`. Whether a harness of an id
+exists is the host's answer.
 
 A row of the role settings names the harness of a role in `harness`. A start names it in `agent`.
 Both take a harness id, the id under which the role settings and the host name a harness.
@@ -29,29 +27,26 @@ Each harness page has a section that lists what that harness needs to work with 
 
 - [Claude Code](../install/claude-code.md#what-this-harness-needs)
 - [Codex](../install/codex.md#what-this-harness-needs)
-- [Cursor](../install/cursor.md#what-this-harness-needs)
 - [Hermes](../install/hermes.md#what-this-harness-needs)
 - [Pi](../install/pi.md#what-this-harness-needs)
-- [OpenClaw](../install/openclaw.md#what-this-harness-needs)
 
 [Host](../host.md#what-the-host-needs) lists what a harness needs when the host runs it for a
 role agent.
 
 A role agent receives only its seat's role allowlist (`ROLE_TOOL_ALLOWLISTS[role]`) from the bound
 tool server that its start gives it, named `agents-remember-task` (a server whose role binding
-cannot be read fails closed to `server_info` only). The whole result of `role_start`, in the file
-that `log` names, says `"secondCopyLoaded": false` when the start kept the full-roster user tool
-server `agents-remember` out of the role agent, which it does on Claude Code only, and `true`
-otherwise.
+cannot be read fails closed to `server_info` only). Agents Remember registers no tool server in a
+harness. When a start finds that a seat may also load an AR server from the harness configuration,
+the start's answer and the dashboard warn that the registration should be removed; no start is
+refused.
 
 ## The harness ids of the role settings
 
 The role settings know four built-in ids: `claude`, `codex`, `pi` and `eve`. `claude`, `codex`
 and `pi` are the ids of Claude Code, Codex and Pi. `eve` is the id of the harness Eve, for which
 this documentation has no install page; a start with it needs a host provider of that id on the
-host. Hermes takes the id of its provider entry, `hermes` on [its page](../install/hermes.md).
-Cursor and OpenClaw have no id: the host starts no role agent on them. The family
-`orchestration.harnesses` adds ids; it is keyed by id:
+host. Hermes takes the id of its provider entry, `hermes` on [its page](../install/hermes.md). The
+family `orchestration.harnesses` adds ids; it is keyed by id:
 
 - An entry under a new id adds that id. The entry is an object, and it may be empty.
 - An entry accepts the key `extraArgs`, for the id `claude` and in the user settings file only.
@@ -173,11 +168,10 @@ Without a user settings file and without a repository file, these values hold:
 | `orchestration.roleMessageLimit` | 1,000 characters |
 | `orchestration.loops.defaults.maxRounds` | 5 review rounds |
 
-A Bootstrap role agent takes the harness of the chat that started it, unless the call names
-`agent`. When the host has no host provider for that harness, the call is refused. Its `detail`,
-in the log file that the answer names under `log`, lists the harnesses the host knows, and
-`agents-remember paseo status` shows which of them are available. Make the call again with one
-of them in `agent`.
+A Bootstrap role agent takes the harness and model the role launcher names, or, when the launcher
+lists none because the host does not run yet, the host's default. When the host has no host
+provider for the chosen harness, the start is refused; `agents-remember paseo status` shows which
+providers are available.
 
 ### Step-up
 
@@ -235,7 +229,7 @@ It sets these launches, where neither a start nor the host profile of a role nam
 choice:
 
 - The Worker runs on `codex`. Every other role runs on `claude`, except Bootstrap, which takes the
-  harness of the chat that started it.
+  harness the role launcher names, or the host's default when it names none.
 - The Architect takes the model `opus` with the effort `high`.
 - The Worker steps up to `claude` with the model `opus` after two rounds of code review that
   left findings.

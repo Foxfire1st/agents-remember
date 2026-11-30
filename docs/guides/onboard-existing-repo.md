@@ -6,16 +6,17 @@ choose which files are eligible for cards, and start the first knowledge.
 A repository needs no full coverage before Agents Remember is useful. Cards and knowledge records
 grow as tasks touch files.
 
-The Bootstrap role agent makes the calls of step 2 in a chat with you; see
+The Bootstrap role agent makes the calls of step 2 in its chat with you; see
 [Set up a repository with Bootstrap](../getting-started.md#set-up-a-repository-with-bootstrap).
-Use this guide to make the calls from a chat of your harness, or to read what Bootstrap did.
+This guide tells what those calls do, so you can follow the setup and read the result Bootstrap
+reports.
 
 ## 1. Install Agents Remember
 
 Follow the install steps in [Getting started](../getting-started.md). This guide needs three of
-their results: the settings file lists the code repository under `repositories` (step 2), your
-harness has the tool server registered (step 3), and the coordination root exists (step 4, the
-[Bootstrap call](../concepts.md#bootstrap-call), creates it).
+their results: the settings file lists the code repository under `repositories` (step 2), the
+dashboard runs (step 3), and the coordination root exists (step 4, the
+[Bootstrap start](../concepts.md#bootstrap-start), creates it).
 
 ## 2. Create The Memory Repository
 
@@ -25,8 +26,8 @@ Each code repository has one memory repository under the coordination root:
 <coordination-root>/memory-repos/ar-<repo-id>/
 ```
 
-The tool `memory_init` creates it. Ask the agent in a chat of the harness in which you registered
-the tool server to preview the call and then to make it:
+The tool `memory_init` creates it. Bootstrap makes the call in its chat with you; its preview and
+its result are what this guide reads:
 
 ```text
 memory_init(repo_id="<repo-id>", dry_run=true)
@@ -92,7 +93,7 @@ A dry run only reports what the call would do. Its answer names the result:
 
 The call fails with an error when the coordination root is missing. The error names
 `runtime_install`, the tool that creates the coordination root. Finish step 1 first: its Bootstrap
-call creates the coordination root.
+start creates the coordination root.
 
 To use a memory repository that exists already, clone it to the path above and follow
 [Adopt Existing Memory](adopt-existing-memory.md).

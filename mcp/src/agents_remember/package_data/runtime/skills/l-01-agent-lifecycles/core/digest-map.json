@@ -367,11 +367,11 @@
         "id": "AU5.5",
         "file": "core/authority.md",
         "lines": [
-          73,
-          75
+          55,
+          55
         ],
-        "text": "A chat without a role makes the same `role_start` call. Takeover never means replacing a live\nincumbent: a start without a binding takes no replacement. If `role_start` refuses the selection,\nsay which document or role is missing — never improvise another way to attach.",
-        "sha256": "4d018521f1fed3ddd7d27ac5d9bead1573a42bb7a52c05d8228964dc0cbf368e"
+        "text": "A chat without a role makes no start call. Takeover never replaces a live incumbent: a start without a binding takes no replacement. If `role_start` refuses the selection, report the missing document or role. Do not improvise another way to attach.",
+        "sha256": "80a80538d123a1682632f373b88f86c796fd8321db2a21a5bba50320e668872d"
       },
       {
         "id": "AU6.1",
@@ -5028,7 +5028,7 @@
           24,
           24
         ],
-        "sha256": "7a478039f31e26cfba43f0c2fcbdb37ef87bc5c238be43fc2480534d0a5f3751"
+        "sha256": "2821856bd305e7274ba977d2039cc638892cfda5d201737fd99f880e7495ada2"
       },
       "AU2.8": {
         "lines": [
@@ -5164,7 +5164,7 @@
           55,
           55
         ],
-        "sha256": "b2254a63bc7c8b2a5781d8888c48e1a37d55ad60d6e2388afec20c54a47c1604"
+        "sha256": "80a80538d123a1682632f373b88f86c796fd8321db2a21a5bba50320e668872d"
       },
       "AU6.1": {
         "lines": [
@@ -6426,7 +6426,7 @@
             24,
             24
           ],
-          "sha256": "7a478039f31e26cfba43f0c2fcbdb37ef87bc5c238be43fc2480534d0a5f3751"
+          "sha256": "2821856bd305e7274ba977d2039cc638892cfda5d201737fd99f880e7495ada2"
         }
       },
       "AU3.5": {

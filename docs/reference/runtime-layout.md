@@ -4,7 +4,7 @@ This page lists what an installation of Agents Remember puts on disk: the folder
 coordination root, what an install does for the host, where role agents get their scratch folders,
 and the files outside the coordination root.
 
-Two calls create these folders. The first Bootstrap call creates the coordination root when it
+Two actions create these folders. The first Bootstrap start creates the coordination root when it
 does not hold the folders `<coordination-root>/docs` and `<coordination-root>/tasks` yet. The tool
 `runtime_install` creates what is missing and renews the copied files on every call.
 
@@ -128,7 +128,7 @@ After the files, the call turns to the programs that run:
 ## What the install does for the host
 
 The host's settings are the `paseoRuntime` block of the settings file. `runtime_install` reads the
-block and never writes it; the first Bootstrap call writes it once.
+block and never writes it; the first Bootstrap start writes it once.
 
 - **Without the block**, `runtime_install` reports `"configured": false` in the `host` part of its
   answer and installs nothing for the host.
@@ -145,8 +145,8 @@ The host's files stand outside the coordination root:
 | --- | --- |
 | `~/.local/share/agents-remember/node/node-v<version>-linux-x64/` | the Node the host runs on; under `XDG_DATA_HOME` when that is set |
 | `~/.cache/agents-remember/node/` | the download of that Node, removed after the install; under `XDG_CACHE_HOME` when that is set |
-| `<installPrefix>/` | the host program; `~/.local/share/agents-remember/paseo/prefix/` in the block a first Bootstrap call writes |
-| `<home>/` | the host's home; `~/.local/state/agents-remember/paseo/` in the block a first Bootstrap call writes |
+| `<installPrefix>/` | the host program; `~/.local/share/agents-remember/paseo/prefix/` in the block a first Bootstrap start writes |
+| `<home>/` | the host's home; `~/.local/state/agents-remember/paseo/` in the block a first Bootstrap start writes |
 | `<home>/config.json` | the host's own configuration; an install writes the keys it owns and leaves the others |
 | `<home>/paseo.pid` | the host's process record |
 
@@ -196,7 +196,7 @@ Agents Remember removes the folder when the enclosure's work has ended.
 
 | Path | What it is | Written by |
 | --- | --- | --- |
-| `~/.config/agents-remember/agents-remember-settings.json` | the settings file | you; the first Bootstrap call adds the `paseoRuntime` block |
+| `~/.config/agents-remember/agents-remember-settings.json` | the settings file | you; the first Bootstrap start adds the `paseoRuntime` block |
 | `~/.config/agents-remember/settings.json` | the user settings file | the Bootstrap role agent, with the tool `user_settings_init` |
 | `<workspace-root>/.agents-remember/role-executions/` | scratch and report folders of role agents | `runtime_install` and `role_start` |
 | `<workspace-root>/.gitignore` | one added line | `runtime_install` |

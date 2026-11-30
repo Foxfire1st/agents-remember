@@ -942,14 +942,14 @@ class WireTokenBudgetMatrixTests(fms.FirstMessageMatrixBase):
             self.config, self.request("architect", harness)
         )
         p_chat = prep_mod.prepare_role_handover(
-            self.config, ctx_chat, agent_override=None, request_id=uuid.uuid4(), chat_started=True
+            self.config, ctx_chat, agent_override=None, request_id=uuid.uuid4()
         )
         self.assertEqual(
             (
                 p_chat.handover["projection"]["host"]["developerQuestionRoute"],
                 p_chat.handover["handover"]["host"]["entryMode"],
             ),
-            ({"mode": "own-chat"}, "chat-role-start"),
+            ({"mode": "own-chat"}, "dashboard-role-start"),
         )
         architect = self.starter("architect")
         for role in ("manager", "worker"):

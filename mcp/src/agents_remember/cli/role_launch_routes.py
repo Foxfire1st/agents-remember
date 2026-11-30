@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -33,6 +34,8 @@ from agents_remember.cli import role_launch_progress
 from agents_remember.cli.investigator_receipts import investigator_start_capacity
 from agents_remember.cli.leaf_set_seats import OPEN_AT_ONCE_SEATS, set_seat_roles
 from agents_remember.cli.paseo_bridge import (
+    BRIDGE_UNAVAILABLE,
+    RUNTIME_NOT_CONFIGURED,
     PaseoBridgeFailure,
     require_bridge_runtime,
 )
@@ -51,6 +54,10 @@ from agents_remember.cli.role_answers import alias_response
 from agents_remember.cli.role_document_chat_tree import register_document_chat_tree_route
 from agents_remember.cli.role_document_chats import register_document_chat_route
 from agents_remember.cli.role_launch_admission import admit, prepare_first_run_for
+from agents_remember.cli.role_launch_cold import (
+    cold_start_detail,
+    provision_bootstrap_host,
+)
 from agents_remember.cli.role_launch_enclosure import EnclosurePublicationRefusal
 from agents_remember.cli.role_launch_first_run import (
     _FIRST_RUN_REPORT,
@@ -98,6 +105,7 @@ from agents_remember.cli.role_report import register_role_report_route
 from agents_remember.cli.role_start_execution import start_execution
 from agents_remember.cli.role_step_up_runtime import bind_step_up_predecessor
 from agents_remember.controlplane.held_store_discovery import EXECUTIONS_DIRECTORY
+from agents_remember.errors import RolePreparationError
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.models.role_agents import RoleStartSetCall
 from agents_remember.models.role_identity import LEAF_ROLES, TASKLESS_ROLES, canonical_role
@@ -118,6 +126,9 @@ from agents_remember.serving.read_disconnect import read_while_connected
 from agents_remember.tasks.document_refs import TaskDocumentRefError
 
 _DISPATCH_LOCK = threading.Lock()
+# A cold Bootstrap view may install the host only when the bridge says the runtime is absent or
+# unreachable. Every other bridge failure is a real error the caller must see.
+COLD_OPTIONS_FAILURES = frozenset({RUNTIME_NOT_CONFIGURED, BRIDGE_UNAVAILABLE})
 __all__ = ["_refuse_reused_request_id", "_request_digest", "prepare_role_handover"]
 
 
@@ -218,6 +229,7 @@ def _bind_result_endpoint(config: McpRuntimeConfig):
 def _role_launch_options_endpoint(
     config: McpRuntimeConfig, request: RoleLauncherOptionsRequest
 ) -> JSONResponse:
+    context: RoleLaunchContext | None = None
     try:
         if _DISPATCH_LOCK.locked():
             raise LaunchLockBusy
@@ -227,7 +239,20 @@ def _role_launch_options_endpoint(
                 config, request.agent_id, request.model_id, paseo_catalog_scope(config)
             )
             return JSONResponse({"modelOptions": options})
-        response = _launcher_catalog(config, context, request)
+        try:
+            response = _launcher_catalog(config, context, request)
+        except PaseoBridgeFailure as error:
+            if (
+                canonical_role(request.role) != "bootstrap"
+                or error.code not in COLD_OPTIONS_FAILURES
+            ):
+                raise
+            response = _cold_bootstrap_catalog(config, context, request)
+        else:
+            if canonical_role(request.role) == "bootstrap" and _bootstrap_catalog_needs_host(
+                response
+            ):
+                response = _cold_bootstrap_catalog(config, context, request)
         response.update(launcher_receipts(config, request, _receipt_lock))
         return JSONResponse(response)
     except LaunchLockBusy as busy:
@@ -236,6 +261,77 @@ def _role_launch_options_endpoint(
         raise bridge_http_error(error) from error
     except (OSError, ValueError, TaskDocumentRefError) as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+def _bootstrap_catalog_needs_host(response: dict[str, Any]) -> bool:
+    """Whether a Bootstrap options answer read no real host choices.
+
+    A cold host can answer with no agents, an unavailable default or a catalog-discovery error
+    while the HTTP call itself succeeds. Any of those means the host stage has not run yet, so the
+    launcher runs it and reads the real choices again.
+    """
+
+    if response.get("coldStart") is True:
+        return False
+    discovery = response.get("catalogDiscovery")
+    if isinstance(discovery, dict) and discovery.get("error"):
+        return True
+    agents = response.get("agents")
+    if not isinstance(agents, list) or not agents:
+        return True
+    defaults = response.get("roleDefaults")
+    return isinstance(defaults, dict) and defaults.get("available") is False
+
+
+def _cold_bootstrap_catalog(
+    config: McpRuntimeConfig,
+    context: RoleLaunchContext,
+    request: RoleLauncherOptionsRequest,
+) -> dict[str, Any]:
+    """Install the host for Bootstrap's first view, then read its real catalog."""
+
+    if _DISPATCH_LOCK.locked():
+        raise LaunchLockBusy
+    _DISPATCH_LOCK.acquire()
+    try:
+        try:
+            report = provision_bootstrap_host(config)
+        except RolePreparationError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+    finally:
+        _DISPATCH_LOCK.release()
+    try:
+        response = _launcher_catalog(config, context, request)
+    except PaseoBridgeFailure as error:
+        raise bridge_http_error(error) from error
+    deadline = time.monotonic() + 120
+    while _bootstrap_catalog_needs_host(response) and time.monotonic() < deadline:
+        # The provisioner answers before the host's catalog route does; a host that is still
+        # settling is waited for, never replaced by an empty catalog. Each retry is a fresh
+        # read: the operation's first catalog answer is otherwise cached for this request.
+        time.sleep(1)
+        try:
+            response = _launcher_catalog(
+                config, context, request.model_copy(update={"refresh_catalog": True})
+            )
+        except PaseoBridgeFailure as error:
+            raise bridge_http_error(error) from error
+    if _bootstrap_catalog_needs_host(response):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "The host was provisioned but its catalog did not answer within 120 seconds; "
+                "retry the same Bootstrap options request."
+            ),
+        )
+    response["coldStart"] = True
+    response["coldStartDetail"] = cold_start_detail(report)
+    discovery = response.get("catalogDiscovery")
+    if response.get("agents") and isinstance(discovery, dict) and discovery.get("error"):
+        # The choices are the host's saved catalog; the error belonged to the read that ran
+        # before this view installed it, and no longer describes the host that answers now.
+        response["catalogDiscovery"] = {**discovery, "source": "cold", "error": None}
+    return response
 
 
 @launcher_catalog_question()

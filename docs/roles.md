@@ -41,29 +41,22 @@ Three names stand beside the roles:
 
 ## Start work
 
-You start work in one of three places: a chat of your harness, the chat of the Architect, or the
-role launcher of the dashboard.
+You start work in one of two places: the chat of a role agent, or the role launcher of the
+dashboard.
 
-### A chat of your harness
+### The role launcher of the dashboard
 
-A chat of your harness starts the tool server. Unless the host started that chat as a role agent,
-the chat holds no role. The instructions that the tool server serves tell such a chat what to do
-with a request:
+The role launcher of the dashboard starts a role agent in one of nine roles: Architect,
+Bootstrap, Investigator, Orchestrator, Manager, Worker, Consolidator, Reviewer or Curator.
+[Dashboard](dashboard.md) describes its controls.
 
-- It answers a question that changes no code in the chat itself. Such an answer needs no task
-  document and no worktree.
-- For work on a code repository it decides which sprint of that repository your request belongs
-  to, writes your request into that sprint's task document and starts an Architect with
-  `role_start`. The call names no task document.
-- It tells you that the Architect is in the dashboard and which sprint document holds your
-  request. You name that document to the Architect.
-- For the first sprint of a code repository it first creates the sprint document, a master and
-  the master's first task.
-- It starts another role only when you name both the role and its task.
+The Bootstrap role is the first run's free agent: it sets a repository up and starts no other
+role. Every later role agent starts from the launcher too, or from a role agent that may start it.
+A chat outside Agents Remember holds no role and calls no tool of Agents Remember; the launcher is
+the way in.
 
-A chat without a role cannot send a `role_message`. You speak with a role agent in the agent's own
-chat. The first run starts the Bootstrap role from such a chat; see
-[Getting started](getting-started.md).
+A role agent that the launcher started has no parent, that is, no role agent that started it. It
+puts its questions to you in its own chat.
 
 ### The Architect
 
@@ -75,16 +68,6 @@ work.
 A message in the Architect's chat that begins `From <role> · <task> · agent <id>` comes from a role
 agent. The Architect's instructions tell it not to take such a message as your answer or as your
 approval.
-
-### The role launcher of the dashboard
-
-The role launcher of the dashboard starts a role agent in one of eight roles: Architect,
-Investigator, Orchestrator, Manager, Worker, Consolidator, Reviewer or Curator. It does not start
-Bootstrap.
-[Dashboard](dashboard.md) describes its controls.
-
-A role agent that the launcher or a chat without a role started has no parent, that is, no role
-agent that started it. It puts its questions to you in its own chat.
 
 ### What a start selects
 

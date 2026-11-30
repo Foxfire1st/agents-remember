@@ -17,6 +17,7 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+from agents_remember.kernel.primitives.fresh_host import fresh_host_block
 
 REPOSITORY_ROOT = Path(__file__).parents[2]
 OWNER = REPOSITORY_ROOT / "scripts/pnt_sandbox/settings_expectation.py"
@@ -85,6 +86,9 @@ def test_absent_user_settings_file_stays_absent_and_the_sandbox_holds_the_block(
 ) -> None:
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(
+        "agents_remember.kernel.primitives.fresh_host.shutil.which", lambda _command: None
+    )
     receipt, _, settings = prepare(tmp_path, monkeypatch)
 
     shared = Path(receipt["sharedInputPath"])
@@ -105,6 +109,9 @@ def test_absent_user_settings_file_stays_absent_and_the_sandbox_holds_the_block(
 
 
 def test_existing_shared_host_file_is_untouched_and_recorded(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        "agents_remember.kernel.primitives.fresh_host.shutil.which", lambda _command: None
+    )
     configured = tmp_path / "config/agents-remember/settings.json"
     configured.parent.mkdir(parents=True)
     document = {
@@ -135,6 +142,23 @@ def test_existing_shared_host_file_is_untouched_and_recorded(tmp_path, monkeypat
     assert receipt["hostDifferenceKeys"] == []
     assert receipt["hostDifferences"] == []
     assert receipt["providerIds"] == []
+
+
+def test_an_installed_hermes_command_is_named_in_the_fresh_block(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(
+        "agents_remember.kernel.primitives.fresh_host.shutil.which",
+        lambda command: "/usr/bin/hermes" if command == "hermes" else None,
+    )
+
+    block = fresh_host_block(9871)
+
+    assert block["providers"]["hermes"] == {
+        "extends": "acp",
+        "label": "Hermes",
+        "command": ["hermes", "acp"],
+    }
 
 
 def test_repository_outside_the_workspace_is_refused(tmp_path, monkeypatch) -> None:
