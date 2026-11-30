@@ -58,7 +58,6 @@
     "oxlint": "^1.95.0",
     "prettier": "^3.9.6",
     "typescript": "^7.0.2",
-    "typescript-compiler-api": "npm:typescript@^6.0.3",
     "vite": "^8.0.16",
     "vitest": "^5.1.2"
   },

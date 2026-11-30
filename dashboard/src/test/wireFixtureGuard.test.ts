@@ -1,10 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 
+import { dashboardRoot, openCompilerProgram } from './compilerProgram';
 import {
-  buildDashboardProgram,
-  buildProgramWithVirtualFiles,
   collectWireFixtureFindings,
-  dashboardRoot,
   declaresItselfAMirror,
   isFixtureSurface,
   reconcileWithRegistry,
@@ -94,9 +92,9 @@ const SANCTIONED_WIRE_SITES: Record<string, SanctionedSite> = {
 // ── the sweep over the real tree ─────────────────────────────────────────────
 
 const ROOT = dashboardRoot();
-const program = buildDashboardProgram(ROOT);
-const findings = collectWireFixtureFindings(program, ROOT);
-const vocabulary = wireTypeNames(program, ROOT);
+const tree = openCompilerProgram({ root: ROOT });
+const findings = collectWireFixtureFindings(tree);
+const vocabulary = wireTypeNames(tree);
 
 function render(list: readonly string[]): string {
   return list.length === 0 ? '' : `\n  ${list.join('\n  ')}`;
@@ -313,12 +311,32 @@ const PLANTED_FILES: Record<string, string> = {
     `export const refRows: NodeChoice[] = [{ at: "T", decision: "D", rationale: "R" }];`,
     `export const noteRows: NodeChoice[] = [{ label: "L", value: "V" }];`,
   ].join('\n'),
+
+  // 16 — a suppression named inside a TEMPLATE LITERAL is data, not a directive. A guard that reads
+  // raw lines calls this a suppression; one that reads comment trivia does not. The literal is the
+  // reason the guard's own test file can discuss `@ts-expect-error` without tripping itself.
+  [`${PLANTED_DIR}/template.test.ts`]: [
+    `export const note = \`run with ${'@'}ts-expect-error after the fixture lands\`;`,
+    `export const length = note.length;`,
+  ].join('\n'),
 };
 
-const plantedFindings = collectWireFixtureFindings(
-  buildProgramWithVirtualFiles(PLANTED_FILES, ROOT),
-  ROOT,
-);
+const plantedProgram = openCompilerProgram({
+  root: ROOT,
+  files: Object.fromEntries(
+    Object.entries(PLANTED_FILES).map(([relative, text]) => [path.join(ROOT, relative), text]),
+  ),
+});
+
+// The planted session reads only the planted sources and the wire vocabulary. The old in-memory
+// program contained nothing else, so a real-tree finding could never be mistaken for a planted one.
+const PLANTED_SCOPE = /^src\/(__wire_guard_planted__|types)\//;
+const plantedFindings = collectWireFixtureFindings(plantedProgram, { only: PLANTED_SCOPE });
+
+afterAll(() => {
+  tree.close();
+  plantedProgram.close();
+});
 
 function plantedIn(file: string): WireFixtureFinding[] {
   return plantedFindings.filter((finding) => finding.file === `${PLANTED_DIR}/${file}`);
@@ -419,11 +437,11 @@ describe('the guard is shown able to fail', () => {
   });
 
   it('can express a bypass that spans two modules', () => {
-    // A harness assertion. `buildProgramWithVirtualFiles` lays files over a directory that does not
-    // exist on disk, and `moduleResolution: bundler` consults `directoryExists` before looking
-    // inside a folder — so a planted file importing another planted file used to resolve to
-    // nothing, degrade to `any`, and trip rule 3. The test passed for the wrong reason, which is
-    // the same as a harness that cannot express the case at all.
+    // A harness assertion. The virtual filesystem lays files over a directory that does not exist
+    // on disk, and `moduleResolution: bundler` consults `directoryExists` before looking inside a
+    // folder — so a planted file importing another planted file would resolve to nothing, degrade
+    // to `any`, and trip rule 3. The test would pass for the wrong reason, which is the same as a
+    // harness that cannot express the case at all.
     const twoModule = plantedIn('twoModule.test.ts');
     expect(twoModule.map((finding) => finding.rule)).toEqual(['wire-excess-property']);
     expect(twoModule[0].detail).toBe('carries refusedPolarity, which TaskEntry does not declare');
@@ -448,6 +466,27 @@ describe('the guard leaves the honest forms alone', () => {
     // annotation both do FULL checking — required fields and excess properties, both directions —
     // which is exactly what this whole file exists to force fixtures back onto.
     expect(detailsIn('honest.test.ts')).toEqual([]);
+  });
+});
+
+describe('the readings the TypeScript 7 port could silently lose', () => {
+  it('resolves the globals a written annotation is built from', () => {
+    // `Partial<RenamedDoc>` reaches TaskSummary only if the program carries TypeScript's own libs.
+    // Given `lib` as file NAMES instead of names, every global drops out, `Partial` reads as an
+    // unbound name, and the finding degrades to `<unresolved>` — which this refuses.
+    const wrapped = plantedIn('casts.test.ts').find((finding) =>
+      finding.key.endsWith(':: as Partial<RenamedDoc>'),
+    );
+    expect(wrapped?.detail).toBe('asserts TaskSummary');
+  });
+
+  it('reads a suppression from comment trivia, never from the raw line', () => {
+    // The planted literal says `@ts-expect-error` and is data. The suppression file has a real
+    // directive. A reader working from raw lines reports both, so an empty list here is the proof.
+    expect(plantedIn('template.test.ts')).toEqual([]);
+    expect(plantedIn('suppression.test.ts').map((finding) => finding.rule)).toEqual([
+      'compiler-suppression',
+    ]);
   });
 });
 

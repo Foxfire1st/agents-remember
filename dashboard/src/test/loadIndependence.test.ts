@@ -1,15 +1,30 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { expect, test } from 'vitest';
-import {
-  createSourceFile,
-  forEachChild,
-  ScriptKind,
-  ScriptTarget,
-  SyntaxKind,
-  type Node,
-} from 'typescript-compiler-api';
+import { afterAll, expect, test } from 'vitest';
+
+import { dashboardRoot, openCompilerProgram } from './compilerProgram';
+import type { Node, SourceFile } from './compilerProgram';
+
+// One virtual source file, rewritten and re-parsed per call. TypeScript 7 keeps parsing on the
+// compiler server, so a parsed AST for an arbitrary string is only reachable through a program —
+// and a program that held one file per snippet would have to be rebuilt for every new string.
+const SNIPPET = join(dashboardRoot(), 'src/test/__load_independence_snippet__.tsx');
+const parser = openCompilerProgram({
+  root: dashboardRoot(),
+  include: ['src/test/__load_independence_snippet__.tsx'],
+  files: { [SNIPPET]: '' },
+});
+const { SyntaxKind } = parser.kinds;
+
+afterAll(() => parser.close());
+
+function parseSnippet(source: string): SourceFile {
+  const program = parser.updateFile(SNIPPET, source);
+  const file = program.getSourceFile(SNIPPET);
+  if (!file) throw new Error('the snippet program did not parse the snippet');
+  return file;
+}
 
 type Finding = { line: number; pattern: string; rule: number };
 
@@ -17,7 +32,7 @@ function scan(source: string): Finding[] {
   const markers = new Set<number>();
   // The existing TypeScript parser identifies literal data, including regexes and template parts,
   // before comment removal; delimiter text inside a string cannot erase executable code.
-  const parsed = createSourceFile('scan.tsx', source, ScriptTarget.Latest, true, ScriptKind.TSX);
+  const parsed = parseSnippet(source);
   const characters = source.split('');
   const maskData = (node: Node) => {
     if (
@@ -43,7 +58,7 @@ function scan(source: string): Finding[] {
           characters[at] = ' ';
       return;
     }
-    forEachChild(node, maskData);
+    node.forEachChild(maskData);
   };
   maskData(parsed);
   const masked = characters.join('').replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, (comment, offset) => {
