@@ -391,6 +391,34 @@ enforces the cache's working-set budget -- 16 GiB in total, with a 2 GiB guarant
 retired or completed masters first and never taking an active master below its guarantee; a
 pass that cannot fit the guarantees reports the shortfall.
 
+A build also reads and fills a parse store of its own, the SQLite file `parses.store` beside the
+indexes in the cache directory. An entry is the parsed model of one document, keyed by its Git
+blob, its path and the record-model revision; the build consults the entry before parsing and
+writes the document it parsed. An entry is used only when its keys, the digest of the source bytes
+and the set of fields its document supplied all match, and a corrupt or foreign entry is forgotten
+and the document parsed again. The store evicts its least recently used entries down to its own
+byte bound on every write, so it stays bounded without the index budget, and a store that cannot
+be opened, read or written is a miss for every document. The build reports its parse hits, its
+parse misses and the store's retained bytes.
+
+The reviewed-content proofs of one build are read in one exchange: each reviewed tree is listed once
+and every blob the proofs name is read in one `git cat-file --batch`, instead of one Git process per
+proof. A blob the repository no longer holds is answered absent, a proof the caller did not name
+still resolves through the single-blob read, and no proof's answer changes.
+
+A landing prewarms the next leaf's base. Once a leaf lands, the master's memory tip is the base
+tree of the master's next leaf, so the landing asks for that one index ahead of the next open.
+The prewarm takes the same destination lock, temporary-file-then-rename publication and eviction
+as a cold read, in a bounded child process, and admits the entry only when its bytes fit the
+cache's free room: it never evicts another entry, breaks a guarantee or leaves the cache over its
+total. A warm entry, a budget refusal and a master with no next leaf are reported as skips with
+their reasons, one structured log line states the outcome, the base tree, the bytes and the
+duration, and the entry carries the master's attribution. A prewarm that fails states its own
+reason: a base Git cannot read, a build that failed, or the refusing child's own answer (the child
+publishes only for the build the landing booted with, and its refusal names that build). A skipped
+or failed prewarm is not a landing failure: the next open builds the base exactly as it did before,
+and the landing never waits on the prewarm.
+
 The build's identity is the package's source digest held by the process from its start,
 including for an installed package, a clean checkout or a checkout with uncommitted changes.
 It stays the same after a restart of the same build. A change to package source changes the

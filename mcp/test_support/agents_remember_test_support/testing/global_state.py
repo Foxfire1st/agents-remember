@@ -184,6 +184,12 @@ PROCESS_MUTABLE_STATES = (
         _clear_cache,
     ),
     _row(
+        "application.review_prewarm",
+        "_PREWARM",
+        "Forget the landed-base prewarm worker a preceding module's landing request made; the "
+        "module's own reset closes its thread and child, so the row only drops the reference.",
+    ),
+    _row(
         "application.role_capsules.wire_budget",
         "_wire_encoding",
         "Forget the cached vendored tiktoken encoding between test modules.",
@@ -297,6 +303,11 @@ PROCESS_MUTABLE_STATES = (
         "The builder releases its temporary path in its cleanup before returning or raising.",
         None,
         treatment="quiescent",
+    ),
+    _row(
+        "memory.knowledge_index.parse_cache",
+        "_RESOLVED_CLASSES",
+        "Forget the record classes a preceding module's pickle payloads resolved.",
     ),
     _row(
         "memory_quality.knowledge_validator.registry",

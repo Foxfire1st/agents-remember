@@ -30,7 +30,7 @@ from __future__ import annotations
 import hashlib
 import tempfile
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -57,13 +57,25 @@ class MemoryTreeError(ValueError):
 
 @dataclass(frozen=True)
 class MemoryTreeSnapshot:
-    """One memory tree: its key (a Git tree id), where it came from, and its knowledge files."""
+    """One memory tree: its key (a Git tree id), where it came from, and its knowledge files.
+
+    ``blob_ids`` names the Git blob each indexed path was read from, when the capture knows it. A
+    parse cache keys an entry by that id and the path, so the id must be the repository's own
+    object id; a snapshot built without them derives the id from the bytes (:meth:`blob_id`).
+    """
 
     key: str
     source: SourceKind
     location: str
     files: Mapping[str, bytes]
     repository: Path | None = None
+    blob_ids: Mapping[str, str] = field(default_factory=dict)
+
+    def blob_id(self, path: str) -> str:
+        """The Git blob id of the bytes at ``path``: the captured one, else the bytes' own hash."""
+
+        recorded = self.blob_ids.get(path)
+        return recorded if recorded is not None else _blob_id(self.files[path], self.key)
 
 
 def is_indexed_path(path: str) -> bool:
@@ -114,7 +126,12 @@ def git_tree_snapshot(repository: Path, revision: str) -> MemoryTreeSnapshot:
     blobs = read_git_blobs_bytes(repository, entries.values())
     files = {path: blobs[blob_id] for path, blob_id in entries.items()}
     return MemoryTreeSnapshot(
-        key=tree, source="git", location=str(repository), files=files, repository=repository
+        key=tree,
+        source="git",
+        location=str(repository),
+        files=files,
+        repository=repository,
+        blob_ids=entries,
     )
 
 
@@ -134,7 +151,12 @@ def directory_snapshot(directory: Path) -> MemoryTreeSnapshot:
         files = {path: _captured_bytes(root, path, blob) for path, blob in entries.items()}
         if all(_blob_id(data, key) == entries[path] for path, data in files.items()):
             return MemoryTreeSnapshot(
-                key=key, source="directory", location=str(root), files=files, repository=root
+                key=key,
+                source="directory",
+                location=str(root),
+                files=files,
+                repository=root,
+                blob_ids=entries,
             )
     raise MemoryTreeError(
         f"the files under {root} kept changing while their state was captured; no key was taken"

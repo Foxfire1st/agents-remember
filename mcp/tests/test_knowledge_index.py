@@ -28,6 +28,7 @@ from agents_remember.memory.knowledge_index import (
     index_namespace,
     is_indexed_path,
 )
+from agents_remember.memory.knowledge_index import parse_cache as parse_caches
 from agents_remember.models.knowledge_files import canonical_text
 from agents_remember.serving.build_info import process_serving_build
 from knowledge_index_test_support import (
@@ -530,11 +531,15 @@ def test_the_cache_reuses_rebuilds_and_loses_nothing_when_deleted(
     cache.directory.mkdir(parents=True)
     with cache.for_directory(memory) as from_nothing:
         assert from_nothing.invariant(REVIEW_INVARIANT).value == answer
+    # The index file, its usage marker and its lock, the directory guard -- and the parse store's
+    # own file with the lock that orders its writes: no other file of the build survives.
     assert {p.name for p in cache.directory.iterdir()} == {
         ".evict.lock",
         f".{path.stem}.build.lock",
         path.name,
         f"{path.name}.used",
+        parse_caches.STORE_NAME,
+        f"{parse_caches.STORE_NAME}.lock",
     }
 
 

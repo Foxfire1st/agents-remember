@@ -267,13 +267,20 @@ and gives each active master a 2 GiB guarantee and a 4 GiB ceiling. A review ope
 master it serves -- qualified by repository, so same-named masters of two repositories stay
 distinct -- and a tree two masters read counts once in the total and for both in their usage. An
 operator or reader open states no master: its files are reported as unattributed and are the
-first a pass reclaims. One eviction by age and budget covers all SQLite cache files, whether
+first a pass reclaims. One eviction by age and budget covers every index file, whether
 named by tree key alone, by a serving digest, or by the current format and record model: a file
 unused for 14 days is removed, then files only retired or completed masters hold, then the least
 recently used files of masters above their ceiling, then the least recently used files across
 masters -- never below an active master's guarantee. A pass that cannot fit those guarantees
 reports the shortfall instead of breaking them. `agents-remember knowledge-index` prints the
-cache's report. Knowledge writers change the text; they do not write or merge this index.
+cache's report. A landing prewarms the next leaf's base -- the master's new memory tip -- through
+the same build path, in a bounded child, admitting the entry only when it fits the cache's free
+room; a warm entry, a budget refusal or a master with no next leaf is a reported skip, and the
+landing never waits on it. The build also keeps a bounded store of parsed documents beside the
+indexes: an entry is reused only for the same Git blob, path and record-model revision, the store
+evicts its own least recently used entries down to its byte bound, and a store that cannot be read
+or written is a miss, so the build parses the document. Knowledge writers change the text; they do
+not write or merge this index.
 
 ## Role agents and the host
 

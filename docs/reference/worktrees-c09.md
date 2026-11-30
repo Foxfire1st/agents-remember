@@ -273,7 +273,10 @@ same-target protected-ref serialization, current code+memory base-pair admission
 refuse only the conflicting landing edge; they never veto task authoring.
 
 `worktree_integrate` runs the landing inside the call and leaves no record in the operation
-journal. The closeout queue is not involved.
+journal. The closeout queue is not involved. After a leaf landing it also asks, out of band, for
+the master's new memory tip -- the next leaf's base -- to be built as a knowledge index; the
+request runs in a bounded child, writes no operation-journal record, and never delays the landing
+or changes its answer (see [the knowledge index](../concepts.md#knowledge-index)).
 
 A task can land no commit: its landing equals the code and memory pair it started from or was
 last synced to. Such a task keeps its place on the master's line. The answer of

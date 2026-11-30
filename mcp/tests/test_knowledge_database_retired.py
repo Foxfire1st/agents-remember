@@ -8,11 +8,11 @@ another production module calls with any path passes both. Rule 8 and one run-ti
 **The static check** reads the source of every production module, whether a test runs it or not.
 
 1. *Constructors.* The functions that construct a SQLite connection are exactly the named ones:
-   the derived index (its builder and its read-only open), the conversion's read-only legacy
-   reader, the cleanup's read-only content probe, and the citation source index, which is not a
-   knowledge database. Every spelling of the import is followed (``import apsw.ext``,
-   ``import sqlite3.dbapi2 as d``, ``from sqlite3 import dbapi2``) and an attribute chain is
-   resolved to the constructor it reaches (``sqlite3.dbapi2.connect``).
+   the derived index (its builder, its read-only open and the parse store beside its cache), the
+   conversion's read-only legacy reader, the cleanup's read-only content probe, and the citation
+   source index, which is not a knowledge database. Every spelling of the import is followed
+   (``import apsw.ext``, ``import sqlite3.dbapi2 as d``, ``from sqlite3 import dbapi2``) and an
+   attribute chain is resolved to the constructor it reaches (``sqlite3.dbapi2.connect``).
 2. *Nothing else of a SQLite module.* Outside a type annotation a module names only the listed
    error classes and open flags of ``apsw`` and ``sqlite3``. A constructor is never named without
    being called or imported under another name, and the module object is never passed, stored or
@@ -26,7 +26,8 @@ another production module calls with any path passes both. Rule 8 and one run-ti
    a ``WITH`` clause, with ``INSERT [OR ...] INTO``, ``REPLACE INTO``, ``DELETE FROM`` or
    ``UPDATE [OR ...] <table> SET`` (the table bare, quoted, bracketed, schema-qualified, aliased or
    ``INDEXED BY``), or that starts with ``VACUUM ... INTO``, ``DROP TABLE``,
-   ``CREATE TABLE ... AS SELECT`` or ``PRAGMA writable_schema``. The citation package is left out.
+   ``CREATE TABLE ... AS SELECT`` or ``PRAGMA writable_schema``. The citation package and the parse
+   store are left out: neither holds a knowledge database.
 6. *Copies through SQL.* No module outside the citation package holds ``VACUUM ... INTO`` anywhere
    in a string, or calls ``.backup(``.
 7. *Names.* A ``*.sqlite`` or ``*.db`` file name appears only in the listed modules, and the
@@ -124,6 +125,9 @@ NAMED_EXCEPTIONS = {
     "application/dataset_copy_survey.py::sqlite_table_names": (
         "3. the cleanup survey's read-only content probe (MIK-R26 rule 6)"
     ),
+    "memory/knowledge_index/parse_cache.py::_open": (
+        "the parse store beside the derived index: parsed documents kept for the next build"
+    ),
 }
 # These opens belong to the durable provider reset schedule.
 OTHER_DATABASES = {
@@ -166,9 +170,13 @@ NAMES_ALLOWED = {
     "kernel/memory_init.py": "tests whether a root holds legacy memory, so it never marks it converted",
     "memory/conversion/inputs.py": "the legacy reader's input: the file of an unconverted tree",
 }
-# The stores whose database is not a knowledge database: the citation source index and the
-# durable provider reset schedule.
-_OTHER_STORES = ("memory_quality/style/citations/", "controlplane/held_reset_index.py")
+# The stores whose database is not a knowledge database: the citation source index, the durable
+# provider reset schedule and the parse store of the derived index.
+_OTHER_STORES = (
+    "memory_quality/style/citations/",
+    "controlplane/held_reset_index.py",
+    "memory/knowledge_index/parse_cache.py",
+)
 _ROW_WRITERS = {
     "memory/knowledge_index/build.py",
     "memory/knowledge_index/fts.py",
@@ -823,6 +831,8 @@ def test_the_tool_surface_and_the_writer_open_only_the_derived_index_cache(
     frozen.write_bytes(b"SQLite format 3\x00 frozen at the cutover")
     coordination = tmp_path / "coordination"
     cache = coordination / "runtime" / "knowledge-index"
+    # The parse store lives in its own directory beside the index files it serves.
+    inside = {cache}
 
     with guard.observed_database_events() as events:
         _drive_the_knowledge_surface(world, coordination)
@@ -834,7 +844,7 @@ def test_the_tool_surface_and_the_writer_open_only_the_derived_index_cache(
     outside = [
         event.render()
         for event in events
-        if any(Path(path).parent != cache for path in event.paths)
+        if any(Path(path).parent not in inside for path in event.paths)
     ]
     assert outside == [], f"touched outside the derived index cache: {outside}"
     # A writable open in the cache is the index builder creating a new index file; every later

@@ -89,6 +89,10 @@ ALLOWED_MODULES: Final[dict[str, tuple[str, str]]] = {
         MOVE,
         "the derived index: a finished index file is moved into the cache",
     ),
+    "memory/knowledge_index/parse_cache.py": (
+        CONNECT,
+        "the parse store beside the cache: parsed documents kept for the next build",
+    ),
     "memory/knowledge/connection.py": (
         CONNECT_READ_ONLY,
         "the derived index: its one read-only open",
@@ -106,12 +110,13 @@ ALLOWED_MODULES: Final[dict[str, tuple[str, str]]] = {
         "the cleanup survey's read-only content probe",
     ),
 }
-# The three modules of the derived index. Whatever path a caller hands them, they never touch a
-# file that carries the name of a retired dataset.
+# The modules of the derived index and its parse store. Whatever path a caller hands them, they
+# never touch a file that carries the name of a retired dataset.
 DERIVED_INDEX_MODULES: Final = frozenset(
     {
         "memory/knowledge_index/build.py",
         "memory/knowledge_index/cache.py",
+        "memory/knowledge_index/parse_cache.py",
         "memory/knowledge/connection.py",
     }
 )

@@ -979,8 +979,11 @@ def test_a_test_run_prints_the_lane_refusal_once_with_the_command(
     )
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
     command = [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", *workers]
+    # The nested controller run is a real four-worker pytest on this host: measured at 10.8 s
+    # idle, it can pass a 30 s bound only while the machine is quiet, and the outer suite
+    # saturates it. The bound is here to end a hung run, not to hold a performance claim.
     run = subprocess.run(
-        command, cwd=root, env=environment, text=True, capture_output=True, check=False, timeout=30
+        command, cwd=root, env=environment, text=True, capture_output=True, check=False, timeout=120
     )
     output = run.stdout + run.stderr
     assert run.returncode == pytest.ExitCode.USAGE_ERROR, output
