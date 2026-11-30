@@ -57,6 +57,16 @@
  * wait, too, is now read from every seat, not only from one on ACP. While a wait
  * is open, the seat's wait is handed to the host-activity record
  * (`TurnEndedSignals.declaredWait`) so AR's surfaces show it as waiting.
+ *
+ * A helper or background wait is checked at most three times in a row
+ * (`declared_end.ts`). A check counts when the seat answers it by declaring the wait
+ * again; past the third, a declaring end arms no check, the seat gets nothing and
+ * the parent gets one line marked with the count. The run returns to zero at an
+ * undeclared end, a hand-off, a turn begun by a message this plugin did not send,
+ * a close or an archive. A line that starts `WAITING FOR <agent>:` declares a
+ * wait on another agent: no check is armed for it, the seat wakes on the next
+ * message it receives, and the parent gets one line per open wait when the seat
+ * has asked that agent nothing.
  */
 
 import {
@@ -73,14 +83,19 @@ import {
   type PublishedDeclaredWait,
   type WaitCheckKind,
 } from "./background_wait.ts";
+import { readAgentWaitDeclarations, type AwaitedAgent } from "./agent_wait.ts";
+import { judgeAwaitedAgents, type AgentRequest, type AwaitedAgentView } from "./awaited_agents.ts";
+import { noteDeclaredEnd } from "./declared_end.ts";
 import {
   announceWait,
   appendEndedRows,
   appendSkipRows,
   appendWaitRows,
   checkDelayMs,
+  checkedNames,
   declaredNames,
   endDeclaredWait,
+  holdsCheckedWait,
   judgeDeclaredEnd,
 } from "./declared_wait_state.ts";
 import {
@@ -206,6 +221,8 @@ export interface DeclaredWait {
   /** The waits the seat's last declaring end declared: helpers, a background process, or both. */
   readonly subagents: boolean;
   readonly background: BackgroundDeclaration | null;
+  /** The agents the seat waits on, which no check covers. */
+  readonly agents: readonly AwaitedAgent[];
   /** When the open wait began: the first declaring end of the run, kept across re-declarations. */
   readonly since: string;
 }
@@ -273,6 +290,12 @@ export interface TurnEndedTracker extends ProviderLimitCheckScope {
    * entry is evicted past its cap.
    */
   readonly silentEnds: Map<string, number>;
+  /**
+   * Each seat's run of declared-wait checks it answered by declaring the
+   * wait again. It returns to zero with the silent-end run, at an end that leaves
+   * no checked wait open, and at close or archive; bounded like `silentEnds`.
+   */
+  readonly waitChecks: Map<string, number>;
   /** The wait after a silent end, one per seat, before the seat is sent back. */
   readonly waits: Map<string, PendingSeatWake>;
   /**
@@ -479,6 +502,7 @@ export function createTurnEndedTracker(
     started: [],
     notedMissing: new Set(),
     silentEnds: new Map(),
+    waitChecks: new Map(),
     waits: new Map(),
     epoch: 0,
     seatEpoch: new Map(),
@@ -726,6 +750,9 @@ const AR_TOOL_WORDS: ReadonlyArray<readonly [string, string]> = [
   ["task_doc", "task doc"],
 ];
 
+/** `role_start`, read only as a request to the agent a seat waits on, never as a hand-off. */
+const ROLE_START_WORDS: ReadonlyArray<readonly [string, string]> = [["role_start", "role start"]];
+
 /**
  * MIK-R183 rule 1: which AR tool a `tool_call` row is, in every shape the
  * harnesses send — the bare name (`role_message`), `<server>.<tool>` and the
@@ -741,6 +768,11 @@ const AR_TOOL_WORDS: ReadonlyArray<readonly [string, string]> = [
  * words never matches.
  */
 export function recogniseArTool(item: Record<string, unknown>): string | null {
+  return matchArTool(item, AR_TOOL_WORDS);
+}
+
+/** The one tool of `words` a `tool_call` row is, read as `recogniseArTool` reads it. */
+function matchArTool(item: Record<string, unknown>, words: ReadonlyArray<readonly [string, string]>): string | null {
   if (item["type"] !== "tool_call") return null;
   const kind = acpKindOf(item);
   if (kind !== null && NON_AR_KINDS.has(kind)) return null;
@@ -748,9 +780,9 @@ export function recogniseArTool(item: Record<string, unknown>): string | null {
     const identity = normalisedWords(identityOf(text));
     if (identity === "") continue;
     const namesServer = AR_SERVER_WORDS.some((server) => identity.includes(server));
-    for (const [tool, words] of AR_TOOL_WORDS) {
-      if (identity === words || identity === tool) return tool;
-      if (namesServer && identity.includes(words)) return tool;
+    for (const [tool, spaced] of words) {
+      if (identity === spaced || identity === tool) return tool;
+      if (namesServer && identity.includes(spaced)) return tool;
     }
   }
   return null;
@@ -1007,6 +1039,13 @@ export function isPluginWakeMessage(text: string | null): boolean {
     firstLine.startsWith(SUBAGENT_WAIT_FIRST_LINE) ||
     startsBackgroundCheck(firstLine);
   return own && !/^From\s/.test(firstLine);
+}
+
+/** Whether a message is one of the plugin's declared-wait checks, a resumed one included. */
+export function isWaitCheckMessage(text: string | null): boolean {
+  if (text === null) return false;
+  const firstLine = (text.split(/\r?\n/, 1)[0] ?? "").replace(/^[ \t]+/, "");
+  return firstLine.startsWith(SUBAGENT_WAIT_FIRST_LINE) || startsBackgroundCheck(firstLine);
 }
 
 /**
@@ -1526,6 +1565,40 @@ function resolveWakeParent(
   return { id: manager, facts: managerFacts };
 }
 
+/** The turn's delivered `role_message` and non-refused `role_start` calls, as recipient holders. */
+function turnRequests(timeline: TurnRows): AgentRequest[] {
+  const requests: AgentRequest[] = [];
+  for (const entry of timeline ?? []) {
+    const item = asRecord(entry);
+    if (item === null || item["type"] !== "tool_call") continue;
+    const tool = recogniseArTool(item) ?? matchArTool(item, ROLE_START_WORDS);
+    if (tool === "role_message" ? !roleMessageHandedOff(item) : tool !== "role_start" || callWasRefused(item)) continue;
+    requests.push({ candidates: candidateRecipients(item), answerRecipient: answerRecipient(item) });
+  }
+  return requests;
+}
+
+/** The host's facts and the turn's calls, as the awaited-agent judgment reads them. */
+function awaitedAgentView(
+  own: TurnRows,
+  records: Readonly<Record<string, TurnEndedFacts>>,
+  tracker: TurnEndedTracker,
+  states: HostStates,
+  openedBy: string | null,
+): AwaitedAgentView {
+  return {
+    records,
+    archived: (id) => archivedNow(id, states, tracker),
+    parentOf: (id) => {
+      const state = states?.get(id);
+      return state !== undefined ? state.parentAgentId : tracker.parentOf.get(id);
+    },
+    currentManager: (task, excluded) => currentManagerOf(task, records, tracker, excluded, states),
+    requests: turnRequests(own),
+    openedBy,
+  };
+}
+
 /** A turn begins: the agent is in a turn and not waiting; a held or claimed
  * line about one of its own that begins again is dropped (it has not
  * stopped). A claim in flight is invalidated the same way a held line is. */
@@ -1613,6 +1686,7 @@ export function notePermissionRequested(agentId: string, tracker: TurnEndedTrack
 function stopSeatWork(agentId: string, tracker: TurnEndedTracker, reason: string, now: () => Date): void {
   tracker.inTurn.delete(agentId);
   tracker.permissionWait.delete(agentId);
+  tracker.waitChecks.delete(agentId);
   const declared = tracker.declarations.get(agentId);
   if (declared !== undefined) {
     tracker.declarations.delete(agentId);
@@ -2110,7 +2184,7 @@ function scheduleWaitCheck(
 ): SeatWakeWait | undefined {
   const { facts, ordinal } = declared;
   const now = clockOf(scheduling);
-  const names = declaredNames(declared);
+  const names = checkedNames(declared);
   const kind = waitCheckKind(declared.subagents, declared.background !== null);
   const replacing = tracker.waits.get(agent.id) !== undefined;
   if (!replacing && tracker.waits.size >= TURN_ENDED_WAIT_LIMIT) {
@@ -2639,33 +2713,52 @@ export async function noteTurnEnded(
   // Rule 5: a hand-off, or a turn begun by a message this plugin did not send,
   // puts the seat's run back to zero.
   const opening = firstUserMessage(own);
-  if (handoff || (opening !== null && !isPluginWakeMessage(opening))) resetSilentEnds(tracker, agent.id);
+  const external = opening !== null && !isPluginWakeMessage(opening);
+  if (handoff || external) {
+    resetSilentEnds(tracker, agent.id);
+    // The same two events put the run of answered checks back to zero.
+    tracker.waitChecks.delete(agent.id);
+  }
 
   // The declaration is the third way to end a turn, read as a signal from the
   // turn's own last assistant message, so no helper call is ever mistaken for one.
-  // Both waits are read on every seat, whatever its provider.
+  // Every wait is read on every seat, whatever its provider.
+  const text = lastAssistantText(own);
+  const view = awaitedAgentView(own, records, tracker, states, messageSenderOf(opening));
+  const previous = tracker.declarations.get(agent.id);
+  const awaited = judgeAwaitedAgents(agent, facts, readAgentWaitDeclarations(text), previous, view);
   const opened = judgeDeclaredEnd(
     tracker,
     {
       seat: agent.id,
       facts,
       subagents: declaresSubagentWait(own),
-      background: readBackgroundDeclaration(lastAssistantText(own)),
+      background: readBackgroundDeclaration(text),
+      agents: awaited.agents,
       archived: inactiveSeatReason(agent.id, states, tracker) !== null,
     },
     { now, stopTimer: (handle) => stopTimer(options, handle), limit: TURN_ENDED_SILENT_LIMIT, helperCheckMs: SUBAGENT_WAIT_CHECK_MS },
   );
+  if (opened === null || !holdsCheckedWait(opened)) tracker.waitChecks.delete(agent.id);
   if (opened !== null) {
-    // A declared turn with a hand-off still gives the parent what a hand-off
-    // gives; without one it gives the parent nothing, no line of either kind.
-    const parentLine: TurnEndedOutcome = handoff
-      ? await noteParentLine(agent, facts, own, records, tracker, sender, sequence, undefined, options, states)
-      : { kind: "none" };
-    // The parent send can span a close, unload, or a replacement declaration.
-    if (obsolete() || tracker.declarations.get(agent.id) !== opened) return parentLine;
-    scheduleWaitCheck(agent, opened, tracker, sender, options);
-    announceWait(tracker, agent.id);
-    return { kind: "declared", seat: agent.id, ordinal: opened.ordinal };
+    // An end that declares nothing writes the whole wait's ended row; one that
+    // declares again records here which agents' own replies ended the wait on them.
+    for (const answered of awaited.answered) {
+      const reason = `a message from ${answered} ended the wait on it`;
+      tracker.append(turnEndRow(waitRowKind("agent", "ended"), facts, agent.id, previous?.ordinal ?? 0, reason, isoWithOffset(now())));
+    }
+    return noteDeclaredEnd(tracker, agent.id, facts, opened, awaited.unrequested, {
+      handoff,
+      answeredCheck: !handoff && !external && isWaitCheckMessage(opening),
+      at: isoWithOffset(now()),
+      baseLine: composeTurnEndedLine(agent.id, facts, lastLineOfTurn(own)),
+      lineLimit: TURN_ENDED_LINE_LIMIT,
+      runLimit: TURN_ENDED_SILENT_LIMIT,
+      sendParentLine: (precomposed) =>
+        noteParentLine(agent, facts, own, records, tracker, sender, sequence, undefined, options, states, precomposed),
+      armCheck: () => void scheduleWaitCheck(agent, opened, tracker, sender, options),
+      obsolete,
+    });
   }
 
   const unavailable = hostFactsUnavailable(options.readHost, states, agent.id);
@@ -2715,6 +2808,22 @@ export async function noteTurnEnded(
 }
 
 /**
+ * Whether the only boundary since `before` is one turn start of the seat that is
+ * still running: the turn a wake's own send started. A close, an archive, a
+ * shutdown or a second start is none.
+ */
+function wakeOwnTurn(tracker: TurnEndedTracker, seat: string, epoch: number, before: SeatGeneration): boolean {
+  const after = seatGeneration(tracker, seat);
+  return (
+    tracker.epoch === epoch &&
+    after.turn === before.turn + 1 &&
+    after.work === before.work + 1 &&
+    tracker.inTurn.has(seat) &&
+    !tracker.archived.has(seat)
+  );
+}
+
+/**
  * What a wait's end does for one seat: the seat's own message, or from the third
  * end on its parent's marked line (MIK-R183 rules 4 and 5). A send that fails
  * writes its row and restores no count; a boundary during the send writes none.
@@ -2744,6 +2853,8 @@ function seatWakeDelivery(
       rememberSilentEnd(tracker, agent.id, ordinal);
       return;
     }
+    const epoch = tracker.epoch;
+    const before = seatGeneration(tracker, agent.id);
     try {
       await sender.sendMessage(agent.id, message);
     } catch (error) {
@@ -2759,10 +2870,13 @@ function seatWakeDelivery(
       );
       return;
     }
-    // Rule 4/8: the send may have awaited across a turn start or a shutdown; a
-    // later generation restores no count and writes no seat-message row, so a
-    // cleared run cannot be brought back by work that began before the boundary.
-    if (obsolete()) return;
+    // Rule 4/8: the send may have awaited across a boundary; a later generation
+    // restores no count and writes no seat-message row, so a cleared run cannot be
+    // brought back by work that began before the boundary. The host starts the
+    // seat's turn on this very send, before it resolves: that one start, still
+    // running, is the wake's own and keeps the count. Whatever opened it, its end
+    // judges the run as rule 5 says.
+    if (obsolete() && !wakeOwnTurn(tracker, agent.id, epoch, before)) return;
     rememberSilentEnd(tracker, agent.id, ordinal);
     tracker.append(turnEndRow("seat-message", facts, agent.id, ordinal, "no hand-off", isoWithOffset(now())));
   };
@@ -2850,6 +2964,7 @@ export function cleanupSeatWaits(tracker: TurnEndedTracker, scheduling: TurnEndS
   }
   syncProviderLimitCheck(tracker);
   tracker.silentEnds.clear();
+  tracker.waitChecks.clear();
   tracker.turnMarks.clear();
   // MIK-R216 rule 4: a declared wait is the plugin's own state and is not carried
   // across a reload; the seat's next end is judged anew.

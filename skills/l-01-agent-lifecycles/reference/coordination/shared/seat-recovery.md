@@ -4,7 +4,7 @@ This file gives managers, Architects and Orchestrators acting within their assig
 
 ## Recover an idle or unfinished seat
 
-When every agent of a leaf is idle, read each agent's last lines. If a turn ended silently while helpers or a process it started still run, tell that seat to collect its results and finish. A valid declared helper or background wait (`WAITING FOR SUBAGENTS:` or `WAITING FOR BACKGROUND:`) remains a wait until its next undeclared end.
+When every agent of a leaf is idle, read each agent's last lines. If a turn ended silently while helpers or a process it started still run, tell that seat to collect its results and finish. A valid declared helper, background or agent wait (`WAITING FOR SUBAGENTS:`, `WAITING FOR BACKGROUND:` or `WAITING FOR <agent>:`) remains a wait until its next undeclared end.
 
 ## Preserve stopped seats and replacement work
 

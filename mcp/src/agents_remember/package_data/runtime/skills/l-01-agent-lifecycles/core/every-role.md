@@ -12,9 +12,9 @@ Architect, Orchestrator, Manager: Use `retire_child` on other seats. Architects 
 
 ## Parallel work and waiting
 
-Parallelize independent work (serial landing, no cap). Never poll, watch, or timer-loop; answer wakes first. End waits with `WAITING FOR SUBAGENTS:` or `WAITING FOR BACKGROUND:` (process, id/log, expected end), sending no parent progress `role_message`. `held` = queued; never resend, withdraw via `withdraw_held_message_id`, open supplied artifacts first.
+Parallelize independent work (serial landing, no cap). Never poll, watch, or timer-loop; answer wakes first. End waits with `WAITING FOR SUBAGENTS:` or `WAITING FOR BACKGROUND:` (process, id/log, expected end; each ≤3 checks) or, after your request, `WAITING FOR <agent>:`, sending no parent progress `role_message`. `held` = queued; never resend, withdraw via `withdraw_held_message_id`, open supplied artifacts first.
 
-Architect, Orchestrator, Manager: Continue ended child turns with unfinished work and no valid wait/stop. A Manager's end line naming the working child and awaited stage declares a named wait.
+Architect, Orchestrator, Manager: Continue ended child turns with unfinished work and no valid wait/stop. A Manager's `WAITING FOR <child>:` end line naming the awaited stage declares a named wait.
 
 ## Requirements and limits
 

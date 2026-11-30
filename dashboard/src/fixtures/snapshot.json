@@ -1805,11 +1805,18 @@
           "role": "manager",
           "waitsFor": [
             "subagent",
-            "background"
+            "background",
+            "agent"
           ],
           "since": "2026-06-14T09:00:00Z",
           "checkDueAt": "2026-06-14T09:03:00Z",
-          "detail": "sim replay, pid 4242, log /var/tmp/sim/replay.log, ends about 09:20"
+          "detail": "sim replay, pid 4242, log /var/tmp/sim/replay.log, ends about 09:20",
+          "awaits": [
+            {
+              "agent": "orchestrator",
+              "detail": "the ruling on the replay window"
+            }
+          ]
         }
       ],
       "reference": {

@@ -110,7 +110,8 @@ def task_state(
     An agent works when it is in a turn (``in-turn`` or ``permission``) or
     when its open session has a running provider subagent. A task with no
     working agents is ``waiting`` while a seat's declared wait still has a check
-    to come. Otherwise it is ``paused``, with a provider limit when one applies.
+    to come or waits on another agent. Otherwise it is ``paused``, with a provider
+    limit when one applies.
     """
 
     stage = _STAGES[status]
@@ -148,20 +149,33 @@ def task_state(
 WAIT_CHECK_GRACE = timedelta(seconds=60)
 
 
-def agent_waits(agent: PublishedAgentActivity, now: datetime) -> bool:
-    """A seat that declared a wait and whose check is still to come waits; it has not stopped.
+def agent_check_pending(agent: PublishedAgentActivity, now: datetime) -> bool:
+    """A seat whose declared helper or background wait still has the plugin's check to come.
 
-    The one definition of "this agent is waiting": the task state and the stall clock read it.
-    The host still reports such a seat idle. Its wait counts only while the plugin's check is
-    armed and not past due: the check is the bound the plugin can see, since the end a seat
-    names for its process is its own words. A wait whose check went out, failed or was never
-    armed again counts no more, and the seat is judged as any idle seat.
+    The stall clock reads it as busy. The wait counts only while the check is armed and not
+    past due: the check is the bound the plugin can see, since the end a seat names for its
+    process is its own words. A wait whose check went out, failed, was capped or was never
+    armed again counts no more.
     """
 
     wait = agent.declaredWait
     if wait is None or wait.checkDueAt is None or not agent.has_open_session:
         return False
     return now < wait.checkDueAt + WAIT_CHECK_GRACE
+
+
+def agent_waits(agent: PublishedAgentActivity, now: datetime) -> bool:
+    """A seat that declared a wait it has not stopped: a check still to come, or another agent.
+
+    The one definition of "this agent is waiting", which the task state reads. The host still
+    reports such a seat idle. A wait on another agent has no check and counts while its session
+    is open; it never holds the stall clock, so a request nobody answers still stalls.
+    """
+
+    wait = agent.declaredWait
+    if wait is None or not agent.has_open_session:
+        return False
+    return "agent" in wait.waitsFor or agent_check_pending(agent, now)
 
 
 def _waiting_seats(seats: Iterable[TaskAgentActivity], now: datetime) -> list[WaitingSeat]:
@@ -178,8 +192,9 @@ def _waiting_seats(seats: Iterable[TaskAgentActivity], now: datetime) -> list[Wa
                 role=seat.role,
                 waitsFor=wait.waitsFor,
                 since=wait.since,
-                checkDueAt=wait.checkDueAt,
+                checkDueAt=wait.checkDueAt if agent_check_pending(seat.activity, now) else None,
                 detail=wait.detail,
+                awaits=wait.awaits or None,
             )
         )
     return waiting

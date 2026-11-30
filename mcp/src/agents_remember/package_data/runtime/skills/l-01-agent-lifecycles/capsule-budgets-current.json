@@ -6185,37 +6185,37 @@
   "derived": {
     "current_measurements": {
       "capsules": {
-        "architect/orientation": 1012,
+        "architect/orientation": 1017,
         "architect/planning": 931,
         "architect/review": 714,
         "architect/coordination": 970,
         "architect/authorized-closeout": 892,
         "architect/recovery": 747,
-        "orchestrator/orientation": 945,
+        "orchestrator/orientation": 950,
         "orchestrator/planning": 678,
         "orchestrator/review": 658,
         "orchestrator/coordination": 925,
         "orchestrator/authorized-closeout": 847,
         "orchestrator/recovery": 702,
-        "manager/orientation": 1004,
-        "manager/review": 717,
-        "manager/curation": 724,
-        "manager/coordination": 1027,
-        "manager/authorized-closeout": 906,
-        "manager/recovery": 761,
-        "worker/orientation": 528,
+        "manager/orientation": 1007,
+        "manager/review": 715,
+        "manager/curation": 722,
+        "manager/coordination": 1025,
+        "manager/authorized-closeout": 904,
+        "manager/recovery": 759,
+        "worker/orientation": 533,
         "worker/implementation": 258,
         "worker/recovery": 281,
-        "curator/orientation": 642,
+        "curator/orientation": 647,
         "curator/curation": 411,
         "curator/recovery": 367,
-        "reviewer/orientation": 621,
+        "reviewer/orientation": 626,
         "reviewer/review": 465,
         "reviewer/recovery": 374,
-        "consolidator/orientation": 677,
+        "consolidator/orientation": 682,
         "consolidator/recovery": 430,
         "consolidator/consolidation": 458,
-        "investigator/orientation": 586,
+        "investigator/orientation": 591,
         "investigator/recovery": 352,
         "bootstrap/orientation": 352,
         "bootstrap/recovery": 350,
@@ -6236,7 +6236,7 @@
         "reference/coordination/shared/closeout-recovery.md": 683,
         "reference/coordination/shared/master-state.md": 451,
         "reference/coordination/shared/requirement-design.md": 637,
-        "reference/coordination/shared/seat-recovery.md": 485,
+        "reference/coordination/shared/seat-recovery.md": 489,
         "reference/coordination/shared/third-rejected-round.md": 253,
         "reference/curator/card-formats-and-citations.md": 1934,
         "reference/curator/card-sentence-decisions.md": 344,
@@ -6271,7 +6271,7 @@
         "templates/turn-report.md": 1735
       },
       "digest": {
-        "core/every-role.md": 342
+        "core/every-role.md": 352
       },
       "ordinary_templates": {
         "templates/bootstrap-report.md": 309,
@@ -6355,16 +6355,16 @@
         "sha256": "579904c9e64af0329dc249bcd3d95cf7af4e306321f1ffce0dca1a3f89dd41af"
       },
       "skills/l-01-agent-lifecycles/core/authority.md": {
-        "size_words": 2219,
-        "sha256": "6088c2245e81fa667dd09097d221cee72e1500ad23d1ee56e1276e7a83a8c9af"
+        "size_words": 2283,
+        "sha256": "9ceeeec3272c2f883882aceaee5fdd69106c788ecca0854c2e48b8d05246c45e"
       },
       "skills/l-01-agent-lifecycles/core/digest-map.json": {
         "size_words": 16854,
-        "sha256": "bea8d5272bd6544403087c384bc6051c1d6995ac73914af7e2b9933729702c04"
+        "sha256": "864be1b27c52061303755940855b66444c7b5a94d7350f77c748042747134ab8"
       },
       "skills/l-01-agent-lifecycles/core/every-role.md": {
-        "size_words": 342,
-        "sha256": "fda58cd22dac9080d0ff8dcb93b49a20985c84c54c780be64d5a1045790dfabd"
+        "size_words": 352,
+        "sha256": "3d50abf896d33c9b23a855fdc5e41d7db598bb06fc848cbd8698ae2568bb2ac6"
       },
       "skills/l-01-agent-lifecycles/core/invariants.md": {
         "size_words": 1213,
@@ -6427,8 +6427,8 @@
         "sha256": "e7bb29395b15f82a02ba00329159ac22b85193c5ccd8127ac8475a6b02eb8d52"
       },
       "skills/l-01-agent-lifecycles/operations/orientation.md": {
-        "size_words": 490,
-        "sha256": "8db591e5b0556d517f97c7afcb38e2c41fffe77fa6eac78cacbbcf8a596eb2e5"
+        "size_words": 495,
+        "sha256": "7eeb6d6038c807e2dd5a72a5d9512a4ebc78ed2e95b45e21aba044daf8efc5d5"
       },
       "skills/l-01-agent-lifecycles/operations/planning.md": {
         "size_words": 365,
@@ -6499,8 +6499,8 @@
         "sha256": "f2d88180a31916cd671ba62e58b720ea92071c993d321b4aacc8c9e63fc7a46a"
       },
       "skills/l-01-agent-lifecycles/reference/coordination/shared/seat-recovery.md": {
-        "size_words": 485,
-        "sha256": "258f3e354e16b32f25f5b3da25b80b83fbad51229c307eca4a165ac5449a7f5c"
+        "size_words": 489,
+        "sha256": "4569d354f1ac7de419a71cab35f6b0e22618ef429cba3b2b33ad3c3e69346361"
       },
       "skills/l-01-agent-lifecycles/reference/coordination/shared/third-rejected-round.md": {
         "size_words": 253,
@@ -6655,8 +6655,8 @@
         "sha256": "57513bfaba4538a0f891156b7348891b59e82c86176237f114471cb5148220c8"
       },
       "skills/l-01-agent-lifecycles/roles/manager.md": {
-        "size_words": 630,
-        "sha256": "17b4cd9d71cfd888e08759dcf1d6bc2729e6c79b2ec6b3cee429bdb369ac26c5"
+        "size_words": 628,
+        "sha256": "07ad8dd7b7321f81fc37f3cf1eb559a6d3ebb5f7e63c8d960f83cc02da3b216a"
       },
       "skills/l-01-agent-lifecycles/roles/orchestrator.md": {
         "size_words": 570,
@@ -6743,8 +6743,8 @@
       "SKILL.md": "sha256:e7cb60f1a0cde0715476847a15043a78a2bd3f05458dfa9d40a6cb80bdc8fa87",
       "composition-manifest.json": "sha256:c6942970364040dcedba7f6b46d6d0ad69244cf2c17826cabddc39c2d745456a",
       "core/acceptance.md": "sha256:579904c9e64af0329dc249bcd3d95cf7af4e306321f1ffce0dca1a3f89dd41af",
-      "core/authority.md": "sha256:6088c2245e81fa667dd09097d221cee72e1500ad23d1ee56e1276e7a83a8c9af",
-      "core/every-role.md": "sha256:fda58cd22dac9080d0ff8dcb93b49a20985c84c54c780be64d5a1045790dfabd",
+      "core/authority.md": "sha256:9ceeeec3272c2f883882aceaee5fdd69106c788ecca0854c2e48b8d05246c45e",
+      "core/every-role.md": "sha256:3d50abf896d33c9b23a855fdc5e41d7db598bb06fc848cbd8698ae2568bb2ac6",
       "core/invariants.md": "sha256:63fec8a32ae5a69ffa7acb472707122f8eae1f9126ffda60a98c20c0fcf9d753",
       "core/launcher.md": "sha256:05279159a737e3c19903fb904805f54ec7f621d3b6368e34ebe25864935524f8",
       "core/lifecycle-frame.md": "sha256:3f73a468d32a0ca49fb6a95fa9fc71f3c22cce399224496c3016e19ab208eb5c",
@@ -6755,7 +6755,7 @@
       "operations/coordination.md": "sha256:f5ed794eb187e6e70dcf3823c12fcc41108c76df57b41a1bf2ad7103e27b8429",
       "operations/curation.md": "sha256:f952694a48f1f289768b83d84fdbbacc1025fd0ffa1a8bc176583ba7e807a723",
       "operations/implementation.md": "sha256:e7bb29395b15f82a02ba00329159ac22b85193c5ccd8127ac8475a6b02eb8d52",
-      "operations/orientation.md": "sha256:8db591e5b0556d517f97c7afcb38e2c41fffe77fa6eac78cacbbcf8a596eb2e5",
+      "operations/orientation.md": "sha256:7eeb6d6038c807e2dd5a72a5d9512a4ebc78ed2e95b45e21aba044daf8efc5d5",
       "operations/planning.md": "sha256:5547e457584e1695b15765bb3fcf040d8a7de9977963babdf5577ebac695d901",
       "operations/recovery.md": "sha256:fece846df49e0dce8225ee1a65b71b20abf0689bad75558882217a09b0fc146d",
       "operations/review.md": "sha256:ba4a13841a23d297cc8d32f1ca51ce110f724b7dcdd866e5b53da78eacb0508f",
@@ -6771,7 +6771,7 @@
       "reference/coordination/shared/closeout-recovery.md": "sha256:f41e7003afce037ed3c8421555aee57235605f0c38526291b181555113ed2d38",
       "reference/coordination/shared/master-state.md": "sha256:3677fee92b7b02dac56adf143fff31b15109b9ff5fab1088709ac85a437f0c0a",
       "reference/coordination/shared/requirement-design.md": "sha256:f2d88180a31916cd671ba62e58b720ea92071c993d321b4aacc8c9e63fc7a46a",
-      "reference/coordination/shared/seat-recovery.md": "sha256:258f3e354e16b32f25f5b3da25b80b83fbad51229c307eca4a165ac5449a7f5c",
+      "reference/coordination/shared/seat-recovery.md": "sha256:4569d354f1ac7de419a71cab35f6b0e22618ef429cba3b2b33ad3c3e69346361",
       "reference/coordination/shared/third-rejected-round.md": "sha256:f304cbbd3f0a635da3f3124db3744aa1e8beb4118f5c66d37cf9a91bb472c082",
       "reference/curator/card-formats-and-citations.md": "sha256:42989e84a4f00a01b50c77e2c22b03a07315de3561eb230e72f893b3c1f0afb3",
       "reference/curator/card-sentence-decisions.md": "sha256:863cb4688aa375d1303459951d9ddb9d69ec9833d42d62238aa18dc9d776263c",
@@ -6808,7 +6808,7 @@
       "roles/consolidator.md": "sha256:55089946596c80e4a8c8de417adac29f9a29f725ece80996414d01ea8b8a0bb8",
       "roles/curator.md": "sha256:ed43e6c329a45b41e309c91e8bc0fba6bf1dd52be51d82385f33223627e087bc",
       "roles/investigator.md": "sha256:57513bfaba4538a0f891156b7348891b59e82c86176237f114471cb5148220c8",
-      "roles/manager.md": "sha256:17b4cd9d71cfd888e08759dcf1d6bc2729e6c79b2ec6b3cee429bdb369ac26c5",
+      "roles/manager.md": "sha256:07ad8dd7b7321f81fc37f3cf1eb559a6d3ebb5f7e63c8d960f83cc02da3b216a",
       "roles/orchestrator.md": "sha256:35061894452db0bee7830d570ee580a92a91cbd7e7c770bee4280c220fd323c9",
       "roles/reviewer.md": "sha256:92b2cc126f5fbc165925d52d6013918c48cb36ad480eebf2637de54ff61f8e45",
       "roles/worker.md": "sha256:1c7ddee0218a8b19e29ec2c199708d9b0e7b3175c86cb27b69cd4c89d18f0d39",
