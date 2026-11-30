@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import os
-from asyncio import wait_for
-from collections.abc import Mapping
+import signal
+from asyncio import timeout, wait_for
+from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from time import monotonic_ns
@@ -29,13 +30,30 @@ _INITIALIZE_TIMEOUT = 60
 # The full quality call took up to 86 seconds on the measured base. Leave ample
 # room for slower runners while still diagnosing a call that never completes.
 _CALL_TIMEOUT = 300
+# The whole session, server start to server exit, took 600 s on 2026-11-30 with a load
+# average of 24 on 20 cores: its three quality calls took 77-146 s and its six writes 24-48 s.
+# Three times that leaves room for a busier runner and still ends a session that stalls.
+_SESSION_TIMEOUT = 1800
 _CYCLES = (1, 2, 3)
-_CHILD = """
+_CLIENT_PID = "AR_TEST_MEMORY_CLIENT_PID"
+_CHILD = f"""
+import ctypes
+import os
+import signal
+
+# A server reads its closed stdin only after the call in progress, so a test process killed from
+# outside would leave it working for minutes. The kernel ends it with the test process instead.
+_PR_SET_PDEATHSIG = 1
+if ctypes.CDLL(None, use_errno=True).prctl(_PR_SET_PDEATHSIG, signal.SIGKILL) != 0:
+    raise OSError(ctypes.get_errno(), "prctl(PR_SET_PDEATHSIG) failed")
+if os.getppid() != int(os.environ["{_CLIENT_PID}"]):
+    raise SystemExit("The test process ended before its server started")
+
 from agents_remember.application.runtime import startup
 from agents_remember.mcp.server import main
 
 # The discovery sweep belongs to the installation, outside this test's world.
-startup.reconcile_outside_scratch_roots = lambda: {"removed": [], "reported": []}
+startup.reconcile_outside_scratch_roots = lambda: {{"removed": [], "reported": []}}
 raise SystemExit(main())
 """
 
@@ -123,9 +141,13 @@ def _read_object(path: Path) -> Payload:
     return _object(json.loads(path.read_bytes()), str(path))
 
 
+def _stat_fields(pid: int) -> list[str]:
+    # The fields after the command, which may contain spaces or parentheses.
+    return (Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
+
+
 def _start_ticks(pid: int) -> str:
-    # The command field may contain spaces or parentheses.
-    return (Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()[19]
+    return _stat_fields(pid)[19]
 
 
 def _cgroup_path(pid: int) -> Path | None:
@@ -148,6 +170,24 @@ def _server_process(fixture: Fixture) -> _ServerProcess:
     scope = _cgroup_path(pid)
     assert scope == _cgroup_path(os.getpid()), "The native server left the runner's cgroup"
     return _ServerProcess(pid, start_ticks, scope)
+
+
+def _end_server(process: _ServerProcess | None) -> None:
+    """Fail, after killing its process group, when the server outlived the transport's shutdown.
+
+    This check runs only when the test itself ends. A test process killed from outside never
+    reaches it; the parent-death signal the child sets at start ends the server in that case.
+    """
+    if process is None:
+        return
+    try:
+        fields = _stat_fields(process.pid)
+    except FileNotFoundError:
+        return
+    if fields[19] != process.start_ticks or fields[0] == "Z":
+        return
+    os.killpg(process.pid, signal.SIGKILL)
+    raise AssertionError(f"The native server {process.pid} outlived its session and was killed")
 
 
 def _memory_kib(process: _ServerProcess) -> dict[str, int]:
@@ -194,6 +234,7 @@ def _child_parameters(fixture: Fixture, source: Path) -> StdioServerParameters:
             "XDG_DATA_HOME": str(fixture.root / "child" / "data"),
             "XDG_STATE_HOME": str(fixture.root / "child" / "state"),
             "TMPDIR": str(fixture.root / "child" / "tmp"),
+            _CLIENT_PID: str(os.getpid()),
         },
         cwd=fixture.root,
     )
@@ -259,20 +300,44 @@ def _response_fields(answer: Payload) -> Payload:
 
 
 @dataclass
+class _Progress:
+    """The stage a session is in, named by a timeout, and the server it must end."""
+
+    stage: str = "starting the server and initializing the session"
+    server: _ServerProcess | None = None
+
+
+async def _answer[T](awaitable: Awaitable[T], seconds: int, stage: str) -> T:
+    try:
+        return await wait_for(awaitable, timeout=seconds)
+    except TimeoutError as error:
+        raise AssertionError(f"No answer within {seconds} s while {stage}") from error
+
+
+def _call_stage(tool: str, meta: _CallMeta) -> str:
+    if "cycle" in meta:
+        where = f"cycle {meta['cycle']} position {meta['position']}"
+        return f"calling {tool} {meta['variant']} at {where}"
+    return f"calling {tool} for the {meta['phase']}"
+
+
+@dataclass
 class _CallCapture:
     session: ClientSession
     process: _ServerProcess
     output: TextIO
     log_root: Path
+    progress: _Progress
 
     def emit(self, receipt: Mapping[str, object]) -> None:
         self.output.write(json.dumps(dict(receipt), sort_keys=True) + "\n")
 
     async def call(self, tool: str, arguments: Payload, meta: _CallMeta) -> Payload:
         identity = {"tool": tool, "pid": self.process.pid, **meta}
+        stage = self.progress.stage = _call_stage(tool, meta)
         started = monotonic_ns()
         self.emit({"event": "call-start", **identity})
-        result = await wait_for(self.session.call_tool(tool, arguments), timeout=_CALL_TIMEOUT)
+        result = await _answer(self.session.call_tool(tool, arguments), _CALL_TIMEOUT, stage)
         reading: _CallReading = {
             "elapsed_ns": monotonic_ns() - started,
             "memory_kib": _memory_kib(self.process),
@@ -433,27 +498,44 @@ async def _run_cycles(fixture: Fixture, capture: _CallCapture) -> None:
             # A write ends the cycle. The next cycle opens a new read plan for its memory tree.
 
 
-async def run_selection(fixture: Fixture, source: Path, capture: Path) -> None:
-    """Capture the binding and three identical selections on one native session."""
-
-    capture.mkdir()
-    source = source.resolve(strict=True)
+async def _drive(fixture: Fixture, source: Path, capture: Path, progress: _Progress) -> None:
     parameters = _child_parameters(fixture, source)
     with (
         (capture / "server.stderr").open("x", encoding="utf-8") as stderr,
         (capture / "calls.jsonl").open("x", encoding="utf-8", buffering=1) as output,
     ):
+        # Leaving the client stops the server on every path: it closes stdin, then ends the
+        # server's process group with SIGTERM and SIGKILL, each after a bounded wait.
         async with (
             stdio_client(parameters, errlog=stderr) as (reader, writer),
             ClientSession(reader, writer) as session,
         ):
-            await wait_for(session.initialize(), timeout=_INITIALIZE_TIMEOUT)
-            process = _server_process(fixture)
+            await _answer(session.initialize(), _INITIALIZE_TIMEOUT, progress.stage)
+            process = progress.server = _server_process(fixture)
             (capture / "server.pid").write_text(f"{process.pid}\n", encoding="utf-8")
-            recorder = _CallCapture(session, process, output, fixture.logs)
+            recorder = _CallCapture(session, process, output, fixture.logs, progress)
             info = await recorder.call("server_info", {}, {"phase": "binding"})
             (capture / "server-info.json").write_text(
                 json.dumps(info, indent=2, sort_keys=True) + "\n", encoding="utf-8"
             )
             _bind_server(info, process, fixture, source)
             await _run_cycles(fixture, recorder)
+            progress.stage = "closing the session and stopping the server"
+
+
+async def run_selection(fixture: Fixture, source: Path, capture: Path) -> None:
+    """Capture the binding and three identical selections on one bounded native session."""
+
+    capture.mkdir()
+    progress = _Progress()
+    bound = timeout(_SESSION_TIMEOUT)
+    try:
+        async with bound:
+            await _drive(fixture, source.resolve(strict=True), capture, progress)
+    except TimeoutError as error:
+        if not bound.expired():
+            raise
+        message = f"The native session passed its {_SESSION_TIMEOUT} s bound while {progress.stage}"
+        raise AssertionError(message) from error
+    finally:
+        _end_server(progress.server)
