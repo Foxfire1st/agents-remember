@@ -14,6 +14,7 @@ from agents_remember.worktrees.sync_transaction_authority import (
     side_record,
     sync_contract_kind,
 )
+from agents_remember.worktrees.sync_transaction_git import park_stash_message
 from agents_remember.worktrees.sync_transaction_state import (
     SyncOperationRecord,
     SyncOperationStore,
@@ -129,28 +130,24 @@ def _adopt_orphaned_park(
     worktree = Path(side.worktree)
     if len(orphans) > 1:
         return _refuse_orphaned_park(side, orphans, fetch)
-    ref, _commit = orphans[0]
-    parent = run_git(worktree, ["rev-parse", "--verify", f"{ref}^1"])
+    # The entry is read by its listed commit, never again by its position: another
+    # worktree's push or pop moves positions on the shared stack.
+    _ref, commit = orphans[0]
+    parent = run_git(worktree, ["rev-parse", "--verify", f"{commit}^1"])
     if parent.returncode != 0 or parent.stdout.strip() != side.preSyncHead:
         return _refuse_orphaned_park(side, orphans, fetch)
-    shown = run_git(worktree, ["stash", "show", "--name-only", ref])
+    shown = run_git(worktree, ["stash", "show", "--name-only", commit])
     if shown.returncode != 0:
         return _refuse_orphaned_park(side, orphans, fetch)
     paths = [line for line in shown.stdout.splitlines() if line.strip()]
     return side.model_copy(
         update={
             "wipState": "parked",
-            "wipStash": _stash_commit(worktree, ref),
+            "wipStash": commit,
             "wipPaths": tuple(paths[:WIP_PATH_SAMPLE_LIMIT]),
             "wipPathCount": len(paths),
         }
     )
-
-
-def _stash_commit(worktree: Path, ref: str) -> str:
-    """The commit the stash entry names (the shape the journal keeps)."""
-    resolved = run_git(worktree, ["rev-parse", "--verify", ref])
-    return resolved.stdout.strip() if resolved.returncode == 0 else ref
 
 
 def _refuse_orphaned_park(
@@ -179,7 +176,4 @@ def _refuse_orphaned_park(
 def _wip_stash_message(contract: WorktreeContract, side: SyncSideRecord) -> str:
     """A stash message a human can find: the operation, the side, and the exact contract."""
 
-    return (
-        f"agents-remember worktree_sync parked {side.side} WIP for {contract.task_id} "
-        f"({contract.contract_path.as_posix()})"
-    )
+    return park_stash_message(side.side, contract.task_id, contract.contract_path.as_posix())
