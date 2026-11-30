@@ -47,6 +47,7 @@ from agents_remember.memory.knowledge.connection import create_or_validate_schem
 from agents_remember.memory.knowledge.read_anchor_memo import BoundedMemo
 from agents_remember.memory.knowledge_index import projection
 from agents_remember.memory.knowledge_index.fts import populate_fts
+from agents_remember.memory.knowledge_index.parse_cache import ParseCache
 from agents_remember.memory.knowledge_index.record_standing import RecordStanding, StandingDeriver
 from agents_remember.memory.knowledge_index.schema import (
     INDEX_DDL,
@@ -149,7 +150,12 @@ class ParsedTree:
 
 @dataclass(frozen=True)
 class BuildReport:
-    """What one build indexed: the tree key, the state and every problem, by path."""
+    """What one build indexed: the tree key, the state and every problem, by path.
+
+    The parse counts are the build's proof that it was cheap: a document served from the parse
+    store is a hit, a document parsed here is a miss, and ``parse_cache_bytes`` is what the store
+    retained when the build finished.
+    """
 
     key: str
     state: str
@@ -158,6 +164,9 @@ class BuildReport:
     record_count: int
     entry_count: int
     history_row_count: int
+    parse_hits: int = 0
+    parse_misses: int = 0
+    parse_cache_bytes: int = 0
 
 
 DOCUMENT_PARSES: BoundedMemo[bytes, FileModel] = BoundedMemo.by_retained_bytes(
@@ -179,29 +188,41 @@ def kept_document_parses() -> Iterator[None]:
         _KEEPING.reset(token)
 
 
-def _reader(data: bytes) -> Callable[[str], FileModel]:
-    """How one file's text becomes its model: parsed, or the model its exact bytes were parsed to."""
+def _reader(
+    path: str, blob: str | None, data: bytes, parse_cache: ParseCache | None
+) -> Callable[[str], FileModel]:
+    """How one file's text becomes its model: the parse store, the in-process memo, or a parse."""
 
-    if not _KEEPING.get():
+    if not _KEEPING.get() and parse_cache is None:
         return parse_document_text
+    memo_key = hashlib.sha256(data).digest()
+    digest = memo_key.hex()
 
     def read(text: str) -> FileModel:
-        key = hashlib.sha256(data).digest()
-        remembered = DOCUMENT_PARSES.get(key)
-        if remembered is not None:
-            return remembered[0]
-        document = parse_document_text(text)
-        DOCUMENT_PARSES.put(key, document)
+        if _KEEPING.get():
+            remembered = DOCUMENT_PARSES.get(memo_key)
+            if remembered is not None:
+                return remembered[0]
+        document = None
+        if parse_cache is not None and blob is not None:
+            document = parse_cache.get(blob, path, digest)
+        if document is None:
+            document = parse_document_text(text)
+            if parse_cache is not None and blob is not None:
+                parse_cache.put(blob, path, digest, document)
+        if _KEEPING.get():
+            DOCUMENT_PARSES.put(memo_key, document)
         return document
 
     return read
 
 
-def parse_tree(snapshot: MemoryTreeSnapshot) -> ParsedTree:
+def parse_tree(snapshot: MemoryTreeSnapshot, parse_cache: ParseCache | None = None) -> ParsedTree:
     """Parse every indexed JSON file of ``snapshot``; a file that fails is a problem, not an error.
 
     Markdown prose companions ride along as bytes for worklist comparison (MIK-R53) and are
-    never parsed here.
+    never parsed here. With a parse store, every document is looked up by its blob and path before
+    it is parsed, and a document this build parsed is kept for the next one.
     """
 
     parsed = ParsedTree()
@@ -209,17 +230,27 @@ def parse_tree(snapshot: MemoryTreeSnapshot) -> ParsedTree:
         if path.endswith(".md"):
             continue
         data = snapshot.files[path]
+        blob = snapshot.blob_id(path) if parse_cache is not None else None
         try:
-            _parse_file(parsed, path, data.decode("utf-8"), _reader(data))
+            _parse_file(parsed, path, data.decode("utf-8"), _reader(path, blob, data, parse_cache))
         except (UnicodeDecodeError, ValueError) as error:
             parsed.problems.append((path, _first_line(error)))
     return parsed
 
 
-def build_index(snapshot: MemoryTreeSnapshot, destination: Path) -> BuildReport:
-    """Write the index of ``snapshot`` to ``destination`` (a new file) and report what it holds."""
+def build_index(
+    snapshot: MemoryTreeSnapshot,
+    destination: Path,
+    *,
+    parse_cache: ParseCache | None = None,
+) -> BuildReport:
+    """Write the index of ``snapshot`` to ``destination`` (a new file) and report what it holds.
 
-    parsed = parse_tree(snapshot)
+    ``parse_cache`` is the persistent parse store this build reads and fills; the index's own
+    content never depends on it, so a store that refuses every entry costs time and nothing else.
+    """
+
+    parsed = parse_tree(snapshot, parse_cache)
     states = _revision_states(parsed, snapshot.repository)
     standings = record_standings(parsed, states)
     connection = apsw.Connection(str(destination))
@@ -239,6 +270,8 @@ def build_index(snapshot: MemoryTreeSnapshot, destination: Path) -> BuildReport:
         connection.execute("COMMIT")
     finally:
         connection.close()
+    if parse_cache is not None:
+        parse_cache.flush()
     return BuildReport(
         key=snapshot.key,
         state=parsed.state,
@@ -247,14 +280,22 @@ def build_index(snapshot: MemoryTreeSnapshot, destination: Path) -> BuildReport:
         record_count=len(parsed.records),
         entry_count=len(parsed.entries),
         history_row_count=sum(len(history.rows) for history in parsed.history_files.values()),
+        parse_hits=0 if parse_cache is None else parse_cache.hits,
+        parse_misses=0 if parse_cache is None else parse_cache.misses,
+        parse_cache_bytes=0 if parse_cache is None else parse_cache.retained_bytes,
     )
 
 
 def _revision_states(parsed: ParsedTree, repository: Path | None = None) -> RevisionStates:
-    matches = reviewed_content(repository) if repository is not None else None
-    return RevisionStates.of(
-        parsed.history_files.values(), parsed.converted_reviews, review_content_matches=matches
-    )
+    """The tree's history states, with its review proofs read in one batch when it names a repo."""
+
+    states = RevisionStates.of(parsed.history_files.values(), parsed.converted_reviews)
+    if repository is not None:
+        states.review_content_matches = reviewed_content(
+            repository,
+            states.review_content_requests(indexed.record for indexed in parsed.records.values()),
+        )
+    return states
 
 
 def record_standings(

@@ -186,6 +186,48 @@ class RevisionStates:
                 states._index_row(key, row, listed)
         return states
 
+    def review_content_requests(
+        self, records: Iterable[KnowledgeRecord] = ()
+    ) -> frozenset[tuple[str, str]]:
+        """Every (tree, record) pair whose exact content resolving here could read.
+
+        A proof is checked for the record a resolution is about, at the tree its review fact names,
+        and only for a revision some writing, kept or read row named. Resolving one revision also
+        consults the review of the writing owner named by its writer stamp (its first attempt), so
+        that owner's fact is requested too, for the same record -- and a record carrying a writer is
+        resolved under it, so its own owner's fact is requested as well. Answering the pairs up
+        front lets the caller read those blobs in one exchange instead of one process per proof; a
+        pair missing from here costs a single read later, never a different answer.
+        """
+
+        pairs: set[tuple[str, str]] = set()
+        for key, named in self._request_keys(records).items():
+            fact = self._review(key)
+            if fact is None or fact.tree is None:
+                continue
+            pairs.update((fact.tree, record) for record in named)
+        return frozenset(pairs)
+
+    def _request_keys(self, records: Iterable[KnowledgeRecord]) -> dict[_FileKey, set[str]]:
+        """The files a resolution could consult, each with the records it would check them for."""
+
+        wanted: dict[_FileKey, set[str]] = {}
+        for (record, _revision), written in self.written_by.items():
+            for key, row in written:
+                wanted.setdefault(key, set()).add(record)
+                owner = row.writer.owner_id if row.writer is not None else None
+                if owner is not None:
+                    wanted.setdefault(_FileKey(owner, 1), set()).add(record)
+        for rows in (self.writing_rows, self.kept_rows):
+            for (record, _revision), keys in rows.items():
+                for key in keys:
+                    wanted.setdefault(key, set()).add(record)
+        for record in records:
+            owner = record.writer.owner_id if record.writer is not None else None
+            if owner is not None:
+                wanted.setdefault(_FileKey(owner, 1), set()).add(record.id)
+        return wanted
+
     def _index_row(self, key: _FileKey, row: HistoryRow, listed: frozenset[str]) -> None:
         revision = getattr(row, "revision", None)
         if not isinstance(revision, int) or row.disposition == UNRESOLVED:

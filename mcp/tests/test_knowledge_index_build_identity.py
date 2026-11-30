@@ -22,10 +22,12 @@ from agents_remember.errors import LockCapabilityError
 from agents_remember.kernel.file_lock import LockAcquisitionTimeout, lock_path_for
 from agents_remember.memory.knowledge_index import build as builder
 from agents_remember.memory.knowledge_index import cache as module
+from agents_remember.memory.knowledge_index import parse_cache as parse_caches
 from agents_remember.memory.knowledge_index import query as query_module
 from agents_remember.memory.knowledge_index.budget import WorkingSetBudget
 from agents_remember.memory.knowledge_index.build import BuildReport, build_index
 from agents_remember.memory.knowledge_index.cache import KnowledgeIndexCache
+from agents_remember.memory.knowledge_index.parse_cache import ParseCache
 from agents_remember.memory.knowledge_index.query import KnowledgeIndex
 from agents_remember.memory.knowledge_index.schema import RECORD_MODEL_REVISION
 from agents_remember.memory.knowledge_index.tree import MemoryTreeError, MemoryTreeSnapshot
@@ -214,11 +216,13 @@ def test_eight_cold_callers_share_one_build(
         lock_attempts.append(resource_path)
         raise lock_failure("the cache lock could not be acquired")
 
-    def slow_build(snapshot: MemoryTreeSnapshot, path: Path) -> BuildReport:
+    def slow_build(
+        snapshot: MemoryTreeSnapshot, path: Path, *, parse_cache: ParseCache | None = None
+    ) -> BuildReport:
         builds.append(path)
         build_started.set()
         assert release_build.wait(HANG_GUARD_SECONDS)
-        return build_index(snapshot, path)
+        return build_index(snapshot, path, parse_cache=parse_cache)
 
     if lock_failure is not None:
         monkeypatch.setattr(module, "exclusive_file_lock", refuse_lock)
@@ -234,8 +238,9 @@ def test_eight_cold_callers_share_one_build(
     _assert_build_quiescent(directory)
     assert len(builds) == 1
     if lock_failure is not None:
-        # One builder takes its own destination lock and then the one directory guard; the
-        # seven callers that join it add no attempt of their own.
+        # One builder takes its own destination lock and then the one directory guard; the seven
+        # callers that join it add no attempt of their own. The parse store's own write lock is a
+        # different resource and a different door, so it is not counted here.
         destination = KnowledgeIndexCache(directory).path_for(module.directory_key(memory))
         assert [path.name for path in lock_attempts] == [
             module._build_lock_path(destination).name,
@@ -262,12 +267,14 @@ def test_two_destinations_build_at_once_under_their_own_locks(
     both_building = Barrier(2, timeout=HANG_GUARD_SECONDS)
     events: list[tuple[str, str]] = []
 
-    def overlapping_build(snapshot: MemoryTreeSnapshot, path: Path) -> BuildReport:
+    def overlapping_build(
+        snapshot: MemoryTreeSnapshot, path: Path, *, parse_cache: ParseCache | None = None
+    ) -> BuildReport:
         events.append(("start", snapshot.key))
         # A broken barrier (one side never arrived) raises, so a shared lock fails this test.
         both_building.wait(HANG_GUARD_SECONDS)
         try:
-            return build_index(snapshot, path)
+            return build_index(snapshot, path, parse_cache=parse_cache)
         finally:
             events.append(("end", snapshot.key))
 
@@ -313,7 +320,9 @@ def test_failed_build_reaches_all_waiters_and_a_later_lookup_rebuilds(
             followers.release()
             return super().result(timeout)
 
-    def fail_build(_snapshot: MemoryTreeSnapshot, path: Path) -> BuildReport:
+    def fail_build(
+        _snapshot: MemoryTreeSnapshot, path: Path, *, parse_cache: ParseCache | None = None
+    ) -> BuildReport:
         builds.append(path)
         assert release_build.wait(HANG_GUARD_SECONDS)
         raise LockCapabilityError("failure inside the index build")
@@ -383,11 +392,11 @@ mode, directory, memory = sys.argv[1:]
 if mode == "builder":
     build = module.build_index
 
-    def slow_build(snapshot, path):
+    def slow_build(snapshot, path, *, parse_cache=None):
         path.touch()
         print(json.dumps(["builder entered", str(path)]), flush=True)
         sys.stdin.readline()
-        return build(snapshot, path)
+        return build(snapshot, path, parse_cache=parse_cache)
 
     module.build_index = slow_build
 else:
@@ -490,8 +499,10 @@ def test_eviction_keeps_registered_and_ambiguous_current_pid_temps(
     ambiguous = _temp_path(cache.directory, os.getpid())
     ambiguous.touch()
 
-    def evict_during_build(snapshot: MemoryTreeSnapshot, path: Path) -> BuildReport:
-        report = build_index(snapshot, path)
+    def evict_during_build(
+        snapshot: MemoryTreeSnapshot, path: Path, *, parse_cache: ParseCache | None = None
+    ) -> BuildReport:
+        report = build_index(snapshot, path, parse_cache=parse_cache)
         cache.evict()
         assert path.is_file()
         assert ambiguous.is_file()
@@ -609,5 +620,9 @@ def test_unknown_build_private_files_support_real_reads_and_are_not_shared(
     first.evict()
     assert not list(first.directory.glob("*.sqlite"))
     # A lock file is never removed: another caller may hold its descriptor, so only the empty
-    # per-destination build locks and the directory guard stay behind.
-    assert all(path.name.endswith(".lock") for path in first.directory.iterdir())
+    # per-destination build locks, the directory guard and the parse store's own file stay behind;
+    # that file is not an index and no pass of this budget counts it.
+    assert all(
+        path.name.endswith(".lock") or path.name == parse_caches.STORE_NAME
+        for path in first.directory.iterdir()
+    )
