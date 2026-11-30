@@ -27,6 +27,9 @@ export default defineConfig({
     globals: true,
     testTimeout: 120_000,
     hookTimeout: 120_000,
+    // Vitest 5 clears mock call history before every test by default; this suite keeps
+    // Vitest 4's mock-history semantics so the runner upgrade changes no test behavior.
+    clearMocks: false,
     // Unbounded forks saturated this shared host and drove it into swap; keep every
     // config-backed run at the measured safe ceiling.
     maxWorkers: 2,
