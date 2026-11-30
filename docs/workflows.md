@@ -178,7 +178,10 @@ closed-out task on the branch of its master. Its `strategy` is `ff-only` (the de
 closeout. When it has, `ff-only` refuses with `blocked-non-ff` and names the repair:
 `worktree_sync` for the task, then a new closeout; `replay` answers
 `integration-resolution-planning-required` and asks for your decision. The landing runs inside the
-call. A call with `dry_run` shows the result first. When the landing is blocked, the next attempt
+call. A call with `dry_run` shows the result first. A leaf landing also asks, out of band, for the
+master's new memory tip -- the next leaf's base -- to be built as a knowledge index; the request
+runs in a bounded child, the landing never waits on it, and its answer does not depend on it (see
+[the knowledge index](concepts.md#knowledge-index)). When the landing is blocked, the next attempt
 needs your decision.
 
 Three more tools belong to the landing:
