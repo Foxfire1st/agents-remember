@@ -16,10 +16,9 @@ One installation has one host: one installed copy, one home folder and one liste
 
 Two calls and one terminal run install the host.
 
-- The first [Bootstrap call](concepts.md#bootstrap-call),
-  `role_start(role="bootstrap", request_id="<a UUID>")`, made in a chat of the harness in which
-  you registered the tool server. It writes the host's settings when the settings file holds
-  none, installs the host, starts it and checks that the plug-in is loaded.
+- The first [Bootstrap start](concepts.md#bootstrap-start), made from the dashboard's role
+  launcher, chooses the role Bootstrap and presses "Start". It writes the host's settings when the
+  settings file holds none, installs the host, starts it and checks that the plug-in is loaded.
   [Getting Started](getting-started.md) tells the whole first run.
 - The tool `runtime_install`. When the settings file holds a `paseoRuntime` block, the call
   installs what is missing and starts a stopped host. Without the block it reports
@@ -61,7 +60,7 @@ configuration `config.json`, its process record `paseo.pid`, the host's own file
 `agents-remember/` with the files Agents Remember keeps there.
 [Runtime Layout](reference/runtime-layout.md) lists those files.
 
-The two `paseoRuntime` places are the values the first Bootstrap call writes. That call follows
+The two `paseoRuntime` places are the values the first Bootstrap start writes. That call follows
 `XDG_DATA_HOME` and `XDG_STATE_HOME` when they are set.
 
 ## Ports
@@ -75,7 +74,7 @@ Both addresses are on the local machine only.
 
 **When the host's port is held.** Before a start, Agents Remember tests whether the listen address
 can be bound. When another program holds the port, nothing is started and the report names
-`listen_port_in_use`: "no other port is chosen and no daemon is left running". A Bootstrap call
+`listen_port_in_use`: "no other port is chosen and no daemon is left running". A Bootstrap start
 then answers with `"ok": false`, `"status": "refused"`, `"refusal": "launch-refused"`,
 `"preparationStatus": "host-provision-failed"` and a `nextAction`. The reason is the `detail`,
 which names the stage that failed; a `detail` that is too long for the answer stands in the file
@@ -83,12 +82,12 @@ that `log` names. The call wrote the block
 `paseoRuntime` into the settings file before it tried to start the host. Free the port, or edit
 that block by hand: change `paseoRuntime.listen` and each `frameBaseUrl` in `paseoRuntime.embed`
 to the new address, and leave each `dashboardOrigin`, which names the dashboard, as it is. Then
-make the call again with the same `request_id`.
+press "Retry" in the role launcher, which repeats the same saved start.
 
 **When the dashboard's port is held.** The dashboard chooses no other port either.
 `agents-remember dashboard --daemon` reports `failed` with the end of the dashboard's log, or with
-the log's path, and exits with status 1. A Bootstrap call still starts its role agent; its answer carries
-`"dashboardAddress": null` and the reason in `dashboardAddressDetail`.
+the log's path, and exits with status 1. A Bootstrap start from a running dashboard still starts
+its role agent; the dashboard is already open.
 
 ## See its state
 
@@ -143,7 +142,7 @@ is not running:
 - a start of the tool server when `dashboard.autoStart` is `true` in the settings file: once in
   each tool-server process, after the harness asked for the tool list or called a tool;
 - the tool `runtime_install`;
-- a Bootstrap call of `role_start`;
+- a Bootstrap start from the dashboard;
 - `agents-remember paseo provision --config <settings file>`.
 
 A dashboard start installs nothing. For a host that is not installed it prints "run
@@ -154,14 +153,14 @@ the starts above brings the host up.
 
 ## When a restart is owed
 
-`runtime_install` and a Bootstrap call keep a running host running, so that its role agents go on.
+`runtime_install` and a Bootstrap start keep a running host running, so that its role agents go on.
 Some changes reach only a host that starts anew. The two calls then change nothing in the running
 host and report that a restart is owed.
 
 | Where you see it | What it says |
 | --- | --- |
 | answer of `runtime_install` | `host.restartRequired` with the reasons, and a `message` that names `agents-remember paseo provision --config <settings file>` |
-| answer of a Bootstrap call | the refusal `launch-refused` with `"preparationStatus": "host-restart-required"` |
+| answer of a Bootstrap start | the refusal `launch-refused` with `"preparationStatus": "host-restart-required"` |
 | `agents-remember dashboard --status` | for a host on another Node, version or listen address, the host line names `agents-remember paseo provision --config <settings file>` |
 | `agents-remember paseo status` | `restartRequired` holds `node` for a host on another Node, and `restartRemedy` names `agents-remember paseo provision --config <settings file>` |
 
@@ -221,7 +220,7 @@ The block holds the host's settings. It stands in the settings file,
 `~/.config/agents-remember/agents-remember-settings.json`, the file the tool server is given with
 `--config`. It does not stand in the user settings file.
 
-The first Bootstrap call writes the block once, when the settings file holds none. Agents Remember
+The first Bootstrap start writes the block once, when the settings file holds none. Agents Remember
 never rewrites an existing block. Later changes are yours to make by hand.
 
 Agents Remember reads the block each time it needs it, so an edit needs no restart of the tool
@@ -248,7 +247,7 @@ The block is optional as a whole. When it is present, the five keys of this tabl
 and an unknown key is refused. A key `version` is accepted and chooses nothing: the build installs
 the host version that it pins.
 
-| Key | Meaning | Value the first Bootstrap call writes |
+| Key | Meaning | Value the first Bootstrap start writes |
 | --- | --- | --- |
 | `installPrefix` | absolute folder that holds the host program as a private install | `~/.local/share/agents-remember/paseo/prefix` |
 | `home` | absolute folder of the host's home; every call to the host names it | `~/.local/state/agents-remember/paseo` |
@@ -302,7 +301,7 @@ The host lists `Default`, `Accept edits`, `Auto` and `Plan`. The witness exercis
 
 ### When the dashboard port changes
 
-The `embed` list names the dashboard by its origin. The first Bootstrap call writes the origins
+The `embed` list names the dashboard by its origin. The first Bootstrap start writes the origins
 once, with the dashboard port that is set at that call. When you change `dashboard.port` or start the dashboard with another
 `--port`, the list is yours to edit:
 
@@ -317,7 +316,7 @@ Until then the dashboard shows no chat of the host. Its request for the chat is 
 ## What you see in the host
 
 The host serves its own page at its listen address, by default `http://127.0.0.1:8766`. The
-dashboard shows the chats of that page inside its own pages. The answer of a Bootstrap call names
+dashboard shows the chats of that page inside its own pages. The answer of a Bootstrap start names
 the role agent's chat as `chatAddress`.
 
 - **Agents.** The host calls each chat it runs an agent. Each role agent is one agent of the host.
@@ -365,7 +364,7 @@ On another platform, for example macOS or Linux on ARM, Agents Remember installs
 host. The refusal is `node_platform_unsupported` and says "Node … for the host supports Linux x86_64
 with /proc only; … nothing installed".
 
-- A Bootstrap call creates the folders of the coordination root and writes the `paseoRuntime`
+- A Bootstrap start creates the folders of the coordination root and writes the `paseoRuntime`
   block. It then answers with the refusal `launch-refused` and
   `"preparationStatus": "host-provision-failed"`, and starts no role agent.
 - `agents-remember dashboard --status` says in the host line: "this build does not support a host
@@ -390,15 +389,13 @@ listed in the [harness reference](reference/harnesses.md).
   speaks the Agent Client Protocol. `agents-remember paseo status --config <settings file>` lists
   each host provider under `providers`, with `available` and `error`.
   Who: you write the entry; Agents Remember hands it to the host unchanged.
-- **A role agent also carries the tools of the tool server that you registered under the name
-  `agents-remember`.** This holds on every harness whose configuration registers that tool
-  server, except Claude Code. The whole result of `role_start`, in the file that `log` names,
-  says `"secondCopyLoaded": true` for every start on another harness than Claude Code, also when
-  no such registration exists.
-  Setting: none. The host offers no setting that keeps one server out of one start of those
-  harnesses.
-  Who: Agents Remember. The first message of a role agent names the tool server
-  `agents-remember-task` for every tool call. On Claude Code, the start keeps the second copy out.
+- **An old user registration of the AR tool server is not needed.** A machine installed from an
+  older guide may still name an `agents-remember` server in a harness configuration. A start that
+  finds a seat may also load that server warns that the registration should be removed; the start
+  is not refused. Agents Remember reads and writes no harness configuration file.
+  Setting: none. A role agent's instructions name the tool server `agents-remember-task` for every
+  tool call.
+  Who: you remove the old entry. Agents Remember changes no harness configuration.
 - **A reason you give when you deny a permission prompt does not reach an agent on Codex or on
   Hermes.** The host hands those harnesses only the decision. On Claude Code, the host hands your
   words on. The pages for Codex and for Hermes hold the entry of each harness.

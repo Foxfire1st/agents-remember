@@ -20,8 +20,9 @@ to call at which step and what must hold before the call. The
 [curation operation](https://github.com/Foxfire1st/agents-remember/blob/main/skills/l-01-agent-lifecycles/operations/curation.md)
 orders `memory_quality_check` and `curator_coherence`, and the
 [closeout operation](https://github.com/Foxfire1st/agents-remember/blob/main/skills/l-01-agent-lifecycles/operations/closeout.md)
-orders `worktree_closeout_preview` and `worktree_closeout_apply`. A chat without a role calls a
-tool directly. The [Skills reference](skills.md) lists the instruction files, and
+orders `worktree_closeout_preview` and `worktree_closeout_apply`. A role agent calls a tool
+directly; a chat outside Agents Remember is refused `caller-has-no-binding`. The
+[Skills reference](skills.md) lists the instruction files, and
 [Tool details](../tool-details.md) holds the longer explanation of some tools.
 
 ## Tool answers
@@ -655,8 +656,6 @@ that `user_settings_init` creates.
 
 ### Who can start which role
 
-`role_start` has two kinds of caller.
-
 A role agent starts only the roles that its own role allows:
 
 - An Architect starts an Investigator, an Orchestrator, a Manager, a Worker, a Consolidator, a
@@ -669,9 +668,11 @@ A role agent starts only the roles that its own role allows:
 A start of another role is refused `role-may-not-start-role`. A selection outside the caller's
 own sprint or master is refused `selection-outside-callers-scope`.
 
-A chat without a role is a chat of a harness whose tool server no role start launched. It starts
-every role with that role's selection, as the role launcher of the dashboard does. The role agent
-it starts has no parent, and such a call cannot replace a role agent.
+The role launcher of the dashboard starts every role with that role's selection. The role agent it
+starts has no parent, and such a start cannot replace a role agent. A chat outside Agents Remember
+holds no role and is not a way to start one; every seat starts from the dashboard or from a role
+agent that may start it. A tool server with no role binding is refused `caller-has-no-binding` and
+pointed to the dashboard. The product registers no tool server in a harness.
 
 Each role takes one selection of task documents. An Architect and a Bootstrap name no document.
 An Orchestrator names a sprint. A Manager names a master, and its sprint when a sprint commands
@@ -759,8 +760,12 @@ The whole result, in the file that `log` names, also holds `preparation`, `paren
 
 A role agent that the host runs receives the tools of its role once, from the tool server
 `agents-remember-task` that the start launches for it. `secondCopyLoaded` says whether a second
-copy of the tools was also loaded. The start changes no configuration file of the user or of the
-host for this.
+copy of the tools may also be loaded, and the start's answer and the dashboard carry a `warning`
+that names the old registration and says to remove it. The finding follows the start's receipt: a
+Claude launch records the rule the host applies, and a launch over ACP records that the session is
+given the request's servers alone, so neither warns. A launch with no such record warns, because
+the harness may load its own registration beside the task server. The start changes no
+configuration file of the user or of the host for this.
 
 ### Messages
 

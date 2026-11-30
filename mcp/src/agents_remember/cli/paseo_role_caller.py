@@ -119,8 +119,9 @@ def _no_binding(reason: str) -> _Refused:
         "caller-has-no-binding",
         "This tool server was not started by an AR role launch, so the caller has no binding "
         f"(agent id, role, task references).{reason}",
-        f"A chat without a role cannot use {ROLE_MESSAGE_TOOL}: the developer speaks with the "
-        f"agent in the dashboard. Such a chat starts a role with {ROLE_START_TOOL}.",
+        f"A tool server outside Agents Remember has no seat to use {ROLE_MESSAGE_TOOL} or "
+        f"{ROLE_START_TOOL} for. Use the dashboard's role launcher to start a role and to speak "
+        "with it.",
     )
 
 

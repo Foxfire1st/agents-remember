@@ -20,14 +20,17 @@ from agents_remember.cli.paseo_bridge import (
 )
 from agents_remember.cli.paseo_catalog import launcher_catalog_question
 from agents_remember.cli.paseo_role_caller import (
-    _binding_absent,
     _caller,
     _host_unreachable,
     sender_line,
     starting_agent,
 )
 from agents_remember.cli.role_launch_preparation import ROLE_START_TOOL
-from agents_remember.cli.role_launch_receipts import _read_receipt, _receipt_path
+from agents_remember.cli.role_launch_receipts import (
+    SECOND_COPY_WARNING,
+    _read_receipt,
+    _receipt_path,
+)
 from agents_remember.cli.role_launch_request_rules import with_caller_harness
 from agents_remember.cli.role_launch_routes import (
     LaunchLockBusy,
@@ -160,7 +163,7 @@ def _with_second_copies(
 ) -> dict[str, Any]:
     """Say for every seat that has an agent whether it carries the product's tools twice.
 
-    Read from the seat's receipt, as a single start reads it (MIK-R132 rule 5). A seat whose
+    Read from the seat's receipt, as a single start reads it. A seat whose
     receipt cannot be read, or names another agent, reads as loaded, like a receipt without a
     record of what the launch handed the host.
     """
@@ -181,6 +184,8 @@ def _with_second_copies(
             or _started_agent_id(receipt) != seat["agentId"]
             or second_copy_loaded(receipt)
         )
+        if seat["secondCopyLoaded"]:
+            seat["warning"] = SECOND_COPY_WARNING
     return answer
 
 
@@ -213,23 +218,20 @@ def start_role(
 ) -> dict[str, Any]:
     """Start one role agent for the selection, as the launcher's Start does.
 
-    A role agent's call carries that agent as its parent. A call from a tool
-    server no role agent was started for -- a chat without a role -- starts
-    through the same table as the dashboard's start (MIK-R113 rule 6): every
-    role with its canonical selection, no replacement, no parent. The call
-    chooses nothing a role agent's call cannot choose, and no permission mode.
+    A role agent's call carries that agent as its parent. A tool server that no role launch
+    started is refused with a pointer to the dashboard: every free seat starts there, never
+    through an unbound ``role_start``. The call chooses nothing a role agent's call cannot
+    choose, and no permission mode.
     """
 
     try:
-        binding: AgentBinding | None = _caller(config, environment)
+        binding: AgentBinding = _caller(config, environment)
     except _Refused as refused:
-        if refused.refusal != "caller-has-no-binding" or not _binding_absent(environment):
-            return {
-                **refused.payload(),
-                "requestId": str(call.request_id),
-                "role": canonical_role(call.role),
-            }
-        binding = None
+        return {
+            **refused.payload(),
+            "requestId": str(call.request_id),
+            "role": canonical_role(call.role),
+        }
     try:
         result = _start_role(config, call, binding)
     except _Refused as refused:
@@ -244,7 +246,7 @@ def start_role(
 
 
 def _start_role(
-    config: McpRuntimeConfig, call: RoleStartCall, binding: AgentBinding | None
+    config: McpRuntimeConfig, call: RoleStartCall, binding: AgentBinding
 ) -> dict[str, Any]:
     try:
         request = RoleDispatchRequest.model_validate(
@@ -257,34 +259,21 @@ def _start_role(
                 "agentOverride": _agent_override(call),
                 "replacesAgentId": call.replaces_agent_id,
                 "replacesInterruptTurn": call.replaces_interrupt_turn,
-                "chatStarted": binding is None,
                 "callerHarness": call.caller_harness,
                 "stepUp": call.step_up,
             }
         )
     except (ValidationError, ValueError) as error:
         raise _launch_refused(f"The start request is not valid: {error}") from error
-    if binding is None:
-        # The shared dispatch table admits parentless starts. Replacing a seat
-        # requires a bound caller with scope over it or the dashboard launcher.
-        if call.replaces_agent_id is not None:
-            raise _Refused(
-                "role-may-not-start-role",
-                "A chat without a role may not replace the holder of a seat. "
-                "Use a role agent with scope over the seat or the dashboard launcher.",
-                "Start again without a replacement, or replace the holder from the dashboard.",
-            )
-        starter = None
-    else:
-        violated = start_rule_violation(binding, request)
-        if violated is not None:
-            raise _Refused(
-                violated[0],
-                violated[1],
-                "Start only roles this rule allows; anything else is the developer's or the "
-                "parent's to start.",
-            )
-        starter = starting_agent(config, binding)
+    violated = start_rule_violation(binding, request)
+    if violated is not None:
+        raise _Refused(
+            violated[0],
+            violated[1],
+            "Start only roles this rule allows; anything else is the developer's or the "
+            "parent's to start.",
+        )
+    starter = starting_agent(config, binding)
     # One fresh Paseo question is shared only within this start operation.
     # MIK-R196 rule 1: a free-agent model-only choice is bound to the caller's harness and
     # validated with the selection owner here, so an unbindable or unoffered model is refused

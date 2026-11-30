@@ -89,7 +89,7 @@ messages to it and shows it in a browser. The tool server and the dashboard run 
 `role_start`, `role_message` and the role launcher need it.
 
 Agents Remember installs the host, configures it and starts it. The first
-[Bootstrap call](concepts.md#bootstrap-call), a `role_start` for the role Bootstrap, writes
+[Bootstrap start](concepts.md#bootstrap-start), made from the dashboard's role launcher, writes
 the block `paseoRuntime` into the settings file once and installs the host; `runtime_install`
 installs what is missing when the block exists. The host listens on `127.0.0.1:8766` by default.
 Its program lies under `~/.local/share/agents-remember/`, and its home under
@@ -104,7 +104,7 @@ Agents Remember reads four settings files:
 
 | File | Location | Holds | Written by |
 | --- | --- | --- | --- |
-| Settings file | `~/.config/agents-remember/agents-remember-settings.json`, or the file that `--config` names | the coordination root, the workspace root, the code repositories, the dashboard and the host block `paseoRuntime` | the user; the first Bootstrap call adds `paseoRuntime` |
+| Settings file | `~/.config/agents-remember/agents-remember-settings.json`, or the file that `--config` names | the coordination root, the workspace root, the code repositories, the dashboard and the host block `paseoRuntime` | the user; the first Bootstrap start adds `paseoRuntime` |
 | User settings file | `~/.config/agents-remember/settings.json` | the role settings under `orchestration` | the tool `user_settings_init` creates it; the user edits it |
 | Repository settings file | `<code-repository>/system/settings.json`, optional | role settings for one code repository, laid over the user settings file | the user |
 | Memory settings file | `<memory-root>/system/settings.json`, in the [memory root](concepts.md#memory-root) | which source files get cards, which other repositories the context may include, and the landing workflow | the user |
@@ -120,7 +120,7 @@ The [settings reference](reference/settings-json.md) describes the four files.
 ## The coordination root
 
 The coordination root is the folder that the settings file names in `coordinationRoot`. The first
-Bootstrap call or the tool `runtime_install` creates it with every folder below except `runtime/`:
+Bootstrap start or the tool `runtime_install` creates it with every folder below except `runtime/`:
 
 ```text
 <coordination-root>/
@@ -145,7 +145,7 @@ and the files outside the coordination root.
 
 These parts write the folders:
 
-- The install, which is the first Bootstrap call or `runtime_install`, writes `docs/` and creates
+- The install, which is the first Bootstrap start or `runtime_install`, writes `docs/` and creates
   the empty folders.
 - The tool `task_doc` writes the task documents under `tasks/`.
 - The tool `memory_init` creates a memory repository under `memory-repos/`.

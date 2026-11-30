@@ -1,4 +1,4 @@
-"""PNT-R06: the parentless chat starts and the role-start cases of the role tools.
+"""PNT-R06: unbound-start refusal and the role-start cases of the role tools.
 
 The fixture is ``paseo_role_tools_test_support.py``; the start rules, the other starters and
 the registered tools stay in ``test_paseo_role_tools.py``.
@@ -23,7 +23,6 @@ from agents_remember.application.role_launch_context import (
     PARENTLESS_START_SELECTIONS,
     RoleLaunchContext,
     parentless_selection_violation,
-    resolve_role_launch_context,
 )
 from agents_remember.cli import (
     paseo_catalog,
@@ -43,11 +42,11 @@ from agents_remember.cli.role_launch_preparation import (
     _entry_mode,
     _owner_relation,
 )
+from agents_remember.cli.role_launch_receipts import SECOND_COPY_WARNING
 from agents_remember.mcp.registration.role_agents import register_role_agent_tools
 from agents_remember.models.role_agents import (
     RoleStartCall,
 )
-from agents_remember.models.role_launcher import RoleDispatchRequest, RoleSelection
 from agents_remember.serving.paseo.paseo_plugin_files import read_role_agents
 from agents_remember.tasks.document_refs import ResolvedTaskDocument
 from agents_remember_test_support.testing.waits import HANG_GUARD_SECONDS
@@ -71,8 +70,8 @@ from test_paseo_launch import (
 )
 
 
-class ParentlessChatStartTests(RoleToolsTestCase):
-    """MIK-R113 rule 6: a chat without a role starts through the dashboard's table."""
+class ParentlessStartTests(RoleToolsTestCase):
+    """A start without a parent uses the dashboard's table."""
 
     def test_the_table_names_every_launchable_role(self) -> None:
         self.assertEqual(
@@ -86,7 +85,7 @@ class ParentlessChatStartTests(RoleToolsTestCase):
                 "consolidator",
                 "reviewer",
                 "curator",
-                # The free agent the one call starts (MIK-R196 rule 1): no document at all.
+                # The free agent the one call starts: no document at all.
                 "bootstrap",
             },
         )
@@ -149,68 +148,37 @@ class ParentlessChatStartTests(RoleToolsTestCase):
                     assert violated is not None
                     self.assertIn(said, violated)
 
-    def test_a_chat_starts_an_architect_with_no_parent(self) -> None:
-        request_id = uuid.uuid4()
-        result = self.start(None, "architect", request_id=request_id)
-        self.assertEqual((result["ok"], result["status"]), (True, "running"))
-        self.assertIsNone(result["parentAgentId"])
-        request = RoleDispatchRequest.model_validate({"role": "architect", "requestId": request_id})
-        self.assertNotIn("parentAgentId", self.receipt(request))
-        created = next(p for command, p in self.runtime.calls if command == "agent-create")
-        self.assertNotIn("parentAgentId", created)
+    def test_an_unbound_start_is_refused_before_any_selection(self) -> None:
+        """A tool server outside AR starts no role, even with a valid parentless selection."""
 
-    def test_a_chat_starts_a_worker_with_no_parent(self) -> None:
-        result = self.start(None, "worker")
-        self.assertEqual((result["ok"], result["status"]), (True, "running"))
-        self.assertIsNone(result["parentAgentId"])
-        created = next(p for command, p in self.runtime.calls if command == "agent-create")
-        self.assertNotIn("parentAgentId", created)
-
-    def test_a_refused_selection_matches_the_dashboard_refusal(self) -> None:
-        # The resolver runs before any document is read, so the real one answers
-        # here even though this case stubs it for the launch below.
-        selection = RoleSelection.model_validate(
-            {
-                "role": "manager",
-                "sprintDocumentRef": SPRINT_REF.model_dump(mode="json"),
-                "masterDocumentRef": MASTER_REF.model_dump(mode="json"),
-                "taskDocumentRef": LEAF_REF.model_dump(mode="json"),
-            }
-        )
-        with self.assertRaises(ValueError) as resolver:
-            resolve_role_launch_context(self.config, selection)
-        result = self.refusal(
-            self.start(
-                None,
+        for role, refs in (
+            ("architect", {}),
+            (
                 "manager",
-                sprint_document_ref=SPRINT_REF,
-                master_document_ref=MASTER_REF,
-                task_document_ref=LEAF_REF,
+                {
+                    "sprint_document_ref": SPRINT_REF,
+                    "master_document_ref": MASTER_REF,
+                    "task_document_ref": LEAF_REF,
+                },
             ),
-            "launch-refused",
-        )
-        self.assertEqual(result["detail"], str(resolver.exception))
+            ("worker", {"replaces_agent_id": str(uuid.uuid4())}),
+        ):
+            with self.subTest(role=role):
+                result = self.refusal(
+                    self.start(None, role, **refs),
+                    "caller-has-no-binding",
+                )
+                self.assertIn("dashboard", result["nextAction"])
         self.assertEqual(self.receipt_files(), [])
         self.assertEqual(self.runtime.launch_calls(), [])
 
-    def test_a_chat_may_not_replace_a_holder(self) -> None:
-        result = self.refusal(
-            self.start(None, "worker", replaces_agent_id=str(uuid.uuid4())),
-            "role-may-not-start-role",
-        )
-        self.assertIn("may not replace the holder", result["detail"])
-
-    def test_the_launch_record_names_the_chat_without_a_role(self) -> None:
-        self.assertEqual(_entry_mode(None, True), "chat-role-start")
-        self.assertEqual(_entry_mode(None, False), "dashboard-role-start")
+    def test_the_launch_record_names_the_dashboard_entry(self) -> None:
+        self.assertEqual(_entry_mode(None), "dashboard-role-start")
         self.assertEqual(
-            _entry_mode(StartingAgent("agent-1", "manager", "MASTER"), False),
+            _entry_mode(StartingAgent("agent-1", "manager", "MASTER")),
             "agent-role-start",
         )
         context = RoleLaunchContext("architect", None, None, None, None)
-        chat = _owner_relation(None, role="architect", context=context, chat_started=True)
-        self.assertIn("started by a chat without a role", chat)
-        self.assertIn("no parent agent", chat)
         plain = _owner_relation(None, role="architect", context=context)
         self.assertIn("dashboard launcher", plain)
 
@@ -218,7 +186,7 @@ class ParentlessChatStartTests(RoleToolsTestCase):
 class RoleStartTests(RoleToolsTestCase):
     def test_role_start_reports_the_native_antigravity_refusal(self) -> None:
         self.replace(self.runtime, "_catalog", return_value=ANTIGRAVITY_CATALOG)
-        for caller, role in ((None, "worker"), (self.architect, "reviewer")):
+        for caller, role in ((self.architect, "worker"), (self.architect, "reviewer")):
             with self.subTest(caller=caller):
                 result = self.refusal(
                     self.start(caller, role, agent="antigravity"), "launch-refused"
@@ -387,6 +355,7 @@ class RoleStartTests(RoleToolsTestCase):
                 "role": "worker",
                 "agentId": receipt["agentId"],
                 "secondCopyLoaded": True,
+                "warning": SECOND_COPY_WARNING,
                 "parentAgentId": self.architect.agent_id,
                 "reportPath": receipt["report"]["path"],
                 "handoverArtifactPath": receipt["handoverArtifact"]["path"],
@@ -401,7 +370,7 @@ class RoleStartTests(RoleToolsTestCase):
         self.assertEqual(create["parentAgentId"], self.architect.agent_id)
         self.assertEqual(receipt["parentAgentId"], self.architect.agent_id)
         self.assertEqual(create["agentId"], receipt["agentId"])
-        # MIK-R132: the host has no setting for one Codex launch, so nothing is handed over
+        # The host has no setting for one Codex launch, so nothing is handed over
         # and no record is kept. The agent carries the task server, and the answer above says
         # that a second copy is loaded.
         self.assertNotIn("serverExclusion", create)
@@ -444,7 +413,7 @@ class RoleStartTests(RoleToolsTestCase):
                 )
 
         cases: dict[str, tuple[Any, str, str]] = {
-            "a caller without a binding starts nothing without its canonical selection": (
+            "a caller without a binding starts nothing": (
                 lambda: start_role(
                     self.config,
                     RoleStartCall(
@@ -455,8 +424,8 @@ class RoleStartTests(RoleToolsTestCase):
                     ),
                     environment={},
                 ),
-                "launch-refused",
-                "worker requires a canonical task selection",
+                "caller-has-no-binding",
+                "was not started by an AR role launch",
             ),
             "a binding without its role": (
                 lambda: start_role(
@@ -522,7 +491,7 @@ class RoleStartTests(RoleToolsTestCase):
             self.assertIn("connection refused", unread["detail"])
             self.assertEqual(list(self.runtime.agents), [first["agentId"]])
             again = self.refusal(self.start(self.architect, "worker"), "launch-refused")
-            # One seat holds one agent (MIK-R100 rule 9): the open seat's holder is named.
+            # One seat holds one agent: the open seat's holder is named.
             self.assertIn(
                 f"held by agent {first['agentId']}, started by agent",
                 again["detail"],

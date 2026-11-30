@@ -44,13 +44,13 @@ the review criteria. A role agent receives its part of them as its role capsule.
 
 ### Harness
 
-A harness is a coding-agent program: Claude Code, Codex, Cursor, Hermes, Pi or OpenClaw. The role
-settings and the host name a harness by its harness id, for example `claude` for Claude Code. A
-harness has two uses. The user registers the tool server in a harness and calls the tools from a
-chat. The host starts a harness for each role agent; the role launcher of the dashboard calls a
-harness that the host can start an "agent". The page [Install](install/README.md) tells the
-registration for each harness, and [Harnesses and role settings](reference/harnesses.md) lists the
-harness ids and tells which harnesses the host can start.
+A harness is a coding-agent program: Claude Code, Codex, Hermes or Pi. The settings and the host
+name a harness by its harness id, for example `claude` for Claude Code. The host starts a harness
+for each role agent; the role launcher of the dashboard calls a harness that the host can start an
+"agent". Agents Remember registers no tool server in a harness. The page
+[Install](install/README.md) tells what each harness needs, and
+[Harnesses and role settings](reference/harnesses.md) lists the harness ids and tells which
+harnesses the host can start.
 
 ### Model provider
 
@@ -622,15 +622,16 @@ names it in `agentId`, and tools take it in `agent_id`. Some codes and labels of
 
 ### Chat without a role
 
-A chat without a role is a chat that the user opens in a harness and that no role start launched.
-It answers questions, and it starts a role agent with `role_start` when the user asks for work on
-a code repository.
+A chat without a role is a chat that the user opens in a harness outside Agents Remember. It holds
+no role and calls no tool of Agents Remember; the role launcher of the dashboard is how a role
+agent starts.
 
 ### Role launcher
 
 The role launcher is the row of the dashboard's tab "Chats" from which the user starts a role
-agent in one of eight roles; it offers no Bootstrap. The user chooses the role and the task there,
-and may choose another harness, model or effort than the role settings name.
+agent in one of nine roles, the Bootstrap included. The user chooses the role and, for a role that
+takes one, the task there, and may choose another harness, model or effort than the role settings
+name.
 
 ### Role capsule
 
@@ -667,12 +668,14 @@ sender, the recipient, the text and the full text of what the message attaches. 
 `Message file: <path> (SHA-256 <digest>)`. A message that the user sends from the dashboard is
 filed in the same way.
 
-### Bootstrap call
+### Bootstrap start
 
-The Bootstrap call is `role_start(role="bootstrap", request_id="<a new UUID>")`, made in a chat of
-a harness. It creates the coordination root unless it exists, writes the block `paseoRuntime`
-unless the settings file has one, provisions the host, and starts one role agent in the role
-Bootstrap, the Bootstrap role agent. [Getting started](getting-started.md) tells the call.
+The Bootstrap start is the role launcher's start of the role Bootstrap from the dashboard's tab
+"Chats". It creates the coordination root unless it exists, writes the block `paseoRuntime` unless
+the settings file has one, provisions the host, and starts one role agent in the role Bootstrap.
+The role agent runs on the harness and model the launcher names; on a machine whose host does not
+run yet, the start takes the host's default and the launcher lists the offered harnesses and models
+once the host runs. [Getting started](getting-started.md) tells the start.
 
 ### Held
 
