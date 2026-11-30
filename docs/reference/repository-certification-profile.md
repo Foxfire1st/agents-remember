@@ -287,6 +287,11 @@ A run publishes only the files of this list. A file outside the list, and a file
 `maxBytes`, refuse the publication. A passed run needs every file marked `required`. A failed run
 is published without the files that it did not reach, so its result still names the failing rail.
 
+Coverage's parallel workers leave siblings of a declared `coverage.data` artifact, named
+`coverage.data.<host>.<pid>.<random>`. The adapter treats those siblings as runtime housekeeping:
+the export inventory excludes them, so they are neither published nor refused, while any other
+file outside the list still refuses the publication.
+
 ### Environment
 
 An entry of `environments` names folders of installed dependencies. A rail of Gate 1 creates the
@@ -415,6 +420,10 @@ A requested run takes these steps:
    and publishes the reports under the report folder of the request. The reports of one run
    become visible together: the file `quality-report-set.json` of the report folder names the
    current set.
+
+An exit code of 124 means the adapter timed out. The run records the state `timeout` with status
+`failed`, and, when the run published a `causal-failures.json`, the adapter annotates it with that
+exit code and the failing step it reads from the result, so a silent rail timeout stays visible.
 
 Each gate of a plan carries the `profileDigest` of the whole profile and a `planDigest` of its
 own. The `planDigest` covers the plan of that gate and the candidate.

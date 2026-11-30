@@ -5,9 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "codegen": "panda codegen",
-    "prepare": "panda codegen --silent",
-    "build": "panda codegen && tsc -b && vite build && node scripts/check-bundle-size.mjs",
+    "codegen": "panda codegen --clean",
+    "prepare": "panda codegen --clean --log-level silent",
+    "build": "panda codegen --clean && tsc -b && vite build && node scripts/check-bundle-size.mjs",
     "preview": "vite preview",
     "lint": "oxlint .",
     "typecheck": "tsc -b",
@@ -42,7 +42,9 @@
     "zustand": "^5.0.0"
   },
   "devDependencies": {
-    "@pandacss/dev": "^1.11.3",
+    "@pandacss/dev": "^2.6.0",
+    "@pandacss/preset-base": "^2.6.0",
+    "@pandacss/preset-panda": "^2.6.0",
     "@playwright/test": "^1.65.1",
     "@testing-library/user-event": "^14.6.7",
     "@types/node": "^26.0.1",
