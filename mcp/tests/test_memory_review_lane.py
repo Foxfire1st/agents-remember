@@ -6,12 +6,14 @@ import json
 import subprocess
 from copy import deepcopy
 from dataclasses import replace
+from datetime import UTC, datetime, tzinfo
 from pathlib import Path
 from typing import Any
 
 import pytest
 import test_role_step_up as step_up_support
 from _user_settings_guard import user_settings_path_for_write
+from agents_remember.application.task_docs import task_doc_steps
 from agents_remember.application.task_docs.task_doc_route_review import (
     _enforce_route_review_authority,
     _with_route_review_state,
@@ -195,7 +197,23 @@ def _memory_config(tmp_path: Path) -> tuple[McpRuntimeConfig, Path]:
     return replace(config, repositories={"agents-remember": repository}), memory
 
 
-def test_memory_record_only_binds_memory_bytes_not_code_bytes(tmp_path: Path) -> None:
+def test_memory_record_only_binds_memory_bytes_not_code_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The product stamps every recorded round with the wall clock at second resolution
+    # (``task_doc_steps``), so two calls that straddle a second boundary differ in
+    # ``recordedBy.at`` alone: the same bytes passed or failed by the second they ran in.
+    # Freezing the stamp keeps this test's equality claim about the round, not about when it ran.
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> _FrozenDatetime:  # noqa: ARG003
+            return frozen
+
+    # The one instant the product's stamps are pinned to. It is built as the subclass so the
+    # override's declared return type is true; the instant and the behaviour are unchanged.
+    frozen = _FrozenDatetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+
+    monkeypatch.setattr(task_doc_steps, "datetime", _FrozenDatetime)
     config, memory = _memory_config(tmp_path)
     _create(config)
     code = _call(config, "record_review", review={"verdict": "pass"})["reviewState"]

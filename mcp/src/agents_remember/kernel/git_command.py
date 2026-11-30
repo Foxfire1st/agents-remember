@@ -39,7 +39,7 @@ from tempfile import TemporaryFile
 from threading import Event
 from typing import Any, BinaryIO, Literal, overload
 
-from agents_remember.kernel.git_blob_frames import read_blob_frames
+from agents_remember.kernel.git_blob_frames import read_blob_frames, read_blob_frames_if_present
 from agents_remember.kernel.git_object_memo_keys import _memo_cat_file, _memo_rev_parse
 from agents_remember.kernel.git_preparation import (
     _PREPARATION_AUTHORITY,
@@ -793,6 +793,28 @@ def _batch_blobs(
             raise GitPreparationError(f"exact Git blob observation failed: {result.stderr!r}")
         output.seek(0)
         return read_blob_frames(output, requested)
+
+
+def read_git_blobs_if_present(root: Path, blob_ids: Iterable[str]) -> dict[str, bytes | None]:
+    """Read many fully named blobs through one ``git cat-file --batch``; a missing one answers None.
+
+    Proof resolution asks for the blobs its own recorded trees name, and a repository that no longer
+    holds one of them must not fail the whole exchange: the id maps to ``None``, exactly as a
+    single ``git cat-file blob`` read of a missing object does. Every other failure raises.
+    """
+
+    requested = sorted(set(blob_ids))
+    for blob_id in requested:
+        require_git_object_id(blob_id)
+    if not requested:
+        return {}
+    options = GitRunnerOptions(input_text="".join(f"{blob}\n" for blob in requested))
+    with TemporaryFile() as output:
+        result = run_git_into(root, ["cat-file", "--batch"], output, options)
+        if result.returncode:
+            raise GitPreparationError(f"exact Git blob observation failed: {result.stderr!r}")
+        output.seek(0)
+        return read_blob_frames_if_present(output, requested)
 
 
 def merge_file_bytes(

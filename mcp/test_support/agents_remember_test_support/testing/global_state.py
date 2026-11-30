@@ -305,6 +305,11 @@ PROCESS_MUTABLE_STATES = (
         treatment="quiescent",
     ),
     _row(
+        "memory.knowledge_index.parse_cache",
+        "_RESOLVED_CLASSES",
+        "Forget the record classes a preceding module's pickle payloads resolved.",
+    ),
+    _row(
         "memory_quality.knowledge_validator.registry",
         "_REGISTRY",
         "Tests register temporary validation rules and must restore the imported table.",

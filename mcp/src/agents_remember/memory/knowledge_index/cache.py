@@ -77,6 +77,7 @@ from agents_remember.errors import LockCapabilityError
 from agents_remember.kernel.file_lock import exclusive_file_lock
 from agents_remember.kernel.git_command import run_git
 from agents_remember.memory.knowledge_index import attribution
+from agents_remember.memory.knowledge_index import parse_cache as parse_caches
 from agents_remember.memory.knowledge_index.attribution import MasterClaim
 from agents_remember.memory.knowledge_index.budget import (
     RECENT_DECISION_LIMIT,
@@ -539,11 +540,14 @@ class KnowledgeIndexCache:
         temporary = self.directory / f".{snapshot.key}.{os.getpid()}.{time.monotonic_ns()}.tmp"
         with _active_temps_guard:
             _active_temps.add(temporary)
+        parse_cache = parse_caches.ParseCache(self.directory)
         try:
-            return temporary, build_index(snapshot, temporary)
+            return temporary, build_index(snapshot, temporary, parse_cache=parse_cache)
         except BaseException:
             self._release_temporary(temporary)
             raise
+        finally:
+            parse_cache.close()
 
     def _publish_locked(self, key: str, temporary: Path, report: BuildReport) -> KnowledgeIndex:
         """Rename a built temporary into place under the held directory guard, then evict."""
