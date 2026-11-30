@@ -58,7 +58,11 @@ from agents_remember.serving.changeset_reads import (
     head_commit,
     master_changed_files_with_counts,
 )
-from agents_remember.serving.changeset_scheduler import _BoundedReads, _read_off_the_loop
+from agents_remember.serving.changeset_scheduler import (
+    _BoundedReads,
+    _read_off_the_loop,
+    install_changeset_shutdown,
+)
 from agents_remember.serving.diff_side import (
     committed_side,
     file_diff_payload,
@@ -856,6 +860,8 @@ def register_changeset_routes(app: FastAPI, config: McpRuntimeConfig) -> Changes
         pending=CHANGESET_READ_PENDING,
         name="changeset-read",
     )
+    app.state.changeset_reads = reads
+    install_changeset_shutdown(app)
     weakref.finalize(app, reads.shutdown)
 
     # Two success shapes: the leaf view adds ``mode`` to the enclosure view's body, and the

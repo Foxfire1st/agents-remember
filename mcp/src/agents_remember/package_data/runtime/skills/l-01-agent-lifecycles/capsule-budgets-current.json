@@ -6209,9 +6209,9 @@
         "curator/orientation": 647,
         "curator/curation": 411,
         "curator/recovery": 367,
-        "reviewer/orientation": 626,
-        "reviewer/review": 465,
-        "reviewer/recovery": 374,
+        "reviewer/orientation": 628,
+        "reviewer/review": 467,
+        "reviewer/recovery": 376,
         "consolidator/orientation": 682,
         "consolidator/recovery": 430,
         "consolidator/consolidation": 458,
@@ -6663,8 +6663,8 @@
         "sha256": "35061894452db0bee7830d570ee580a92a91cbd7e7c770bee4280c220fd323c9"
       },
       "skills/l-01-agent-lifecycles/roles/reviewer.md": {
-        "size_words": 296,
-        "sha256": "92b2cc126f5fbc165925d52d6013918c48cb36ad480eebf2637de54ff61f8e45"
+        "size_words": 298,
+        "sha256": "25383de5856874f0bc7e95989899281214d9f000a249f7e8b56e1df7df71e02e"
       },
       "skills/l-01-agent-lifecycles/roles/worker.md": {
         "size_words": 173,
@@ -6810,7 +6810,7 @@
       "roles/investigator.md": "sha256:57513bfaba4538a0f891156b7348891b59e82c86176237f114471cb5148220c8",
       "roles/manager.md": "sha256:07ad8dd7b7321f81fc37f3cf1eb559a6d3ebb5f7e63c8d960f83cc02da3b216a",
       "roles/orchestrator.md": "sha256:35061894452db0bee7830d570ee580a92a91cbd7e7c770bee4280c220fd323c9",
-      "roles/reviewer.md": "sha256:92b2cc126f5fbc165925d52d6013918c48cb36ad480eebf2637de54ff61f8e45",
+      "roles/reviewer.md": "sha256:25383de5856874f0bc7e95989899281214d9f000a249f7e8b56e1df7df71e02e",
       "roles/worker.md": "sha256:1c7ddee0218a8b19e29ec2c199708d9b0e7b3175c86cb27b69cd4c89d18f0d39",
       "templates/turn-report.md": "sha256:d410272dce68cea910aa06ac9c9f6788f8dc4c63231306ee1c4211ef68a40b86"
     }

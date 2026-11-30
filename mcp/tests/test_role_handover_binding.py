@@ -486,6 +486,7 @@ class RoleScopedCapsuleBindingTests(unittest.TestCase):
                 patch.object(
                     role_launch_preparation, "_resolve_workspace", return_value=workspace
                 ) as resolve_workspace,
+                patch.object(role_launch_preparation, "launcher_catalog") as read_catalog,
                 patch.object(
                     role_launch_preparation,
                     "_role_defaults",
@@ -518,7 +519,11 @@ class RoleScopedCapsuleBindingTests(unittest.TestCase):
         )
         resolve_workspace.assert_called_once_with(config, context)
         resolve_agent.assert_called_once_with(
-            config, {**defaults, "role": "architect"}, ("codex",), None
+            config,
+            {**defaults, "role": "architect"},
+            ("codex",),
+            None,
+            catalog=read_catalog.return_value,
         )
 
         self.assertEqual(prepared["capsuleOperation"], "planning")
@@ -630,6 +635,7 @@ class RoleScopedCapsuleBindingTests(unittest.TestCase):
 
             with (
                 patch.object(role_launch_preparation, "_resolve_workspace", return_value=workspace),
+                patch.object(role_launch_preparation, "launcher_catalog", return_value=object()),
                 patch.object(
                     role_launch_preparation,
                     "_role_defaults",

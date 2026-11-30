@@ -51,6 +51,7 @@ from agents_remember.serving.build_info import process_serving_build
 from agents_remember.serving.canvas import canvas_hosts, register_canvas_routes
 from agents_remember.serving.change_watcher import ProjectionInputWatcher
 from agents_remember.serving.changeset import register_changeset_routes
+from agents_remember.serving.changeset_scheduler import install_changeset_shutdown
 from agents_remember.serving.explainer import ExplainerWiring, explainer_composition
 from agents_remember.serving.explainer_routes import register_explainer_routes
 from agents_remember.serving.files import register_files_routes
@@ -220,6 +221,7 @@ def create_app(
         runtime.projector.bind_series_changed(preparation.offer_master)
     runtime = replace(runtime, master_preparation=preparation)
     app.router.lifespan_context = _serving_lifespan(runtime)
+    install_changeset_shutdown(app)
     register_notes_routes(app, config)
     register_requirements_routes(app, config)
     register_review_routes(

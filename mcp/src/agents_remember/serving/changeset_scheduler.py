@@ -6,9 +6,11 @@ import asyncio
 import contextvars
 import threading
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from typing import Any
 
-from fastapi import Request
+from fastapi import FastAPI, Request
 from fastapi.responses import Response
 
 from agents_remember.kernel.git_command import cancellable_git_commands
@@ -46,8 +48,12 @@ class _BoundedReads:
         self._closed = False
         self._limit = threads + pending
         self._admitted = 0
+        self._active: set[_Work] = set()
+        self._threads: list[threading.Thread] = []
         for index in range(threads):
-            threading.Thread(target=self._run, name=f"{name}-{index}", daemon=True).start()
+            thread = threading.Thread(target=self._run, name=f"{name}-{index}", daemon=True)
+            self._threads.append(thread)
+            thread.start()
 
     def try_admit(self) -> _Admission | None:
         with self._condition:
@@ -78,14 +84,30 @@ class _BoundedReads:
             return len(self._queue)
 
     def shutdown(self) -> None:
+        """Cancel queued and running work, then wait for every worker to leave.
+
+        Cancellation is set before joining so a read blocked in Git can abort through
+        ``cancellable_git_commands`` instead of holding shutdown open. Repeated calls are
+        idempotent: the pool is closed once, queued admissions are released once, and
+        each worker is joined again only after it has already exited.
+        """
+
         with self._condition:
-            self._closed = True
-            while self._queue:
-                work = self._queue.popleft()
-                work.cancellation.set()
-                work.admission.release()
-                work.deliver(work.future.cancel)
-            self._condition.notify_all()
+            if not self._closed:
+                self._closed = True
+                while self._queue:
+                    work = self._queue.popleft()
+                    work.cancellation.set()
+                    work.admission.release()
+                    work.deliver(work.future.cancel)
+                for work in tuple(self._active):
+                    work.cancellation.set()
+                self._condition.notify_all()
+            threads = tuple(self._threads)
+        current = threading.current_thread()
+        for thread in threads:
+            if thread is not current:
+                thread.join()
 
     def _run(self) -> None:
         while True:
@@ -95,8 +117,13 @@ class _BoundedReads:
                 if self._closed:
                     return
                 work = self._queue.popleft()
-            work.run()
-            del work
+                self._active.add(work)
+            try:
+                work.run()
+            finally:
+                with self._condition:
+                    self._active.discard(work)
+                del work
 
 
 class _Work:
@@ -197,3 +224,28 @@ async def read_async[T](request: Request, produce: Callable[[], Awaitable[T]]) -
                 cancelled = True
         if cancelled:
             raise asyncio.CancelledError
+
+
+def install_changeset_shutdown(app: FastAPI) -> None:
+    """Make the route family's pool close with the app, not only with GC timing.
+
+    The weakref finalizer remains the fallback for an app that is never entered as a
+    lifespan context. A served app gets this deterministic teardown: the existing
+    lifespan is entered first, and the pool is shut down after its owner has exited.
+    """
+
+    reads = getattr(app.state, "changeset_reads", None)
+    if reads is None:
+        return
+    previous = app.router.lifespan_context
+
+    # Forwards whichever state the wrapped lifespan yields; Starlette admits a state mapping or None.
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[Any]:
+        try:
+            async with previous(app) as state:
+                yield state
+        finally:
+            reads.shutdown()
+
+    app.router.lifespan_context = lifespan

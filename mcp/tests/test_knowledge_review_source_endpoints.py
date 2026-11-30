@@ -618,8 +618,11 @@ def test_a_committed_range_binds_the_recorded_commit_and_a_later_commit_does_not
             repo=REPO, path=CODE_FILE, kind="code", master=MASTER, leaf=LEAF, mode="committed"
         ),
     )
-    assert diff["before"] == {"content": CODE_V1}
-    assert diff["after"] == {"content": CODE_V1.replace("return value", "return value + 0")}
+    # A side carries its bytes and the highlight spans read from those bytes.
+    assert set(diff["before"]) <= {"content", "highlights"}
+    assert set(diff["after"]) <= {"content", "highlights"}
+    assert diff["before"]["content"] == CODE_V1
+    assert diff["after"]["content"] == CODE_V1.replace("return value", "return value + 0")
     (world.code_worktree / LOCAL_COMMIT_PATH).write_text(LOCAL_COMMIT_TEXT)
     assert _commit(world.code_worktree, "later local commit") != landed
     assert leaf_changeset(world.config, REPO, MASTER, LEAF, "committed") == committed

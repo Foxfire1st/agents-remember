@@ -735,6 +735,32 @@ def test_one_read_does_not_wait_on_another_cache_read(tmp_path, monkeypatch):
         assert slow.result(timeout=HANG_GUARD_SECONDS) == "slow"
 
 
+def test_repeated_app_lifetimes_leave_no_changeset_read_threads(tmp_path):
+    """The route family's workers belong to the app lifetime, not GC timing.
+
+    Three complete app lifetimes with the same fixture must each end with zero
+    ``changeset-read`` workers. Before deterministic lifespan teardown the weakref pool
+    survives its app, so the count rises with every repetition even when no request ran.
+    """
+
+    fixture = build_master_fixture(tmp_path)
+    observed: list[int] = []
+    apps: list[FastAPI] = []
+    for _ in range(3):
+        app = FastAPI()
+        apps.append(app)
+        register_changeset_routes(app, fixture.config)
+        with TestClient(app):
+            assert any(
+                thread.name.startswith("changeset-read-") for thread in threading.enumerate()
+            )
+        observed.append(
+            sum(thread.name.startswith("changeset-read-") for thread in threading.enumerate())
+        )
+
+    assert observed == [0, 0, 0]
+
+
 def test_the_admitted_input_carrier_does_not_change_what_a_read_produces(world, monkeypatch):
     """M4-27 (2): the carrier file chooses freshness inputs only; an un-abandoned read is unchanged.
 

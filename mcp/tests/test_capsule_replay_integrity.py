@@ -76,10 +76,18 @@ def leaf_preparation(monkeypatch: pytest.MonkeyPatch):
     try:
         # Unwind these overrides before the unittest fixture restores its own patches.
         with monkeypatch.context() as overrides:
-            overrides.setattr(role_launch_preparation, "_role_defaults", lambda *_: ({}, ()))
+            # The host catalogue read and the selection it feeds are the fixture's, not Paseo's.
+            host_catalog = object()
+
+            def select(*_args: object, catalog: object = None) -> tuple[str, dict[str, Any]]:
+                assert catalog is host_catalog, "selection must use the catalogue read first"
+                return "fixture", {}
+
             overrides.setattr(
-                role_launch_preparation, "resolve_agent_selection", lambda *_: ("fixture", {})
+                role_launch_preparation, "launcher_catalog", lambda *_, **__: host_catalog
             )
+            overrides.setattr(role_launch_preparation, "_role_defaults", lambda *_: ({}, ()))
+            overrides.setattr(role_launch_preparation, "resolve_agent_selection", select)
             overrides.setattr(
                 role_launch_preparation, "provider_accepts_tool_servers", lambda *_: True
             )
