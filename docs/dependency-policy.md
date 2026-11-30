@@ -46,12 +46,13 @@ the exact value necessary; a change to one of them moves every carrier in one ch
   plus `mcp/certification-profile-v1.json` carry the same line. The engine line moves as one
   change, not by a dependency update.
 - **The Dagger Playwright image.** `.dagger/src/agents_remember_quality/main.py` names
-  `mcr.microsoft.com/playwright:v1.60.0-noble@sha256:...`, and
-  `mcp/certification-profile-v1.json` carries the same tag and digest in its `imageReference`,
-  `imageDigest` and `node-playwright-*` runtime identity. The tag and digest move together; a
-  test reads the module's `PLAYWRIGHT_IMAGE` and compares its tag and digest with the profile's
-  `imageReference`, every `imageDigest` and every `node-playwright-*` identity, so a one-carrier
-  move fails before it lands.
+  `mcr.microsoft.com/playwright:v<version>-noble@sha256:...` for the Playwright version the
+  dashboard lock resolves, and `mcp/certification-profile-v1.json` carries the same tag and
+  digest in its `imageReference`, `imageDigest` and `node-playwright-*` runtime identity. The tag
+  and digest move together, and the tag follows the lock; a test reads the module's
+  `PLAYWRIGHT_IMAGE`, compares its tag and digest with the profile's `imageReference`, every
+  `imageDigest` and every `node-playwright-*` identity, and compares the tag with the dashboard
+  lock, so a one-carrier move fails before it lands.
 - **The Dagger toolchain.** `.dagger/src/agents_remember_quality/main.py` also declares
   `CODEX_VERSION`. It is an exact tool pin because the certified sandbox image and its protocol
   fixtures are measured against that release; it moves with the Dagger toolchain change owned by
@@ -64,9 +65,12 @@ the exact value necessary; a change to one of them moves every carrier in one ch
   cache keys in `mcp/src/agents_remember/memory_quality/style/citations/grammars.py` name the
   exact bytes or version the code was measured against. A test re-derives each value where a
   derivation exists.
-- **The explainer browser.** `PLAYWRIGHT_VERSION` in
-  `mcp/src/agents_remember/canvas/explainer_browser.py` stays in lockstep with the dashboard's
-  `@playwright/test` dependency.
+- **The explainer browser.** `explainer_browser.PLAYWRIGHT_VERSION` is read from the generated
+  `mcp/src/agents_remember/package_data/canvas/explainer-browser.lock.json`, which
+  `scripts/sync-playwright-version.py` derives from the dashboard's `@playwright/test` resolution
+  in `dashboard/package-lock.json`. The dashboard lock is the one source: the script's `--check`
+  and the fast hook report a stale copy, and a test fails when the module, the generated file,
+  the Dagger image tag or the explainer's answer drifts from the lock.
 
 ## Refreshing the locks
 
@@ -97,6 +101,8 @@ refresh pull request; it does not claim to be immediate.
 
 `uv lock --check` proves that `mcp/uv.lock` is current against `mcp/pyproject.toml`. `npm ci` in
 `dashboard/` proves that the dashboard lock contains the manifest. `python3
+scripts/sync-playwright-version.py --check` proves that the explainer's Playwright lock is the
+dashboard lock's resolution. `python3
 scripts/check-host-contract.py` proves the Paseo contract. `bash .githooks/_gate.sh targeted`
 runs the repository's deterministic checks. The release checklist adds the same checks to a
 release.

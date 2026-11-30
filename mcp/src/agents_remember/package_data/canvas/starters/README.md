@@ -8,7 +8,7 @@ Every explainer page addresses kit files by **revision-root relative paths** und
 
 | Library | Entry path | Companion asset |
 | --- | --- | --- |
-| Shiki + Magic Move | `kit/shiki/4.5.0/shiki-kit.js` | `kit/shiki/4.5.0/magic-move.css` |
+| Shiki + Magic Move | `kit/shiki/4.6.0/shiki-kit.js` | `kit/shiki/4.6.0/magic-move.css` |
 | Motion Canvas | `kit/motion-canvas/3.17.2/motion-canvas-kit.js` | — |
 | OpenGenerativeUI | `kit/open-generative-ui/0.1.0-8391a94/open-generative-ui-kit.js` | — |
 | `ar-video` vocabulary | `kit/ar-video/23fd71bf/ar-video-vocabulary.js` | `kit/ar-video/23fd71bf/VOCABULARY.md` |
@@ -23,7 +23,7 @@ Every explainer page addresses kit files by **revision-root relative paths** und
 
 | Folder | Technique (`data-technique`) | Kit library | What it demonstrates |
 | --- | --- | --- | --- |
-| `shiki-magic-move/index.html` | `code-morph` | Shiki 4.5.0 | Segmented Before / After switch (`←`/`→`), `<shiki-magic-move>` token transition, and still form showing both snippets, before above after |
+| `shiki-magic-move/index.html` | `code-morph` | Shiki 4.6.0 | Segmented Before / After switch (`←`/`→`), `<shiki-magic-move>` token transition, and still form showing both snippets, before above after |
 | `motion-canvas-step-through/index.html` | `step-through` | Motion Canvas 3.17.2 | 4-step keyframed 2D canvas scene via `createKit` + `renderFrame` + `paint`, `kit.player.deactivate()` after every render, Back / Play / Pause / Next / scrubber / count, keyboard shortcuts |
 | `open-generative-ui-trace/index.html` | `trace-a-path` (with `linked-highlight`) | OpenGenerativeUI 0.1.0-8391a94 | Inline SVG call chain using `THEME_CSS` and `SVG_CLASSES_CSS` (`.box`, `.node`, `.arr`, `.leader`, `text.th`/`.ts`/`.t`), `data-link` linked highlight across claims, diagram, and code, click-to-pin, `Escape` clears |
 | `ar-video-measured/index.html` | `before-and-after` | `ar-video` 23fd71bf | Pure `Frame = f(t)` Canvas2D bar comparison using `col()`, `ease.outCubic`, `clamp`, `lerp`, `tween`, Linear / Log scale switch, Replay button, tabular still form |

@@ -75,13 +75,18 @@ jobs:
         working-directory: dashboard
         run: npm update --package-lock-only --ignore-scripts
 
+      - name: Derive the explainer's Playwright lock
+        if: steps.open-pr.outputs.skip != 'true'
+        run: python3 scripts/sync-playwright-version.py
+
       - name: Open or update the one refresh pull request
         id: publish
         if: steps.open-pr.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if git diff --quiet -- mcp/uv.lock dashboard/package-lock.json; then
+          if git diff --quiet -- mcp/uv.lock dashboard/package-lock.json \
+            mcp/src/agents_remember/package_data/canvas/explainer-browser.lock.json; then
             echo "No lock changed inside the declared ranges."
             exit 0
           fi
@@ -89,7 +94,8 @@ jobs:
           git config user.email "actions@users.noreply.github.com"
           gh auth setup-git
           git switch -c dependency-refresh/weekly
-          git add mcp/uv.lock dashboard/package-lock.json
+          git add mcp/uv.lock dashboard/package-lock.json \
+            mcp/src/agents_remember/package_data/canvas/explainer-browser.lock.json
           git commit -m "Refresh dependency locks"
           git push --force origin dependency-refresh/weekly
           gh label create dependency-refresh --color BFD4F2 \

@@ -1,17 +1,17 @@
 {
   "kit": "ar-canvas-kit/v1",
   "admittedPrefix": "kit/",
-  "contract": "A page names a kit file with a path relative to its own revision, e.g. kit/shiki/4.5.0/shiki-kit.js. Every kit file it names must be carried as an admitted asset of that revision under the same relative path; no other host path, no CDN and no absolute URL is part of the kit.",
+  "contract": "A page names a kit file with a path relative to its own revision, e.g. kit/shiki/4.6.0/shiki-kit.js. Every kit file it names must be carried as an admitted asset of that revision under the same relative path; no other host path, no CDN and no absolute URL is part of the kit.",
   "entries": [
     {
       "id": "shiki",
       "name": "Shiki with @shikijs/magic-move",
-      "version": "4.5.0",
+      "version": "4.6.0",
       "licence": "MIT",
-      "licenceFile": "shiki/4.5.0/LICENSE",
+      "licenceFile": "shiki/4.6.0/LICENSE",
       "licenceQuotation": "Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the \"Software\"), to deal in the Software without restriction",
       "purpose": "Offline syntax highlighting and code-to-code morphing: five languages (javascript, typescript, json, bash, python), two themes (github-dark, github-light), the magic-move web component that animates one snippet into another, and its stylesheet.",
-      "entry": "shiki/4.5.0/shiki-kit.js",
+      "entry": "shiki/4.6.0/shiki-kit.js",
       "files": [
         {
           "path": "LICENSE",
@@ -25,8 +25,8 @@
         },
         {
           "path": "shiki-kit.js",
-          "bytes": 684647,
-          "sha256": "80cfe7b513e77da768d5a2858aa710581d1768edd6606b83bc239cb09695c5d1"
+          "bytes": 686436,
+          "sha256": "1ca9dca290d3ccffaa73d2857a17913f991d9c9f25fa717c7ead45b15ed4115e"
         }
       ],
       "dependencyLicences": [
@@ -152,8 +152,8 @@
         },
         {
           "file": "LICENSES/stringify-entities.txt",
-          "bytes": 1106,
-          "sha256": "9f084fac69d8cf1e6ce983ba5a3499c7695ed74a26ec625c38f0fd19fddd5e10"
+          "bytes": 1101,
+          "sha256": "5d0698266086f217bb11ea0499d33453e401fe479fb9126ad04e625e63d3557b"
         },
         {
           "file": "LICENSES/zwitch.txt",
@@ -164,56 +164,56 @@
       "dependencies": [
         {
           "package": "@shikijs/core",
-          "version": "4.5.0",
+          "version": "4.6.0",
           "declared": "MIT",
           "licenceFile": "LICENSES/@shikijs__core.txt",
           "firstLine": "MIT License"
         },
         {
           "package": "@shikijs/engine-javascript",
-          "version": "4.5.0",
+          "version": "4.6.0",
           "declared": "MIT",
           "licenceFile": "LICENSES/@shikijs__engine-javascript.txt",
           "firstLine": "MIT License"
         },
         {
           "package": "@shikijs/langs",
-          "version": "4.5.0",
+          "version": "4.6.0",
           "declared": "MIT",
           "licenceFile": "LICENSES/@shikijs__langs.txt",
           "firstLine": "MIT License"
         },
         {
           "package": "@shikijs/magic-move",
-          "version": "4.5.0",
+          "version": "4.6.0",
           "declared": "MIT",
           "licenceFile": "LICENSES/@shikijs__magic-move.txt",
           "firstLine": "MIT License"
         },
         {
           "package": "@shikijs/primitive",
-          "version": "4.5.0",
+          "version": "4.6.0",
           "declared": "MIT",
           "licenceFile": "LICENSES/@shikijs__primitive.txt",
           "firstLine": "MIT License"
         },
         {
           "package": "@shikijs/themes",
-          "version": "4.5.0",
+          "version": "4.6.0",
           "declared": "MIT",
           "licenceFile": "LICENSES/@shikijs__themes.txt",
           "firstLine": "MIT License"
         },
         {
           "package": "@shikijs/types",
-          "version": "4.5.0",
+          "version": "4.6.0",
           "declared": "MIT",
           "licenceFile": "LICENSES/@shikijs__types.txt",
           "firstLine": "MIT License"
         },
         {
           "package": "@shikijs/vscode-textmate",
-          "version": "10.0.2",
+          "version": "10.1.0",
           "declared": "MIT",
           "licenceFile": "LICENSES/@shikijs__vscode-textmate.txt",
           "firstLine": "The MIT License (MIT)"
@@ -255,7 +255,7 @@
         },
         {
           "package": "hast-util-to-html",
-          "version": "9.0.5",
+          "version": "9.0.7",
           "declared": "MIT",
           "licenceFile": "LICENSES/hast-util-to-html.txt",
           "firstLine": "(The MIT License)"
@@ -332,7 +332,7 @@
         },
         {
           "package": "stringify-entities",
-          "version": "4.0.4",
+          "version": "4.0.5",
           "declared": "MIT",
           "licenceFile": "LICENSES/stringify-entities.txt",
           "firstLine": "(The MIT License)"
@@ -345,12 +345,12 @@
           "firstLine": "(The MIT License)"
         }
       ],
-      "build": "esbuild 0.28.1 --bundle --format=esm --platform=browser --target=es2022 --minify --legal-comments=eof; entry imports shiki/core, shiki/engine/javascript, five @shikijs/langs, two @shikijs/themes and @shikijs/magic-move/dist/web-component.mjs",
+      "build": "esbuild 0.28.2 --bundle --format=esm --platform=browser --target=es2022 --minify --legal-comments=eof; entry imports shiki/core, shiki/engine/javascript, five @shikijs/langs, two @shikijs/themes and @shikijs/magic-move/dist/web-component.mjs",
       "notes": [
         "The JavaScript regex engine is used, so no oniguruma wasm file is shipped or fetched.",
         "The bundle contains no fetch, XHR, WebSocket or beacon call and no absolute URL."
       ],
-      "bytes": 725730
+      "bytes": 727514
     },
     {
       "id": "motion-canvas",
@@ -490,5 +490,5 @@
       "bytes": 12416
     }
   ],
-  "totalBytes": 946646
+  "totalBytes": 948430
 }

@@ -10,6 +10,7 @@ from pathlib import Path
 from types import ModuleType
 from unittest.mock import patch
 
+from agents_remember.canvas.explainer_browser import PLAYWRIGHT_VERSION
 from agents_remember.certification.models import CandidateIdentity
 from agents_remember.certification.repository_profiles import (
     compile_repository_profile_plan,
@@ -238,25 +239,26 @@ def _profile_values(document: object, key: str) -> list[str]:
     return []
 
 
-def test_every_playwright_carrier_uses_the_locked_1_65_1_build() -> None:
-    """Every declared Playwright carrier must name the same locked 1.65.1 build."""
+def test_every_playwright_carrier_uses_the_locked_build() -> None:
+    """Every declared Playwright carrier must name the build the dashboard lock resolves."""
 
-    expected = "1.65.1"
-    expected_image = (
-        "mcr.microsoft.com/playwright:v1.65.1-noble@"
-        "sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579"
-    )
+    lock = json.loads((REPOSITORY_ROOT / "dashboard/package-lock.json").read_text(encoding="utf-8"))
+    expected = lock["packages"]["node_modules/@playwright/test"]["version"]
+    assert lock["packages"]["node_modules/playwright"]["version"] == expected
+    assert lock["packages"]["node_modules/playwright-core"]["version"] == expected
+    expected_image = f"mcr.microsoft.com/playwright:v{expected}-noble@"
+
     profile = REPOSITORY_ROOT / "mcp/certification-profile-v1.json"
     document = json.loads(profile.read_text(encoding="utf-8"))
     references = _profile_values(document, "imageReference")
-    assert references == [expected_image]
+    assert len(references) == 1
+    assert references[0].startswith(expected_image)
     reference = re.fullmatch(
         r"mcr\.microsoft\.com/playwright:v([^@]+)@sha256:([0-9a-f]{64})", references[0]
     )
     assert reference is not None
     tag, digest = reference.groups()
     assert tag == f"{expected}-noble"
-    assert digest == "1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579"
     assert set(_profile_values(document, "imageDigest")) == {digest}
     node_identities = {
         value
@@ -267,7 +269,6 @@ def test_every_playwright_carrier_uses_the_locked_1_65_1_build() -> None:
 
     package = json.loads((REPOSITORY_ROOT / "dashboard/package.json").read_text(encoding="utf-8"))
     assert package["devDependencies"]["@playwright/test"] == f"^{expected}"
-    lock = json.loads((REPOSITORY_ROOT / "dashboard/package-lock.json").read_text(encoding="utf-8"))
     assert lock["packages"][""]["devDependencies"]["@playwright/test"] == f"^{expected}"
     for name in ("@playwright/test", "playwright", "playwright-core"):
         entry = lock["packages"][f"node_modules/{name}"]
@@ -278,9 +279,23 @@ def test_every_playwright_carrier_uses_the_locked_1_65_1_build() -> None:
     assert (REPOSITORY_ROOT / ".dagger/src/agents_remember_quality/main.py").read_text(
         encoding="utf-8"
     ).find(f"v{expected}-noble") != -1
-    assert (REPOSITORY_ROOT / "mcp/src/agents_remember/canvas/explainer_browser.py").read_text(
+
+    module = (REPOSITORY_ROOT / "mcp/src/agents_remember/canvas/explainer_browser.py").read_text(
         encoding="utf-8"
-    ).find(f'PLAYWRIGHT_VERSION = "{expected}"') != -1
+    )
+    assert re.search(r'PLAYWRIGHT_VERSION\s*=\s*"', module) is None, (
+        "the explainer browser carries a Playwright version literal; it reads the generated lock"
+    )
+    assert expected == PLAYWRIGHT_VERSION
+    generated = json.loads(
+        (
+            REPOSITORY_ROOT
+            / "mcp/src/agents_remember/package_data/canvas/explainer-browser.lock.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert generated["version"] == expected
+    assert generated["source"] == "dashboard/package-lock.json"
+
     support = (REPOSITORY_ROOT / "mcp/tests/repository_profile_test_support.py").read_text(
         encoding="utf-8"
     )

@@ -266,12 +266,20 @@ def test_a_system_the_product_cannot_install_a_node_for_refuses_with_that_reason
 
 
 def test_the_fetched_version_is_the_checkout_pin() -> None:
-    """Fact 6: one version, in the module and in the dashboard lock; a drift fails here."""
+    """Fact 6: the module reads the checkout's lock through its generated package copy."""
 
-    lock = Path(__file__).resolve().parents[2] / "dashboard/package-lock.json"
-    packages = json.loads(lock.read_text(encoding="utf-8"))["packages"]
-    assert packages["node_modules/playwright"]["version"] == PLAYWRIGHT_VERSION
-    assert packages["node_modules/@playwright/test"]["version"] == PLAYWRIGHT_VERSION
+    root = Path(__file__).resolve().parents[2]
+    lock = json.loads((root / "dashboard/package-lock.json").read_text(encoding="utf-8"))
+    locked = lock["packages"]["node_modules/playwright"]["version"]
+    assert lock["packages"]["node_modules/@playwright/test"]["version"] == locked
+    assert locked == PLAYWRIGHT_VERSION
+    generated = json.loads(
+        (
+            root / "mcp/src/agents_remember/package_data/canvas/explainer-browser.lock.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert generated["version"] == locked
+    assert generated["source"] == "dashboard/package-lock.json"
 
 
 def test_the_first_page_is_announced_before_the_fetch_begins(data_home: Path) -> None:

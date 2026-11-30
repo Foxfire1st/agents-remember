@@ -50,8 +50,8 @@ SRC = "mcp/src/agents_remember/"
 ALLOWED_IDENTIFIERS: dict[str, tuple[str, ...]] = {
     # A regex anchor cache in the pinned Shiki bundle: the letters cross the two
     # words, not a host name. Keep the upstream bytes and kit manifest unchanged.
-    "_anchorCache": (SRC + "package_data/canvas/kit/shiki/4.5.0/shiki-kit.js",),
-    "_buildAnchorCache": (SRC + "package_data/canvas/kit/shiki/4.5.0/shiki-kit.js",),
+    "_anchorCache": (SRC + "package_data/canvas/kit/shiki/4.6.0/shiki-kit.js",),
+    "_buildAnchorCache": (SRC + "package_data/canvas/kit/shiki/4.6.0/shiki-kit.js",),
     # Upstream bytes of the Paseo 0.17 fixture, claude agent.js: the letters cross the two
     # words Descriptor and Cache, not a host name. Keep the upstream bytes unchanged.
     "importDescriptorCache": (
