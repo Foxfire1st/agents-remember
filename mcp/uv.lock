@@ -39,7 +39,7 @@ requires-dist = [
     { name = "apsw", specifier = ">=3.53.4.0,<4" },
     { name = "build", marker = "extra == 'dev'", specifier = ">=1.3,<2" },
     { name = "coverage", marker = "extra == 'dev'", specifier = ">=7.14,<8" },
-    { name = "dagger-io", marker = "extra == 'dev'", specifier = "==0.21.8" },
+    { name = "dagger-io", marker = "extra == 'dev'", specifier = "==0.21.12" },
     { name = "fastapi", specifier = ">=0.135.1,<1" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27,<1" },
     { name = "mcp", specifier = ">=2.3.0,<3" },
@@ -403,7 +403,7 @@ wheels = [
 
 [[package]]
 name = "dagger-io"
-version = "0.21.8"
+version = "0.21.12"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -420,9 +420,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "yarl" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ef/65/57407bf409db9d0e97eaaebf62b8ef7ce22570045a893e1124f32e61910b/dagger_io-0.21.8.tar.gz", hash = "sha256:f0d2791b748d0157245d33ab30ad636918d7a619f064a08088a1cbeb7ff456e5", size = 123809, upload-time = "2026-07-29T17:08:49.185Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/7e/f0/72a3fc6fcd4e7dd3c20ae501c0e23d01e5ffd4959efd0cf7a8a6aff2ccbb/dagger_io-0.21.12.tar.gz", hash = "sha256:a9eef24c71bdaebdf4701846ab1b24ccfaacd03793412e6264ec1378284e13ea", size = 124360, upload-time = "2026-11-17T21:18:18.997Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/31/f5/572ab90d247b590b09b9f8d33d70a5e2d1c478d74648f041fca53b012536/dagger_io-0.21.8-py3-none-any.whl", hash = "sha256:f5e4d1a91057191f11a3eda3d884cf93872d30d3f730c4c5ca1b4db87dc5078c", size = 111954, upload-time = "2026-07-29T17:08:50.127Z" },
+    { url = "https://files.pythonhosted.org/packages/b4/2f/378b19aacdff9a0726cc810f547bcc9af8e0dc765083723eb906c436e7bb/dagger_io-0.21.12-py3-none-any.whl", hash = "sha256:ab901712da92f25e0a814bd9bb08cb686dd80cc9bc6a8a622a688ef03247f48d", size = 112570, upload-time = "2026-11-17T21:18:17.867Z" },
 ]
 
 [[package]]

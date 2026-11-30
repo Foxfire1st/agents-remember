@@ -248,7 +248,7 @@ class PublishedArtifactDefinition(FrozenContractModel):
     path: RelativeRepositoryFilePath
     mediaType: SemanticText = Field(max_length=256)
     required: bool = True
-    maxBytes: int = Field(gt=0, le=1_000_000_000)
+    maxBytes: int = Field(gt=0, le=2_147_483_648)
     publisherGates: tuple[RepositoryGateId, ...] = Field(min_length=1, max_length=4)
 
 

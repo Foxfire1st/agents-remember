@@ -328,11 +328,16 @@ def _publish_executor_outcome(
         if pipeline_exit == 0
         else None
     )
-    outcome = "passed" if pipeline_exit == 0 else "failed"
     _write_current(
         request.worktree_group,
-        "complete" if pipeline_exit == 0 else "failed",
-        f"repository certification adapter {outcome}",
+        "complete" if pipeline_exit == 0 else "timeout" if pipeline_exit == 124 else "failed",
+        (
+            "repository certification adapter passed"
+            if pipeline_exit == 0
+            else "repository certification adapter timed out"
+            if pipeline_exit == 124
+            else "repository certification adapter failed"
+        ),
         status="completed" if pipeline_exit == 0 else "failed",
     )
     return CleanQualityOutcome(
@@ -476,6 +481,8 @@ def _publish_reports(
         profile_execution.decoder,
         exported_names,
     )
+    if pipeline_exit == 124:
+        _annotate_causal_timeout(source, profile_execution.decoder, pipeline_exit)
     if pipeline_exit == 0:
         _require_pass_publications(exported_names, published_artifacts)
     managed_files = frozenset(item.path for item in managed_artifacts)
@@ -547,6 +554,73 @@ def _publish_reports(
     return manifest
 
 
+def _annotate_causal_timeout(
+    source: Path,
+    decoder: JsonExitStatusDecoderDefinition,
+    pipeline_exit: int,
+) -> None:
+    """Make an otherwise silent rail timeout explicit in the causal report."""
+
+    causal_path = source / "causal-failures.json"
+    if not causal_path.is_file():
+        return
+    try:
+        payload = json.loads(causal_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return
+    if not isinstance(payload, dict):
+        return
+    failed_step = None
+    result_path = source / decoder.artifactPath
+    try:
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        result = {}
+    if isinstance(result, dict) and isinstance(result.get("failedStep"), str):
+        failed_step = result["failedStep"]
+    payload["timeout"] = {
+        "exitCode": pipeline_exit,
+        "failedStep": failed_step,
+    }
+    atomic_write_text(
+        causal_path,
+        json.dumps(payload, indent=2, sort_keys=True) + "\n",
+    )
+
+
+def _coverage_parallel_housekeeping(
+    exported_names: set[str],
+    declared_names: set[str],
+) -> set[str]:
+    """Return only Coverage worker siblings of a declared coverage-data artifact.
+
+    Coverage writes ``<COVERAGE_FILE>.<hostname>.<pid>.<random>`` for each parallel
+    worker. Those siblings are runtime housekeeping, not report artifacts: they are
+    excluded from publication and from the unexpected-inventory refusal. The match is
+    deliberately narrow: a declared artifact named ``coverage.data`` plus exactly three
+    suffix token fields (plain host token, numeric pid, alphanumeric random token).
+    """
+
+    coverage_data = {name for name in declared_names if Path(name).name == "coverage.data"}
+    housekeeping: set[str] = set()
+    for name in exported_names - declared_names:
+        for declared in coverage_data:
+            prefix = declared + "."
+            if not name.startswith(prefix):
+                continue
+            suffix = name[len(prefix) :]
+            parts = suffix.split(".")
+            if (
+                3 <= len(parts) <= 4
+                and re.fullmatch(r"[A-Za-z0-9_-]+", parts[0]) is not None
+                and re.fullmatch(r"(?:pid)?[0-9]+", parts[1]) is not None
+                and all(re.fullmatch(r"[A-Za-z0-9]+", token) is not None for token in parts[2:])
+            ):
+                housekeeping.add(name)
+                break
+    return housekeeping
+
+
 def _validated_export_inventory(
     source: Path,
     published_artifacts: tuple[PublishedArtifactDefinition, ...],
@@ -555,6 +629,12 @@ def _validated_export_inventory(
     catalog = {item.path: item for item in published_artifacts}
     declared_names = set(catalog)
     declared_directories = _declared_report_directories(published_artifacts)
+    # Coverage parallel workers leave sibling temp files on a killed or completed
+    # pytest run. They are housekeeping, never published; everything else keeps the
+    # exact unexpected-inventory refusal.
+    exported_names = exported_names - _coverage_parallel_housekeeping(
+        exported_names, declared_names
+    )
     unexpected = (
         (exported_names - declared_names)
         | (exported_directories - declared_directories)

@@ -7,20 +7,26 @@ certification profile, and fail when one of them drifts from the documented rule
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import tomllib
 from pathlib import Path
 from typing import Any
 
+from agents_remember.certification.digests import content_digest
+
 ROOT = Path(__file__).resolve().parents[2]
 RENOVATE = ROOT / ".github/renovate.json5"
 WORKFLOW = ROOT / ".github/workflows/dependency-refresh.yml"
+WORKFLOWS = ROOT / ".github/workflows"
 POLICY = ROOT / "docs/dependency-policy.md"
 MAIN = ROOT / ".dagger/src/agents_remember_quality/main.py"
 PROFILE = ROOT / "mcp/certification-profile-v1.json"
 MCP_PYPROJECT = ROOT / "mcp/pyproject.toml"
+MCP_LOCK = ROOT / "mcp/uv.lock"
 DASHBOARD_PACKAGE = ROOT / "dashboard/package.json"
+DASHBOARD_LOCK = ROOT / "dashboard/package-lock.json"
 PLUGIN_PACKAGE = ROOT / "mcp/src/agents_remember/package_data/paseo_plugin/package.json"
 
 HOST_RULE = 'description: "The Paseo host contract takes no ordinary version update"'
@@ -120,6 +126,64 @@ def test_the_module_and_profile_playwright_carriers_agree() -> None:
     assert node_identities == {f"node-playwright-{module_tag}"}
 
 
+def test_the_profile_playwright_image_tracks_the_dashboard_lockfile() -> None:
+    """The image's Playwright build must match the version the dashboard lock installs."""
+
+    document = json.loads(PROFILE.read_text(encoding="utf-8"))
+    references = _values(document, "imageReference")
+    assert len(references) == 1
+    reference = re.fullmatch(
+        r"mcr\.microsoft\.com/playwright:v([^@]+)@sha256:([0-9a-f]{64})", references[0]
+    )
+    assert reference is not None
+    tag, digest = reference.groups()
+
+    lock = json.loads(DASHBOARD_LOCK.read_text(encoding="utf-8"))
+    locked = lock["packages"]["node_modules/@playwright/test"]["version"]
+    assert tag == f"{locked}-noble", (
+        f"profile Playwright image tag {tag!r} does not match the dashboard lock's "
+        f"@playwright/test {locked!r}"
+    )
+    assert set(_values(document, "imageDigest")) == {digest}
+    node_identities = {
+        value
+        for value in _values(document, "runtimeIdentity")
+        if value.startswith("node-playwright-")
+    }
+    assert node_identities == {f"node-playwright-v{tag}"}
+
+
+def _two_lock_content_digest() -> str:
+    return content_digest(
+        {
+            path.relative_to(ROOT).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in (DASHBOARD_LOCK, MCP_LOCK)
+        }
+    )
+
+
+def test_the_profile_rail_lock_digests_track_both_runtime_lockfiles() -> None:
+    document = json.loads(PROFILE.read_text(encoding="utf-8"))
+    lock_digests = _values(document, "lockDigest")
+
+    assert len(lock_digests) == 28
+    assert set(lock_digests) == {_two_lock_content_digest()}
+
+
+def test_every_workflow_uses_the_current_action_and_node_targets() -> None:
+    paths = sorted(WORKFLOWS.glob("*.yml"))
+    assert paths
+    for path in paths:
+        text = path.read_text(encoding="utf-8")
+        checkouts = set(re.findall(r"uses:\s*actions/checkout@([^\s#]+)", text))
+        setup_nodes = set(re.findall(r"uses:\s*actions/setup-node@([^\s#]+)", text))
+        node_versions = set(re.findall(r"node-version:\s*[\"']?([^\"'\s#]+)", text))
+
+        assert checkouts <= {"v7"}, f"{path} still uses {sorted(checkouts)}"
+        assert setup_nodes <= {"v7"}, f"{path} still uses {sorted(setup_nodes)}"
+        assert node_versions <= {"26"}, f"{path} still uses {sorted(node_versions)}"
+
+
 def test_every_label_the_fallback_uses_is_created_by_the_fallback() -> None:
     workflow = WORKFLOW.read_text(encoding="utf-8")
     created = set(re.findall(r"gh label create\s+([A-Za-z0-9:_-]+)", workflow))
@@ -153,7 +217,7 @@ def test_declared_constraints_are_ranges_outside_the_documented_exact_pins() -> 
     python_declared = list(mcp["project"]["dependencies"]) + list(
         mcp["project"]["optional-dependencies"]["dev"]
     )
-    assert [one for one in python_declared if "==" in one] == ["dagger-io==0.21.8"]
+    assert [one for one in python_declared if "==" in one] == ["dagger-io==0.21.12"]
 
     dashboard = json.loads(DASHBOARD_PACKAGE.read_text(encoding="utf-8"))
     dashboard_declared = {**dashboard["dependencies"], **dashboard["devDependencies"]}

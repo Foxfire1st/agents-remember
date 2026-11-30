@@ -42,6 +42,8 @@ async def terminal_rail_outcome(
             exitCode=code or 1,
             failureCode=str(progress.failure_details.get(rail.identity, f"rail-exit-{code or 1}")),
         )
+        if code == 124:
+            outcome["timedOut"] = True
     if executed:
         outcome.update(
             await attach_rail_terminal_bindings(

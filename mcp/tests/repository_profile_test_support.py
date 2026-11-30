@@ -59,8 +59,8 @@ AGENTS_REMEMBER_PROFILE_REFERENCE = Path("mcp/certification-profile-v1.json")
 PROFILE_FIXTURE_ROOT = REPOSITORY_ROOT / "mcp/tests/fixtures/repository_profiles"
 
 _NODE_IMAGE = (
-    "mcr.microsoft.com/playwright:v1.60.0-noble@"
-    "sha256:83192064c7510f7ee73dd63dc5f22a5e01a92c81a2e6a9c715d9e3fe55471fd9"
+    "mcr.microsoft.com/playwright:v1.65.1-noble@"
+    "sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579"
 )
 _RUST_IMAGE = (
     "rust:1.85.0-bookworm@sha256:0ff31c9ffa641a62e48d543fb00b4960955ea375f40776f40f585b89e654cc5e"
@@ -190,7 +190,7 @@ NODE_FIXTURE = FixtureRepository(
             "mcp/tests/fixtures/repository_profiles/node/test/unit.test.mjs",
         )
     ),
-    runtime_identity="node-playwright-v1.60.0-noble",
+    runtime_identity="node-playwright-v1.65.1-noble",
     image_reference=_NODE_IMAGE,
     runtime_manifests=(
         Path("mcp/tests/fixtures/repository_profiles/node/package.json"),
@@ -365,7 +365,7 @@ def fixture_profile(fixture: FixtureRepository = NODE_FIXTURE) -> RepositoryCert
         executorAdapters=(
             DaggerModuleExecutorDefinition(
                 adapterId="certifying-dagger",
-                version="0.21.8",
+                version="0.21.12",
                 executable="dagger",
                 functionName=fixture.dagger_function,
                 sourceArgument="source",

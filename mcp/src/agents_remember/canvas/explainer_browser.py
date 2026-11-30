@@ -60,7 +60,7 @@ PLAYWRIGHT_PACKAGE = "playwright"
 #: The one version this build fetches. A checkout pins the same version in its dashboard lock, and
 #: ``mcp/tests/test_explainer_browser.py`` fails when the two drift: the version is the contract,
 #: not a preference, because a release that lost Ubuntu 26.04 support would publish nothing.
-PLAYWRIGHT_VERSION = "1.65.0"
+PLAYWRIGHT_VERSION = "1.65.1"
 #: The browser build the load launches.
 BROWSER_NAME = "chromium"
 #: The variable a user sets to name a module of their own. Never overridden, never replaced.

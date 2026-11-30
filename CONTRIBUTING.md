@@ -411,7 +411,7 @@ and no release job starts it. It commits nothing.
 
 The run goes through Dagger:
 
-- `dagger.json` pins the Dagger engine `v0.21.8` and names the module in `.dagger/`.
+- `dagger.json` pins the Dagger engine `v0.21.12` and names the module in `.dagger/`.
 - The module's function `quality` rebuilds the candidate from Git in a pinned Ubuntu
   container, installs it from nothing and runs the checks there.
 - `mcp/certification-profile-v1.json` says what runs, in four certification gates in a fixed
@@ -450,7 +450,7 @@ install `dagger` and run an engine. The environment variable `AR_DAGGER_RUNTIME_
 declares the engine to the command, as one JSON object:
 
 ```json
-{"schemaVersion": "dagger-host-declaration/v1", "endpoint": "container://dagger-engine-v0.21.8", "layerStore": "/var/lib/dagger", "engineVersion": "v0.21.8"}
+{"schemaVersion": "dagger-host-declaration/v1", "endpoint": "container://dagger-engine-v0.21.12", "layerStore": "/var/lib/dagger", "engineVersion": "v0.21.12"}
 ```
 
 `endpoint` takes `container://` followed by a container name or ID matching

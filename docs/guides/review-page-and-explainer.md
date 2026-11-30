@@ -569,7 +569,7 @@ screen and no page is shown as the current one.
 name — `PLAYWRIGHT_BROWSERS_PATH` when it is set, else `$XDG_CACHE_HOME/ms-playwright`, else
 `~/.cache/ms-playwright`. Nothing is fetched or replaced behind a module you name.
 
-In a checkout, `npm ci` in the folder `dashboard/` brings Playwright 1.65.0, and
+In a checkout, `npm ci` in the folder `dashboard/` brings Playwright 1.65.1, and
 `node dashboard/node_modules/playwright/cli.js install chromium` installs its browser on Ubuntu
 26.04 without any override. The fetch the product performs pins that same version.
 
