@@ -1,4 +1,4 @@
-# The pinned Paseo 0.16.2 installation the ACP discovery reads
+# The pinned Paseo 0.17.4 installation the ACP discovery reads
 
 This tree is **copied source**, not a stand-in: every file under `@getpaseo/` is a byte-for-byte copy
 of the corresponding file in an installed `@getpaseo` distribution at the version this build pins
@@ -6,7 +6,7 @@ of the corresponding file in an installed `@getpaseo` distribution at the versio
 size.
 
 - **Source**: `@getpaseo/server`, `@getpaseo/protocol`, `@getpaseo/plugin` and `@getpaseo/cli` at
-  `0.16.2`, from an installation of that distribution. The canonical prefix this build installs into
+  `0.17.4`, from an installation of that distribution. The canonical prefix this build installs into
   is `~/.local/share/agents-remember/paseo/prefix/node_modules/@getpaseo`; `fixture.json`'s
   `source.installedAt` names the tree this copy was taken from and `source.canonicalPrefix` the
   default the renewal reads when no path is given.

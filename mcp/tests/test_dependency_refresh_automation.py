@@ -28,6 +28,7 @@ MCP_LOCK = ROOT / "mcp/uv.lock"
 DASHBOARD_PACKAGE = ROOT / "dashboard/package.json"
 DASHBOARD_LOCK = ROOT / "dashboard/package-lock.json"
 PLUGIN_PACKAGE = ROOT / "mcp/src/agents_remember/package_data/paseo_plugin/package.json"
+HOST_CONTRACT = ROOT / "mcp/src/agents_remember/package_data/paseo_host/contract.json"
 
 HOST_RULE = 'description: "The Paseo host contract takes no ordinary version update"'
 
@@ -226,7 +227,7 @@ def test_declared_constraints_are_ranges_outside_the_documented_exact_pins() -> 
     ] == []
 
     plugin = json.loads(PLUGIN_PACKAGE.read_text(encoding="utf-8"))
-    plugin_exact = [
+    exact = [
         f"{name}:{value}"
         for name, value in {
             **plugin.get("dependencies", {}),
@@ -234,7 +235,9 @@ def test_declared_constraints_are_ranges_outside_the_documented_exact_pins() -> 
         }.items()
         if re.fullmatch(r"[0-9][^/]*", value)
     ]
-    assert plugin_exact == ["@getpaseo/plugin:0.16.2"]
+    # The plugin's one exact declaration is its SDK, and it names the host contract's version.
+    host_version = json.loads(HOST_CONTRACT.read_text(encoding="utf-8"))["version"]
+    assert exact == [f"@getpaseo/plugin:{host_version}"]
 
 
 def test_the_policy_names_every_exact_carrier_it_keeps() -> None:

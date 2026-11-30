@@ -37,7 +37,7 @@ the exact value necessary; a change to one of them moves every carrier in one ch
 - **The Paseo host contract.** `mcp/src/agents_remember/package_data/paseo_host/contract.json`,
   `package.json` and `package-lock.json`, the plugin SDK `@getpaseo/plugin` in
   `mcp/src/agents_remember/package_data/paseo_plugin/package.json`, and the recorded
-  `paseo-0-16` fixture stay on one exact host version. The Node archive URL and its SHA-256
+  `paseo-0-17` fixture stay on one exact host version. The Node archive URL and its SHA-256
   belong to the same contract. `python3 scripts/check-host-contract.py` checks the host
   manifest, the plugin SDK and the whole npm lock against it. The release checklist owns the
   coordinated change.

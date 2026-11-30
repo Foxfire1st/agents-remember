@@ -620,7 +620,7 @@ async function listRoleAgentSubagents(api, daemon) {
     let cursor
     for (let page = 0; page < SUBAGENT_PAGE_LIMIT; page += 1) {
       const listed = await api.agents.list({
-        // The pinned host (0.16.2) leaves background agents out unless it is asked for
+        // The pinned host (0.17.4) leaves background agents out unless it is asked for
         // them; a role agent that reads as background is still one of AR's seats.
         filter: { includeArchived: true, includeBackground: true },
         page: cursor === undefined ? { limit: SUBAGENT_PAGE_SIZE } : { limit: SUBAGENT_PAGE_SIZE, cursor }

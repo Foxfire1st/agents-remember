@@ -21,6 +21,7 @@ import { getUserMessageText } from "./message-history.js";
 import { mapOmpSystemNoticeToNotification } from "./system-notice.js";
 import { materializeProviderImage } from "../provider-image-output.js";
 import { OmpCliRuntime } from "./cli-runtime.js";
+import { createOmpInstallation } from "./installation.js";
 import { listOmpImportableSessions, readOmpImportSessionConfig } from "./session-descriptor.js";
 import { OmpMcpBridge } from "./mcp-bridge.js";
 import { parseToolArgs, parseToolResult, toolFailureMessage, isOmpToolFailure, resolveToolCallName, } from "./tool-call-detail.js";
@@ -34,6 +35,9 @@ import { OmpSubagentIndex } from "./subagent-index.js";
 import { OmpQuestionUi } from "./question-ui.js";
 import { mapOmpToolDetail } from "./tool-call-mapper.js";
 import { OmpUsagePoller } from "./usage-poller.js";
+import { ompReplyStep, ompSessionMetrics } from "./metrics.js";
+import { measuredTurnMetrics, TurnMeter } from "../turn-metrics.js";
+import { createSessionMetricsReporter } from "../metrics.js";
 import { buildOmpRpcUiPermissionResponse, mapOmpRpcUiPermissionRequest, } from "./rpc-ui-permission-mapper.js";
 import { DEFAULT_OMP_THINKING_LEVEL, mapOmpModel } from "./map-omp-model.js";
 const OMP_PROVIDER = "omp";
@@ -233,7 +237,7 @@ function buildResumeStartInput(input) {
         thinkingOptionId: normalizeOmpThinkingOption(input.resumeConfig.thinkingOptionId) ?? undefined,
         ...(input.launchMode.modeId ? { modeId: input.launchMode.modeId } : {}),
         ...(input.launchMode.extraArgs ? { extraArgs: input.launchMode.extraArgs } : {}),
-        systemPrompt: composeSystemPromptParts(input.resumeConfig.config.systemPrompt, input.resumeConfig.config.daemonAppendSystemPrompt),
+        systemPrompt: composeSystemPromptParts(input.resumeConfig.config.systemPrompt, input.resumeConfig.config.daemonAppendSystemPrompt, ...(input.resumeConfig.config.pluginAppendSystemPrompt ?? [])),
     };
 }
 function readNativeMessageId(message) {
@@ -450,6 +454,9 @@ export class OmpAgentSession {
         this.runtimeDead = false;
         this.replacingRuntime = null;
         this.unsubscribeRuntime = null;
+        this.turnMeter = new TurnMeter();
+        this.lastReply = null;
+        this.reportSessionMetrics = createSessionMetricsReporter((metrics) => this.emit({ type: "session_metrics_updated", provider: this.provider, metrics }));
         this.closed = false;
         this.emittedUserMessageIds = new Set();
         this.usageSessionKey = randomUUID();
@@ -471,13 +478,14 @@ export class OmpAgentSession {
         this.usagePoller = new OmpUsagePoller({
             scheduler: options.usagePollScheduler,
             readStats: () => this.runtimeSession.getSessionStats(),
-            onUsage: (usage, turnId) => {
+            onUsage: (usage, turnId, stats) => {
                 this.emit({
                     type: "usage_updated",
                     provider: this.provider,
                     usage,
                     ...(turnId === undefined ? {} : { turnId }),
                 });
+                this.reportSessionMetrics(ompSessionMetrics(stats, this.lastReply));
             },
             onPollError: (error) => {
                 this.logger.debug({ err: error }, "OMP context usage poll failed");
@@ -577,6 +585,7 @@ export class OmpAgentSession {
         const turnId = randomUUID();
         this.live = true;
         this.activeTurnId = turnId;
+        this.turnMeter.begin(Date.now());
         this.activeAssistantMessageId = null;
         this.activeTurnTerminalAssistantMessage = null;
         this.activeTurnStarted = false;
@@ -702,12 +711,24 @@ export class OmpAgentSession {
         };
     }
     async *streamHistory() {
-        yield* streamOmpHistory({
+        const replay = yield* streamOmpHistory({
             sessionFile: this.state.sessionFile,
             runtimeSession: this.runtimeSession,
             provider: this.provider,
             bridgedTools: this.hostTools?.bridge?.toolIdentities(),
         });
+        this.lastReply ?? (this.lastReply = replay.lastReply);
+        const stats = await this.runtimeSession.getSessionStats().catch((error) => {
+            this.logger.debug({ err: error }, "OMP session stats unavailable for history");
+            return null;
+        });
+        if (stats) {
+            yield {
+                type: "session_metrics_updated",
+                provider: this.provider,
+                metrics: ompSessionMetrics(stats, this.lastReply),
+            };
+        }
         for (const item of mapOmpTodoState(this.state)) {
             yield {
                 type: "timeline",
@@ -920,6 +941,7 @@ export class OmpAgentSession {
         this.outOfBandTurnStartAnnounced = false;
         this.activeTurnHasUserMessage = false;
         this.pendingClientMessages.length = 0;
+        this.turnMeter.reset();
         this.clearNoTurnBuffers();
     }
     async listCommands() {
@@ -1222,7 +1244,6 @@ export class OmpAgentSession {
             this.emit({
                 type: "timeline",
                 provider: this.provider,
-                turnId: this.currentTurnIdForEvent(),
                 item: {
                     type: "notification",
                     level: event.notifyType === "warning" || event.notifyType === "error"
@@ -1515,6 +1536,7 @@ export class OmpAgentSession {
                 this.handleMessageUpdate(event, turnId);
                 return;
             case "tool_execution_start": {
+                this.turnMeter.toolStarted(event.toolCallId, Date.now());
                 const toolCall = parseToolArgs(event.toolName, event.args);
                 this.activeToolCalls.set(event.toolCallId, toolCall);
                 this.questionUi.start(event.toolName, event.args);
@@ -1531,6 +1553,7 @@ export class OmpAgentSession {
                 return;
             }
             case "tool_execution_end": {
+                this.turnMeter.toolEnded(event.toolCallId, Date.now());
                 this.handleToolExecutionEnd(event, turnId);
                 return;
             }
@@ -1636,10 +1659,18 @@ export class OmpAgentSession {
             this.activeAssistantMessageId = event.message.responseId || null;
         }
     }
+    observeReply(message) {
+        const step = ompReplyStep(message);
+        if (!step)
+            return;
+        this.turnMeter.step(step, Date.now());
+        this.lastReply = step;
+    }
     handleMessageEnd(event, turnId) {
         if (event.message.role === "assistant") {
             this.activeAssistantMessageId = null;
             this.questionUi.observeMessage(event.message);
+            this.observeReply(event.message);
             if (turnId) {
                 this.activeTurnTerminalAssistantMessage = event.message;
             }
@@ -1784,11 +1815,13 @@ export class OmpAgentSession {
             return;
         }
         const finalUsage = this.usagePoller.completeTurn(turnId);
+        const metrics = measuredTurnMetrics(this.turnMeter.finish(Date.now()));
         this.resetActiveTurn({ terminalizeWork: false });
         this.emit({
             type: "turn_completed",
             provider: this.provider,
             turnId,
+            metrics,
         });
         void this.refreshAfterTurn(finalUsage);
     }
@@ -1857,6 +1890,7 @@ export class OmpAgentClient {
         }, options.runtimeSettings);
         this.logger = options.logger;
         this.runtimeSettings = runtimeSettings;
+        this.installation = createOmpInstallation(runtimeSettings);
         this.providerIdleScheduler = options.providerIdleScheduler;
         this.noTurnScheduler = options.noTurnScheduler;
         this.usagePollScheduler = options.usagePollScheduler;
@@ -1899,7 +1933,7 @@ export class OmpAgentClient {
             noSession: config.internal === true,
             modeId: launchMode.modeId,
             extraArgs: launchMode.extraArgs,
-            systemPrompt: composeSystemPromptParts(config.systemPrompt, config.daemonAppendSystemPrompt),
+            systemPrompt: composeSystemPromptParts(config.systemPrompt, config.daemonAppendSystemPrompt, ...(config.pluginAppendSystemPrompt ?? [])),
             env: launchContext?.env,
         };
         const runtimeSession = await this.resolveRuntime(config.providerOptions).startSession(startInput);

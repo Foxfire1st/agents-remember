@@ -1,4 +1,5 @@
 import { setImmediate } from "node:timers/promises";
+import { ClaudeResultMeter } from "./metrics.js";
 import { ClaudeRuntimeSafety } from "./runtime-safety.js";
 import { applyProviderOptionsPatch } from "../../option-controls.js";
 import { assertChangesAreLive, validateProviderOptions } from "../../provider-options.js";
@@ -14,7 +15,7 @@ import { mapClaudeCanceledToolCall, mapClaudeCompletedToolCall, mapClaudeFailedT
 import { mapTaskNotificationSystemRecordToToolCall, mapTaskNotificationUserContentToToolCall, readTaskNotificationToolUseIdFromHistoryRecord, readTaskNotificationFromHistoryRecord, } from "./task-notification-tool-call.js";
 import { isClaudeInterruptPlaceholderText } from "./interrupt-placeholder.js";
 import { getClaudeContextWindowMaxTokens, getClaudeModelsWithSettings, normalizeClaudeRuntimeModelId, resolveConfiguredClaudeModel, } from "./models.js";
-import { CLAUDE_DISABLED_THINKING_OPTION_ID, CLAUDE_ULTRACODE_THINKING_OPTION_ID, parseClaudeCodeVersion, resolveClaudeDisabledThinkingForModel, } from "./model-manifest.js";
+import { CLAUDE_DISABLED_THINKING_OPTION_ID, CLAUDE_ULTRACODE_THINKING_OPTION_ID, claudeManifestModelSupportsUltracode, parseClaudeCodeVersion, resolveClaudeDisabledThinkingForModel, supportsIndependentClaudeUltracode, } from "./model-manifest.js";
 import { expandTilde } from "../../../../utils/path.js";
 import { parsePartialJsonObject } from "./partial-json.js";
 import { withClaudeReplayHistory } from "./transcript-history.js";
@@ -38,6 +39,8 @@ import { claudeQuery } from "./query.js";
 import { findSteeredMessageParent, realClaudeRewindSdk, revertClaudeConversation, revertClaudeFiles, } from "./rewind.js";
 import { normalizeProviderReplayTimestamp } from "../../provider-history-timestamps.js";
 import { claudeConfigDir, claudeProjectDirSync, claudeTranscriptPath } from "./project-dir.js";
+import { compareWithLatestRelease, fetchHomebrewCaskVersion, fetchReleaseText, homebrewCaskOf, resolveExecutablePath, } from "../release-check.js";
+import { runUpdateCommand, updatedForNewAgents } from "../update-command.js";
 import { THINKING_APPLIES_NEXT_TURN_NOTICE } from "../../provider-notices.js";
 import { isProviderImageMarkdown, materializeProviderImage, renderProviderImageOutputAsAssistantMarkdown, } from "../provider-image-output.js";
 import { getAgentStreamEventTurnId, } from "../../agent-sdk-types.js";
@@ -672,30 +675,11 @@ function isTruthyEnvValue(value) {
         normalized !== "no" &&
         normalized !== "off");
 }
-function claudeAutoModeUnavailableOn(env) {
-    if (isTruthyEnvValue(env.CLAUDE_CODE_USE_BEDROCK)) {
-        return "Bedrock";
-    }
-    if (isTruthyEnvValue(env.CLAUDE_CODE_USE_VERTEX)) {
-        return "Vertex";
-    }
-    return null;
-}
-function assertClaudeModeCanRun(mode, env) {
-    if (mode !== "auto") {
-        return;
-    }
-    const transport = claudeAutoModeUnavailableOn(env);
-    if (transport === null) {
-        return;
-    }
-    throw new Error(`Claude Auto mode requires the Anthropic API and is not supported when Claude Code uses ${transport}. Select another permission mode or unset the ${transport === "Bedrock" ? "CLAUDE_CODE_USE_BEDROCK" : "CLAUDE_CODE_USE_VERTEX"} environment variable.`);
-}
-function claudeModeCatalog(env) {
-    if (claudeAutoModeUnavailableOn(env)) {
-        return { modes: DEFAULT_MODES.filter((mode) => mode.id !== "auto"), defaultModeId: "default" };
-    }
-    return { modes: DEFAULT_MODES, defaultModeId: "auto" };
+function claudeDefaultMode(env) {
+    return isTruthyEnvValue(env.CLAUDE_CODE_USE_BEDROCK) ||
+        isTruthyEnvValue(env.CLAUDE_CODE_USE_VERTEX)
+        ? "default"
+        : "auto";
 }
 function coerceSessionMetadata(metadata) {
     if (!isMetadata(metadata)) {
@@ -1133,6 +1117,43 @@ export class ClaudeAgentClient {
     constructor(options) {
         this.provider = "claude";
         this.capabilities = CLAUDE_CAPABILITIES;
+        this.installation = {
+            installUrl: CLAUDE_INSTALL_URL,
+            updateUrl: CLAUDE_UPDATE_URL,
+            inspect: async ({ signal }) => {
+                const probe = await readClaudeCodeVersion(this.runtimeSettings, signal);
+                if (probe.status === "not_installed")
+                    return probe;
+                return probe.version
+                    ? { status: "installed", version: probe.version }
+                    : { status: "installed" };
+            },
+            checkForUpdates: async ({ installedVersion, signal }) => {
+                if (!installedVersion)
+                    return { status: "unknown", message: "The configured command does not report its version" };
+                const installed = await resolveInstalledClaude(this.runtimeSettings);
+                if (!installed)
+                    return { status: "unknown", message: "Claude Code is not installed" };
+                const latest = await this.lookupLatestRelease({
+                    executablePath: await resolveExecutablePath(installed.executable),
+                    signal,
+                });
+                return compareWithLatestRelease({ installed: installedVersion, latest });
+            },
+            // `claude update` updates native installs itself and package-manager installs through the
+            // package manager.
+            update: async (context) => {
+                const installed = await resolveInstalledClaude(this.runtimeSettings);
+                if (!installed)
+                    return { status: "failed", message: "Claude Code is not installed" };
+                return runUpdateCommand({
+                    command: installed.executable,
+                    args: [...installed.args, "update"],
+                    env: createProviderEnvSpec({ runtimeSettings: this.runtimeSettings }),
+                    successMessage: updatedForNewAgents("Claude Code"),
+                }, context);
+            },
+        };
         this.scheduleImportDescriptors = createImportDescriptorScheduler((candidate, signal) => this.readImportDescriptor(candidate, signal));
         this.importDescriptorCache = new LRUCache({
             max: 500,
@@ -1148,6 +1169,12 @@ export class ClaudeAgentClient {
         this.resolveVersion =
             options.resolveVersion ??
                 ((signal) => resolveClaudeCodeVersion(this.runtimeSettings, signal));
+        this.lookupLatestRelease =
+            options.lookupLatestRelease ??
+                ((input) => lookupLatestClaudeRelease({
+                    ...input,
+                    configDir: claudeConfigDir(this.buildProviderEnv()),
+                }));
         this.rewindSdk = options.rewindSdk ?? realClaudeRewindSdk;
     }
     resolveConfiguredModel(model) {
@@ -1164,6 +1191,7 @@ export class ClaudeAgentClient {
             logger: this.logger,
             queryFactory: this.queryFactory,
             resolveBinary: this.resolveBinary,
+            independentUltracode: await this.supportsIndependentUltracode(),
             rewindSdk: this.rewindSdk,
         });
     }
@@ -1188,6 +1216,7 @@ export class ClaudeAgentClient {
             logger: this.logger,
             queryFactory: this.queryFactory,
             resolveBinary: this.resolveBinary,
+            independentUltracode: await this.supportsIndependentUltracode(),
             rewindSdk: this.rewindSdk,
         });
         await session.ensureHistoryReady();
@@ -1206,8 +1235,10 @@ export class ClaudeAgentClient {
         catch (error) {
             this.logger.warn({ err: error }, "Failed to resolve Claude Code version for model catalog");
         }
+        this.version = Promise.resolve(claudeCodeVersion);
         const env = this.buildProviderEnv();
         let discoveredModelIds = new Set();
+        let incomplete = false;
         try {
             const advertisedModels = await runProviderRefreshActivity(context, "models", () => this.discoverModels({
                 resolveBinary: this.resolveBinary,
@@ -1221,20 +1252,22 @@ export class ClaudeAgentClient {
         }
         catch (error) {
             context?.signal.throwIfAborted();
+            incomplete = true;
             this.logger.warn({ err: error }, "Claude model discovery failed; omitting discovery-required models");
         }
         const models = await runProviderRefreshActivity(context, "settings", () => getClaudeModelsWithSettings(this.logger, claudeConfigDir(env), claudeCodeVersion, discoveredModelIds));
-        const modeCatalog = claudeModeCatalog(env);
         return {
             models,
-            ...modeCatalog,
+            modes: DEFAULT_MODES,
+            defaultModeId: claudeDefaultMode(env),
+            ...(incomplete ? { incomplete } : {}),
         };
     }
     async shutdown() {
         await killExitingClaudeModelDiscoveries();
     }
     async resolveDefaultModeId({ env: launchEnv }) {
-        return claudeModeCatalog(this.buildProviderEnv(launchEnv)).defaultModeId;
+        return claudeDefaultMode(this.buildProviderEnv(launchEnv));
     }
     buildProviderEnv(launchEnv) {
         return createProviderEnv({
@@ -1245,9 +1278,13 @@ export class ClaudeAgentClient {
     }
     async listControls(config) {
         return {
-            controls: buildClaudeControls(this.assertConfig(config).model),
+            controls: buildClaudeControls(this.assertConfig(config).model, await this.supportsIndependentUltracode()),
             options: config.providerOptions ?? {},
         };
+    }
+    async supportsIndependentUltracode() {
+        this.version ?? (this.version = this.resolveVersion().catch(() => undefined));
+        return supportsIndependentClaudeUltracode(await this.version);
     }
     async listImportableSessions(options) {
         // Leave time to deliver the provider error before the client RPC expires at 60 seconds.
@@ -1387,17 +1424,60 @@ async function resolveClaudeBinary(runtimeSettings) {
     }
     throw new Error("Claude binary not found. Install Claude Code (https://github.com/anthropics/claude-code) and ensure it is available in your shell PATH.");
 }
+const CLAUDE_INSTALL_URL = "https://code.claude.com/docs/en/setup#install-claude-code";
+const CLAUDE_UPDATE_URL = "https://code.claude.com/docs/en/setup#update-claude-code";
+const CLAUDE_UPDATE_CHANNELS = new Set(["latest", "stable", "rc"]);
+/** The `autoUpdatesChannel` Claude Code updates from, `latest` unless settings pick another. */
+async function readClaudeUpdateChannel(configDir) {
+    try {
+        const settings = JSON.parse(await promises.readFile(path.join(configDir, "settings.json"), "utf8"));
+        const channel = settings && typeof settings === "object"
+            ? settings.autoUpdatesChannel
+            : undefined;
+        return typeof channel === "string" && CLAUDE_UPDATE_CHANNELS.has(channel) ? channel : "latest";
+    }
+    catch {
+        return "latest";
+    }
+}
+/**
+ * The release Claude Code's own updater offers: the Homebrew cask for cask installs, otherwise
+ * the version published on the configured update channel.
+ */
+async function lookupLatestClaudeRelease(input) {
+    const cask = homebrewCaskOf(input.executablePath);
+    if (cask)
+        return fetchHomebrewCaskVersion(cask, input.signal);
+    const channel = await readClaudeUpdateChannel(input.configDir);
+    return fetchReleaseText(`https://downloads.claude.ai/claude-code-releases/${channel}`, input.signal);
+}
 export async function resolveClaudeCodeVersion(runtimeSettings, signal) {
+    const read = await readClaudeCodeVersion(runtimeSettings, signal);
+    if (read.status === "not_installed") {
+        throw new Error("Claude binary not found while resolving Claude Code version");
+    }
+    if (!read.version) {
+        throw new Error("Unable to parse Claude Code version from --version output");
+    }
+    return read.version;
+}
+/** The executable and arguments a session would launch, or null when Claude Code is missing. */
+async function resolveInstalledClaude(runtimeSettings) {
     const launch = await resolveProviderLaunch({
         commandConfig: runtimeSettings?.command,
         defaultBinary: "claude",
     });
     const availability = await checkProviderLaunchAvailable(launch);
-    if (!availability.available) {
-        throw new Error("Claude binary not found while resolving Claude Code version");
-    }
-    const executable = availability.resolvedPath ?? launch.command;
-    const { stdout, stderr } = await execCommand(executable, [...launch.args, "--version"], {
+    if (!availability.available)
+        return null;
+    return { executable: availability.resolvedPath ?? launch.command, args: [...launch.args] };
+}
+async function readClaudeCodeVersion(runtimeSettings, signal) {
+    const installed = await resolveInstalledClaude(runtimeSettings);
+    if (!installed)
+        return { status: "not_installed" };
+    const { executable } = installed;
+    const { stdout, stderr } = await execCommand(executable, [...installed.args, "--version"], {
         ...createProviderEnvSpec({ runtimeSettings }),
         timeout: 5000,
         signal,
@@ -1409,10 +1489,10 @@ export async function resolveClaudeCodeVersion(runtimeSettings, signal) {
     const version = /\d+\.\d+\.\d+\s+\(Claude Code\)/i.test(rawVersionOutput)
         ? parseClaudeCodeVersion(rawVersionOutput)
         : null;
-    if (!version) {
-        throw new Error("Unable to parse Claude Code version from --version output");
-    }
-    return version.join(".");
+    return {
+        status: "installed",
+        version: version ? version.join(".") : null,
+    };
 }
 async function resolveClaudeAuth(launch, availability, runtimeSettings) {
     const run = async (executable, args) => {
@@ -1765,6 +1845,7 @@ class ClaudeAgentSession {
         this.cachedRuntimeInfo = null;
         this.lastOptionsModel = null;
         this.lastRuntimeModel = null;
+        this.resultMeter = new ClaudeResultMeter();
         this.compacting = false;
         this.compactionMarkerOpen = false;
         this.queryPumpPromise = null;
@@ -1899,6 +1980,7 @@ class ClaudeAgentSession {
         this.logger = options.logger.child({ agentId: this.agentId });
         this.queryFactory = options.queryFactory;
         this.resolveBinary = options.resolveBinary;
+        this.independentUltracode = options.independentUltracode;
         this.rewindSdk = options.rewindSdk ?? realClaudeRewindSdk;
         this.contextUsage = new ClaudeContextUsageState(getClaudeContextWindowMaxTokens(this.config.model));
         const handle = options.handle;
@@ -1929,22 +2011,40 @@ class ClaudeAgentSession {
             this.config.providerOptions = { ...config.providerOptions, fast_mode: false };
             this.openOptionsPatch = { fast_mode: false };
         }
+        // COMPAT(claudeUltracodeThinkingOption): added in v0.17.0, remove after 2027-05-18.
+        // Direct adapter callers can still pass the combined choice.
+        if (this.independentUltracode &&
+            config.thinkingOptionId === CLAUDE_ULTRACODE_THINKING_OPTION_ID &&
+            config.providerOptions.ultracode === undefined) {
+            this.config.providerOptions = { ...config.providerOptions, ultracode: true };
+            this.openOptionsPatch.ultracode = true;
+        }
     }
     get id() {
         return this.claudeSessionId;
     }
     get controls() {
-        return buildClaudeControls(this.config.model);
+        return buildClaudeControls(this.config.model, this.independentUltracode);
     }
     async getRuntimeInfo() {
         if (this.cachedRuntimeInfo) {
             return { ...this.cachedRuntimeInfo };
         }
+        // COMPAT(claudeUltracodeThinkingOption): added in v0.17.0, remove after 2027-05-18.
         const info = {
             provider: "claude",
             sessionId: this.claudeSessionId,
             model: this.lastOptionsModel ?? this.config.model ?? null,
             modeId: this.currentMode ?? null,
+            ...(this.independentUltracode &&
+                this.config.thinkingOptionId === CLAUDE_ULTRACODE_THINKING_OPTION_ID
+                ? { thinkingOptionId: "xhigh" }
+                : {}),
+            ...(!this.independentUltracode &&
+                this.config.thinkingOptionId === "xhigh" &&
+                this.config.providerOptions.ultracode === true
+                ? { thinkingOptionId: CLAUDE_ULTRACODE_THINKING_OPTION_ID }
+                : {}),
             ...(this.lastRuntimeModel
                 ? {
                     extra: {
@@ -1965,12 +2065,7 @@ class ClaudeAgentSession {
             getSessionId: () => this.claudeSessionId ?? "",
             reduceFinalText: appendOrReplaceGrowingAssistantMessage,
         });
-        this.cachedRuntimeInfo = {
-            provider: "claude",
-            sessionId: this.claudeSessionId,
-            model: this.lastOptionsModel,
-            modeId: this.currentMode ?? null,
-        };
+        this.cachedRuntimeInfo = null;
         if (!this.claudeSessionId) {
             throw new Error("Session ID not set after run completed");
         }
@@ -2201,7 +2296,6 @@ class ClaudeAgentSession {
             throw new Error(`Invalid mode '${modeId}' for Claude provider. Valid modes: ${validModesList}`);
         }
         const normalized = isPermissionMode(modeId) ? modeId : "default";
-        assertClaudeModeCanRun(normalized, this.harnessEnvironment);
         const previousMode = this.currentMode;
         const previousQuery = this.query;
         const activeQuery = await this.ensureQuery(normalized);
@@ -2227,9 +2321,14 @@ class ClaudeAgentSession {
     async setModel(modelId) {
         const normalizedModelId = typeof modelId === "string" && modelId.trim().length > 0 ? modelId.trim() : null;
         const activeQuery = await this.ensureQuery();
+        const previousUltracode = this.resolveUltracodeSetting();
         await activeQuery.setModel(normalizedModelId ?? undefined);
         this.config.model = normalizedModelId ?? undefined;
         this.reconcileThinkingOptionForModel(normalizedModelId);
+        const ultracode = this.resolveUltracodeSetting();
+        if (previousUltracode !== ultracode && this.config.providerOptions.ultracode !== undefined) {
+            await activeQuery.applyFlagSettings({ ultracode: ultracode ?? false });
+        }
         if (this.config.providerOptions.fast_mode) {
             const supported = claudeModelSupportsFastMode(this.config.model);
             await activeQuery.applyFlagSettings({ fastMode: supported });
@@ -2274,30 +2373,72 @@ class ClaudeAgentSession {
         const normalizedThinkingOptionId = typeof thinkingOptionId === "string" && thinkingOptionId.trim().length > 0
             ? thinkingOptionId
             : null;
+        const previousThinkingOptionId = this.config.thinkingOptionId;
         if (!normalizedThinkingOptionId || normalizedThinkingOptionId === "default") {
             this.config.thinkingOptionId = undefined;
         }
         else if (isClaudeThinkingOption(normalizedThinkingOptionId)) {
             assertClaudeThinkingOptionSupported(this.config.model, normalizedThinkingOptionId);
             this.config.thinkingOptionId = normalizedThinkingOptionId;
+            if (normalizedThinkingOptionId === CLAUDE_ULTRACODE_THINKING_OPTION_ID &&
+                this.config.providerOptions.ultracode !== true) {
+                this.config.providerOptions = { ...this.config.providerOptions, ultracode: true };
+                this.pushEvent({ type: "options_changed", provider: "claude", patch: { ultracode: true } });
+            }
         }
         else {
             throw new Error(`Unknown thinking option: ${normalizedThinkingOptionId}`);
         }
-        this.queryRestartNeeded = true;
+        this.cachedRuntimeInfo = null;
+        if (!this.independentUltracode &&
+            normalizedThinkingOptionId !== CLAUDE_ULTRACODE_THINKING_OPTION_ID &&
+            this.config.providerOptions.ultracode === true) {
+            this.config.providerOptions = { ...this.config.providerOptions, ultracode: false };
+            this.pushEvent({ type: "options_changed", provider: "claude", patch: { ultracode: false } });
+            this.queryRestartNeeded = true;
+        }
+        if (!(await this.applyEffortToRunningQuery(previousThinkingOptionId))) {
+            this.queryRestartNeeded = true;
+        }
         if (this.activeForegroundTurnId || this.autonomousTurn) {
             return THINKING_APPLIES_NEXT_TURN_NOTICE;
         }
     }
+    // A move between two effort levels changes only the effort, which a running Claude process
+    // takes through flag settings, so the process and its background work stay. Switching thinking
+    // off, to ultracode or back to the default changes how the query is launched, so it still
+    // restarts the query. The recorded option feeds every later launch either way.
+    async applyEffortToRunningQuery(previousThinkingOptionId) {
+        const effort = this.config.thinkingOptionId;
+        const previousEffort = this.independentUltracode && previousThinkingOptionId === CLAUDE_ULTRACODE_THINKING_OPTION_ID
+            ? "xhigh"
+            : previousThinkingOptionId;
+        if (!this.query || this.queryRestartNeeded)
+            return false;
+        if (!isClaudeThinkingEffort(previousEffort) || !isClaudeThinkingEffort(effort)) {
+            return false;
+        }
+        try {
+            const ultracode = this.resolveUltracodeSetting();
+            await this.query.applyFlagSettings({
+                effortLevel: effort,
+                ...(ultracode === undefined ? {} : { ultracode }),
+            });
+            return true;
+        }
+        catch (error) {
+            this.logger.warn({ err: error, effort }, "Claude did not take a live effort change");
+            return false;
+        }
+    }
     async applyOptions(options) {
-        // Every option but Fast is read when the query is built, and replacing a started query would
-        // end its background work, so once it exists only Fast can change.
+        // Replacing a started query ends background work, so only flag settings can change live.
         if (this.query || this.queryStarting) {
             assertChangesAreLive({
                 provider: "claude",
                 patch: options,
                 current: this.config.providerOptions,
-                live: ["fast_mode"],
+                live: ["fast_mode", "ultracode"],
             });
         }
         const providerOptions = validateProviderOptions("claude", ClaudeProviderOptionsSchema, applyProviderOptionsPatch({ options: this.config.providerOptions, patch: options })) ?? {};
@@ -2305,12 +2446,30 @@ class ClaudeAgentSession {
             throw new Error(`Claude fast mode is not available for model '${this.config.model ?? "default"}'`);
         }
         const fastModeChanged = (providerOptions.fast_mode === true) !== (this.config.providerOptions.fast_mode === true);
-        if (fastModeChanged) {
-            await this.query?.applyFlagSettings({ fastMode: providerOptions.fast_mode === true });
+        const ultracodeChanged = providerOptions.ultracode !== this.config.providerOptions.ultracode;
+        if (ultracodeChanged)
+            this.assertUltracodeChangeSupported(providerOptions.ultracode);
+        if (fastModeChanged || ultracodeChanged) {
+            await this.query?.applyFlagSettings({
+                ...(fastModeChanged ? { fastMode: providerOptions.fast_mode === true } : {}),
+                ...(ultracodeChanged ? { ultracode: providerOptions.ultracode ?? false } : {}),
+            });
             this.cachedRuntimeInfo = null;
         }
         // Held until the runtime accepts, so a rejected change is retried instead of skipped.
         this.config.providerOptions = providerOptions;
+    }
+    assertUltracodeChangeSupported(value) {
+        if (!this.independentUltracode) {
+            throw new Error("The Ultracode toggle requires Claude Code 2.1.284 or later");
+        }
+        if (this.query && value === undefined) {
+            // The SDK treats null as Off, so a running process cannot restore inherited settings.
+            throw new Error("Close the agent to reset Ultracode to Claude's default");
+        }
+        if (value === true && !claudeManifestModelSupportsUltracode(this.config.model)) {
+            throw new Error(`Claude Ultracode is not available for model '${this.config.model ?? "default"}'`);
+        }
     }
     getPendingPermissions() {
         return Array.from(this.pendingPermissions.values()).map((entry) => entry.request);
@@ -2427,7 +2586,7 @@ class ClaudeAgentSession {
         if (!this.claudeSessionId) {
             return null;
         }
-        const { providerOptions: _providerOptions, ...persistedConfig } = this.config;
+        const { providerOptions: _providerOptions, pluginAppendSystemPrompt: _pluginAppendSystemPrompt, ...persistedConfig } = this.config;
         this.persistence = {
             provider: "claude",
             sessionId: this.claudeSessionId,
@@ -2930,6 +3089,7 @@ class ClaudeAgentSession {
         this.dispatchEvents([{ type: "background_work", provider: "claude", items: null }]);
         // A fresh Claude process has no turn of its own in flight.
         this.mainTurnInFlight = false;
+        this.resultMeter.queryStarted();
         this.query = claudeQuery({ prompt: input.iterable, options }, {
             runtimeSettings: this.runtimeSettings,
             launchEnv: this.launchEnv,
@@ -2941,8 +3101,12 @@ class ClaudeAgentSession {
         });
         this.queryStarting = false;
         const fastMode = this.resolveFastModeSetting();
-        if (fastMode !== null) {
-            await this.query.applyFlagSettings({ fastMode });
+        const ultracode = this.independentUltracode ? this.resolveUltracodeSetting() : undefined;
+        if (fastMode !== null || ultracode !== undefined) {
+            await this.query.applyFlagSettings({
+                ...(fastMode === null ? {} : { fastMode }),
+                ...(ultracode === undefined ? {} : { ultracode }),
+            });
         }
         // Do not kick off background control-plane queries here. Methods like
         // supportedCommands()/setPermissionMode() may execute immediately after
@@ -2990,26 +3154,24 @@ class ClaudeAgentSession {
             : undefined;
         assertClaudeThinkingOptionSupported(this.config.model, thinkingOptionId);
         if (thinkingOptionId === CLAUDE_DISABLED_THINKING_OPTION_ID) {
-            return { thinking: { type: "disabled" }, effort: undefined, ultracode: false };
+            return { thinking: { type: "disabled" }, effort: undefined };
         }
         if (thinkingOptionId === CLAUDE_ULTRACODE_THINKING_OPTION_ID) {
             return {
                 thinking: { type: "adaptive", display: "summarized" },
                 effort: "xhigh",
-                ultracode: true,
             };
         }
         if (thinkingOptionId && isClaudeThinkingEffort(thinkingOptionId)) {
             return {
                 thinking: { type: "adaptive", display: "summarized" },
                 effort: thinkingOptionId,
-                ultracode: false,
             };
         }
-        return { thinking: undefined, effort: undefined, ultracode: false };
+        return { thinking: undefined, effort: undefined };
     }
     buildAppendedSystemPrompt() {
-        return (composeSystemPromptParts(this.config.systemPrompt, this.config.daemonAppendSystemPrompt) ?? "");
+        return (composeSystemPromptParts(this.config.systemPrompt, this.config.daemonAppendSystemPrompt, ...(this.config.pluginAppendSystemPrompt ?? [])) ?? "");
     }
     usageSession() {
         if (this.closed)
@@ -3034,14 +3196,12 @@ class ClaudeAgentSession {
         });
     }
     async buildOptions(permissionMode) {
-        const { thinking, effort, ultracode } = this.resolveThinkingConfig();
+        const { thinking, effort } = this.resolveThinkingConfig();
         const appendedSystemPrompt = this.buildAppendedSystemPrompt();
-        // `fast_mode` is a composer control the provider applies through flag settings.
-        const { fast_mode: _fastMode, ...sdkProviderOptions } = this.config.providerOptions;
+        const { fast_mode: _fastMode, ultracode: _ultracode, ...sdkProviderOptions } = this.config.providerOptions;
         const providerOptions = applyClaudeToolPolicy(sdkProviderOptions, this.config.toolPolicy);
-        const settingsOptions = await this.buildSettingsOptions(providerOptions, { ultracode });
+        const settingsOptions = await this.buildSettingsOptions(providerOptions);
         const sdkEnv = this.harnessEnvironment;
-        assertClaudeModeCanRun(permissionMode, sdkEnv);
         const claudeBinary = await this.resolveBinary();
         this.logger.debug({
             claudeBinary,
@@ -3117,17 +3277,18 @@ class ClaudeAgentSession {
         }
         return base;
     }
-    async buildSettingsOptions(providerOptions, input) {
+    async buildSettingsOptions(providerOptions) {
         const fastMode = this.resolveFastModeSetting();
+        const ultracode = this.resolveUltracodeSetting();
         // Internal agents do daemon work such as naming a branch, so the user's and
         // project's hooks must not run for them.
         const disableAllHooks = this.config.internal === true;
-        if (fastMode === null && !input.ultracode && !disableAllHooks) {
+        if (fastMode === null && ultracode === undefined && !disableAllHooks) {
             return {};
         }
         const updates = {
             ...(fastMode === null ? {} : { fastMode }),
-            ...(input.ultracode ? { ultracode: true } : {}),
+            ...(ultracode === undefined ? {} : { ultracode }),
             ...(disableAllHooks ? { disableAllHooks: true } : {}),
         };
         // The SDK replaces extraArgs.settings with Options.settings, so a user's
@@ -3141,6 +3302,19 @@ class ClaudeAgentSession {
             extraArgs,
             settings: { ...cliSettings, ...providerOptions.settings, ...updates },
         };
+    }
+    resolveUltracodeSetting() {
+        const ultracode = this.config.providerOptions.ultracode;
+        if (!this.independentUltracode) {
+            return this.config.thinkingOptionId === CLAUDE_ULTRACODE_THINKING_OPTION_ID
+                ? true
+                : ultracode && this.config.thinkingOptionId === "xhigh";
+        }
+        if (ultracode === undefined)
+            return undefined;
+        if (this.config.thinkingOptionId === CLAUDE_ULTRACODE_THINKING_OPTION_ID)
+            return ultracode;
+        return ultracode && claudeManifestModelSupportsUltracode(this.config.model);
     }
     resolveFastModeSetting() {
         if (!claudeModelSupportsFastMode(this.config.model)) {
@@ -4206,6 +4380,17 @@ class ClaudeAgentSession {
         }
     }
     appendResultEvents(message, events) {
+        const metrics = this.resultMeter.observe(message, this.lastRuntimeModel ?? this.config.model ?? null);
+        this.appendTurnOutcomeEvents(message, metrics.turn, events);
+        if (metrics.session?.length) {
+            events.push({
+                type: "session_metrics_updated",
+                provider: "claude",
+                metrics: metrics.session,
+            });
+        }
+    }
+    appendTurnOutcomeEvents(message, turnMetrics, events) {
         const usage = this.convertUsage(message);
         // Claude Code reports a turn that stopped on an API error (a usage limit, an overloaded or
         // rejected request) as `success` with `is_error`, carrying the error text in `result`.
@@ -4248,7 +4433,7 @@ class ClaudeAgentSession {
                     },
                 });
             }
-            events.push({ type: "turn_completed", provider: "claude", usage });
+            events.push({ type: "turn_completed", provider: "claude", usage, metrics: turnMetrics });
             return;
         }
         const errorMessage = "errors" in message && Array.isArray(message.errors) && message.errors.length > 0

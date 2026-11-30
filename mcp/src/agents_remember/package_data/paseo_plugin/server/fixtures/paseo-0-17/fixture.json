@@ -3,14 +3,14 @@
   "description": "Copied source of the installed @getpaseo distribution: the files the ACP discovery reads.",
   "source": {
     "distribution": "@getpaseo",
-    "version": "0.16.2",
-    "installedAt": "/home/firefox/projects/ar-coordination/worktrees/agents-remember/10_the-products-host-is-paseo-0-16-2-ar/scratch/worker/a54c5416-4b48-4d0c-9e3f-b29aba46d431/host-src/node_modules/@getpaseo",
+    "version": "0.17.4",
+    "installedAt": "/home/firefox/projects/ar-coordination/worktrees/agents-remember/19_paseo-0-17-4-46fbaea49a-ar/scratch/worker/0e08056c-2339-569b-86ae-4e5e957d5c79/paseo-0174/node_modules/@getpaseo",
     "canonicalPrefix": "/home/firefox/.local/share/agents-remember/paseo/prefix/node_modules/@getpaseo",
     "versions": {
-      "@getpaseo/server": "0.16.2",
-      "@getpaseo/protocol": "0.16.2",
-      "@getpaseo/plugin": "0.16.2",
-      "@getpaseo/cli": "0.16.2"
+      "@getpaseo/server": "0.17.4",
+      "@getpaseo/protocol": "0.17.4",
+      "@getpaseo/plugin": "0.17.4",
+      "@getpaseo/cli": "0.17.4"
     }
   },
   "renewal": "node server/fixtures/renew-paseo-fixture.mjs [<installed @getpaseo dir>]; verify with --check",
@@ -22,13 +22,13 @@
   "files": [
     {
       "path": "@getpaseo/server/package.json",
-      "sha256": "6c8bc0ccebb9f3405c7c0aedd3e710ef641fdfd88c7618085614f8073625a927",
-      "bytes": 9544
+      "sha256": "9b37b913ead55c19b9d7158d31cb87d748c69cd6916741db0d865c11a4ccec25",
+      "bytes": 9831
     },
     {
       "path": "@getpaseo/server/dist/server/server/plugins/plugin-process.js",
-      "sha256": "42fdc609d3081911f67ed43f68fbd9b4800dc893edc2519a94cde0f26463c70e",
-      "bytes": 24169
+      "sha256": "39436af6131b496424e94f265660f9fe831eb73a4bc33e90f3eedc9635e7ecaf",
+      "bytes": 34143
     },
     {
       "path": "@getpaseo/server/dist/server/server/agent/create-agent-mode.js",
@@ -37,8 +37,8 @@
     },
     {
       "path": "@getpaseo/server/dist/server/server/agent/provider-registry.js",
-      "sha256": "ad59128fb361a3471a7ced0c432703cb4e3c2f1c78dc2f7881ffda1d64d03e8d",
-      "bytes": 29987
+      "sha256": "6d6fd61f69394d98b4b03ed37bea706c5f5b3f43eb3314e3190a37668101690a",
+      "bytes": 30240
     },
     {
       "path": "@getpaseo/server/dist/server/server/agent/providers/acp-agent.js",
@@ -52,8 +52,8 @@
     },
     {
       "path": "@getpaseo/server/dist/server/server/agent/providers/copilot-acp-agent.js",
-      "sha256": "fce2218b8ad3d323802079a6422c6e7d1423037c6429ac7e2287e2302110705d",
-      "bytes": 7569
+      "sha256": "36f8ccafcff1ded21a7a7d24d37196a3062b981bff4cb9053eff8bad666ceccd",
+      "bytes": 8790
     },
     {
       "path": "@getpaseo/server/dist/server/server/agent/providers/cursor-acp-agent.js",
@@ -77,8 +77,8 @@
     },
     {
       "path": "@getpaseo/server/dist/server/server/agent/providers/codex-app-server-agent.js",
-      "sha256": "3c78e6837cb81d79f2bc80b0463e5db8d4d40bfea3ad2605b79374cbc44c2c3e",
-      "bytes": 267560
+      "sha256": "6ba8a54b65022f3c491968f9c2b30d8c8a9374f29206cecfbcc6c10d578d65b0",
+      "bytes": 283192
     },
     {
       "path": "@getpaseo/server/dist/server/server/agent/providers/mock-load-test-agent.js",
@@ -92,28 +92,28 @@
     },
     {
       "path": "@getpaseo/server/dist/server/server/agent/providers/claude/agent.js",
-      "sha256": "db8fae662a6d61a4641e6def1a69917c5d017557874979aaa5b56909dfd1228b",
-      "bytes": 245224
+      "sha256": "0704976c4bc7ba6280d94e021b7c84d6599a058a0bddb7d5a610e46c260b4a65",
+      "bytes": 255486
     },
     {
       "path": "@getpaseo/server/dist/server/server/agent/providers/opencode/runtime-client.js",
-      "sha256": "1186a4c9a47bfff8e0538b02966cf285e53a929c8615af3ef2334368814ee29f",
-      "bytes": 7453
+      "sha256": "c67b5ba41e680045680d1d463060e6b00a3030594b2dd2ab5a217bd98d2fd3d3",
+      "bytes": 7980
     },
     {
       "path": "@getpaseo/server/dist/server/server/agent/providers/pi/agent.js",
-      "sha256": "4f0b8fdf231e7f1a572ac626229f45526c7fc9613c2b4ff2b39f5ece32dcb813",
-      "bytes": 91633
+      "sha256": "c2df2167824a1f41b30dbe480aada98c12baab3ea02c39e57944e8c865e26dea",
+      "bytes": 94660
     },
     {
       "path": "@getpaseo/server/dist/server/server/agent/providers/omp/agent.js",
-      "sha256": "6fc975136e520aca74191537b043faaf177b2fd94e40bb8aa7e83a957b6c92e8",
-      "bytes": 87108
+      "sha256": "dd41f87d76df0bffe8bc5c5ea77600a9de5b03ad4b291747bd264b624f19444e",
+      "bytes": 88886
     },
     {
       "path": "@getpaseo/protocol/dist/provider-manifest.js",
-      "sha256": "0af826339f7ab4a587ac893e47160f5a273d850e74586f8999c66c0561ee3921",
-      "bytes": 8357
+      "sha256": "81df8cddff0144aeb6f96c0c17739434fe5bb011d5df02902fe285761e84ef62",
+      "bytes": 8778
     }
   ]
 }

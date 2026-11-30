@@ -6,11 +6,14 @@ import { basename, join, resolve as resolvePath } from "node:path";
 import stripAnsi from "strip-ansi";
 import { z } from "zod";
 import { importSessionFromPersistence } from "../../provider-session-import.js";
+import { createCliInstallation } from "../cli-installation.js";
+import { compareWithLatestRelease, fetchReleaseField, } from "../release-check.js";
+import { updatedForNewAgents } from "../update-command.js";
 import { runProviderRefreshActivity } from "../../provider-refresh-deadline.js";
 import { runProviderTurn } from "../provider-runner.js";
 import { checkProviderLaunchAvailable, resolveProviderLaunch, } from "../../provider-launch-config.js";
 import { renderPromptAttachmentAsText } from "../../prompt-attachments.js";
-import { composeSystemPromptParts } from "../../system-prompt.js";
+import { composeAgentSystemPrompt } from "../../system-prompt.js";
 import { buildBinaryDiagnosticRows, buildCommandResolutionDiagnosticRows, formatProviderDiagnostic, formatProviderDiagnosticError, toDiagnosticErrorMessage, } from "../diagnostic-utils.js";
 import { getUserMessageText, streamPiHistory, } from "./history-mapper.js";
 import { materializeProviderImage, renderProviderImageOutputAsAssistantMarkdown, } from "../provider-image-output.js";
@@ -21,6 +24,9 @@ import { revertPiConversation } from "./rewind.js";
 import { copyPiSessionFileWithCwd, listPiImportableSessions, readPiImportSessionConfig, } from "./session-descriptor.js";
 import { modelDisplayLabel } from "../model-label.js";
 import { PiUsagePoller } from "./usage-poller.js";
+import { PiFirstTokenTimer, piReplyStep, piSessionMetrics } from "./metrics.js";
+import { measuredTurnMetrics, TurnMeter } from "../turn-metrics.js";
+import { createSessionMetricsReporter } from "../metrics.js";
 import { mapToolDetail, parseToolArgs, parseToolResult, splitPiToolResultImages, } from "./tool-call-mapper.js";
 const PI_PROVIDER = "pi";
 const DEFAULT_PI_THINKING_LEVEL = "medium";
@@ -95,6 +101,9 @@ const PI_THINKING_OPTIONS = [
     { id: "xhigh", label: "XHigh", description: "Very deep reasoning" },
     { id: "max", label: "Max", description: "Extreme reasoning" },
 ];
+const PI_INSTALL_URL = "https://pi.dev/docs/latest/quickstart";
+/** The release `pi update` installs, from the endpoint Pi's own version check reads. */
+const lookupLatestPiRelease = ({ signal }) => fetchReleaseField({ url: "https://pi.dev/api/latest-version", field: "version", signal });
 function capabilitiesForClient() {
     return withPiCapabilities(false);
 }
@@ -865,6 +874,10 @@ export class PiRpcAgentSession {
         this.outOfBandCompactionStarted = false;
         this.outOfBandCompactionCompleted = false;
         this.commandCache = null;
+        this.turnMeter = new TurnMeter();
+        this.firstToken = new PiFirstTokenTimer();
+        this.lastReply = null;
+        this.reportSessionMetrics = createSessionMetricsReporter((metrics) => this.emit({ type: "session_metrics_updated", provider: this.provider, metrics }));
         this.closed = false;
         this.runtimeDead = false;
         this.closeController = new AbortController();
@@ -894,13 +907,14 @@ export class PiRpcAgentSession {
         this.usagePoller = new PiUsagePoller({
             scheduler: options.usagePollScheduler,
             readStats: () => this.runtimeSession.getSessionStats(),
-            onUsage: (usage, turnId) => {
+            onUsage: (usage, turnId, stats) => {
                 this.emit({
                     type: "usage_updated",
                     provider: this.provider,
                     usage,
                     ...(turnId === undefined ? {} : { turnId }),
                 });
+                this.reportSessionMetrics(piSessionMetrics(stats, this.lastReply));
             },
             onPollError: (error) => {
                 this.logger.debug({ err: error }, "Pi context usage poll failed");
@@ -932,6 +946,7 @@ export class PiRpcAgentSession {
         }
         const turnId = randomUUID();
         this.activeTurnId = turnId;
+        this.turnMeter.begin(Date.now());
         this.usagePoller.startTurn();
         this.activeClientMessageId = options?.clientMessageId ?? null;
         this.activeAssistantMessageId = null;
@@ -1071,9 +1086,21 @@ export class PiRpcAgentSession {
         try {
             await this.requestEntryCapture("history");
             const history = await this.runtimeSession.getHistory();
-            yield* streamPiHistory(this.provider, history.messages, history.userEntries, {}, 
+            const replay = yield* streamPiHistory(this.provider, history.messages, history.userEntries, {}, 
             // At most eight 2 MiB child files per replay; later cards retain their summaries.
             createPiExtensionHost(this.logger, undefined, 16 * 1024 * 1024), this.closeController.signal);
+            this.lastReply ?? (this.lastReply = replay.lastReply);
+            const stats = await this.runtimeSession.getSessionStats().catch((error) => {
+                this.logger.debug({ err: error }, "Pi session stats unavailable for history");
+                return null;
+            });
+            if (stats && !this.closeController.signal.aborted) {
+                yield {
+                    type: "session_metrics_updated",
+                    provider: this.provider,
+                    metrics: piSessionMetrics(stats, this.lastReply),
+                };
+            }
         }
         finally {
             if (this.closeAfterHistory)
@@ -1657,7 +1684,6 @@ export class PiRpcAgentSession {
             this.emit({
                 type: "timeline",
                 provider: this.provider,
-                turnId: this.currentTurnIdForEvent(),
                 item: {
                     type: "notification",
                     level: toNotificationLevel(event.notifyType),
@@ -1790,6 +1816,7 @@ export class PiRpcAgentSession {
                 });
                 return;
             case "turn_start":
+                this.firstToken.requestSent(Date.now());
                 this.activeTurnStarted = true;
                 this.clearNoTurnBuffers();
                 if (this.activeTurnStartedEmitted) {
@@ -1812,6 +1839,7 @@ export class PiRpcAgentSession {
                 this.handleMessageUpdate(event, turnId);
                 return;
             case "tool_execution_start": {
+                this.turnMeter.toolStarted(event.toolCallId, Date.now());
                 const toolCall = parseToolArgs(event.toolName, event.args);
                 this.activeToolCalls.set(event.toolCallId, toolCall);
                 const request = this.extensionHost.onToolStart({
@@ -1843,6 +1871,7 @@ export class PiRpcAgentSession {
                 return;
             }
             case "tool_execution_end": {
+                this.turnMeter.toolEnded(event.toolCallId, Date.now());
                 this.handleToolExecutionEnd(event);
                 return;
             }
@@ -1967,6 +1996,7 @@ export class PiRpcAgentSession {
         if (event.message && event.message.role !== "assistant") {
             return;
         }
+        this.firstToken.replyUpdated(event.assistantMessageEvent, Date.now());
         if (event.assistantMessageEvent.type === "text_delta") {
             // Pi-compatible runtimes may emit updates without a preceding message_start.
             this.activeAssistantMessageId ?? (this.activeAssistantMessageId = event.message?.responseId || randomUUID());
@@ -1997,11 +2027,17 @@ export class PiRpcAgentSession {
     handleMessageStart(event) {
         if (event.message.role === "assistant") {
             this.activeAssistantMessageId = event.message.responseId || null;
+            this.firstToken.replyStarted(Date.now());
         }
     }
     handleMessageEnd(event, turnId) {
         if (event.message.role === "assistant") {
             this.activeAssistantMessageId = null;
+            const step = piReplyStep(event.message, this.firstToken.replyEnded());
+            if (step) {
+                this.turnMeter.step(step, Date.now());
+                this.lastReply = step;
+            }
             return;
         }
         if (event.message.role === "custom") {
@@ -2068,6 +2104,8 @@ export class PiRpcAgentSession {
         this.pendingSettledMessages = null;
         this.pendingSteerSubmissions.length = 0;
         this.clearNoTurnBuffers();
+        const measured = this.turnMeter.finish(Date.now());
+        this.turnMeter.reset();
         if (typeof errorMessage === "string" && errorMessage.length > 0) {
             this.usagePoller.stopTurn();
             this.emit({
@@ -2083,6 +2121,7 @@ export class PiRpcAgentSession {
             type: "turn_completed",
             provider: this.provider,
             turnId,
+            metrics: measuredTurnMetrics(measured),
         });
         void this.refreshAfterTurn(finalUsage);
     }
@@ -2102,6 +2141,20 @@ export class PiRpcAgentClient {
         this.runtimeSettings = options.runtimeSettings;
         this.runtime = options.runtime;
         this.usagePollScheduler = options.usagePollScheduler;
+        const lookup = options.lookupLatestRelease ?? lookupLatestPiRelease;
+        this.installation = createCliInstallation({
+            name: "Pi",
+            defaultBinary: PI_BINARY_COMMAND,
+            runtimeSettings: options.runtimeSettings,
+            installUrl: PI_INSTALL_URL,
+            updateUrl: PI_INSTALL_URL,
+            checkForUpdates: async ({ cli, installedVersion, signal }) => compareWithLatestRelease({
+                installed: installedVersion,
+                latest: await lookup({ executablePath: cli.command, signal }),
+            }),
+            // `--self` updates Pi itself and leaves installed Pi packages alone.
+            update: { args: ["update", "--self"], successMessage: updatedForNewAgents("Pi") },
+        });
     }
     async createSession(config, launchContext) {
         const providerOptions = PiProviderOptionsSchema.parse(config.providerOptions ?? {});
@@ -2113,7 +2166,7 @@ export class PiRpcAgentClient {
         const mcp = await this.prepareMcpInjection(config.cwd, config.mcpServers, mcpEnv, runtime);
         const mcpConfigFile = mcp?.kind === "adapter" ? mcp.configFile : null;
         const paseoExtension = createPiPaseoExtensionFile({
-            systemPrompt: composeSystemPromptParts(config.systemPrompt, config.daemonAppendSystemPrompt),
+            systemPrompt: composeAgentSystemPrompt(config),
             mcpServers: mcp?.kind === "builtin" ? mcp.servers : undefined,
         });
         let runtimeSession;
@@ -2169,7 +2222,7 @@ export class PiRpcAgentClient {
         const mcp = await this.prepareMcpInjection(processCwd, resumeConfig.config.mcpServers, mcpEnv, runtime);
         const mcpConfigFile = mcp?.kind === "adapter" ? mcp.configFile : null;
         const paseoExtension = createPiPaseoExtensionFile({
-            systemPrompt: composeSystemPromptParts(resumeConfig.config.systemPrompt, resumeConfig.config.daemonAppendSystemPrompt),
+            systemPrompt: composeAgentSystemPrompt(resumeConfig.config),
             mcpServers: mcp?.kind === "builtin" ? mcp.servers : undefined,
         });
         const tempFiles = mcpConfigFile ? [mcpConfigFile, paseoExtension] : [paseoExtension];
