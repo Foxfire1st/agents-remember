@@ -74,14 +74,17 @@ from agents_remember.worktrees.sync_transaction_git._read import (
     worktree_dirty_paths,
 )
 from agents_remember.worktrees.sync_transaction_git._stash import (
+    SyncParkedStashOwnershipError,
     apply_parked_wip,
     clear_stale_git_locks,
     discard_memory_cache_changes,
     discard_owned_reapply,
     drop_parked_wip,
     ensure_temporary_worktree,
+    park_stash_message,
     park_worktree_wip,
     remove_temporary_worktree,
+    require_own_parked_stash,
     require_side_checkout,
 )
 
@@ -96,6 +99,7 @@ __all__ = [
     "SyncGitProofError",
     "SyncKnowledgeValidationError",
     "SyncMergeCommitError",
+    "SyncParkedStashOwnershipError",
     "applied_restore_failures",
     "apply_parked_wip",
     "assess_retained_tree",
@@ -119,6 +123,7 @@ __all__ = [
     "git_status",
     "merge_head",
     "named_merge_rules",
+    "park_stash_message",
     "park_worktree_wip",
     "parked_path_content",
     "parked_wip_failures",
@@ -130,6 +135,7 @@ __all__ = [
     "recapture_resumed_merge",
     "remove_temporary_worktree",
     "renamed_parked_paths",
+    "require_own_parked_stash",
     "require_side_checkout",
     "rollback_side",
     "run_git",

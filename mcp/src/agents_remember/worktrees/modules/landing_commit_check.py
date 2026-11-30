@@ -27,6 +27,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from agents_remember.kernel.git_command import git_environment
+from agents_remember.worktrees.modules.commit_check_isolation_stash import (
+    UNHASHABLE_BLOB,
+    IsolationLeftover,
+    RunStart,
+    StashBaseline,
+    recover_isolation_stash,
+    stash_baseline,
+)
 from agents_remember.worktrees.modules.commit_check_process import (
     CommitCheckProcessOutcome,
     CommitCheckSettingsError,
@@ -45,11 +53,6 @@ from agents_remember.worktrees.modules.models import PATH_SAMPLE_LIMIT, CommitPu
 #: ``Commit-Check-Pass: tree=<tree> hook=<hook>``. ``hook`` is ``none`` where
 #: the repository had no pre-commit hook (MIK-R152 rule 5).
 COMMIT_CHECK_TRAILER_PREFIX = "Commit-Check-Pass:"
-
-#: A stash entry this runner's hook run left behind is recognised by it: the
-#: gate isolates staged content with ``git stash push --keep-index``, whose
-#: message ends here (``.githooks/_gate.sh`` ``STASH_MESSAGE``).
-_GATE_STASH_MESSAGE_SUFFIX = "gate: staged-content isolation"
 
 _run_hook_to_log = run_process_to_log
 
@@ -118,10 +121,20 @@ class LandingCommitCheckRefusal(CommitPublicationRefusal):
                 )
         elif self.reason == "unrunnable":
             line += f"the hook cannot run ({self.step}); nothing was published"
+        elif self.reason == "stash-undropped":
+            line += (
+                f"the stopped hook's run left its isolation stash entry {self.step}; this "
+                "check applied it back, so the work is in the worktree, but dropping the "
+                "entry failed; nothing was published; do not apply it again; drop it by "
+                "hand: find its position with: git stash list --format='%gd %H' and run: "
+                "git stash drop <that position>"
+            )
         elif self.reason == "stash-left":
             line += (
-                "the stopped hook left its isolation stash; nothing was published; "
-                f"restore it with: git stash apply --index {self.step}"
+                "the stopped hook's run left a stash entry this check could not prove its "
+                f"own and take back ({self.step}); it was left alone and nothing was "
+                f"published; inspect it with: git stash show -p {self.step}; if it holds "
+                f"this worktree's work, restore it with: git stash apply --index {self.step}"
             )
         else:
             line += "the hook ended with a failure; nothing was published"
@@ -375,9 +388,6 @@ def _unmerged_paths(repo: Path, *, env: dict[str, str] | None = None) -> list[st
     return sorted(out.stdout.splitlines())
 
 
-_UNHASHABLE_BLOB = "<unhashable>"
-
-
 @dataclass
 class TreeSnapshot:
     """The three lenses one hook run must give back unchanged (MIK-R152 rule 3)."""
@@ -402,9 +412,7 @@ def worktree_blob_map(repo: Path, *, env: dict[str, str] | None = None) -> dict[
         raise RuntimeError(f"git ls-files failed: {listed.stderr.strip() or listed.stdout.strip()}")
     names = [name for name in listed.stdout.split("\0") if name]
     present_names = {name for name in names if (repo / name).exists() or (repo / name).is_symlink()}
-    digests: dict[str, str] = {
-        name: _UNHASHABLE_BLOB for name in names if name not in present_names
-    }
+    digests: dict[str, str] = {name: UNHASHABLE_BLOB for name in names if name not in present_names}
     present = [name for name in names if name in present_names]
     for offset in range(0, len(present), 500):
         chunk = present[offset : offset + 500]
@@ -415,28 +423,12 @@ def worktree_blob_map(repo: Path, *, env: dict[str, str] | None = None) -> dict[
                 digests[name] = (
                     single.stdout.split()[0]
                     if single.returncode == 0 and single.stdout.split()
-                    else _UNHASHABLE_BLOB
+                    else UNHASHABLE_BLOB
                 )
             continue
         for name, line in zip(chunk, hashed.stdout.splitlines(), strict=True):
-            digests[name] = line.split()[0] if line.split() else _UNHASHABLE_BLOB
+            digests[name] = line.split()[0] if line.split() else UNHASHABLE_BLOB
     return digests
-
-
-def _stash_top(repo: Path) -> str | None:
-    result = _git(repo, ["rev-parse", "--verify", "--quiet", "refs/stash"])
-    if result.returncode != 0:
-        return None
-    return result.stdout.strip() or None
-
-
-def _stash_message(repo: Path, entry: str) -> str:
-    result = _git(repo, ["log", "-1", "--format=%s", entry])
-    return result.stdout.strip() if result.returncode == 0 else ""
-
-
-def _stash_entry_is_ours(repo: Path, entry: str) -> bool:
-    return _stash_message(repo, entry).endswith(_GATE_STASH_MESSAGE_SUFFIX)
 
 
 @dataclass(frozen=True)
@@ -459,7 +451,7 @@ class _HookRunState:
     blobs: dict[str, str]
     untracked: list[str]
     unmerged: list[str]
-    stash: str | None
+    stash: StashBaseline
     env: dict[str, str] | None = None
 
 
@@ -482,7 +474,7 @@ def run_landing_commit_check(
     children (rule 6). Where the hook left its isolation stash behind,
     ``restore_index`` (which must give the caller's index back) runs before
     the refusal, and a stash entry the hook's run provably created is applied
-    back first; anything older is named, never touched. The log holds the whole
+    back first; anything it cannot prove its own is named, never touched. The log holds the whole
     hook output and the elapsed time on every path (rules 4, 9); hook logs are
     reclaimed to the newest twenty per repository.
     """
@@ -693,7 +685,7 @@ def _run_checked(repo: Path, request: _CheckRequest) -> CommitCheckPass:
             blobs=worktree_blob_map(repo, env=env),
             untracked=_untracked_status(repo, env=env),
             unmerged=_unmerged_paths(repo, env=env),
-            stash=_stash_top(repo),
+            stash=stash_baseline(repo),
             env=env,
         )
         log.write_text(
@@ -800,9 +792,9 @@ def _judge_hook_result(
     )
     if missing is not None:
         raise LandingCommitCheckRefusal(
-            "stash-left",
+            "stash-undropped" if missing.applied else "stash-left",
             checked=checked,
-            step=missing,
+            step=missing.commit,
             log=log,
             changed_paths=tuple(changed),
         )
@@ -845,29 +837,10 @@ def _changed_paths(before: TreeSnapshot, after: TreeSnapshot) -> list[str]:
     return sorted(paths)
 
 
-def _recover_isolation_stash(repo: Path, before: _HookRunState) -> str | None:
-    """Apply back a stash entry this run provably created; name anything older.
-
-    Answers the entry left behind, or ``None`` when the stash is as found.
-    An entry that was already there before the run is never touched: the
-    refusal names it for the operator instead. Where taking our entry back
-    fails and leaves newly unmerged index entries, those are reset to the
-    HEAD version (worktree files untouched) so the caller's index restore can
-    run; the leftover stash is still named.
-    """
-    top = _stash_top(repo)
-    if top == before.stash:
-        return None
-    if top is not None and (before.stash is None or top != before.stash):
-        if _stash_entry_is_ours(repo, top):
-            applied = _git(repo, ["stash", "pop", "--quiet"])
-            if applied.returncode == 0 and _stash_top(repo) == before.stash:
-                return None
-            newly_unmerged = [
-                path for path in _unmerged_paths(repo) if path not in set(before.unmerged)
-            ]
-            if newly_unmerged:
-                _require_git(repo, ["reset", "--quiet", "--", *newly_unmerged])
-            return top
-        return top
-    return None
+def _recover_isolation_stash(repo: Path, before: _HookRunState) -> IsolationLeftover | None:
+    """Take back the isolation stash entry this run provably created; name anything else."""
+    return recover_isolation_stash(
+        repo,
+        before.stash,
+        RunStart(index_tree=before.index_tree, blobs=before.blobs, unmerged=before.unmerged),
+    )
