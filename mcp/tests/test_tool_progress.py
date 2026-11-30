@@ -130,10 +130,9 @@ def test_a_failing_server_progress_delivery_never_aborts_the_call() -> None:
     async def exercise() -> list[dict[str, Any]]:
         progress = CallProgress()
         async with tool_progress_scope(_Failing(), progress=progress, heartbeat_seconds=0.01):
-            with tool_call_context("phased", {}, progress=progress):
-                with phase("fragile"):
-                    # load-independent: gives the failing consumer one delivery attempt before teardown
-                    await asyncio.sleep(0.03)
+            with tool_call_context("phased", {}, progress=progress), phase("fragile"):
+                # load-independent: gives the failing consumer one delivery attempt before teardown
+                await asyncio.sleep(0.03)
         assert report_tool_progress("after teardown") is None
         return progress.timings()
 
@@ -152,11 +151,10 @@ def test_cancelling_the_call_still_drains_the_reporter() -> None:
 
         async def body() -> None:
             async with tool_progress_scope(fake, progress=progress, heartbeat_seconds=0.01):
-                with tool_call_context("phased", {}, progress=progress):
-                    with phase("holding"):
-                        started.set()
-                        # load-independent: the test cancels this wait; it never elapses
-                        await asyncio.sleep(10)
+                with tool_call_context("phased", {}, progress=progress), phase("holding"):
+                    started.set()
+                    # load-independent: the test cancels this wait; it never elapses
+                    await asyncio.sleep(10)
 
         task = asyncio.create_task(body())
         await started.wait()
@@ -181,11 +179,10 @@ def test_the_scope_heartbeats_the_current_phase_and_unbinds_on_exit() -> None:
         fake = _FakeContext()
         progress = CallProgress()
         async with tool_progress_scope(fake, progress=progress, heartbeat_seconds=0.02):
-            with tool_call_context("phased", {}, progress=progress):
-                with phase("holding"):
-                    report_tool_progress("marker")
-                    # load-independent: allows at least one heartbeat during the held phase
-                    await asyncio.sleep(0.07)
+            with tool_call_context("phased", {}, progress=progress), phase("holding"):
+                report_tool_progress("marker")
+                # load-independent: allows at least one heartbeat during the held phase
+                await asyncio.sleep(0.07)
         before = len(fake.calls)
         report_tool_progress("after teardown")
         # load-independent: confirms no send after teardown

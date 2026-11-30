@@ -459,9 +459,10 @@ def current_record_absent_paths(root: Path, document: dict) -> set[str]:
         elif isinstance(value, list):
             for item in value:
                 walk(item, path)
-        elif isinstance(value, str) and _SKILL_RELATIVE.match(value):
-            if not (skill / value).exists():
-                absent.add(value)
+        elif (
+            isinstance(value, str) and _SKILL_RELATIVE.match(value) and not (skill / value).exists()
+        ):
+            absent.add(value)
 
     walk(document, ())
     return absent

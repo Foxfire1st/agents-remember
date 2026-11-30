@@ -13,7 +13,7 @@ range, and a lockfile is exact.
 - An npm dependency uses a caret range: `^X.Y.Z`, where a `0.x` package's caret admits its own
   minor line (`^0.X.Y`). A type-only package may use a tilde range (`~X.Y.Z`) where the
   declaration deliberately follows one minor.
-- A declared floor may name the patch the repository has proven — `ruff>=0.16.1,<0.17`,
+- A declared floor may name the patch the repository has proven — `ruff>=0.17.6,<0.18`,
   `react-native ^0.81.5`, `@types/react ~19.2.0`. The range, not the floor's precision, is the
   rule; a patch pin (`==`, or a bare `X.Y.Z` in npm) is not.
 - A runtime names its minor line, not a patch. Python `3.14` and uv `0.13` come from
