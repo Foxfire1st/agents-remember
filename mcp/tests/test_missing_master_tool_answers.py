@@ -82,10 +82,10 @@ def _coherence(fixture: QueueFixture, action: str) -> dict[str, Any]:
 
 
 @pytest.fixture(scope="module")
-def archived(tmp_path_factory) -> tuple[QueueFixture, Path]:
+def archived(module_tmp_path) -> tuple[QueueFixture, Path]:
     """A graph sprint that still commands ``master-b`` after its folder was archived by hand."""
 
-    fixture = QueueFixture(tmp_path_factory.mktemp("archived-master"))
+    fixture = QueueFixture(module_tmp_path)
     return fixture, _archive_by_hand(fixture.tasks)
 
 

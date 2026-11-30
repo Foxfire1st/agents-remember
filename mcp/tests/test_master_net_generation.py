@@ -339,7 +339,9 @@ def test_an_opened_file_stays_bound_to_the_listed_generation(
 
     pinned = master_file_diff(master_fixture.config, ref)
     assert pinned["before"] is None
-    assert pinned["after"] == {"content": FEATURE_TEXT}
+    # A side carries its bytes and the highlight spans read from those bytes.
+    assert set(pinned["after"]) <= {"content", "highlights"}
+    assert pinned["after"]["content"] == FEATURE_TEXT
 
     # The branch already advanced past the recorded tip (leaf two removed the file), and the
     # pinned read is unchanged while the live read follows the branch.

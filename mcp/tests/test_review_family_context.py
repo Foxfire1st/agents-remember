@@ -123,10 +123,10 @@ class FamilyScenario:
 
 
 @pytest.fixture(scope="module")
-def scenario(tmp_path_factory: pytest.TempPathFactory) -> FamilyScenario:
+def scenario(module_tmp_path: Path) -> FamilyScenario:
     """One enclosure, built once: a moved direct-family revision with its own roster."""
 
-    return build_family_scenario(tmp_path_factory.mktemp("family-context"))
+    return build_family_scenario(module_tmp_path)
 
 
 def build_family_scenario(

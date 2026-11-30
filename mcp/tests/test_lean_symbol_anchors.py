@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -426,8 +427,8 @@ end Outer
 
 
 @pytest.fixture(scope="module")
-def code(tmp_path_factory: pytest.TempPathFactory) -> CodeSnapshot:
-    root = tmp_path_factory.mktemp("lean-symbols")
+def code(module_tmp_path: Path) -> CodeSnapshot:
+    root = module_tmp_path
     git(root, "init", "-q", "-b", "main")
     write(
         root,

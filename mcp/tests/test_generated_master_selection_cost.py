@@ -103,8 +103,8 @@ def _master_free(parts: list[dict[str, object]]) -> bytes:
 
 
 @pytest.fixture(scope="module")
-def masters(tmp_path_factory: pytest.TempPathFactory) -> tuple[McpRuntimeConfig, int]:
-    tmp_path = tmp_path_factory.mktemp("generated")
+def masters(module_tmp_path: Path) -> tuple[McpRuntimeConfig, int]:
+    tmp_path = module_tmp_path
     config = _config(tmp_path)
     big_files = _build_big(_notes(config, BIG))
     _build_small(_notes(config, SMALL))
