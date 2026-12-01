@@ -10,7 +10,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from agents_remember.kernel.primitives.checkout_coordination import resolve_checkout_location
-from agents_remember.models.core import BuildCurrentnessPayload
+from agents_remember.models.core import (
+    ROLE_DASHBOARD,
+    ROLE_OWN_SERVER,
+    ROLE_SEAT_SERVER,
+    BuildCurrentnessPayload,
+)
 from agents_remember.observer.events import now_iso
 from agents_remember.serving import build_info
 
@@ -19,6 +24,18 @@ if TYPE_CHECKING:
     from agents_remember.serving.build_info import ServingBuild
 
 DIGEST_CACHE_SECONDS = 30.0
+
+# What brings a process of each role onto the installed build. A seat's server is not restarted
+# by anyone: a thread that connects again gets a server of the installed build, and the earlier
+# one ends by itself when its last thread has left.
+_REMEDY = "Restart or reconnect this MCP server."
+_REMEDIES = {
+    ROLE_DASHBOARD: "Restart the dashboard.",
+    ROLE_SEAT_SERVER: (
+        "Reconnect the tool server in this seat's threads, or reload the seat. "
+        "This server ends by itself when its last thread has left."
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -65,11 +82,6 @@ class _BuildComparisons:
                     installedDigest=installed,
                 )
             first = self._first_seen.setdefault(identity, now_iso())
-            remedy = (
-                "Restart the dashboard."
-                if role == "dashboard"
-                else "Restart or reconnect this MCP server."
-            )
             return BuildCurrentnessPayload(
                 mode=mode,
                 state="stale",
@@ -77,7 +89,7 @@ class _BuildComparisons:
                 installedDigest=installed,
                 firstSeenAt=first,
                 reason="Python source files changed since this process loaded its build.",
-                remedy=remedy,
+                remedy=_REMEDIES.get(role, _REMEDY),
             )
 
     def _digest(self, root: str) -> str | None:
@@ -124,7 +136,7 @@ def build_mode(build: ServingBuild) -> Literal["installed", "checkout"]:
     return "installed"
 
 
-def inspect_build(build: ServingBuild, *, role: str = "mcp") -> BuildCurrentnessPayload:
+def inspect_build(build: ServingBuild, *, role: str = ROLE_OWN_SERVER) -> BuildCurrentnessPayload:
     """Inspect a known boot identity, including checkouts explicitly requested by status."""
     return _COMPARISONS.inspect(build, role)
 
@@ -135,7 +147,7 @@ def retain_live_builds(builds: Iterable[ServingBuild]) -> None:
 
 
 def build_currentness(
-    _config: McpRuntimeConfig, *, inspect_checkout: bool = False, role: str = "mcp"
+    _config: McpRuntimeConfig, *, inspect_checkout: bool = False, role: str = ROLE_OWN_SERVER
 ) -> BuildCurrentnessPayload | None:
     """Ordinary checkout calls neither compare files nor carry a staleness annotation."""
     build = build_info.process_serving_build()

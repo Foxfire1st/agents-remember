@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import time
 import unittest
 import uuid
@@ -16,10 +17,11 @@ from agents_remember.application.agent_binding import (
     TOOL_SERVER_NAME,
 )
 from agents_remember.cli import role_launch_confirmation
+from agents_remember.cli.paseo_launch import UNKNOWN_COMMAND_REASON
 from agents_remember.cli.paseo_role_caller import _caller, sender_line, starting_agent
 from agents_remember.cli.paseo_role_tools import send_role_message, start_leaf_set
 from agents_remember.cli.role_launch_confirmation import confirm_seat_binding
-from agents_remember.cli.role_launch_receipts import _read_receipt, _receipt_path
+from agents_remember.cli.role_launch_receipts import _read_receipt, _receipt_path, _write_receipt
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.models.role_agents import (
     RoleMessageCall,
@@ -93,6 +95,7 @@ def _write_binding_file(config: McpRuntimeConfig, filename: str, **fields: Any) 
         bindingState=binding_state,
         binding=payload,
         unreadableReason=fields.get("unreadable_reason"),
+        detached=bool(fields.get("detached", False)),
     )
     directory = bindings_directory(config)
     directory.mkdir(parents=True, exist_ok=True)
@@ -189,12 +192,14 @@ class TestForeignBindingAndSingleRetry(_LaunchFixture):
         self.assertNotIn("prompt", creates[0])
         self.assertNotIn("prompt", creates[1])
         self.assertTrue(creates[1]["idempotencyKey"].endswith(":retry-1"))
+        retry_server = creates[1]["mcpServers"][TOOL_SERVER_NAME]
         self.assertEqual(
-            creates[1]["mcpServers"][TOOL_SERVER_NAME]["env"][AGENT_ID_VARIABLE], attempt2_id
-        )
-        self.assertEqual(
-            creates[1]["mcpServers"][TOOL_SERVER_NAME]["env"][REQUEST_ID_VARIABLE],
-            str(request.request_id),
+            (
+                retry_server["env"][AGENT_ID_VARIABLE],
+                retry_server["env"][REQUEST_ID_VARIABLE],
+                retry_server["args"][retry_server["args"].index("--seat") + 1],
+            ),
+            (attempt2_id, str(request.request_id), attempt2_id),
         )
         self.assertEqual(creates[2]["agentId"], attempt2_id)
         self.assertEqual(creates[2]["prompt"], self.first_message(request))
@@ -548,6 +553,77 @@ class TestHeldSeatReconfirmation(RoleToolsTestCase):
         self.assertEqual(receipt["bindingConfirmation"]["archivedAgentIds"], [old_id])
         assert self.config.paseo_runtime is not None
         self.assertIn(new_id, read_role_agents(self.config.paseo_runtime.home))
+
+    def test_a_retried_open_of_an_earlier_builds_held_seat_names_the_plan_of_its_command(
+        self,
+    ) -> None:
+        """A held seat an earlier build saved reopens with that build's command, and its receipt
+        names the plan of that command, with the reason beside an unknown one."""
+
+        manager = binding("manager")
+        start_leaf_set(
+            self.config,
+            RoleStartSetCall(request_id=uuid.uuid4(), **selection_of("worker")),
+            environment=manager.environment(),
+        )
+        plain = [sys.executable, "-P", "-m", "agents_remember.mcp", "--config", "/settings.json"]
+        foreign = ["/opt/another/server", "--stdio"]
+        cases = {"reviewer": (plain, "own server"), "curator": (foreign, "unknown")}
+        held = {role: self._saved_by_an_earlier_build(role, cases[role][0]) for role in cases}
+        real_confirm = role_launch_confirmation.confirm_seat_binding
+
+        def fail_first_attempt(config: McpRuntimeConfig, agent_id: str, request_id: str, **kw: Any):
+            if agent_id in held.values():
+                (bindings_directory(self.config) / f"fake-{agent_id}.json").unlink(missing_ok=True)
+            return real_confirm(config, agent_id, request_id, **kw)
+
+        self.replace(role_launch_confirmation, "confirm_seat_binding", fail_first_attempt)
+        for role, (command, planned) in cases.items():
+            with self.subTest(role=role, planned=planned):
+                opened = self.message(manager, agent_id=held[role], text="Review plan.")
+                self.assertEqual((opened["ok"], opened["openedHeldSeat"]), (True, True), opened)
+                self.assertIs(opened["bindingConfirmation"]["retried"], True)
+                tool_server = self.receipt_for(role)["toolServer"]
+                self.assertEqual(tool_server["command"], command)
+                self.assertEqual(tool_server["plannedServing"], planned)
+                self.assertEqual(
+                    tool_server.get("plannedServingReason"),
+                    UNKNOWN_COMMAND_REASON if planned == "unknown" else None,
+                )
+
+    def _saved_by_an_earlier_build(self, role: str, command: list[str]) -> str:
+        """Rewrite a held seat's receipt as an earlier build saved it: its command and no plan."""
+
+        selection = RoleSelection.model_validate({"role": role, **ROLE_REFS[role]})
+        path = _receipt_path(self.config, selection)
+        saved = _read_receipt(path)
+        assert saved is not None
+        agent = saved["replayRequest"]["agent"]
+        definition = {
+            **agent["mcpServers"][TOOL_SERVER_NAME],
+            "command": command[0],
+            "args": command[1:],
+        }
+        tool_server = {
+            key: value
+            for key, value in saved["toolServer"].items()
+            if key not in ("plannedServing", "plannedServingReason")
+        }
+        _write_receipt(
+            path,
+            {
+                **saved,
+                "toolServer": {**tool_server, "command": command},
+                "replayRequest": {
+                    **saved["replayRequest"],
+                    "agent": {
+                        **agent,
+                        "mcpServers": {**agent["mcpServers"], TOOL_SERVER_NAME: definition},
+                    },
+                },
+            },
+        )
+        return str(saved["agentId"])
 
     def test_held_seat_open_skipped_confirmation_carries_record_and_live_agent(self) -> None:
         self.replace(self.runtime, "_catalog", return_value=CLAUDE_CATALOG)

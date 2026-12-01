@@ -30,6 +30,12 @@ launcher's agent selector chooses it for the chat it starts.
 A machine where the host does not run yet lists no harness. The first Bootstrap start then takes
 the host's default harness and model; once the host runs, the launcher lists Codex and its models.
 
+Codex connects each [helper](../concepts.md#helper) of a role agent to the role agent's tool
+server for itself: it starts the command of `agents-remember-task` once for the chat of the role
+agent and once for each helper. Each start is a [forwarder](../concepts.md#forwarder), and all
+of them join the one [seat server](../concepts.md#seat-server) of the role agent. The role agent
+and its helpers share that server, so a long call of one of them slows the calls of the others.
+
 ## What this harness needs
 
 Each entry says what you see without the setting, the setting with its file and key, and who makes

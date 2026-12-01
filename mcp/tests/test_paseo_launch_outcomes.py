@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -10,7 +11,9 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+from agents_remember.application.agent_binding import TOOL_SERVER_NAME, AgentBinding
 from agents_remember.cli import (
+    paseo_launch,
     role_launch_liveness,
     role_launch_receipts,
     role_launch_routes,
@@ -24,8 +27,12 @@ from agents_remember.cli.role_retirement_receipt import (
     settle_retirement,
 )
 from agents_remember.controlplane.held_store_layout import HeldMessage, hold_message, store_path_for
+from agents_remember.kernel import source_digest
+from agents_remember.kernel.harnesses import HARNESS_IDS
+from agents_remember.mcp.seat import place
 from agents_remember.models.role_launcher import RoleDispatchRequest
 from agents_remember.models.structural.agent import RetireChildRequest
+from agents_remember.serving.paseo.paseo_harness_homes import HOME_CATALOG
 from agents_remember.tasks import write_task_doc
 from agents_remember.tasks.document import SubTaskRef
 from fastapi import HTTPException
@@ -40,6 +47,40 @@ from test_paseo_launch import (
 )
 from test_paseo_role_tools import RoleToolsTestCase, binding
 from test_paseo_status import REPLIED, StatusTestCase
+
+# Every agent id the product names: the role settings' built-in ones, those of the host's catalog
+# of harness homes, which adds Hermes and OpenCode, and Antigravity's ACP route, the provider a
+# role is sent to in place of Antigravity's native plug-in (``paseo_launch``).
+PRODUCT_PROVIDERS = tuple(dict.fromkeys((*HARNESS_IDS, *HOME_CATALOG, "antigravity-acp")))
+
+
+def _offered(provider: str, takes_tool_servers: bool) -> dict[str, Any]:
+    """The runtime's row of ``provider``: the fixture's own where it has one, with this report."""
+
+    rows = {row["id"]: row for row in CATALOG["providers"]}
+    row = rows.get(provider, {"id": provider, "label": provider, "models": [], "modes": []})
+    return {**row, "acceptsToolServers": takes_tool_servers}
+
+
+def _as_sent(definition: dict[str, Any]) -> bytes:
+    """The definition's bytes in the bridge's input (``paseo_bridge.bridge_call``)."""
+
+    return json.dumps(definition, ensure_ascii=False).encode("utf-8")
+
+
+def _socket_named_by(definition: dict[str, Any]) -> str:
+    """The socket a forwarder started from ``definition`` joins, named as the forwarder names it.
+
+    ``--seat`` and ``--config`` give the seat's part, the package of the forwarder's own file
+    gives the build's (``mcp/seat/forwarder.py``, ``Seat.locate``).
+    """
+
+    forwarder, *arguments = definition["args"][2:]
+    options = dict(zip(arguments[0::2], arguments[1::2], strict=True))
+    digest = source_digest.runtime_source_digest(Path(forwarder).parents[2])
+    assert digest is not None, forwarder
+    folder = place.folder_candidates(os.getuid())[0]
+    return place.socket_path(folder, options["--seat"], options["--config"], digest)
 
 
 class LaunchOutcomeTests(PaseoLaunchTestCase):
@@ -196,6 +237,110 @@ class LaunchOutcomeTests(PaseoLaunchTestCase):
         self.assertEqual(retry_create, first)
         self.assertEqual(retry_send["prompt"], self.first_message(request))
         self.assertTrue(retry_send["skipToolServerWait"])
+
+
+class SeatToolServerTests(PaseoLaunchTestCase):
+    """What a launch hands the host as the seat's tool server: one forwarder definition."""
+
+    def test_each_provider_that_takes_a_tool_server_gets_the_one_forwarder_the_others_none(
+        self,
+    ) -> None:
+        """Only the runtime's report decides; the definition names no provider.
+
+        Each provider the product names is launched under both reports. Where it takes tool
+        servers, it gets the launching build's forwarder for its seat, and without the seat's own
+        ids that definition is one text for all of them. Where it takes none, it gets none.
+        """
+
+        without_seat: dict[str, str] = {}
+        for takes in (True, False):
+            offered = [_offered(provider, takes) for provider in PRODUCT_PROVIDERS]
+            for provider in PRODUCT_PROVIDERS:
+                with (
+                    self.subTest(provider, takes_tool_servers=takes),
+                    patch.object(
+                        self.runtime, "_catalog", return_value={**CATALOG, "providers": offered}
+                    ),
+                ):
+                    request = self.request("architect", agentId=provider)
+                    self.assertEqual(self.dispatch(request)[1]["status"], "running")
+                    created = self.runtime.launch_calls()[-1][1]
+                    self.assertEqual(created["provider"], provider)
+                    if not takes:
+                        self.assertNotIn("mcpServers", created)
+                        self.assertEqual(
+                            self.receipt(request)["toolServer"]["detail"],
+                            "tool server not applied: not supported by provider",
+                        )
+                        continue
+                    definition, note = self.given_to_agent(request, created["agentId"], {})
+                    self.assertEqual(created["mcpServers"], {TOOL_SERVER_NAME: definition})
+                    self.assert_applied_is_recorded(request, definition, note)
+                    text = _as_sent(definition).decode("utf-8")
+                    for own in (created["agentId"], str(request.request_id)):
+                        text = text.replace(own, "<the seat's own>")
+                    without_seat[provider] = text
+        self.assertEqual(list(without_seat), list(PRODUCT_PROVIDERS))
+        self.assertEqual(len(set(without_seat.values())), 1, without_seat)
+
+    def test_a_repeat_and_an_adoption_hand_the_host_the_first_definition_so_one_server_serves(
+        self,
+    ) -> None:
+        """A seat keeps the definition it was created with, and with it its one server.
+
+        A forwarder names its server's socket from its definition alone (``_socket_named_by``),
+        so forwarders of equal definitions join one server: real processes show that for a
+        launch's own definition started for two threads
+        (``test_the_definition_starts_this_builds_tool_server_which_reports_source_and_binding``
+        in ``test_paseo_tool_server_start.py``) and for twenty threads
+        (``test_seat_forwarder_processes.py``). Here the definitions are shown equal. After the
+        launching build and a carried variable changed, a repeat whose first answer was lost and
+        the adoption of the agent the runtime made although its answer was lost send the host the
+        first definition byte for byte, and a repeat of the running seat sends none. The
+        definition the changed build makes for the seat names another socket: a rewrite would put
+        the seat's next threads on a second server.
+        """
+
+        later = self.root / "build-2" / "src" / "agents_remember"
+        for build, text in ((self.source, "one"), (later, "two")):
+            (build / "mcp" / "seat").mkdir(parents=True, exist_ok=True)
+            (build / "mcp" / "seat" / "forwarder.py").write_text(f"# build {text}\n")
+        for label, runtime_acted in (
+            ("a repeat whose first answer was lost", False),
+            ("an adoption of the agent the runtime made", True),
+        ):
+            with self.subTest(label):
+                request = self.request("architect")
+                self.runtime.fail(
+                    "agent-create", "paseo_bridge_timeout", after_effect=runtime_acted
+                )
+                self.assertEqual(self.dispatch(request)[0], 202)
+                first = self.runtime.launch_calls()[-1][1]["mcpServers"][TOOL_SERVER_NAME]
+                agent_id = self.receipt(request)["agentId"]
+                self.assertIs(agent_id in self.runtime.agents, runtime_acted)
+                with (
+                    patch.object(paseo_launch, "launching_source_root", return_value=later),
+                    patch.dict(os.environ, {"TMUX_TMPDIR": (self.root / "tmux").as_posix()}),
+                ):
+                    self.assertEqual(self.dispatch(request)[1]["status"], "running")
+                    command, sent = self.runtime.launch_calls()[-1]
+                    calls = len(self.runtime.calls)
+                    self.assertEqual(self.dispatch(request)[1]["status"], "running")
+                    made_now = paseo_launch.tool_server_definition(
+                        self.config.config_path,
+                        AgentBinding(
+                            agent_id,
+                            "architect",
+                            str(request.request_id),
+                            first["env"]["AR_REPORT_PATH"],
+                        ),
+                    )
+                self.assertEqual((command, sent["agentId"]), ("agent-create", agent_id))
+                repeated = sent["mcpServers"][TOOL_SERVER_NAME]
+                self.assertEqual(_as_sent(repeated), _as_sent(first))
+                self.assertEqual(_socket_named_by(repeated), _socket_named_by(first))
+                self.assertEqual([name for name, _ in self.runtime.calls[calls:]], ["agent-state"])
+                self.assertNotEqual(_socket_named_by(made_now), _socket_named_by(first))
 
 
 class RepeatAndConflictTests(PaseoLaunchTestCase):

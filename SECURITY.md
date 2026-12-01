@@ -7,11 +7,12 @@ to your machine, and it serves instructions to coding agents.
 
 | Program | What it is | Where it listens |
 | --- | --- | --- |
-| Tool server | the MCP server `agents-remember-mcp`; a harness starts it as its own child process | nowhere on the network: it speaks with the harness over its standard input and output |
+| Tool server | the MCP server `agents-remember-mcp`; a harness starts it as its own child process. A role agent has one tool server that all its threads share, its [seat server](docs/concepts.md#seat-server): a process of its own, which the harness reaches through a [forwarder](docs/concepts.md#forwarder) | nowhere on the network: it speaks with the harness over its standard input and output. A seat server listens on a Unix socket in a folder that only your user can open; a program of your user, and one of root, can connect to it |
 | Dashboard | the local web page that `agents-remember dashboard` serves | `127.0.0.1:8765` by default; `dashboard.port` in the settings file or `--port` sets the port |
 | Host | the program that runs role agents and shows their chats; it is Paseo, installed and started by Agents Remember | `127.0.0.1:8766` by default; `paseoRuntime.listen` in the settings file sets the address |
 
-Installing the package starts none of the three. A role start hands the seat its own tool server;
+Installing the package starts none of the three. A role start hands the seat its own tool server,
+and the first forwarder of a role agent starts its seat server;
 `agents-remember dashboard` starts the dashboard and, when the host is installed, the host; a
 [Bootstrap start](docs/concepts.md#bootstrap-start) starts the dashboard too. The first Bootstrap
 start, the tool `runtime_install` and `agents-remember paseo provision` install the host and start
@@ -49,6 +50,15 @@ as a fault in the code is.
   browser reports it, with the `frameBaseUrl` at which a browser on that origin reaches the host.
   For a request from an origin that the list does not name, or from a page of another site, the
   dashboard answers with the reason `origin-not-listed` and names no address of the host.
+- **A seat server listens for your user only.** It listens on a Unix socket and on no network
+  address. The socket has the mode 0600 and lies in a folder with the mode 0700:
+  `/run/user/<uid>/agents-remember/` when `/run/user/<uid>` is a folder that belongs to you, and
+  `/tmp/agents-remember-<uid>/` otherwise; `<uid>` is the number of your user. No environment
+  variable changes the place. A forwarder uses no folder that belongs to another user, that
+  other users can open or that is a link: it then serves its thread as a tool server itself,
+  over standard input and output. The socket asks for no further proof: a program that runs as
+  your user can connect to it, as it can start a tool server itself, and so can a program that
+  runs as root.
 - **The host is configured for local use.** Each time Agents Remember installs the host (see
   above), it sets three keys of the host's configuration to `false`: `daemon.relay.enabled`,
   `features.dictation.enabled` and `features.voiceMode.enabled`. So the host's relay, dictation and

@@ -2,7 +2,8 @@
 
 Development tooling for running a PNT build of Agents Remember without touching the live roots
 (requirement PNT-R11). The sandbox is one disposable directory that holds everything the build's
-dashboard, tool server and Paseo runtime use. It is not part of the shipped wheel.
+dashboard, tool server and Paseo runtime use, except the socket folder of the seats' tool
+servers (see Processes). It is not part of the shipped wheel.
 
 ```
 python3 scripts/pnt-sandbox.py build                 # create the sandbox; safe to repeat
@@ -170,10 +171,35 @@ start time, command line, boot id).
   its environment names. Such a process (left by a start that was killed between starting and
   recording it) is reported by `stop` and refused by `start`, and never signalled; `reset` then
   keeps the directory. End it yourself with `kill <pid>`.
+- The tool server of a seat is named by no record of the sandbox (it writes its own entry in the
+  list of running servers of the sandbox's coordination root). A forwarder of the seat starts it
+  in a session of its own, apart from the agent's harness and from the Paseo runtime, and it ends
+  itself when it has been idle for 30 seconds. `stop` looks for it among all running processes
+  and takes a process for one only when both hold: its command line is the one a forwarder
+  starts (an interpreter, `-P`, the server's entry file `mcp/seat/serve.py` and its options, with
+  this sandbox's settings file after `--config`), and the process listens on the socket that the
+  entry binds under the process's own id. A process that names the entry and this settings file
+  but is not shown so is reported and never signalled; `stop` fails while it runs, and `reset`
+  keeps the directory.
 
 `stop` ends the recorded dashboard and every process left in that dashboard's own session, the
-Paseo runtime through `agents-remember paseo stop`, and the sandbox's own tmux server when one
-runs. It signals nothing else.
+Paseo runtime through `agents-remember paseo stop`, the sandbox's own tmux server when one runs,
+and then the tool server of every seat of the sandbox. Such a server gets `SIGTERM` and 15
+seconds to finish the write it is in, then `SIGKILL`; what `/proc` shows of it is read again
+before each signal. `stop` then reads all processes once more. A seat's tool server that still
+runs is named, with the advice to stop the agent that started it, and `stop` exits with status
+1. It signals nothing else.
+
+`reset` deletes the directory only after a stop that left no process of the sandbox running, a
+seat's tool server included.
+
+The socket of a seat's tool server does not lie in the sandbox. It lies in the socket folder of
+the user, `/run/user/<uid>/agents-remember/` or `/tmp/agents-remember-<uid>/`, as for an
+installation. The seat servers of the sandbox write their sockets, their error logs, the
+folder's `lock` and its `crashes.log` there. A socket's name is made from the seat, this
+sandbox's settings file and the build, so a seat of the sandbox shares no server with a seat of
+an installation or of another sandbox. A server that `stop` had to kill leaves its socket and
+its error log there; the next forwarder that starts a server in that folder removes them.
 
 ## Environment
 
@@ -194,10 +220,11 @@ its environment or the launch puts them into the tool server's definition. The l
 PNT build (`mcp/src/agents_remember/cli/paseo_launch.py`) does that for all eight: it carries
 `GIT_OPTIONAL_LOCKS`, `PYTHONPYCACHEPREFIX`, `TMUX_TMPDIR`, `AR_DAGGER_AUTHORITY_ROOT`,
 `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` into the
-definition whenever the launching process has them. `XDG_CONFIG_HOME` is the one that decides
-which host an agent's role tools address: Codex and Hermes hand a tool server only a few
-variables of their own, so without it in the definition the tool server of a sandbox agent reads
-the developer's settings file.
+definition whenever the launching process has them. The definition's command is a forwarder; the
+seat's tool server that the forwarder starts gets the forwarder's environment unchanged.
+`XDG_CONFIG_HOME` is the one that decides which host an agent's role tools address: Codex and
+Hermes hand a tool server only a few variables of their own, so without it in the definition the
+tool server of a sandbox agent reads the developer's settings file.
 
 ## The tool server
 
@@ -274,6 +301,9 @@ The live roots are not among them. These are writes of other programs, in their 
   both servers, the role start's answer says that a second copy is loaded, and the hand-over
   tells the agent to call `agents-remember-task` alone. A Pi agent of the sandbox does not have
   it (see Pi above).
+- **The socket folder of the seat servers.** The seats' tool servers of the sandbox listen in
+  the user's socket folder, as Processes describes, and leave there what an installation's seat
+  servers leave.
 - **Package-manager caches.** Installing Paseo writes npm's cache and logs (`~/.npm/_cacache`,
   `~/.npm/_logs`); creating the checkout's Python environment writes uv's cache.
 - **The Eve project.** `eve/app/node_modules` is a link into the developer's Eve project;

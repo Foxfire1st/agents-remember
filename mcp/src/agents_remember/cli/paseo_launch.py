@@ -67,8 +67,6 @@ TASK_LABEL = "ar.task-ref"
 # Paseo's limit for a title the caller sets.
 _TITLE_LIMIT = 200
 _TEXT_LIMIT = 800
-# The module that starts this build's tool server.
-_TOOL_SERVER_MODULE = "agents_remember.mcp"
 RECOVERY_NOTE_LIMIT = 600
 # A shortened part of a task reference keeps its leading id, at most this many characters of it.
 _LONGEST_LEADING_ID = 12
@@ -95,6 +93,18 @@ _CARRIED_VARIABLES = (
     "XDG_CACHE_HOME",
 )
 TOOL_SERVER_APPLIED = "tool server applied"
+# How a definition plans to serve a seat. A receipt is written before any thread has run, so it
+# names the plan, from this closed set, and says so by its field's name. How each thread is served
+# is read from its ``server_info``, and a fallback's reason also from the seat-serving record.
+PlannedServing = Literal["seat server", "own server", "unknown"]
+# This build's definition: a forwarder, which joins the thread to the seat's one server.
+PLANNED_SERVING: PlannedServing = "seat server"
+_FORWARDER_FILE = ("mcp", "seat", "forwarder.py")
+_PLAIN_SERVER = ("-m", "agents_remember.mcp")
+# Beside a receipt's ``unknown``: why the command it applied names no plan.
+UNKNOWN_COMMAND_REASON = (
+    "the applied command is neither this product's forwarder nor its plain server"
+)
 TOOL_SERVER_NOT_SUPPORTED = "tool server not applied: not supported by provider"
 
 
@@ -229,15 +239,20 @@ def agent_binding(launch: RoleLaunch) -> AgentBinding:
 
 
 def tool_server_definition(settings_file: Path, binding: AgentBinding) -> dict[str, Any]:
-    """The tool server of this build, started with this build's source and settings.
+    """The tool server of a seat as its harness starts it: this build's forwarder.
 
-    It is the interpreter that runs this process, the tool server's module, and the settings file
-    this process was started with. The interpreter is told not to put the working directory on
-    its module search path: the server starts in the agent's folder, and nothing in that folder
-    may stand in for the build or for a module the build imports. The source path variable is
-    always set: to this build's source tree when the package is a checkout outside the
-    interpreter's own installation, and to nothing when the interpreter's own installation holds
-    it, so that no inherited value puts another source tree in front.
+    Every provider that takes a tool server gets this one definition. Its command is the
+    interpreter that runs this process and the forwarder's file. The forwarder joins the thread
+    that started it to the seat's one server and starts that server when the seat has none.
+    ``--seat`` names the seat; with the settings file it names the server's socket, so two seats
+    never share a server.
+
+    The forwarder runs isolated: the interpreter reads no ``PYTHON*`` variable, no site packages
+    and nothing from the agent's folder, so a thread's start costs an interpreter start. The
+    environment is for the server the forwarder starts, which gets it unchanged. The source path
+    variable is always set: to this build's source tree when the package is a checkout outside
+    the interpreter's own installation, and to nothing when the interpreter's own installation
+    holds it, so that no inherited value puts another source tree in front.
     """
 
     interpreter = sys.executable
@@ -249,13 +264,41 @@ def tool_server_definition(settings_file: Path, binding: AgentBinding) -> dict[s
     return {
         "type": "stdio",
         "command": interpreter,
-        "args": ["-P", "-m", _TOOL_SERVER_MODULE, "--config", settings_file.as_posix()],
+        "args": [
+            "-I",
+            "-S",
+            forwarder_file().as_posix(),
+            "--seat",
+            binding.agent_id,
+            "--config",
+            settings_file.as_posix(),
+        ],
         "env": {
             "PYTHONPATH": "" if installed else package.parent.as_posix(),
             **kept,
             **binding.environment(),
         },
     }
+
+
+def forwarder_file() -> Path:
+    """The forwarder of this build: a file the interpreter runs by its path."""
+
+    return launching_source_root().joinpath(*_FORWARDER_FILE)
+
+
+def planned_serving(command: list[str]) -> PlannedServing:
+    """How a tool-server command plans to serve its seat, read from the command alone.
+
+    A forwarder of this product joins the seat's one server; the plain module of an earlier
+    definition is a full server of each thread's own; any other command is not known here.
+    """
+
+    if any(Path(part).parts[-len(_FORWARDER_FILE) :] == _FORWARDER_FILE for part in command):
+        return "seat server"
+    if any(tuple(command[index : index + 2]) == _PLAIN_SERVER for index in range(len(command))):
+        return "own server"
+    return "unknown"
 
 
 def launching_source_root() -> Path:
@@ -576,7 +619,12 @@ def native_antigravity_role_start_refusal() -> RolePreparationError:
 
 
 def applied_to_agent(call: dict[str, Any]) -> dict[str, Any]:
-    """What a launch call gives the agent beside its first message, as the receipt records it."""
+    """What a launch call gives the agent beside its first message, as the receipt records it.
+
+    The plan is read from the command the call applies, not from this build's definition: a held
+    seat that an earlier build queued opens with that build's command, and its receipt names the
+    plan of that command.
+    """
 
     agent = exclusion_applied_agent(call)
     definition = (agent.get("mcpServers") or {}).get(TOOL_SERVER_NAME)
@@ -587,11 +635,15 @@ def applied_to_agent(call: dict[str, Any]) -> dict[str, Any]:
             "detail": TOOL_SERVER_NOT_SUPPORTED,
         }
     else:
+        command = [definition["command"], *definition["args"]]
+        plan = planned_serving(command)
         tool_server = {
             "name": TOOL_SERVER_NAME,
             "applied": True,
             "detail": TOOL_SERVER_APPLIED,
-            "command": [definition["command"], *definition["args"]],
+            "plannedServing": plan,
+            **({"plannedServingReason": UNKNOWN_COMMAND_REASON} if plan == "unknown" else {}),
+            "command": command,
             "environment": dict(definition["env"]),
             "sourceRoot": launching_source_root().as_posix(),
         }

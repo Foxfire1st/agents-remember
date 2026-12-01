@@ -18,8 +18,43 @@ starts. A harness starts it and calls its tools. The tool server also serves the
 package to the harness as MCP resources. The [MCP tool reference](reference/mcp-tools.md) lists
 the tools.
 
-A role agent has a tool server of its own under the name `agents-remember-task`. The host starts
-it together with the role agent.
+A role agent has a tool server of its own under the name `agents-remember-task`, unless the host
+reports that the provider of the role agent takes no tool servers. It is the role agent's
+[seat server](#seat-server), and the harness of the role agent reaches it through a
+[forwarder](#forwarder).
+
+### Seat server
+
+A seat server is the one tool server of a role agent; the product says "seat" for a
+[role agent](#role-agent). It runs as a process of its own and listens on a Unix socket in a
+folder that only the user can open; a process of that user, and one of root, can connect to it.
+Every [thread](#thread) of the role agent has a tool session of its own on it, so the threads of
+one role agent share one server. A thread whose
+[forwarder](#forwarder) fell back has a tool server of its own instead.
+
+The first forwarder that finds no seat server starts it, with the Python files that the package
+holds at that moment. The seat server ends by itself when it has been idle for 30 seconds: no
+thread is connected, no call still runs and no background run of a tool still runs. Neither the
+host nor a harness stops it. A role agent has one seat server for each
+[serving build](#serving-build): after the Python files of the package changed, a thread that
+starts gets a seat server of the changed files. A role agent can also have two seat servers for a
+time when the folder of its socket goes away; the host page says when.
+[The host](host.md#the-tool-server-of-a-role-agent) describes the seat server and its files.
+
+### Forwarder
+
+A forwarder is the small program that the harness of a role agent starts as the tool server
+`agents-remember-task`. It speaks MCP with the harness over standard input and output, passes each
+message to the role agent's seat server and passes each answer back. A forwarder that can neither
+reach a seat server nor start one becomes a tool server itself, at the latest 15 seconds after
+its own start, and serves its thread alone. The tool `server_info` tells in `serving` which of the
+two serves the thread that calls it.
+
+### Thread
+
+A thread is one connection of a harness to the tool server of a role agent. The chat of the role
+agent is a thread. A [helper](#helper) is a thread too when the harness connects each helper for
+itself. The harness starts one forwarder for each thread.
 
 ### Tool answer
 

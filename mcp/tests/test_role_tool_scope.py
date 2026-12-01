@@ -9,17 +9,21 @@ Each case protects one part of the contract:
   including dispatch of a pruned explainer tool through the unknown-tool path;
 * the Architect compact-schema size, measured on the same build beside the unbound server;
 * a real MCP stdio session for a bound Worker and one for a malformed binding, so discovery,
-  dispatch and the raised-call log are the protocol's own answers.
+  dispatch and the raised-call log are the protocol's own answers. The session runs the launch's
+  own definition, whose forwarder starts the seat's server; it runs in a socket folder of the
+  test's own, and the test ends the server it started.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib.metadata
 import json
 import os
 import sys
 import tomllib
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +35,7 @@ from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig, R
 from agents_remember.mcp import server as server_module
 from agents_remember.mcp.read_only import UnknownReadOnlyMark, read_only_hint
 from agents_remember.mcp.registration.explainer_surface import EXPLAINER_BINDING_ENV
+from agents_remember.mcp.seat import place
 from agents_remember.mcp.server import create_server
 from agents_remember.models.task_document_ref import TaskDocumentRef
 from agents_remember.models.tools.public_roster import PUBLIC_TOOLS
@@ -44,6 +49,7 @@ from mcp.client.stdio import stdio_client
 from mcp.server.mcpserver.exceptions import ToolError
 from packaging.requirements import Requirement
 from packaging.version import Version
+from seat_forwarder_support import SeatWorld, in_private_folder
 
 from mcp import ClientSession, StdioServerParameters
 
@@ -377,15 +383,54 @@ def _settings_world(root: Path) -> Path:
     return settings
 
 
-def _stdio_server(root: Path, binding: AgentBinding) -> StdioServerParameters:
+@pytest.fixture
+def seat_world() -> Iterator[SeatWorld]:
+    """A socket folder of the test's own; its end ends every seat server the test started."""
+
+    world = SeatWorld()
+    try:
+        yield world
+    finally:
+        world.close()
+
+
+def _stdio_server(
+    root: Path, binding: AgentBinding, world: SeatWorld
+) -> tuple[StdioServerParameters, dict[str, Any]]:
+    """The launch's definition, its forwarder run with ``world``'s folder as the user's socket folder.
+
+    The forwarder starts the seat's server detached; in the user's own folder it would outlive the
+    test and take a socket there. The server idles out after a second, and ``world`` ends it.
+    """
+
     definition = tool_server_definition(_settings_world(root), binding)
     assert definition["command"] == sys.executable
-    return StdioServerParameters(
-        command=definition["command"],
-        args=definition["args"],
-        env=definition["env"],
+    started = in_private_folder(
+        definition,
+        world.launcher,
+        world.folder,
+        *world.entry_with_idle(definition["args"][2], 1.0),
+    )
+    server = StdioServerParameters(
+        command=started["command"],
+        args=started["args"],
+        env=started["env"],
         cwd=root / "projects",
     )
+    return server, definition
+
+
+def _assert_only_the_tests_folder_was_used(world: SeatWorld, definition: dict[str, Any]) -> None:
+    """The seat's server took its socket in the test's folder, and none in the user's folders."""
+
+    arguments = definition["args"]
+    seat = arguments[arguments.index("--seat") + 1]
+    settings = arguments[arguments.index("--config") + 1]
+    prefix = f"{place.seat_key(seat, settings)}."
+    assert any(name.startswith(prefix) for name in world.files()), world.files()
+    for folder in place.folder_candidates(os.getuid()):
+        with contextlib.suppress(FileNotFoundError):
+            assert not [name for name in os.listdir(folder) if name.startswith(prefix)], folder
 
 
 def _raised_rows(root: Path) -> list[dict[str, Any]]:
@@ -400,10 +445,10 @@ def _raised_rows(root: Path) -> list[dict[str, Any]]:
 
 
 def test_a_real_stdio_session_advertises_and_dispatches_only_the_bound_roles_tools(
-    tmp_path: Path,
+    tmp_path: Path, seat_world: SeatWorld
 ) -> None:
     root = tmp_path / "world"
-    server = _stdio_server(root, _binding("worker"))
+    server, definition = _stdio_server(root, _binding("worker"), seat_world)
 
     async def exercise() -> tuple[tuple[str, ...], bool, bool]:
         async with (
@@ -411,6 +456,7 @@ def test_a_real_stdio_session_advertises_and_dispatches_only_the_bound_roles_too
             ClientSession(reader, writer) as session,
         ):
             await session.initialize()
+            _assert_only_the_tests_folder_was_used(seat_world, definition)
             before = await session.call_tool("role_start", {"role": "worker"})
             listed = await session.list_tools()
             after = await session.call_tool("role_start", {"role": "worker"})
@@ -431,10 +477,12 @@ def test_a_real_stdio_session_advertises_and_dispatches_only_the_bound_roles_too
 
 
 def test_a_real_stdio_session_on_a_malformed_binding_serves_only_server_info(
-    tmp_path: Path,
+    tmp_path: Path, seat_world: SeatWorld
 ) -> None:
     root = tmp_path / "bad-world"
-    server = _stdio_server(root, _binding("worker", agent_id="not-a-minted-id"))
+    server, definition = _stdio_server(
+        root, _binding("worker", agent_id="not-a-minted-id"), seat_world
+    )
 
     async def exercise() -> tuple[Any, tuple[str, ...], Any, list[Any]]:
         async with (
@@ -442,6 +490,7 @@ def test_a_real_stdio_session_on_a_malformed_binding_serves_only_server_info(
             ClientSession(reader, writer) as session,
         ):
             opened = await session.initialize()
+            _assert_only_the_tests_folder_was_used(seat_world, definition)
             listed = await session.list_tools()
             info = await session.call_tool("server_info", {})
             siblings = [await session.call_tool(name, {}) for name in ("task_doc", "render")]
@@ -459,12 +508,12 @@ def test_a_real_stdio_session_on_a_malformed_binding_serves_only_server_info(
 
 
 def test_a_real_stdio_manager_session_lists_32_compacted_tools_and_validates_calls(
-    tmp_path: Path,
+    tmp_path: Path, seat_world: SeatWorld
 ) -> None:
     """A bound Manager over real stdio gets all 32 compacted tools with unchanged Pydantic validation."""
 
     root = tmp_path / "manager-world"
-    server = _stdio_server(root, _binding("manager"))
+    server, definition = _stdio_server(root, _binding("manager"), seat_world)
 
     async def exercise() -> tuple[list[Any], Any, Any]:
         async with (
@@ -472,6 +521,7 @@ def test_a_real_stdio_manager_session_lists_32_compacted_tools_and_validates_cal
             ClientSession(reader, writer) as session,
         ):
             await session.initialize()
+            _assert_only_the_tests_folder_was_used(seat_world, definition)
             listed = await session.list_tools()
             bad_coherence = await session.call_tool("curator_coherence", {})
             bad_control = await session.call_tool("worktree_operation_control", {})

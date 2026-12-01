@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import errno
+import os
 import subprocess
 import sys
 import threading
 import unittest
+from dataclasses import dataclass
 from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest import mock
@@ -17,6 +20,7 @@ from agents_remember.controlplane.durable_store import (
     declared_process_role,
 )
 from agents_remember.serving import background_accounting
+from agents_remember_test_support.testing import global_state
 from agents_remember_test_support.testing.global_state import (
     OWNED_MUTABLE_STATES,
     PROCESS_MUTABLE_STATES,
@@ -26,6 +30,36 @@ from agents_remember_test_support.testing.global_state import (
     snapshot_owned_mutable_state,
 )
 from agents_remember_test_support.testing.waits import HANG_GUARD_SECONDS
+
+# Handed-over children of a fake owner: ids above any pid_max, never a real process's.
+_REAPED, _NOT_OURS, _PENDING = 4_194_305, 4_194_306, 4_194_307
+
+
+class _ExactChildWaits:
+    """The register's ``os`` for the handed-over reset: exact child waits with fixed results.
+
+    A wait answers the reaped child with its id, an id that is no child of this process with
+    ``ChildProcessError`` and the pending child with 0. It notes each call. It has nothing else:
+    any other call, a signal or a blocking wait, fails the reset.
+    """
+
+    WNOHANG = os.WNOHANG
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[int, int]] = []
+
+    def waitpid(self, pid: int, options: int) -> tuple[int, int]:
+        self.calls.append((pid, options))
+        if pid == _NOT_OURS:
+            raise ChildProcessError(errno.ECHILD, os.strerror(errno.ECHILD))
+        return {_REAPED: (_REAPED, 0), _PENDING: (0, 0)}[pid]
+
+
+@dataclass(frozen=True)
+class _FakeServingWay:
+    """A serving-way owner's declaration; its default is a full server on its own streams."""
+
+    way: str = "own server"
 
 
 def _owned_cleared(module: ModuleType, state: ProcessMutableState) -> Any:
@@ -76,6 +110,18 @@ def _owned_plain(module: ModuleType, state: ProcessMutableState) -> Any:
     return object()
 
 
+def _owned_handed_over(module: ModuleType, state: ProcessMutableState) -> Any:
+    del state
+    module.__dict__["exact_waits"] = _ExactChildWaits()
+    return {_REAPED, _NOT_OURS, _PENDING}
+
+
+def _owned_serving_way(module: ModuleType, state: ProcessMutableState) -> Any:
+    del state
+    module.__dict__["ServingWay"] = _FakeServingWay
+    return _FakeServingWay("seat server")
+
+
 def _owned_watch(module: ModuleType, state: ProcessMutableState) -> Any:
     del state
     watch = mock.Mock()
@@ -93,6 +139,8 @@ _OWNED_STATE_BUILDERS = {
     "_reset_tool_writer": _owned_delegated_writer,
     "_clear_binding": _owned_binding,
     "_reset_background_pool": _owned_background_pool,
+    "_reap_handed_over": _owned_handed_over,
+    "_declare_default_serving_way": _owned_serving_way,
 }
 
 
@@ -102,7 +150,45 @@ def _module_with_owned_state(state: ProcessMutableState) -> tuple[ModuleType, An
     action = state.reset.__name__
     value = _OWNED_STATE_BUILDERS.get(action, _owned_plain)(module, state)
     setattr(module, state.attribute, value)
-    return module, tuple(value) if action == "_stop_spawned" else value
+    if action == "_stop_spawned":
+        return module, tuple(value)
+    if action == "_reap_handed_over":
+        return module, frozenset(value)  # the reset keeps the set and changes it in place
+    return module, value
+
+
+def _assert_handed_over_cleanup(
+    test: unittest.TestCase,
+    state: ProcessMutableState,
+    module: ModuleType,
+    previous: Any,
+    value: Any,
+) -> None:
+    """One exact wait without blocking per child: the reaped child and the id that is no child of
+    this process leave; the pending child stays in the same set, with the module's sweep."""
+    test.assertEqual(previous, {_REAPED, _NOT_OURS, _PENDING})
+    test.assertEqual(value, {_PENDING})
+    test.assertIs(value, getattr(module, state.attribute))
+    test.assertCountEqual(module.exact_waits.calls, [(pid, os.WNOHANG) for pid in previous])
+
+
+def _assert_serving_way_cleanup(
+    test: unittest.TestCase,
+    state: ProcessMutableState,
+    module: ModuleType,
+    previous: Any,
+    value: Any,
+) -> None:
+    """The owner declared a seat server; the reset declares a fresh default again."""
+    del state, module
+    test.assertEqual(previous, _FakeServingWay("seat server"))
+    test.assertEqual(value, _FakeServingWay())
+
+
+_EXACT_CLEANUPS = {
+    "_reap_handed_over": _assert_handed_over_cleanup,
+    "_declare_default_serving_way": _assert_serving_way_cleanup,
+}
 
 
 def _assert_cleanup(
@@ -130,6 +216,8 @@ def _assert_cleanup(
         # The watchdog row's contract is the reference, not a container: a loaded
         # owner may hold a thread or a placeholder, and either way it is cleared.
         test.assertIsNone(value)
+    elif (exact := _EXACT_CLEANUPS.get(action)) is not None:
+        exact(test, state, module, previous, value)
     elif action in {"_reset_sweep_cursor", "_reset_tool_writer"}:
         resetter = {
             "_reset_sweep_cursor": "_reset_sweep_cursor",
@@ -196,8 +284,15 @@ class GlobalStateLeakDetectionTests(unittest.TestCase):
         # owners get deterministic local state so every row participates in this proof.
         states = [state for state in PROCESS_MUTABLE_STATES if state.reset is not None]
         modules = {state.name: _module_with_owned_state(state) for state in states}
-        with mock.patch.dict(
-            sys.modules, {module.__name__: module for module, _ in modules.values()}
+        # The handed-over row's exact child waits answer through the register's own `os`.
+        (waits,) = [
+            module.exact_waits for module, _ in modules.values() if "exact_waits" in vars(module)
+        ]
+        with (
+            mock.patch.dict(
+                sys.modules, {module.__name__: module for module, _ in modules.values()}
+            ),
+            mock.patch.object(global_state, "os", waits),
         ):
             # Multiple states share a module: give its one loaded owner every attribute.
             for state in states:

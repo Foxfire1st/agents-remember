@@ -6,13 +6,15 @@ import argparse
 import asyncio
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
 from functools import partial
 from importlib import import_module
 from typing import Any, Literal, NotRequired, TypedDict, override
 
+from mcp.server import Server
+from mcp.server.extension import Extension
 from mcp.server.mcpserver import Context, Icon, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 from mcp.types import CallToolResult, InputRequiredResult, ToolAnnotations
@@ -65,6 +67,14 @@ from .registration.explainer_surface import (
     register_explainer_surface,
 )
 from .registration.skills_extension import preserve_handshake_extensions
+from .serving_way import (
+    FALLBACK,
+    REASON_CHARACTERS,
+    ServingWay,
+    declare_serving_way,
+    registry_role,
+)
+from .session_runner import build_session_server
 from .thread_workers import (
     run_in_request_thread,
     track_worker_cancellation,
@@ -95,12 +105,15 @@ class AgentsRememberMCP(MCPServer[Any]):
         self,
         *args: Any,
         enforce_read_only_marks: bool = False,
+        extensions: Sequence[Extension] | None = None,
         **kwargs: Any,
     ) -> None:
         self._enforce_read_only_marks = enforce_read_only_marks
         self._compact_listed_schemas = False
         self._registered_tools: dict[str, ToolAnnotations | None] = {}
-        super().__init__(*args, **kwargs)
+        self._declared_extensions: tuple[Extension, ...] = tuple(extensions or ())
+        self._session_bridge: Server[Any] | None = None
+        super().__init__(*args, extensions=extensions, **kwargs)
 
     def registered_tool_names(self) -> tuple[str, ...]:
         """Return currently registered tool names in registration order without triggering discovery."""
@@ -180,6 +193,19 @@ class AgentsRememberMCP(MCPServer[Any]):
         )
         return answer
 
+    async def run_session(self, read_stream: Any, write_stream: Any) -> None:
+        """One tool session on the given streams, as ``run_stdio_async`` runs one on its own.
+
+        A seat's server runs one per connection of its socket, all on this one instance.
+        """
+        if self._session_bridge is None:
+            self._session_bridge = build_session_server(self, extensions=self._declared_extensions)
+        await self._session_bridge.run(
+            read_stream,
+            write_stream,
+            self._session_bridge.create_initialization_options(),
+        )
+
     async def call_tool(
         self,
         name: str,
@@ -220,7 +246,7 @@ class AgentsRememberMCP(MCPServer[Any]):
             waiting_for: Literal["build-currentness"] | None = "build-currentness"
             try:
                 reading = (
-                    await asyncio.to_thread(build_currentness, config)
+                    await asyncio.to_thread(build_currentness, config, role=registry_role())
                     if config is not None
                     else None
                 )
@@ -522,22 +548,21 @@ def _document_ref_dict(ref: TaskDocumentRef | None) -> dict[str, str] | None:
     return {"repository": ref.repository, "path": ref.path}
 
 
-def _register_process_binding(config: McpRuntimeConfig) -> Callable[[], None]:
-    """L51-R1: publish this MCP server's binding snapshot before MCPServer runs."""
+def _process_binding_snapshot() -> tuple[
+    Literal["bound", "unbound", "unreadable"],
+    BoundIdentityPayload | None,
+    str | None,
+]:
+    """Resolve this process's authoritative L51-R1 binding state once from the environment."""
     try:
         agent_binding = read_agent_binding()
     except ValueError as error:
-        return register_server_binding(
-            config,
-            binding_state="unreadable",
-            unreadable_reason=str(error),
-        )
+        return ("unreadable", None, str(error))
     if agent_binding is None:
-        return register_server_binding(config, binding_state="unbound")
-    return register_server_binding(
-        config,
-        binding_state="bound",
-        binding=BoundIdentityPayload(
+        return ("unbound", None, None)
+    return (
+        "bound",
+        BoundIdentityPayload(
             agentId=agent_binding.agent_id,
             requestId=agent_binding.request_id,
             role=agent_binding.role,
@@ -545,11 +570,36 @@ def _register_process_binding(config: McpRuntimeConfig) -> Callable[[], None]:
             masterDocumentRef=_document_ref_dict(agent_binding.master_ref),
             taskDocumentRef=_document_ref_dict(agent_binding.task_ref),
         ),
+        None,
     )
 
 
+def _register_process_binding(
+    config: McpRuntimeConfig, *, detached: bool = False
+) -> Callable[[], None]:
+    """L51-R1: publish this MCP server's binding snapshot before MCPServer runs."""
+    binding_state, binding, unreadable_reason = _process_binding_snapshot()
+    return register_server_binding(
+        config,
+        binding_state=binding_state,
+        binding=binding,
+        unreadable_reason=unreadable_reason,
+        detached=detached,
+    )
+
+
+def _declare_fallback(config: McpRuntimeConfig, seat: str | None, reason: str) -> None:
+    """This process was a seat's forwarder and found no seat server: say so and write it down."""
+
+    from .seat_serving_record import record_seat_serving  # noqa: PLC0415 - a fallback only
+
+    stated = " ".join(reason.split())[:REASON_CHARACTERS]
+    declare_serving_way(ServingWay(FALLBACK, reason=stated))
+    record_seat_serving(config, seat=seat, way=FALLBACK, reason=stated)
+
+
 def run_server(config: McpRuntimeConfig) -> None:
-    cleanup = register_server(config, "mcp")
+    cleanup = register_server(config, registry_role())
     cleanup_binding: Callable[[], None] | None = None
     try:
         cleanup_binding = _register_process_binding(config)
@@ -569,6 +619,9 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
         help="Absolute path to trusted MCP settings JSON.",
     )
+    # Both are given by a seat's forwarder when it found no seat server and became this process.
+    parser.add_argument("--fallback-reason", help=argparse.SUPPRESS)
+    parser.add_argument("--fallback-seat", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
     # The trust declaration must precede config loading.  Without it, code
@@ -584,5 +637,7 @@ def main(argv: list[str] | None = None) -> int:
     # the first tool-list answer (or on the first tool call as a fallback), so initialize never
     # starts a dashboard thread (MIK-R204 @ v1 rule 3 as amended).
     server_startup.prepare_mcp_process()
+    if args.fallback_reason is not None:
+        _declare_fallback(config, args.fallback_seat, args.fallback_reason)
     run_server(config)
     return 0
