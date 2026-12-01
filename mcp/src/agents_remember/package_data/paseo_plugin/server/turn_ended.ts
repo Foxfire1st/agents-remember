@@ -29,9 +29,12 @@
  * waits the same 60 seconds. A helper's result never comes back under
  * `hermes acp`, so no end waits longer than another and the message says so. The run goes back to zero when the
  * seat hands off or when one of its turns begins with a message this plugin did
- * not send itself. A turn that hands off only to a sibling keeps MIK-R172's line
- * to the parent, and the Manager, the Orchestrator and the Architect are never
- * sent back.
+ * not send itself. The Manager, the Orchestrator and the Architect are never
+ * sent back; their silent end gives the parent the line at once.
+ *
+ * L77-R2 (`parent_line_policy.ts`): every other end that is not silent gives the
+ * parent nothing unless it did not complete or cannot be judged, and its row in
+ * the plugin's file says so (`parentLine: "none"`).
  *
  * Rule 1 is shared with MIK-R172's return check: one recogniser reads a
  * `tool_call` row of any harness — a bare tool name, `<server>.<tool>`, or
@@ -113,7 +116,8 @@ import {
   type ProviderLimitScheduling,
 } from "./provider_limit_check.ts";
 import type { ProviderLimitDocument } from "./provider_limits.ts";
-import { isoWithOffset, turnEndRow, type TurnEndLogRow } from "./turn_log.ts";
+import { leftAloneEndOwesLine } from "./parent_line_policy.ts";
+import { isoWithOffset, turnEndRow, withoutParentLine, type TurnEndLogRow } from "./turn_log.ts";
 
 export { openDeclaredWait } from "./declared_wait_state.ts";
 
@@ -1244,8 +1248,9 @@ export function markThirdSilentEnd(line: string, ordinal: number): string {
  * whose recipient is the parent, by agent id or by the parent's role and task,
  * that was not refused. A refused call gives the line (MIK-R172 rule 4). A
  * `role_message` to anyone else (a sibling handover, a developer answer) is not
- * a return, and an opaque call names no recipient, so neither silences the
- * parent's line.
+ * a return, and an opaque call names no recipient. A hand-off gives the parent
+ * no line before this check is reached (L77-R2), so it answers only for the ends
+ * that still owe one, a turn that did not complete among them.
  */
 export function turnHasReturnToParent(
   timeline: TurnRows,
@@ -2621,9 +2626,10 @@ async function noteParentLine(
 }
 
 /**
- * A turn ended: hold one line for the agent that waits for it unless the turn
- * holds a delivered return, the agent waits for a permission, or no recipient
- * is recorded. Then deliver whatever is ready. One line per ended turn,
+ * A turn ended: hold one line for the agent that waits for it only where L77-R2
+ * owes one and the turn holds no delivered return and a recipient is recorded;
+ * every other end writes its row and gives the parent nothing. Then deliver
+ * whatever is ready. One line per ended turn,
  * delivered once: a failed send keeps its lines held for the next free moment.
  * An agent the product's agent list does not hold gives no line and is named
  * in the host log once, with the reason.
@@ -2749,6 +2755,7 @@ export async function noteTurnEnded(
     }
     return noteDeclaredEnd(tracker, agent.id, facts, opened, awaited.unrequested, {
       handoff,
+      incomplete: options.outcome !== "completed",
       answeredCheck: !handoff && !external && isWaitCheckMessage(opening),
       at: isoWithOffset(now()),
       baseLine: composeTurnEndedLine(agent.id, facts, lastLineOfTurn(own)),
@@ -2762,30 +2769,26 @@ export async function noteTurnEnded(
   }
 
   const unavailable = hostFactsUnavailable(options.readHost, states, agent.id);
-  const reason = isSeat
-    ? permissionNow(agent.id, states, tracker)
-      ? "permission-wait"
-      : notSilentReason(agent, own, handoff, options.outcome, tracker, states) ??
-        (unavailable ? "host-state-unavailable" : null)
-    : null;
+  const reason = permissionNow(agent.id, states, tracker)
+    ? "permission-wait"
+    : notSilentReason(agent, own, handoff, options.outcome, tracker, states) ??
+      (unavailable ? "host-state-unavailable" : null);
   if (reason !== null) {
-    tracker.append(
-      turnEndRow("left-alone", facts, agent.id, tracker.silentEnds.get(agent.id) ?? 0, reason, isoWithOffset(now())),
-    );
-    // A permission wait gives no line at all (MIK-R117, MIK-R172), but rule 7
-    // still wants the row that says why the end was left alone.
-    if (reason === "permission-wait") return { kind: "none" };
+    const owed = leftAloneEndOwesLine(reason, handoff, unavailable);
+    const row = turnEndRow("left-alone", facts, agent.id, tracker.silentEnds.get(agent.id) ?? 0, reason, isoWithOffset(now()));
+    // L77-R3: an end that gives no line still writes its row and says so.
+    tracker.append(owed ? row : withoutParentLine(row));
     // MIK-R190 rule 5: the seat's own subagent is still running, so the end waits
     // for it to finish instead of being sent back now.
-    if (reason === "subagent-running") {
+    if (isSeat && reason === "subagent-running") {
       rememberSubagentLeftAlone(agent, facts, own, sequence, records, tracker, sender, options, obsolete);
     }
-    // Rule 4: without the host's facts the plugin does not send; the parent's line
-    // is the safe act, as for any end rule 3 leaves alone.
+    if (!owed) return { kind: "none" };
     return noteParentLine(agent, facts, own, records, tracker, sender, sequence, undefined, options, states);
   }
+  // A role that is never sent back has no tries: its silent end is its only sign
+  // of stopping, so its parent gets the line at once (L77-R2).
   if (!isSeat) {
-    if (permissionNow(agent.id, states, tracker)) return { kind: "none" };
     return noteParentLine(agent, facts, own, records, tracker, sender, sequence, undefined, options, states);
   }
 

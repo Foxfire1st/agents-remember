@@ -37,6 +37,7 @@ from agents_remember.worktrees.sync_transaction_git import (
     read_ref,
     reapply_merge_fault,
     remove_temporary_worktree,
+    require_own_parked_stash,
     sample_paths,
     side_branch_head,
     stash_entry_live,
@@ -554,6 +555,7 @@ def restore_parked_wip(
 
     if side.wipState not in {"parked", "restore-conflict"} or not side.wipStash:
         return record, side, False
+    require_own_parked_stash(side, task_id=record.taskId, contract_path=record.contractPath)
     if content_conflicts(side):
         return _retain_crashed_reapply(store, record, side_name, side)
     if _skip_apply_proven(side):

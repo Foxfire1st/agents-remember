@@ -630,6 +630,7 @@ unit-regression = [
   "mcp/tests/test_sync_runtime.py",
   "mcp/tests/test_sync_scripts.py",
   "mcp/tests/test_sync_source_strategy.py",
+  "mcp/tests/test_sync_stash_ownership.py",
   "mcp/tests/test_task_authoring_templates.py",
   "mcp/tests/test_task_decision_product_records.py",
   "mcp/tests/test_task_doc_alignment_sweep.py",

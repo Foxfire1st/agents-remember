@@ -1347,12 +1347,16 @@ def test_an_excerpt_longer_than_its_bound_is_a_stated_prefix() -> None:
     }
 
 
-def test_the_placement_cache_remembers_answers_only_and_stays_within_its_bound() -> None:
+def test_the_placement_cache_remembers_answers_only_and_stays_within_its_bound(
+    tmp_path: Path,
+) -> None:
     """MIK-R31 review F3: a placement answer is remembered, a failed read is asked again, and the
     table never holds more than its bound."""
 
     blob = "a" * 40
     trees = mock.Mock()
+    # Placement reads the repository's language set, so the trees name a real one.
+    trees.repository = tmp_path
     locator = {"kind": "symbol", "name": "land"}
     trees.resolve.side_effect = [None, CodeReadError("gone"), None]
     fresh = BoundedMemo(3)

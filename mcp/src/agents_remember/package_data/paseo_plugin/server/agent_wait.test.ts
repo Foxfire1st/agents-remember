@@ -38,7 +38,7 @@ const SEAT: TurnEndedAgent = { id: "seat", parentAgentId: "parent", provider: "c
 const PROCESS = "pytest lanes, pid 4242, log /var/tmp/run/lanes.log, ends about 09:20";
 const EXTERNAL = `From manager · agents-remember/master/task.json · agent parent\ngo on`;
 
-type Row = { kind: string; reason: string; count: number };
+type Row = { kind: string; reason: string; count: number; parentLine?: string };
 
 function tracker(rows: Row[], published?: Map<string, PublishedDeclaredWait | null>): TurnEndedTracker {
   return createTurnEndedTracker(undefined, (row) => rows.push(row as Row), {
@@ -203,14 +203,17 @@ test("a wait on the Manager after its request is not checked, shows as waiting a
     since: NOW,
     awaits: [{ agent: "manager", detail: "the go for the freeze" }],
   });
-  assert.deepEqual(kinds(rows), ["agent-wait-declared"]);
+  // L77-R3: the request is a hand-off, so the end writes its row saying no
+  // parent line was sent.
+  assert.deepEqual(kinds(rows), ["agent-wait-declared", "left-alone"]);
   assert.equal(rows[0].reason, "declared a wait on manager (asked): the go for the freeze; no check");
+  assert.deepEqual([rows[1].reason, rows[1].parentLine], ["hand-off", "none"]);
   assert.equal(seatTracker.silentEnds.get("seat"), undefined, "no silent end is counted");
 
   // The Manager's message wakes the seat; its next end without a declaration ends the wait.
   await end(seatTracker, sender, clock, "Freezing now.", EXTERNAL);
   assert.equal(published.get("seat"), null, "the wait has ended");
-  assert.deepEqual(kinds(rows).slice(1), ["agent-wait-ended"]);
+  assert.deepEqual(kinds(rows).slice(2), ["agent-wait-ended"]);
 });
 
 test("a wait on an agent asked nothing gives the parent one line per open wait", async () => {

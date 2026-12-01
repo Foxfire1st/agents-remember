@@ -9,6 +9,7 @@ M4-27-A1 carrier conditions).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import gc
 import os
@@ -380,6 +381,32 @@ def test_a_read_abandoned_during_finish_admits_nothing(tmp_path, monkeypatch):
 
     assert attempted  # the admission was attempted, so this is the real race
     assert cache.retained[0] == 0  # and withdrawn again: nothing was admitted
+
+
+def test_shutdown_cancels_a_running_read_and_joins_every_worker():
+    """A running Git read is canceled before join; teardown returns with no workers."""
+
+    reads = _BoundedReads(threads=2, pending=2, name="shutdown-probe")
+    started = threading.Event()
+    stopped = threading.Event()
+
+    def slow(cancellation: threading.Event) -> Response:
+        started.set()
+        assert cancellation.wait(HANG_GUARD_SECONDS), "running read was not canceled"
+        stopped.set()
+        return JSONResponse({"read": "stopped"})
+
+    async def drive() -> None:
+        task = asyncio.ensure_future(_read_off_the_loop(_client(), reads, slow))
+        await async_wait_until(started.is_set, "the running read to start")
+        await asyncio.to_thread(reads.shutdown)
+        assert stopped.is_set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    asyncio.run(drive())
+    reads.shutdown()  # idempotent
+    assert not any(thread.name.startswith("shutdown-probe-") for thread in threading.enumerate())
 
 
 def test_an_abandoned_queued_read_releases_its_slot_at_once():

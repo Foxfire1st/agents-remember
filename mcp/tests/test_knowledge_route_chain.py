@@ -389,11 +389,11 @@ _LONG_MEMBERS = [f"INV-B{number:05d}" for number in range(24)]
 
 
 @pytest.fixture(scope="module")
-def long_tree(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+def long_tree(module_tmp_path: Path) -> tuple[Path, Path]:
     """``FAM-B16000``: 24 long members at ``src``, one realized at ``SEED``; and 24 one-member
     families with long guarantees routed at ``.``, so the leaf and its chain need several pages."""
 
-    tmp_path = tmp_path_factory.mktemp("long")
+    tmp_path = module_tmp_path
     root = tmp_path / "memory"
     _tree(root)
     for identifier in _LONG_MEMBERS:

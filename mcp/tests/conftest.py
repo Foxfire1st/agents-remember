@@ -249,15 +249,43 @@ def pytest_collection_finish(session: pytest.Session) -> None:
             )
 
 
+@pytest.fixture(scope="module")
+def module_tmp_path(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[Path]:
+    """One folder for a module's shared fixture, removed when the module's tests end.
+
+    A ``tmp_path_factory`` folder outlives the run whatever ``tmp_path_retention_policy`` says;
+    a module that builds a large shared tree once (100,001 files for the selection-cost proof)
+    would leave it behind for the next runs on a temp root every seat shares.
+    """
+    root = tmp_path_factory.mktemp(request.module.__name__.rpartition(".")[2])
+    yield root
+    shutil.rmtree(root, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def _user_data_home(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    """One data home per test, beside its folder rather than in it, removed when the test ends.
+
+    A run otherwise keeps one numbered folder per test at the temp root. This fixture takes no
+    monkeypatch, so it is set up before and torn down after every patch a test makes: the
+    removal runs with the real ``os`` functions.
+    """
+    data_home = tmp_path_factory.mktemp("user-data")
+    yield data_home
+    shutil.rmtree(data_home, ignore_errors=True)
+
+
 @pytest.fixture(autouse=True)
 def _user_settings_home(
     tmp_path: Path,
-    tmp_path_factory: pytest.TempPathFactory,
+    _user_data_home: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Each test has its own user settings and data home; neither leaks between cases."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "user-config"))
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path_factory.mktemp("user-data")))
+    monkeypatch.setenv("XDG_DATA_HOME", str(_user_data_home))
 
 
 @pytest.fixture(autouse=True)

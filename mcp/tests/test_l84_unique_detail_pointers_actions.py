@@ -259,10 +259,10 @@ ARCHITECT_ACTION_READS = (
 
 
 ARCHITECT_ACTION_CLAUSES = {
-    "r29-architect": "When diagnosing a failure or planning a packet, call `knowledge_read` "
-    "(`impact` for blast radius and dependencies, `search` for prior decisions and requirement "
-    "wording, `records` for full rule text) alongside code reads to form and check the cause. "
-    "Carry the evidence and remaining gaps into the packet and Prepared context.",
+    "r29-architect": "When diagnosing a failure or planning a packet, call `knowledge_read` (`impact` for "
+    "blast radius and dependencies, `search` for prior decisions and requirement wording, `records` "
+    "for full rule text) alongside code reads to form and check the cause. Carry the evidence and "
+    "remaining gaps into the packet and Prepared context.",
     "0:0": "Take closeout trees by filename from the highest-numbered memory PASS and landing-check verdict, "
     "never from a message.",
     "20:2": "When every agent of a leaf is idle, read each agent's last lines. If a turn ended silently while "

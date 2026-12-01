@@ -32,6 +32,7 @@ authored fixture text.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -115,7 +116,7 @@ def _extra(
 
 
 @pytest.fixture(scope="module")
-def pair(tmp_path_factory: pytest.TempPathFactory) -> OneSidedPair:
+def pair(module_tmp_path: Path) -> OneSidedPair:
     """One namespace holding two snapshots whose difference is exactly the named additions.
 
     Module-scoped because both datasets are read-only once built and every case drives the same
@@ -123,7 +124,7 @@ def pair(tmp_path_factory: pytest.TempPathFactory) -> OneSidedPair:
     bytes. No case writes after the fixture is built.
     """
 
-    root = tmp_path_factory.mktemp("one-sided")
+    root = module_tmp_path
     namespace = INDEX_REPOSITORY_ID
     added = _extra(ADDED_LABEL, ADDED_STATEMENT)
     removed = _extra(REMOVED_LABEL, REMOVED_STATEMENT)

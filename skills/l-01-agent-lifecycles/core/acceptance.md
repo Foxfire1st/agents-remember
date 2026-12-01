@@ -11,7 +11,7 @@ This file changes no approval of requirements, plans, commits or integration.
 
 ## Keep relay and gate-owner duties separate
 
-The host reads that a turn ended and derives the mechanical seat-state signal. It delivers one line to the structurally current owner waiting for that agent, carrying the ended agent's last line. The relay never opens, parses or evaluates reports, verdicts, coherence records or acceptance envelopes. It never nudges a seat based on its own judgment of an artifact.
+The host reads that a turn ended and derives the mechanical seat-state signal. It delivers one line to the structurally current owner waiting for that agent, carrying the ended agent's last line, only when the end concerns that owner: a leaf seat still silent after its tries, another role's silent end, a turn that did not complete or ends on `IDENTITY MISMATCH:`, a declared wait the host gives up on, or an end it cannot judge. A hand-off, a reply to a waiting sender and every other end give the owner no line. The relay never opens, parses or evaluates reports, verdicts, coherence records or acceptance envelopes. It never nudges a seat based on its own judgment of an artifact.
 
 A silent leaf seat is first sent back under the host's turn-end rules. A line sent to the parent is not a report inspection. The relay neither validates artifact content nor invents a gate decision.
 

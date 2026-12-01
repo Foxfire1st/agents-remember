@@ -6209,9 +6209,9 @@
         "curator/orientation": 647,
         "curator/curation": 411,
         "curator/recovery": 367,
-        "reviewer/orientation": 627,
-        "reviewer/review": 466,
-        "reviewer/recovery": 375,
+        "reviewer/orientation": 628,
+        "reviewer/review": 467,
+        "reviewer/recovery": 376,
         "consolidator/orientation": 682,
         "consolidator/recovery": 430,
         "consolidator/consolidation": 458,
@@ -6351,16 +6351,16 @@
         "sha256": "c6942970364040dcedba7f6b46d6d0ad69244cf2c17826cabddc39c2d745456a"
       },
       "skills/l-01-agent-lifecycles/core/acceptance.md": {
-        "size_words": 1647,
-        "sha256": "579904c9e64af0329dc249bcd3d95cf7af4e306321f1ffce0dca1a3f89dd41af"
+        "size_words": 1708,
+        "sha256": "9e48aff21a6f46631511d0fdbe0917765b26b91f339231ac98f1e3ec87d2c4d5"
       },
       "skills/l-01-agent-lifecycles/core/authority.md": {
-        "size_words": 2283,
-        "sha256": "9ceeeec3272c2f883882aceaee5fdd69106c788ecca0854c2e48b8d05246c45e"
+        "size_words": 2293,
+        "sha256": "65c59261b204f82b39459676d6002fcb47fa8444a21e31676b497f83348e69cf"
       },
       "skills/l-01-agent-lifecycles/core/digest-map.json": {
         "size_words": 16854,
-        "sha256": "864be1b27c52061303755940855b66444c7b5a94d7350f77c748042747134ab8"
+        "sha256": "a4f54b76c2e740a78aec692de685419fdee147f81d3c1fc03bd6fe63df9173a2"
       },
       "skills/l-01-agent-lifecycles/core/every-role.md": {
         "size_words": 352,
@@ -6663,8 +6663,8 @@
         "sha256": "35061894452db0bee7830d570ee580a92a91cbd7e7c770bee4280c220fd323c9"
       },
       "skills/l-01-agent-lifecycles/roles/reviewer.md": {
-        "size_words": 297,
-        "sha256": "344d987d5663d294bfa57047ed5a4d7717c20762685cc30f65867ecf5d64236d"
+        "size_words": 298,
+        "sha256": "25383de5856874f0bc7e95989899281214d9f000a249f7e8b56e1df7df71e02e"
       },
       "skills/l-01-agent-lifecycles/roles/worker.md": {
         "size_words": 173,
@@ -6742,8 +6742,8 @@
     "compiler_input_revisions": {
       "SKILL.md": "sha256:e7cb60f1a0cde0715476847a15043a78a2bd3f05458dfa9d40a6cb80bdc8fa87",
       "composition-manifest.json": "sha256:c6942970364040dcedba7f6b46d6d0ad69244cf2c17826cabddc39c2d745456a",
-      "core/acceptance.md": "sha256:579904c9e64af0329dc249bcd3d95cf7af4e306321f1ffce0dca1a3f89dd41af",
-      "core/authority.md": "sha256:9ceeeec3272c2f883882aceaee5fdd69106c788ecca0854c2e48b8d05246c45e",
+      "core/acceptance.md": "sha256:9e48aff21a6f46631511d0fdbe0917765b26b91f339231ac98f1e3ec87d2c4d5",
+      "core/authority.md": "sha256:65c59261b204f82b39459676d6002fcb47fa8444a21e31676b497f83348e69cf",
       "core/every-role.md": "sha256:3d50abf896d33c9b23a855fdc5e41d7db598bb06fc848cbd8698ae2568bb2ac6",
       "core/invariants.md": "sha256:63fec8a32ae5a69ffa7acb472707122f8eae1f9126ffda60a98c20c0fcf9d753",
       "core/launcher.md": "sha256:05279159a737e3c19903fb904805f54ec7f621d3b6368e34ebe25864935524f8",
@@ -6810,7 +6810,7 @@
       "roles/investigator.md": "sha256:57513bfaba4538a0f891156b7348891b59e82c86176237f114471cb5148220c8",
       "roles/manager.md": "sha256:07ad8dd7b7321f81fc37f3cf1eb559a6d3ebb5f7e63c8d960f83cc02da3b216a",
       "roles/orchestrator.md": "sha256:35061894452db0bee7830d570ee580a92a91cbd7e7c770bee4280c220fd323c9",
-      "roles/reviewer.md": "sha256:344d987d5663d294bfa57047ed5a4d7717c20762685cc30f65867ecf5d64236d",
+      "roles/reviewer.md": "sha256:25383de5856874f0bc7e95989899281214d9f000a249f7e8b56e1df7df71e02e",
       "roles/worker.md": "sha256:1c7ddee0218a8b19e29ec2c199708d9b0e7b3175c86cb27b69cd4c89d18f0d39",
       "templates/turn-report.md": "sha256:d410272dce68cea910aa06ac9c9f6788f8dc4c63231306ee1c4211ef68a40b86"
     }

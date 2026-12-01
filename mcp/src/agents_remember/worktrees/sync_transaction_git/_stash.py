@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 from collections.abc import Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 
 from agents_remember.kernel.git_command import run_git
@@ -17,6 +18,13 @@ from agents_remember.worktrees.modules.git import (
     current_branch,
     head_commit,
     repository_identity,
+)
+from agents_remember.worktrees.modules.git_stash import (
+    StashEntry,
+    StashStackError,
+    drop_stash_commit,
+    list_stash_entries,
+    stash_commit_ids,
 )
 from agents_remember.worktrees.sync_transaction_git._base import (
     MAX_NAMED_SYNC_PATHS,
@@ -167,6 +175,8 @@ def park_worktree_wip(side: SyncSideRecord, *, message: str) -> str:
     # baseline could never prove the giveback.
     before_index = run_git(worktree, ["write-tree"]).stdout.strip()
     before_status = worktree_dirty_paths(side)
+    pushed_on = head_commit(worktree)
+    before_entries = _stash_ids(worktree)
     result = run_git(
         worktree,
         ["stash", "push", "--include-untracked", "--message", message, *_content_pathspec(side)],
@@ -175,10 +185,10 @@ def park_worktree_wip(side: SyncSideRecord, *, message: str) -> str:
         raise SyncGitProofError(
             result.stderr.strip() or result.stdout.strip() or "git stash push failed"
         )
-    parked = run_git(worktree, ["rev-parse", "--verify", "refs/stash^{commit}"])
-    if parked.returncode != 0:
-        raise SyncGitProofError("git stash push created no stash entry")
-    stash = parked.stdout.strip()
+    stash = _own_pushed_entry(
+        worktree,
+        _ParkProof(message=message, head=pushed_on, index=before_index, before=before_entries),
+    )
     dirty = worktree_dirty_paths(side)
     if not dirty:
         return stash
@@ -200,6 +210,79 @@ def park_worktree_wip(side: SyncSideRecord, *, message: str) -> str:
     )
 
 
+@dataclass(frozen=True)
+class _ParkProof:
+    """What one park knows before its push: its message, head, index tree and the stack."""
+
+    message: str
+    head: str
+    index: str
+    before: frozenset[str]
+
+
+def _own_pushed_entry(worktree: Path, proof: _ParkProof) -> str:
+    """The stash entry this park's own push created, never a read of the shared top.
+
+    Every worktree of a repository shares one ``refs/stash``, so another worktree's push
+    can land between this push and any later read, and a read of the top then records
+    the other sync's entry as this one's. The entry is proven by four facts together: it was not on the stack before
+    the push; its subject is this park's message, which names its side and contract, so
+    no other sync's push carries it; its first parent is the head the push ran on; its
+    index parent holds the index tree the push saw. A pop or drop elsewhere only removes
+    entries, so it can hide this entry but never put another in its place. An entry that
+    cannot be proven -- none, or more than one -- refuses naming what the stack holds.
+    """
+
+    new = [
+        entry
+        for entry in _stash_entries(worktree)
+        if entry.commit not in proof.before and entry.subject.endswith(f": {proof.message}")
+    ]
+    proven = [
+        entry.commit
+        for entry in new
+        if _rev(worktree, f"{entry.commit}^1") == proof.head
+        and _rev(worktree, f"{entry.commit}^2^{{tree}}") == proof.index
+    ]
+    if len(proven) == 1:
+        return proven[0]
+    named = ", ".join(f"{entry.ref} ({entry.commit})" for entry in new) or "none"
+    raise SyncGitProofError(
+        f"git stash push reported success, but the entry it created cannot be proven: "
+        f"{len(proven)} new stash entries carry this sync's message ({proof.message}) on "
+        f"head {proof.head} (new entries with that message: {named}). Another worktree may "
+        "have taken the entry from the shared stash stack. The push already cleaned the "
+        "worktree; every stash entry is kept and nothing else was touched. Find the work "
+        "with `git stash list` and restore it with `git stash apply --index <commit>`."
+    )
+
+
+def _rev(worktree: Path, revision: str) -> str:
+    resolved = run_git(worktree, ["rev-parse", "--verify", "--quiet", revision])
+    return resolved.stdout.strip() if resolved.returncode == 0 else ""
+
+
+def _stash_entries(worktree: Path) -> tuple[StashEntry, ...]:
+    try:
+        return list_stash_entries(worktree)
+    except StashStackError as error:
+        raise SyncGitProofError(str(error)) from error
+
+
+def _stash_ids(worktree: Path) -> frozenset[str]:
+    try:
+        return stash_commit_ids(worktree)
+    except StashStackError as error:
+        raise SyncGitProofError(str(error)) from error
+
+
+def _drop_entry(repository: Path, commit: str) -> bool:
+    try:
+        return drop_stash_commit(repository, commit)
+    except StashStackError as error:
+        raise SyncGitProofError(str(error)) from error
+
+
 def _pop_own_stash(
     side: SyncSideRecord, stash: str, *, before_index: str, before_status: tuple[str, ...]
 ) -> None:
@@ -208,22 +291,14 @@ def _pop_own_stash(
     The apply restores the index partition exactly (``--index``): a staged
     ignore rule comes back staged, not unstaged. The drop happens only after
     the index tree and the worktree status prove equal to the pre-push state;
-    otherwise the stash is kept and named, and nothing is dropped.
+    otherwise the stash is kept and named, and nothing is dropped. The drop
+    names the entry by its commit, never by a position another worktree can move.
     """
 
     worktree = Path(side.worktree)
-    listed = run_git(worktree, ["stash", "list", "--format=%gd %H"])
-    if listed.returncode != 0:
-        raise SyncGitProofError(listed.stderr.strip() or "could not list the stash stack")
-    reference: str | None = None
-    for line in listed.stdout.splitlines():
-        cells = line.split()
-        if len(cells) == 2 and cells[1] == stash:
-            reference = cells[0]
-            break
-    if reference is None:
+    if stash not in _stash_ids(worktree):
         raise SyncGitProofError(f"the just-taken stash {stash} is not on the stash stack")
-    applied = run_git(worktree, ["stash", "apply", "--index", "--quiet", reference])
+    applied = run_git(worktree, ["stash", "apply", "--index", "--quiet", stash])
     if applied.returncode != 0:
         raise SyncGitProofError(
             applied.stderr.strip() or applied.stdout.strip() or "git stash apply --index failed"
@@ -239,11 +314,7 @@ def _pop_own_stash(
             f"the just-taken stash {stash} applied but the worktree status differs from "
             "the pre-push state; the stash is kept and nothing was dropped"
         )
-    dropped = run_git(worktree, ["stash", "drop", "--quiet", reference])
-    if dropped.returncode != 0:
-        raise SyncGitProofError(
-            dropped.stderr.strip() or dropped.stdout.strip() or "git stash drop failed"
-        )
+    _drop_entry(worktree, stash)
 
 
 def apply_parked_wip(side: SyncSideRecord) -> tuple[str, tuple[str, ...]]:
@@ -304,20 +375,84 @@ def discard_owned_reapply(side: SyncSideRecord, owned_untracked: tuple[str, ...]
 def drop_parked_wip(side: SyncSideRecord) -> bool:
     """Drop exactly the recorded stash entry, and never another one."""
 
+    return _drop_entry(Path(side.repository), side.wipStash)
+
+
+def park_stash_message(side_name: str, task_id: str, contract_address: str) -> str:
+    """A stash message a human can find: the operation, the side, and the exact contract."""
+
+    return f"{_park_message_head(side_name, task_id)}{contract_address})"
+
+
+def _park_message_head(side_name: str, task_id: str) -> str:
+    return f"agents-remember worktree_sync parked {side_name} WIP for {task_id} ("
+
+
+class SyncParkedStashOwnershipError(SyncGitProofError):
+    """The journal names a stash entry this sync's park did not create."""
+
+
+def require_own_parked_stash(side: SyncSideRecord, *, task_id: str, contract_path: str) -> None:
+    """Refuse a recorded stash this sync did not create, before anything re-applies it.
+
+    The restore proof compares the recorded stash with the worktree; a foreign recorded
+    entry would be compared, re-applied and reported restored without any error. An
+    entry is this sync's own when its subject is this side's park message for the
+    journal's task and contract, and its first parent is the side's pre-sync head, the
+    head the park ran on. A recorded commit git cannot read is left to the existing
+    missing-stash handling. Not covered: an entry written by hand with this sync's
+    message on the same head.
+    """
+
+    if not side.wipStash:
+        return
     repository = Path(side.repository)
-    listed = run_git(repository, ["stash", "list", "--format=%gd %H"])
-    if listed.returncode != 0:
-        raise SyncGitProofError(listed.stderr.strip() or "could not list the stash stack")
-    for line in listed.stdout.splitlines():
-        cells = line.split()
-        if len(cells) == 2 and cells[1] == side.wipStash:
-            dropped = run_git(repository, ["stash", "drop", cells[0]])
-            if dropped.returncode != 0:
-                raise SyncGitProofError(
-                    dropped.stderr.strip() or "could not drop the parked worktree WIP"
-                )
-            return True
-    return False
+    subject = run_git(repository, ["log", "-1", "--format=%s", side.wipStash])
+    if subject.returncode != 0:
+        return
+    recorded = subject.stdout.strip()
+    owner = _ParkOwner(
+        message_head=_park_message_head(side.side, task_id),
+        contract=Path(contract_path).resolve(strict=False),
+        head=side.preSyncHead,
+    )
+    if owner.owns(repository, side.wipStash, recorded):
+        return
+    own = [
+        f"{entry.ref} ({entry.commit})"
+        for entry in _stash_entries(repository)
+        if entry.commit != side.wipStash and owner.owns(repository, entry.commit, entry.subject)
+    ]
+    found = (
+        f"this sync's own parked entry is {', '.join(own)}"
+        if own
+        else "no entry on the stash stack carries this sync's park message on its pre-sync head"
+    )
+    raise SyncParkedStashOwnershipError(
+        f"The {side.side} sync's recorded stash {side.wipStash} ({recorded}) is not the entry "
+        f"this sync parked; {found}. Nothing was re-applied and every stash entry is kept. "
+        f"No sync step can return the work while the journal names another entry: inspect "
+        f"them with `git stash show -p <commit>` in {side.worktree}, restore this worktree's "
+        f"own work by hand with `git stash apply --index <commit>`, and report the sync "
+        "journal to the developer."
+    )
+
+
+@dataclass(frozen=True)
+class _ParkOwner:
+    """What makes a stash entry one sync side's park: its message and its head."""
+
+    message_head: str
+    contract: Path
+    head: str
+
+    def owns(self, repository: Path, commit: str, subject: str) -> bool:
+        _, marker, address = subject.partition(f": {self.message_head}")
+        if not marker or not address.endswith(")"):
+            return False
+        if Path(address[:-1]).resolve(strict=False) != self.contract:
+            return False
+        return _rev(repository, f"{commit}^1") == self.head
 
 
 def discard_memory_cache_changes(side: SyncSideRecord) -> None:

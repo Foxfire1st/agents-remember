@@ -288,10 +288,12 @@ def _knowledge_read_instruction_arguments(text: str) -> set[str]:
     """Read request keywords from their owning section, not unrelated tools or result rows."""
 
     bindings = text.split("## Bind and complete the knowledge read\n", 1)[1].split("\n## ", 1)[0]
-    # This exact clause selects a returned row; it does not pass a request argument.
-    bindings = bindings.replace('named with `role="chain"`', "named with a chain result role", 1)
+    # This clause selects a returned row; it does not pass a request argument.
+    bindings = bindings.replace('`role="chain"`', "a chain result role", 1)
     words = set(re.findall(r"`([^`]+)`", bindings))
-    nonarguments = {"knowledge_read", "proofs", "proves"}
+    # A bare view name in backticks names a view value, not a request keyword.
+    views = set(re.findall(r'view="([a-z_]+)"', bindings))
+    nonarguments = {"knowledge_read", "proofs", "proves"} | views
     arguments = {word for word in words - nonarguments if word.isidentifier()}
     arguments.update(re.findall(r"\b([A-Za-z]\w*)=", bindings))
     return arguments
@@ -317,12 +319,14 @@ async def test_knowledge_detail_views_and_keywords_match_the_registered_tool(
     text = (LIFECYCLE_ROOT / KNOWLEDGE_SOURCE).read_text(encoding="utf-8")
     properties = set(tool.input_schema["properties"])
     views = set(re.findall(r'view="([a-z_]+)"', text))
-    assert views == {"source_context", "invariant", "family"}
+    # The reference may teach more views; the three every capsule read binds must stay named.
+    assert {"source_context", "invariant", "family"} <= views
     description = tool.description or ""
-    advertised_match = re.search(r"\bviews:\s*([^.(]+)", description, flags=re.IGNORECASE)
+    advertised_match = re.search(r"\bviews:\s*(.+?)\.\s", description, flags=re.IGNORECASE)
     assert advertised_match is not None, description
-    advertised = {token.strip() for token in advertised_match.group(1).split(",") if token.strip()}
-    assert views <= advertised
+    listed = re.sub(r"\([^)]*\)", "", advertised_match.group(1))
+    advertised = {token.strip() for token in listed.split(",") if token.strip()}
+    assert views <= advertised, views - advertised
     for view in views:
         result = await server.call_tool(
             "knowledge_read", {"memoryRoot": str(tmp_path / "absent-memory"), "view": view}
@@ -337,7 +341,9 @@ async def test_knowledge_detail_views_and_keywords_match_the_registered_tool(
     arguments = _knowledge_read_instruction_arguments(text)
     assert arguments <= properties, arguments - properties
     for wrong in ("sourcePth", "role", "server_info"):
-        damaged = text.replace("set `sourcePath`", f"set `{wrong}`", 1)
+        damaged = text.replace(
+            'view="source_context"` (`sourcePath`', f'view="source_context"` (`{wrong}`', 1
+        )
         assert damaged != text
         damaged_arguments = _knowledge_read_instruction_arguments(damaged)
         assert wrong in damaged_arguments
@@ -346,8 +352,8 @@ async def test_knowledge_detail_views_and_keywords_match_the_registered_tool(
     assert {"memoryRoot", "repositoryRoot", "codeTreeId", "sourcePath", "continuation"} <= arguments
     for clause in (
         "Read every page through `continuation` until enumeration is complete",
-        "rows name files, not their text",
-        "exact inspected code tree",
+        "never substitute for reading source code or running tests",
+        "pin an exact code tree",
         "A proof records what a test demonstrates, not that it passed",
         "Report a refusal, partial index or unverified currentness as a gap",
     ):

@@ -20,7 +20,7 @@ from agents_remember.application.role_capsules.refusal_references import (
 )
 from agents_remember.application.worktree_tool_requests import OperationControlRequest
 from agents_remember.cli import paseo_role_tools
-from agents_remember.cli.role_held_messages import HeldStoreFull
+from agents_remember.controlplane import held_store_layout
 from agents_remember.controlplane.enforcement import CloseoutGuard
 from agents_remember.errors import CuratorCoherenceError
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
@@ -172,13 +172,13 @@ class RoleMessageRefusalPointerTests(RoleToolsTestCase):
         full_uri = REFUSAL_REFERENCES["role-message-held-store-full"]
         self.assertNotIn(full_uri, str(held))
 
-        with patch.object(
-            paseo_role_tools, "hold_message", side_effect=HeldStoreFull("store full")
-        ):
+        # The real per-recipient bound refuses the second message; nothing stands in for the hold.
+        with patch.object(held_store_layout, "MAX_HELD_PER_RECIPIENT", 1):
             refused = self.refusal(
                 self.message(manager, "overflow work", agent_id=worker), "recipient-busy"
             )
         self.assertIn(full_uri, refused["nextAction"])
+        self.assertIn("none was dropped to make room", refused["detail"])
 
     def test_over_limit_and_file_failed_emit_message_handover_pointer(self) -> None:
         _req, worker = self.started(status="idle")

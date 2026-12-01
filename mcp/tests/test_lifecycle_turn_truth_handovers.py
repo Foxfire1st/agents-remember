@@ -40,8 +40,10 @@ OWED_STATEMENTS: dict[str, tuple[str, ...]] = {
         "means only that the provider turn ended normally",
         "does not establish that the required artifact exists, is current or satisfies its requirement",
         "The host reads that a turn ended and derives the mechanical seat-state signal.",
+        # L77-R2: the relay line now goes out only for the ends that concern the owner.
         "It delivers one line to the structurally current owner waiting for that agent, "
-        "carrying the ended agent's last line.",
+        "carrying the ended agent's last line, only when the end concerns that owner",
+        "A hand-off, a reply to a waiting sender and every other end give the owner no line.",
         "The relay never opens, parses or evaluates reports, verdicts, coherence records "
         "or acceptance envelopes.",
         "On wake, the current gate owner opens and validates the required artifact, candidate "
@@ -234,7 +236,7 @@ class AgreementAcrossTheRoleSetTests(unittest.TestCase):
             (
                 authority_source,
                 "## Bind the seat to its document",
-                ("A role started from the dashboard or by a chat without a role has no parent.",),
+                ("A role started from the dashboard's role launcher has no parent.",),
             ),
             (
                 sync_repairs_source,

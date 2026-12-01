@@ -52,6 +52,7 @@ from agents_remember.worktrees.sync_transaction_git import (
     read_ref,
     read_saved_unproven_state,
     remove_temporary_worktree,
+    require_own_parked_stash,
     rollback_side,
     save_unproven_state,
     side_branch_head,
@@ -364,12 +365,17 @@ def _retire_restored_stashes(record: SyncOperationRecord) -> None:
 
 
 def _precheck_cancel_sides(record: SyncOperationRecord) -> dict[str, CancelTreeAssessment]:
-    """Prove a cancel can run before the record moves: a refused cancel changes nothing."""
+    """Prove a cancel can run before the record moves: a refused cancel changes nothing.
+
+    A recorded stash this sync did not park refuses here, before any rollback, so the
+    cancel never re-applies another sync's work.
+    """
 
     assessments: dict[str, CancelTreeAssessment] = {}
     for side in (record.code, record.memory):
         if side is None:
             continue
+        require_own_parked_stash(side, task_id=record.taskId, contract_path=record.contractPath)
         if side.plan in {"already-current", "skip"}:
             if side_branch_head(side) != side.preSyncHead:
                 raise SyncGitProofError(f"{side.side} unchanged branch moved after sync admission")

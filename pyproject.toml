@@ -406,6 +406,12 @@ collect_imported_tests = false
 # that stopped testing. Both should be seen rather than absorbed.
 xfail_strict = true
 
+# A passing test's tmp_path is removed at its teardown; only failed tests' folders stay for
+# diagnosis, and a green run leaves nothing. Every seat on a host shares one per-user temp
+# root (a tmpfs of 1,048,576 inodes here); with the default "all" policy a unit run kept about
+# 574k inodes for the next three runs, and concurrent seats exhausted it.
+tmp_path_retention_policy = "failed"
+
 # Warnings are errors, with named exceptions.
 #
 # Measured rather than assumed. A bare `filterwarnings = ["error"]` does not merely fail
