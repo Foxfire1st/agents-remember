@@ -87,10 +87,10 @@ from agents_remember.application.knowledge_queries import (
     run_query_view,
 )
 from agents_remember.application.knowledge_read import open_read_context
-from agents_remember.application.knowledge_reader.marks import (
-    compact_dependent_rows,
-    dependent_list,
-    weakness_list,
+from agents_remember.application.knowledge_read_defaults import (
+    effective_compact,
+    names_worktree_relative_locations,
+    resolve_memory_root,
 )
 from agents_remember.application.knowledge_reader.selection import (
     READ_FAILURES,
@@ -155,7 +155,9 @@ from agents_remember.models.knowledge_files.documents import LAYOUT_MARKER_PATH
 from agents_remember.models.tools.tool_answer import TOOL_ANSWER_LIST_MAX
 
 from .base import _tool_payload
+from .knowledge_views.marks_rows import marks_rows
 from .knowledge_views.read_request import ReadToolRequest
+from .knowledge_views.record_compact import bound_record_lists
 from .knowledge_views.record_views import _proposal_view, _writers_view
 
 __all__ = [
@@ -220,10 +222,13 @@ def _record_view(
     read already selected and verified, so the mounted view and the dashboard's record view cannot
     answer differently. The answer is bounded the way every answer is: the link lists and the
     timeline carry their first rows and their totals, and the record's prose is named by its
-    location rather than carried (MIK-R109 rule 2).
+    location rather than carried (MIK-R109 rule 2). With ``compact`` the repeated raw material --
+    full history documents, meaning diffs, entry documents and 40-character blob hashes -- is
+    projected away while the identities, paths, locators and currentness states stay.
     """
 
     ctx = view_context if view_context is not None else QueryViewContext()
+    compact = effective_compact(request.view, request.compact)
     if not request.record_id:
         return _refused_read(
             "record",
@@ -239,7 +244,7 @@ def _record_view(
             "snapshot_unavailable",
             "the selection names no converted memory tree, so no record can be read",
         )
-    memory_root = Path(request.memory_root)
+    memory_root = Path(request.selected_memory_root())
     source = (
         _observed_source_or_none(request, ctx.workspace_root)
         if ctx.repositories is None
@@ -303,7 +308,7 @@ def _record_view(
     if isinstance(prose, dict):
         # The prose file is named, never carried: this read names where a record is.
         answer["prose"] = {"path": prose.get("path"), "state": prose.get("state")}
-    _bound_record_lists(answer)
+    bound_record_lists(answer, compact=compact)
     return answer
 
 
@@ -360,7 +365,7 @@ def _marks_view(
     start = _marks_offset(request)
     if isinstance(start, str):
         return _refused_read(request.view, repository_id, "bad_continuation", start)
-    memory_root = Path(request.memory_root)
+    memory_root = Path(request.selected_memory_root())
     source = (
         _observed_source_or_none(request, ctx.workspace_root)
         if ctx.repositories is None
@@ -388,7 +393,7 @@ def _marks_view(
             f"the selected index could not be opened: {error}",
         )
     try:
-        rows = _marks_rows(request, selection)
+        rows = marks_rows(request, selection)
     except READ_FAILURES as error:
         return _refused_read(
             request.view, repository_id, "unavailable", f"the records could not be read: {error}"
@@ -452,26 +457,6 @@ def _marks_offset(request: ReadToolRequest) -> int | str:
     return int(tail)
 
 
-def _marks_rows(request: ReadToolRequest, selection: Any) -> list[dict[str, Any]]:
-    """The rows one marks view holds, before the answer's bound is applied."""
-
-    folder = request.folder or request.source_path
-    if request.view == "weakness":
-        return weakness_list(
-            selection,
-            folder=folder,
-            kind=request.weakness_kind,
-            include_closed=request.include_closed,
-        )
-    rows = dependent_list(
-        selection,
-        folder=folder,
-        stale_only=request.stale_only,
-        stands_on=request.stands_on,
-    )
-    return compact_dependent_rows(rows) if request.compact else rows
-
-
 def _observed_source_or_none(
     request: ReadToolRequest,
     workspace_root: str | None,
@@ -494,26 +479,6 @@ def _code_tree_of(source: _ObservedSource | None) -> CodeTree | None:
     """The `CodeTree` a record read assesses links at, or ``None`` when nothing resolved."""
 
     return code_tree_of(source)
-
-
-def _bound_record_lists(answer: dict[str, Any]) -> None:
-    """Cap the record view's link lists and timeline, each with its total beside it."""
-
-    for key in ("outgoing", "incoming"):
-        rows = answer.get(key)
-        if not isinstance(rows, list):
-            continue
-        answer[f"{key}Count"] = len(rows)
-        if len(rows) > TOOL_ANSWER_LIST_MAX:
-            answer[key] = rows[:TOOL_ANSWER_LIST_MAX]
-            answer[f"{key}Truncated"] = True
-    timeline = answer.get("timeline")
-    if isinstance(timeline, dict) and isinstance(timeline.get("events"), list):
-        events = timeline["events"]
-        answer["timelineCount"] = len(events)
-        if len(events) > TOOL_ANSWER_LIST_MAX:
-            answer["timeline"] = {**timeline, "events": events[:TOOL_ANSWER_LIST_MAX]}
-            answer["timelineTruncated"] = True
 
 
 def _refused_read(view: str, repository_id: str, code: str, detail: str) -> dict[str, Any]:
@@ -566,7 +531,7 @@ def _submission_refusal(request: ReadToolRequest) -> dict[str, Any] | None:
     ordering_refusal = require_admitted_ordering_input(_ordering(request))
     if ordering_refusal is not None:
         return _refused_read(view, repository_id, ordering_refusal.code, ordering_refusal.detail)
-    unreadable = _memory_tree_refusal(request.memory_root, "knowledge_read")
+    unreadable = _memory_tree_refusal(request.selected_memory_root(), "knowledge_read")
     return None if unreadable is None else _refused_read(view, repository_id, *unreadable)
 
 
@@ -725,7 +690,7 @@ def knowledge_read_payload(
     *,
     workspace_root: str | None = None,
     coordination_root: str | None = None,
-    relative_locations: bool = False,
+    relative_locations: bool | None = None,
     repositories: Mapping[str, RepositoryScope] | None = None,
 ) -> dict[str, Any]:
     """Retrieve one named view of a memory tree, through the response-model choke point.
@@ -736,11 +701,32 @@ def knowledge_read_payload(
     behind the answer's log. With ``relative_locations`` the emitted files
     are memory-root-relative (the answered absolute ``memoryRoot`` is the
     join base); otherwise they are absolute with the commit beside the
-    answer, for a caller with no memory worktree.
+    answer, for a caller with no memory worktree. When the caller names no
+    ``relative_locations`` it is computed from the resolved root and the
+    configured repositories, so a leaf's own memory worktree answers with
+    relative files and a configured checkout keeps absolute ones.
+
+    The memory root is resolved before anything else runs: a request that
+    names ``memoryRoot`` keeps it unchanged, and one that names it through
+    ``contractPath`` or ``repo_id`` gets that root here, so no view ever
+    reads an unresolved selection.
     """
 
-    body, selected, shared = _read_result(
+    resolved_request, root_refusal = resolve_memory_root(
         request,
+        workspace_root=workspace_root,
+        repositories=repositories,
+    )
+    if root_refusal is not None:
+        body = _refused_read(request.view, request.repository_id, *root_refusal)
+        body.setdefault("threshold", threshold_block())
+        return _tool_payload("knowledge_read", body)
+    if relative_locations is None:
+        relative_locations = names_worktree_relative_locations(
+            resolved_request.selected_memory_root(), repositories
+        )
+    body, selected, shared = _read_result(
+        resolved_request,
         workspace_root=workspace_root,
         coordination_root=coordination_root,
         relative_locations=relative_locations,
@@ -753,14 +739,14 @@ def knowledge_read_payload(
         # Unreachable: a non-refused body always carries the selection that
         # read it. The guard refuses rather than projecting unbound rows.
         code, detail = _selection_refusal(
-            request.memory_root,
-            MemoryTreeError(f"{request.memory_root} read without a selection"),
+            resolved_request.selected_memory_root(),
+            MemoryTreeError(f"{resolved_request.selected_memory_root()} read without a selection"),
         )
         body = _refused_read(request.view, request.repository_id, code, detail)
     else:
         body = _projected_body(
             body,
-            request,
+            resolved_request,
             selected,
             naming=ProjectionNaming(
                 relative_locations=relative_locations,
@@ -792,16 +778,17 @@ def _projected_body(
     naming = naming if naming is not None else ProjectionNaming()
     resolver = naming.resolver
     tree = selected.memory_tree
+    memory_root = request.selected_memory_root()
     if tree is None:
         code, detail = _selection_refusal(
-            request.memory_root,
-            MemoryTreeError(f"{request.memory_root} selected no memory tree"),
+            memory_root,
+            MemoryTreeError(f"{memory_root} selected no memory tree"),
         )
         return _refused_read(request.view, request.repository_id, code, detail)
     if resolver is None:
         try:
             resolver = NameResolver.open(
-                memory_root=Path(request.memory_root),
+                memory_root=Path(memory_root),
                 index_path=selected.database_path,
                 tree_key=tree.tree_key,
                 relative_locations=naming.relative_locations,
@@ -851,21 +838,22 @@ def _read_result(
     refusal = _submission_refusal(request)
     if refusal is not None:
         return (refusal, None, None)
+    memory_root = request.selected_memory_root()
     # The tree is opened inside the boundary, because every failure to index or read it is a fact
     # about the selection and not a programming error.
     try:
         # The epoch brackets the selection: commit and dirtiness are read
         # before the tree opens and again after, so a move or dirty edit
         # during selection refuses instead of binding a mixed epoch.
-        before_commit = memory_checkout_commit(Path(request.memory_root))
-        before_dirty = memory_checkout_dirty(Path(request.memory_root))
-        selected = _select(request.memory_root, coordination_root)
+        before_commit = memory_checkout_commit(Path(memory_root))
+        before_dirty = memory_checkout_dirty(Path(memory_root))
+        selected = _select(memory_root, coordination_root)
         # The epoch binds the selection: commit and dirtiness are captured
         # here, at selection time, for the projection's move validation --
         # never re-probed as provenance at projection time.
         provenance = SelectionProvenance(
-            commit=memory_checkout_commit(Path(request.memory_root)),
-            dirty=memory_checkout_dirty(Path(request.memory_root)),
+            commit=memory_checkout_commit(Path(memory_root)),
+            dirty=memory_checkout_dirty(Path(memory_root)),
             relative=relative_locations,
         )
         if (provenance.commit, provenance.dirty) != (before_commit, before_dirty):
@@ -930,7 +918,7 @@ def _read_result(
         return (_moved_read_refusal(view, repository_id, moved), None, None)
     except _SELECTION_FAILURES as error:
         return (
-            _refused_read(view, repository_id, *_selection_refusal(request.memory_root, error)),
+            _refused_read(view, repository_id, *_selection_refusal(memory_root, error)),
             None,
             None,
         )

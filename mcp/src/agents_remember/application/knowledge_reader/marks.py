@@ -23,10 +23,11 @@ Nothing here writes, and no byte of a record changes when its document becomes s
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import tomllib
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
@@ -41,6 +42,7 @@ from agents_remember.application.knowledge_currentness.observe import (
     observe_entry,
     open_code_tree,
 )
+from agents_remember.application.knowledge_query_formatting import normalize_repo_path
 from agents_remember.application.knowledge_reader.deferrals import (
     derive_deferrals,
     infer_reading_leaf,
@@ -69,6 +71,8 @@ PRODUCT_VERSION_FILE = "mcp/pyproject.toml"
 __all__ = [
     "DEPENDENT_VIEW",
     "WEAKNESS_VIEW",
+    "DependentRead",
+    "WeaknessRead",
     "compact_dependent_rows",
     "dependent_counts",
     "dependent_detail",
@@ -102,18 +106,29 @@ class AnchorObservation:
         return document
 
 
-def _anchor_observation(
-    tree: Any, path: str, anchor: Mapping[str, Any], cache: dict[str, Any]
-) -> AnchorObservation:
-    """Observe one recorded anchor at a code tree, once per anchor."""
+def _bucket(cache: dict[str, Any], name: str) -> dict[Any, Any]:
+    """One named per-call cache inside a read's shared cache, created on first use."""
 
-    key = str(sorted(anchor.items()))
-    if key in cache:
-        return cache[key]
+    held = cache.get(name)
+    if not isinstance(held, dict):
+        held = {}
+        cache[name] = held
+    return held
+
+
+def _anchor_observation(
+    opened: OpenedCodeTree, path: str, anchor: Mapping[str, Any], cache: dict[str, Any]
+) -> AnchorObservation:
+    """Observe one recorded anchor at an already-opened code tree, once per anchor."""
+
+    anchors = _bucket(cache, "anchors")
+    key = (path, json.dumps(dict(anchor), sort_keys=True, separators=(",", ":")))
+    if key in anchors:
+        return anchors[key]
     entry = Entry("record", "realization", "", path, "", {"anchor": dict(anchor)})
-    observed: EntryObservation = observe_entry(entry, open_code_tree(tree))
+    observed: EntryObservation = observe_entry(entry, opened)
     result = AnchorObservation(observed.state, observed.reason, observed.observed_content)
-    cache[key] = result
+    anchors[key] = result
     return result
 
 
@@ -135,21 +150,52 @@ def _weaknesses_in(index: KnowledgeIndex) -> list[WeaknessRecord]:
     return sorted(records, key=lambda one: one.id)
 
 
+@dataclass(frozen=True)
+class WeaknessRead:
+    """What one weakness read asks beyond its selection: observation and its code scope."""
+
+    observe: bool = True
+    paths: tuple[str, ...] | None = None
+
+
+@dataclass(frozen=True)
+class DependentRead:
+    """What one dependent read asks beyond its selection: scope, history walks, shared cache.
+
+    ``code_path`` and ``stands_on_records`` are the union pre-filter ``dependent_list`` applies
+    before evaluating a dependent. ``include_moving_commit`` and ``cache`` are what the state
+    derivation consumes: the shared cache is one read's anchor, version, selected-commit and
+    moving-commit answers, and ``False`` skips the moving-commit history walks.
+    """
+
+    code_path: tuple[str, ...] = ()
+    stands_on_records: tuple[str, ...] = ()
+    include_moving_commit: bool = True
+    cache: dict[str, Any] | None = None
+
+
 def weakness_list(
     selection: ReaderSelection,
     *,
     folder: str | None = None,
     kind: str | None = None,
     include_closed: bool = False,
-    observe: bool = True,
+    read: WeaknessRead | None = None,
 ) -> list[dict[str, Any]]:
     """The weaknesses of the tree: all, those under ``folder``, those of one ``kind``.
 
     Open ones unless ``include_closed``; a row names the id, the file, the kind, the sentence and
-    the measurement, and the anchor's state at the selected code tree.
+    the measurement, and the anchor's state at the selected code tree. ``read.paths`` keeps only
+    the weaknesses anchored at one of those code paths, so a scoped read observes no unrelated
+    anchor.
     """
 
+    asked = read if read is not None else WeaknessRead()
+    wanted_paths = (
+        None if asked.paths is None else {normalize_repo_path(path) for path in asked.paths}
+    )
     cache: dict[str, Any] = {}
+    opened = open_code_tree(selection.code_tree) if asked.observe else None
     rows = []
     for record in _weaknesses(selection):
         if not include_closed and record.state != "open":
@@ -158,6 +204,8 @@ def weakness_list(
         if folder is not None and not (path == folder or path.startswith(f"{folder}/")):
             continue
         if kind is not None and record.kind != kind:
+            continue
+        if wanted_paths is not None and normalize_repo_path(path) not in wanted_paths:
             continue
         row: dict[str, Any] = {
             "id": record.id,
@@ -170,9 +218,9 @@ def weakness_list(
             row["measurement"] = record.measurement.to_document()
         if record.closed is not None:
             row["closed"] = closure_document(selection, record)
-        if observe:
+        if opened is not None:
             row["anchorState"] = _anchor_observation(
-                selection.code_tree, path, record.anchor.to_document(), cache
+                opened, path, record.anchor.to_document(), cache
             ).to_document()
         rows.append(row)
     return rows
@@ -214,6 +262,7 @@ def dependent_state(
     record: DependentRecord,
     *,
     code: Any = None,
+    read: DependentRead | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """``(state, moved links)`` for one dependent at the selection's code tree (rule 3)."""
 
@@ -226,6 +275,7 @@ def dependent_state(
         revision_of=revision_of,
         code=open_code_tree(selection.code_tree) if code is None else code,
         tree=selection.code_tree,
+        read=read,
     )
 
 
@@ -237,7 +287,8 @@ class _Observe:
     code: Any
     tree: Any
     cache: dict[str, Any]
-    confirmed_version: str | None = None
+    confirmed_revision: str | None = None
+    include_moving_commit: bool = True
 
 
 def dependent_movement(
@@ -246,6 +297,7 @@ def dependent_movement(
     revision_of: Callable[[str], int | None],
     code: Any,
     tree: Any = None,
+    read: DependentRead | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """``(state, moved links)`` for one dependent, over any memory tree's records and code tree.
 
@@ -253,17 +305,18 @@ def dependent_movement(
     value no longer stands where it was recorded (rule 3). Nothing is written.
     """
 
+    asked = read if read is not None else DependentRead()
     confirmation = record.confirmed
     revision = confirmation.codeTree
     if revision is None and not confirmation.uncommitted:
         revision = confirmation.commit
-    confirmed_version = None if revision is None else _product_version(code, revision)
     observe = _Observe(
         revision_of=revision_of,
         code=code,
         tree=tree,
-        cache={},
-        confirmed_version=confirmed_version,
+        cache={} if asked.cache is None else asked.cache,
+        confirmed_revision=revision,
+        include_moving_commit=asked.include_moving_commit,
     )
     moved: list[dict[str, Any]] = []
     unverifiable: list[dict[str, Any]] = []
@@ -282,7 +335,7 @@ def dependent_movement(
     return ("current", [])
 
 
-def _moving_commit(opened: Any, path: str) -> dict[str, Any]:
+def _moving_commit(opened: Any, path: str, cache: dict[str, Any] | None = None) -> dict[str, Any]:
     """The commit that last changed ``path`` to the value this read observed.
 
     A stale row says what moved, not only which values differ: the link's movement is attributed
@@ -290,12 +343,29 @@ def _moving_commit(opened: Any, path: str) -> dict[str, Any]:
     movement a stale row most often has to explain. A hash is named only when that commit's recorded
     value at the path is the value the read observed (or the absence it observed); otherwise the
     change is uncommitted or comes from another line, and the row says so instead of guessing.
+
+    ``cache`` is one read's shared cache: the answer for a path is read once per call, and the
+    selected commit once per opened tree.
     """
 
     tree = getattr(opened, "tree", None)
     if tree is None:
         return {"movingCommitUnknown": "no code tree was resolved for this read"}
-    commit = _selected_commit(tree)
+    known = _bucket(cache, "moving_commits") if cache is not None else None
+    if known is not None and path in known:
+        return known[path]
+    result = _moving_commit_of(opened, tree, path, cache)
+    if known is not None:
+        known[path] = result
+    return result
+
+
+def _moving_commit_of(
+    opened: Any, tree: Any, path: str, cache: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Attribute one path's movement, reading its history without remembering the answer."""
+
+    commit = _selected_commit_of(tree, cache)
     if commit is None:
         return {
             "movingCommitUnknown": "the selected tree has no verified committed origin: uncommitted or unpaired tree"
@@ -333,7 +403,9 @@ def _movement_attribution(commit: str, path: str, opened: Any, tree: Any) -> dic
     return {"movedBy": commit, "movingCommit": commit}
 
 
-def _anchor_moving_commit(opened: Any, anchor: Any) -> dict[str, Any]:
+def _anchor_moving_commit(
+    opened: Any, anchor: Any, cache: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """The commit that last changed the *anchored content*, not the last commit on its path.
 
     A commit that edits an unrelated constant in the same file is not the commit that moved an
@@ -344,19 +416,21 @@ def _anchor_moving_commit(opened: Any, anchor: Any) -> dict[str, Any]:
 
     if anchor.path is None:
         return {"movingCommitUnknown": "the anchor names no file"}
-    origin = _selected_commit(opened.tree)
+    origin = _selected_commit_of(opened.tree, cache)
     if origin is None:
         return {
             "movingCommitUnknown": "the selected tree has no verified committed origin: uncommitted or unpaired tree"
         }
-    target = _anchor_at(opened, anchor, opened.tree.tree)
+    target = _anchor_at(opened, anchor, opened.tree.tree, selected_commit=origin)
     if target.state == "unverifiable":
         return {"movingCommitUnknown": f"the anchored content of {anchor.path} could not be read"}
     for commit, parent in _path_commits(opened.tree.repository, origin, anchor.path):
-        here = _anchor_at(opened, anchor, commit)
+        here = _anchor_at(opened, anchor, commit, selected_commit=origin)
         if here.state == "unverifiable" or here.observed_content != target.observed_content:
             continue
-        before = None if parent is None else _anchor_at(opened, anchor, parent)
+        before = (
+            None if parent is None else _anchor_at(opened, anchor, parent, selected_commit=origin)
+        )
         if before is not None and before.state == "unverifiable":
             return {"movingCommitUnknown": "the parent anchor could not be observed"}
         if (before is None and target.observed_content is not None) or (
@@ -374,13 +448,22 @@ def _anchor_moving_commit(opened: Any, anchor: Any) -> dict[str, Any]:
     }
 
 
-def _anchor_at(opened: Any, anchor: Any, revision: str) -> EntryObservation:
-    """Observe an anchor without treating an unreadable snapshot as an absent symbol."""
+def _anchor_at(
+    opened: Any, anchor: Any, revision: str, *, selected_commit: str | None = None
+) -> EntryObservation:
+    """Observe an anchor without treating an unreadable snapshot as an absent symbol.
 
-    return observe_entry(
-        Entry("", "realization", "", anchor.path or "", "", {"anchor": anchor.to_document()}),
-        open_code_tree(CodeTree(opened.tree.repository, revision)),
-    )
+    The read's own tree is already open: a revision equal to its tree, or to the commit that
+    carries that exact tree, is observed through that handle rather than opened again, so
+    full-mode attribution never re-opens ``selection.code_tree``.
+    """
+
+    entry = Entry("", "realization", "", anchor.path or "", "", {"anchor": anchor.to_document()})
+    if revision == opened.tree.tree or (
+        selected_commit is not None and revision == selected_commit
+    ):
+        return observe_entry(entry, opened)
+    return observe_entry(entry, open_code_tree(CodeTree(opened.tree.repository, revision)))
 
 
 def _selected_commit(tree: CodeTree) -> str | None:
@@ -409,6 +492,18 @@ def _selected_commit(tree: CodeTree) -> str | None:
     return (
         values[0] if head.returncode == 0 and len(values) == 2 and values[1] == tree.tree else None
     )
+
+
+def _selected_commit_of(tree: CodeTree, cache: dict[str, Any] | None = None) -> str | None:
+    """The selected commit of one opened tree, read at most once per call."""
+
+    if cache is None:
+        return _selected_commit(tree)
+    commits = _bucket(cache, "selected_commits")
+    key = (str(tree.repository), tree.tree, str(tree.object_directory))
+    if key not in commits:
+        commits[key] = _selected_commit(tree)
+    return commits[key]
 
 
 def _path_commits(
@@ -458,26 +553,35 @@ def _moved_link(
 
     where = {"position": position, "kind": link.kind}
     if link.kind == "record":
-        moved = _record_link_moved(where, link, observe.revision_of)
-        if moved is None:
-            return None
-        # A record link moves in the memory tree: no code commit made the change.
-        return {
-            **moved,
-            "movingCommitUnknown": (
-                "a record link moves when the named record's revision changes; that change is a "
-                "memory commit, not a code commit"
-            ),
-        }
+        return _record_link_movement(where, link, observe.revision_of)
     if observe.code.problem is not None:
         return {**where, "state": "unverifiable", "reason": observe.code.problem}
     if link.kind == "file":
-        moved = _file_link_moved(observe.code, where, link, observe.confirmed_version)
-        return None if moved is None else {**moved, **_moving_commit(observe.code, link.path)}
-    moved = _anchor_link_moved(observe.tree, where, link, observe.cache)
-    if moved is None or moved.get("state") != "stale":
+        moved = _file_link_moved(observe.code, where, link, observe)
+        if moved is None or not observe.include_moving_commit:
+            return moved
+        return {**moved, **_moving_commit(observe.code, link.path, cache=observe.cache)}
+    moved = _anchor_link_moved(observe.code, where, link, observe.cache)
+    if moved is None or moved.get("state") != "stale" or not observe.include_moving_commit:
         return moved
-    return {**moved, **_anchor_moving_commit(observe.code, link.anchor)}
+    return {**moved, **_anchor_moving_commit(observe.code, link.anchor, cache=observe.cache)}
+
+
+def _record_link_movement(
+    where: dict[str, Any], link: Any, revision_of: Callable[[str], int | None]
+) -> dict[str, Any] | None:
+    """One record link's movement, naming that a memory commit made the change."""
+
+    moved = _record_link_moved(where, link, revision_of)
+    if moved is None:
+        return None
+    return {
+        **moved,
+        "movingCommitUnknown": (
+            "a record link moves when the named record's revision changes; that change is a "
+            "memory commit, not a code commit"
+        ),
+    }
 
 
 def _record_link_moved(
@@ -500,7 +604,11 @@ def _record_link_moved(
 
 
 def _differs_only_by_the_product_version(
-    code: OpenedCodeTree, old_blob: str, new_blob: str, old_version: str | None
+    code: OpenedCodeTree,
+    old_blob: str,
+    new_blob: str,
+    old_version: str | None,
+    cache: dict[str, Any] | None = None,
 ) -> bool:
     """True when the two blobs differ only where the product's own version number stands.
 
@@ -514,7 +622,7 @@ def _differs_only_by_the_product_version(
     trees = getattr(code, "trees", None)
     if old_blob == new_blob or trees is None or not old_version:
         return False
-    version = _product_version(code)
+    version = _product_version_of(code, None, cache)
     if not version:
         return False
     try:
@@ -562,11 +670,37 @@ def _product_version(code: OpenedCodeTree, revision: str | None = None) -> str |
     return version if isinstance(version, str) and version else None
 
 
+def _product_version_of(
+    code: OpenedCodeTree, revision: str | None, cache: dict[str, Any] | None
+) -> str | None:
+    """The product version at one revision, read once per call for the same revision."""
+
+    if cache is None:
+        return _product_version(code, revision)
+    versions = _bucket(cache, "versions")
+    key = revision if revision is not None else "<selected>"
+    if key not in versions:
+        versions[key] = _product_version(code, revision)
+    return versions[key]
+
+
+def _confirmed_version(observe: _Observe) -> str | None:
+    """The confirmed product version, read only when a changed file blob is compared.
+
+    No confirmation revision means no confirmed version: ``None`` stays the absence of
+    provenance and is never resolved as the selected tree's version (INV-VBGXFE).
+    """
+
+    if observe.confirmed_revision is None:
+        return None
+    return _product_version_of(observe.code, observe.confirmed_revision, observe.cache)
+
+
 def _file_link_moved(
     code: OpenedCodeTree,
     where: dict[str, Any],
     link: DependentFileLink,
-    old_version: str | None,
+    observe: _Observe,
 ) -> dict[str, Any] | None:
     """A whole-file link stands while the path's blob is the recorded blob.
 
@@ -577,28 +711,30 @@ def _file_link_moved(
     observed = code.files.get(link.path)
     if observed is None:
         return {**where, "path": link.path, "state": "stale", "reason": "the file is gone"}
-    if observed != link.blob and not _differs_only_by_the_product_version(
-        code, link.blob, observed, old_version
+    if observed == link.blob:
+        return None
+    if _differs_only_by_the_product_version(
+        code, link.blob, observed, _confirmed_version(observe), observe.cache
     ):
-        return {
-            **where,
-            "path": link.path,
-            "state": "stale",
-            "recordedBlob": link.blob,
-            "observedBlob": observed,
-        }
-    return None
+        return None
+    return {
+        **where,
+        "path": link.path,
+        "state": "stale",
+        "recordedBlob": link.blob,
+        "observedBlob": observed,
+    }
 
 
 def _anchor_link_moved(
-    tree: Any, where: dict[str, Any], link: Any, cache: dict[str, Any]
+    opened: OpenedCodeTree, where: dict[str, Any], link: Any, cache: dict[str, Any]
 ) -> dict[str, Any] | None:
     """An anchor link stands while its recorded content stands at the anchor."""
 
     anchor = link.anchor
     if anchor.path is None:  # the model refuses this; kept so a hand-edited file cannot crash
         return {**where, "state": "unverifiable", "reason": "the anchor names no file"}
-    observed = _anchor_observation(tree, anchor.path, anchor.to_document(), cache)
+    observed = _anchor_observation(opened, anchor.path, anchor.to_document(), cache)
     if observed.state == "unverifiable":
         return {**where, "path": anchor.path, "state": "unverifiable", "reason": observed.reason}
     if observed.state == "current":
@@ -619,19 +755,24 @@ def dependent_list(
     folder: str | None = None,
     stale_only: bool = False,
     stands_on: str | None = None,
-    code_path: Iterable[str] | None = None,
+    read: DependentRead | None = None,
 ) -> list[dict[str, Any]]:
     """The dependents of the tree: all, under a folder of documents, the stale ones, or those
-    that stand on a file of the code.
+    that stand on a file of the code or on a named record.
 
     ``stands_on`` names a code path: the row is kept when one of its links sits in that file (an
-    anchor link in it, a whole-file link to it, or ``code_path`` naming it). With ``code_path`` a
-    set of paths, the same test is applied to each.
+    anchor link in it, a whole-file link to it, or ``read.code_path`` naming it). ``read`` carries
+    the rest: a code-path set and record IDs applied as one union pre-filter before any dependent
+    is evaluated, the moving-commit choice, and the shared per-call cache.
     """
 
-    wanted = {stands_on} if stands_on is not None else set(code_path or ())
+    asked = read if read is not None else DependentRead()
+    wanted = {stands_on} if stands_on is not None else set(asked.code_path)
+    wanted_records = set(asked.stands_on_records)
     opened_code = open_code_tree(selection.code_tree)
     code_files = opened_code_files(opened_code)
+    cache: dict[str, Any] = {} if asked.cache is None else asked.cache
+    state_read = DependentRead(include_moving_commit=asked.include_moving_commit, cache=cache)
     task_facts: dict[str, TaskFact] | None = None
     current_leaf: str | None = None
     leaf_resolved = False
@@ -639,9 +780,9 @@ def dependent_list(
     for record in _dependents(selection):
         if folder is not None and not record.document.startswith(f"{folder.rstrip('/')}/"):
             continue
-        if wanted and not _stands_on_any(record, wanted):
+        if (wanted or wanted_records) and not _stands_on_scope(record, wanted, wanted_records):
             continue
-        base_state, moved = dependent_state(selection, record, code=opened_code)
+        base_state, moved = dependent_state(selection, record, code=opened_code, read=state_read)
         if record.deferrals:
             if task_facts is None:
                 task_facts = load_task_facts(selection.coordination_root)
@@ -701,11 +842,15 @@ def dependent_detail(selection: ReaderSelection, record: DependentRecord) -> dic
     return detail
 
 
-def _stands_on_any(record: DependentRecord, paths: set[str]) -> bool:
+def _stands_on_scope(record: DependentRecord, paths: set[str], record_ids: set[str]) -> bool:
+    """Whether one dependent stands on any named code path or record ID."""
+
     for link in record.stands_on:
         if link.kind == "anchor" and link.anchor.path in paths:
             return True
         if link.kind == "file" and link.path in paths:
+            return True
+        if link.kind == "record" and link.id in record_ids:
             return True
     return False
 

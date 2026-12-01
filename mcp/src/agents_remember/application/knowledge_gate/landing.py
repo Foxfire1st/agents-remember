@@ -179,8 +179,8 @@ def _findings(request: LandingGateRequest) -> list[GateFinding]:
                     "dependents",
                     "the documents of this master's end cannot all be observed: "
                     + "; ".join(staleness.unverifiable)
-                    + ". Read them with knowledge_read view=dependent; the remedy is a task of "
-                    "this master that changes the document or confirms it (MIK-R124 rule 8)",
+                    + ". Read them with knowledge_read view=dependent, compact=false; the remedy is a "
+                    "task of this master that changes the document or confirms it (MIK-R124 rule 8)",
                 )
             )
         elif staleness.count and request.master_end:

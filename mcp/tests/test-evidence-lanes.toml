@@ -278,6 +278,8 @@ unit-regression = [
   "mcp/tests/test_knowledge_read_boundary.py",
   "mcp/tests/test_knowledge_read_boundary_controls.py",
   "mcp/tests/test_knowledge_read_boundary_roster.py",
+  "mcp/tests/test_knowledge_read_defaults.py",
+  "mcp/tests/test_knowledge_read_fast_dependent.py",
   "mcp/tests/test_knowledge_read_record_standing.py",
   "mcp/tests/test_knowledge_read_scope.py",
   "mcp/tests/test_knowledge_reader.py",

@@ -342,12 +342,15 @@ def run_mqc(world: World, *, owner: str | None, code_base: str) -> dict[str, Any
 
 
 def read_dependents(world: World, *, stale_only: bool = False) -> dict[str, Any]:
+    # The deferral cases assert full moved-link and deferral rows, so they name the
+    # full shape explicitly: the view now answers compact when compact is omitted.
     return knowledge_read_payload(
         ReadToolRequest(
             memory_root=str(world.memory),
             view="dependent",
             repository_root=str(world.code),
             stale_only=stale_only,
+            compact=False,
         ),
         coordination_root=str(world.root),
     )

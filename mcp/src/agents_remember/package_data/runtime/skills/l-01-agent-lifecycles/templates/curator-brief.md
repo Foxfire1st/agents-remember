@@ -76,10 +76,10 @@ Before checking the supplied producer lists, read [the Curator handoff-list cont
 
 Before authoring, use `knowledge_read` on `agents-remember-task` against `<memory-worktree-path>` with `contractPath: "<enclosure-contract-path>"`:
 
-- `view="impact"` (`files`/`folder`): inspect touched invariants, families, siblings, and standing dependents.
+- `view="impact"` (`files`/`folder`): inspect touched invariants, families, siblings, and standing dependents; compact by default, `compact=false` for full family guarantees and siblings.
 - `view="search"` (`query`, optional `kinds`): check existing records and prior wording before drafting.
 - `view="records"` (`recordIds`, up to 25): read verbatim record statements, conditions, exclusions, and proofs.
-- `view="dependent"` (`staleOnly=true, compact=true`): triage stale standing documents; use full `dependent(staleOnly=true)` when the closeout evidence receipt requires moved-link rows.
+- `view="dependent"` (`staleOnly=true`): compact rows by default for triage; pass `compact=false` when the closeout evidence receipt requires full moved-link and unverifiable rows.
 
 ## Routing and handoff
 
