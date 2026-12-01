@@ -225,7 +225,7 @@ fourth runs one file without parallel workers, for debugging.
 - The default selection is `-m "not integration"`.
 - Four workers run in parallel (`-n=4`), and the tests of one file stay in one worker.
 - An unregistered pytest marker and an unknown settings key each fail the run.
-- A warning fails the test that raises it, except three named warnings of other packages.
+- A warning fails the test that raises it, except the one named warning of another package (starlette's collection-time deprecation notice).
 
 `mcp/tests/conftest.py` gives every run its own environment before collection:
 

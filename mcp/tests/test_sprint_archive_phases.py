@@ -12,6 +12,7 @@ import pytest
 from agents_remember.application.task_docs.task_doc_tools import TaskDocCall, TaskDocEdit
 from agents_remember.application.tool_answer_log import tool_call_context
 from agents_remember.mcp.tools.task_doc import task_doc_payload
+from task_doc_refusal_test_support import refused
 from test_sprint_archive import REASON, ArchiveWorld
 
 pytestmark = pytest.mark.integration
@@ -45,11 +46,9 @@ def test_first_phase_failure_restores_everything_and_removes_record(world):
             raise OSError("disk refused rename")
         return real_rename(target, destination)
 
-    with (
-        patch.object(Path, "rename", autospec=True, side_effect=fail_second),
-        pytest.raises(ValueError, match=r"archive failed before archival.*restored"),
-    ):
-        world.archive()
+    with patch.object(Path, "rename", autospec=True, side_effect=fail_second):
+        answer = world.archive()
+    refused(answer, r"archive failed before archival.*restored", code="task-doc-refused")
     assert world.snapshot() == before
     assert not (world.tasks / "0_archive").exists()
     assert not (world.tasks / "sprint" / "notes").exists()
@@ -66,11 +65,9 @@ def test_first_phase_failure_restores_masters_before_sprint_and_removes_record(w
             raise OSError("disk refused rename")
         return real_rename(target, destination)
 
-    with (
-        patch.object(Path, "rename", autospec=True, side_effect=fail_master_b),
-        pytest.raises(ValueError, match=r"archive failed before archival.*restored"),
-    ):
-        world.archive()
+    with patch.object(Path, "rename", autospec=True, side_effect=fail_master_b):
+        answer = world.archive()
+    refused(answer, r"archive failed before archival.*restored", code="task-doc-refused")
     # Sprint moved first, master-a followed, master-b failed: rollback restores in reverse
     # (the restore renames are the trailing calls).
     assert calls[:3] == ["sprint", "master-a", "master-b"]
@@ -117,8 +114,11 @@ def test_hook_failure_keeps_archive_with_per_folder_lists_and_retry(world):
             {"target": failed.as_posix(), "detail": "dataset is busy"}
         ]
         assert not deleted.exists() and failed.exists()
-        with pytest.raises(ValueError, match=r"differs from its retained record"):
-            world.archive(fields={"reason": "a different reason"})
+        refused(
+            world.archive(fields={"reason": "a different reason"}),
+            r"differs from its retained record",
+            code="task-doc-refused",
+        )
         fail = False
         retry = _archive(world)
         assert retry["ok"] and _whole(retry)["state"] == "archived"
@@ -150,8 +150,11 @@ def test_repeated_same_request_converges_and_changed_request_refused(world):
     assert preview["ok"] and _whole(preview)["state"] == "archived"
     assert _whole(preview)["wouldChange"] == []
     before = world.snapshot()
-    with pytest.raises(ValueError, match=r"differs from its retained record"):
-        world.archive(fields={"reason": "a different reason"})
+    refused(
+        world.archive(fields={"reason": "a different reason"}),
+        r"differs from its retained record",
+        code="task-doc-refused",
+    )
     assert world.snapshot() == before
 
 
@@ -174,8 +177,11 @@ def test_interrupted_first_phase_resumes_from_record(world):
     ).is_file()
     assert (world.tasks / "master-a").is_dir()
     assert not (world.tasks / "sprint").exists()
-    with pytest.raises(ValueError, match=r"differs from its retained record"):
-        world.archive(fields={"reason": "a different reason"})
+    refused(
+        world.archive(fields={"reason": "a different reason"}),
+        r"differs from its retained record",
+        code="task-doc-refused",
+    )
     result = _archive(world)
     assert (
         result["ok"] and _whole(result)["state"] == "archived" and _whole(result)["archiveResumed"]
@@ -186,12 +192,17 @@ def test_interrupted_first_phase_resumes_from_record(world):
 
 def test_archive_payload_requires_reason(world):
     before = world.snapshot()
-    with pytest.raises(ValueError, match=r"archive_sprint requires a nonblank reason"):
-        task_doc_payload(
-            world.cfg,
-            world.target,
-            operation="archive_sprint",
-            edit=TaskDocEdit(fields={"reason": "  "}),
-            call=TaskDocCall(),
-        )
+    refused(
+        (
+            task_doc_payload(
+                world.cfg,
+                world.target,
+                operation="archive_sprint",
+                edit=TaskDocEdit(fields={"reason": "  "}),
+                call=TaskDocCall(),
+            )
+        ),
+        r"archive_sprint requires a nonblank reason",
+        code="task-doc-refused",
+    )
     assert world.snapshot() == before

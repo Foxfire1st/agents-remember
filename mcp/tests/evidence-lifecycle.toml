@@ -5012,6 +5012,33 @@ consumers = [
 ]
 
 [[artifact]]
+path = "mcp/tests/task_doc_refusal_test_support.py"
+kind = "shared-support"
+authority = "internal-canonical"
+owner = "task-doc-refusal-repins"
+category = "integration"
+fidelity = "local-composition"
+cadence = "affected"
+source_version_or_generator = "typed task-doc refusal envelope (ok/code/status/detail) from task_doc_payload, asserted by the DEP-L5 repins"
+introduced_by = "261125-DEP-L12"
+lifetime = "permanent"
+permanence_rationale = "Eight test modules share one refusal assertion so every repin pins the same ok/status/code/detail contract."
+replacement_contract = "node:mcp/tests/test_master_retirement_refusals.py::test_public_retirement_refuses_existing_unreadable_canonical_proof_objects"
+consumer_scope = "exact"
+consumers = [
+  "mcp/tests/test_emptied_sprint.py",
+  "mcp/tests/test_master_retirement_refusals.py",
+  "mcp/tests/test_master_retirement_state_machine.py",
+  "mcp/tests/test_series_finalize_rules.py",
+  "mcp/tests/test_sprint_archive.py",
+  "mcp/tests/test_sprint_archive_custody.py",
+  "mcp/tests/test_sprint_archive_enclosures.py",
+  "mcp/tests/test_sprint_archive_phases.py",
+  "mcp/tests/test_standalone_master_retirement.py",
+  "mcp/tests/test_untyped_sprint_rows.py",
+]
+
+[[artifact]]
 path = "mcp/tests/task_reopen_test_support.py"
 kind = "shared-support"
 authority = "internal-canonical"

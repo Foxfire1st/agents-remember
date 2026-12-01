@@ -23,6 +23,7 @@ from agents_remember.mcp.tools.task_doc import task_doc_payload
 from agents_remember.tasks import SubTaskRef, TaskDocument, read_task_doc, write_task_doc
 from agents_remember.worktrees.modules.finalize import FinalizeArgs, finalize_result
 from agents_remember.worktrees.worktree_contract import WorktreeContract
+from task_doc_refusal_test_support import refused
 from test_master_retirement import World
 from test_task_execution_topology import REPOSITORY, _master
 
@@ -283,17 +284,19 @@ def test_a_retirement_row_that_kept_a_seat_file_never_stands_for_a_master_again(
 
 def test_a_legacy_commanded_master_called_on_itself_is_sent_to_its_sprint(world):
     before = world.snapshot()
-    with (
-        pytest.raises(ValueError, match=r"commanded by sprint .*sprint/task.json.*on that sprint"),
-        tool_call_context("task_doc", {"operation": "retire_master"}, config=world.cfg),
-    ):
-        task_doc_payload(
+    with tool_call_context("task_doc", {"operation": "retire_master"}, config=world.cfg):
+        answer = task_doc_payload(
             world.cfg,
             TaskDocTarget(repo_id=REPOSITORY, task_name="master-a"),
             operation="retire_master",
             edit=TaskDocEdit(fields=world.fields),
             call=TaskDocCall(),
         )
+    refused(
+        answer,
+        r"commanded by sprint .*sprint/task.json.*on that sprint",
+        code="task-doc-refused",
+    )
     assert world.snapshot() == before
 
 

@@ -415,12 +415,11 @@ tmp_path_retention_policy = "failed"
 # Warnings are errors, with named exceptions.
 #
 # Measured rather than assumed. A bare `filterwarnings = ["error"]` does not merely fail
-# this suite, it *hangs* it: uvicorn's websockets shim emits a DeprecationWarning while
-# importing `websockets.server`, and raising that inside the server startup path leaves
-# the conversation-active tests blocked in `epoll_wait` for good (observed 2026-07-31 --
-# the run stopped at test 496 of 3077 and never advanced). Every entry below was found
-# by running the whole suite under `filterwarnings = ["always"]` and reading the
-# summary, so the list is exactly what this tree emits and nothing wider.
+# this suite, it can *hang* it: a DeprecationWarning raised from an import inside the
+# server startup path leaves the conversation-active tests blocked in `epoll_wait` for
+# good (observed 2026-07-31 -- the run stopped at test 496 of 3077 and never advanced).
+# The list below was found by running the whole suite under `filterwarnings = ["always"]`
+# and reading the summary, so it is exactly what this tree emits and nothing wider.
 #
 # Each ignore is pinned to a message *and* a category, so an ignore can only ever silence
 # the exact notice it was measured against and never a class of them.
@@ -433,12 +432,6 @@ filterwarnings = [
   # client, and fastapi's TestClient re-exports it. This fires at *collection* of the
   # eleven serving test modules, so without this line the run dies before it starts.
   "ignore::starlette.exceptions.StarletteDeprecationWarning",
-  # uvicorn's websockets protocol module imports `websockets.server.WebSocketServerProtocol`
-  # and `websockets.legacy`, both deprecated in websockets >= 14. These are the two that
-  # hang the suite when raised. Gone when uvicorn moves to the new websockets API, which is
-  # a dependency bump rather than a change here.
-  "ignore:websockets.server.WebSocketServerProtocol is deprecated:DeprecationWarning",
-  "ignore:websockets.legacy is deprecated:DeprecationWarning",
 ]
 
 # Optional live boundaries require explicit environment opt-ins and delivery execution.

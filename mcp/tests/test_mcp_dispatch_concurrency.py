@@ -35,7 +35,7 @@ from agents_remember.worktrees.integration.lifecycle.lifecycle_operation_store i
 )
 from agents_remember_test_support.testing.waits import HANG_GUARD_SECONDS
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import CallToolResult, ToolAnnotations
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from test_stored_operation_record_seat_fields import _integrate_record
 from test_tool_answer_rows_quality import _scoped_pair
 
@@ -266,8 +266,12 @@ class DispatchConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                     ):
                         result = await server.call_tool("knowledge_read", {"label": label})
                         assert isinstance(result, CallToolResult)
-                        assert result.structured_content is not None
-                        answer = result.structured_content
+                        # L5's wire contract: a dict[str, Any] tool answers with one TextContent
+                        # holding the compact JSON payload and no structured_content.
+                        self.assertEqual(len(result.content), 1)
+                        block = result.content[0]
+                        assert isinstance(block, TextContent)
+                        answer = json.loads(block.text)
                         self.assertEqual(reads, {label: label})
                         self.assertEqual(
                             git_command._BLOB_READS.get(), {(label, label): label.encode()}

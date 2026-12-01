@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -29,6 +30,7 @@ from agents_remember.application.task_docs.task_doc_tools import (
 from agents_remember.application.task_docs.task_retirement_records import proof_path
 from agents_remember.application.tool_answer_log import tool_call_context
 from agents_remember.controlplane.closeout_queue_store import CloseoutQueueStore
+from agents_remember.errors import AgentsRememberError
 from agents_remember.mcp.tools.task_doc import task_doc_payload
 from agents_remember.models.task_document_ref import TaskDocumentRef
 from agents_remember.tasks import TaskDocument, read_task_doc, write_task_doc
@@ -40,6 +42,7 @@ from agents_remember.worktrees.queue.closeout_projection import (
 from agents_remember.worktrees.queue.closeout_projection_publication import (
     refresh_closeout_projection,
 )
+from task_doc_refusal_test_support import refusal_message, refused
 from test_master_retirement import World
 from test_standalone_master_retirement import REASON, _datasets, lone, retire_lone
 from test_task_execution_topology import REPOSITORY
@@ -133,10 +136,20 @@ def _whole(answer: dict[str, Any]) -> dict[str, Any]:
     return json.loads(Path(answer["log"]).read_text(encoding="utf-8"))
 
 
-def _refused_without_change(case: Case, call, match: str) -> None:
+def _refused_without_change(case: Case, call, match: str, code: str = "task-doc-refused") -> None:
+    """The same request is refused on both routes: a whole answer, or the raised domain error.
+
+    ``World.retire`` answers a typed refusal when the tool refuses, and still raises for the checks
+    that run before the tool (``SprintLinkageError``/``TaskDocError``); the detail text is the same.
+    """
+
     before = case.world.snapshot()
-    with pytest.raises(ValueError, match=match):
-        call()
+    try:
+        answer = call()
+    except (ValueError, AgentsRememberError) as error:
+        assert re.search(match, str(error)), str(error)
+    else:
+        refused(answer, match, code=code)
     assert case.world.snapshot() == before
     case.world.validate()
 
@@ -216,9 +229,17 @@ def _refused_while_unreadable(case: Case, document: Path) -> None:
         try:
             for call in (case.retire, case.elsewhere):
                 for dry_run in (True, False):
-                    with pytest.raises(ValueError) as refused:
-                        call(dry_run=dry_run)
-                    said = str(refused.value)
+                    try:
+                        answer = call(dry_run=dry_run)
+                    except (ValueError, AgentsRememberError) as error:
+                        said = str(error)
+                    else:
+                        said = str(answer.get("detail") or "")
+                        refused(
+                            answer,
+                            r"cannot be opened, decoded or parsed",
+                            code="task-doc-refused",
+                        )
                     assert document.as_posix() in said, (damage, said)
                     assert "cannot be opened, decoded or parsed" in said, (damage, said)
                     assert "repeat task_doc.retire_master" in said, (damage, said)
@@ -437,11 +458,9 @@ def test_the_folder_never_moves_from_under_a_sprint_that_took_the_master_meanwhi
         _attach(world, case.ref, "9")
         return plan
 
-    with (
-        patch.object(retirement, "_admit", side_effect=attached_meanwhile),
-        pytest.raises(ValueError, match=r"before archival.*sprint/task.json commands master"),
-    ):
-        case.retire()
+    with patch.object(retirement, "_admit", side_effect=attached_meanwhile):
+        answer = case.retire()
+    refused(answer, r"before archival.*sprint/task.json commands master", code="task-doc-refused")
     assert case.live.is_dir() and not case.archive.exists() and case.records() == []
     assert len(world.validate()) == 4
     _detach(world, case.ref)
@@ -482,7 +501,9 @@ def test_a_sprint_is_not_a_master_and_stays_a_sprint_when_it_lost_its_last_maste
     sprint_fields = {"masterRef": SPRINT.model_dump(), "reason": "retire the sprint itself"}
     before = world.snapshot()
     for dry_run in (True, False):
-        with pytest.raises(ValueError, match=r"is a sprint, not a master.*archive_sprint") as said:
+        with pytest.raises(
+            (ValueError, AgentsRememberError), match=r"is a sprint, not a master.*archive_sprint"
+        ) as said:
             world.retire(dry_run=dry_run, fields=sprint_fields)
         assert "commands 3 master(s)" in str(said.value) and world.snapshot() == before
     # A graph-less sprint that retired its only master commands nothing, and is a sprint still.
@@ -494,7 +515,9 @@ def test_a_sprint_is_not_a_master_and_stays_a_sprint_when_it_lost_its_last_maste
         assert world.retire()["ok"] and world.sprint().orchestrates == []
     before = world.snapshot()
     for dry_run in (True, False):
-        with pytest.raises(ValueError, match=r"is a sprint, not a master.*archive_sprint") as said:
+        with pytest.raises(
+            (ValueError, AgentsRememberError), match=r"is a sprint, not a master.*archive_sprint"
+        ) as said:
             world.retire(dry_run=dry_run, fields=sprint_fields)
         assert "records the retirement" in str(said.value) and world.snapshot() == before
     with tool_call_context("task_doc", {"operation": "linkage_report"}, config=world.cfg):
@@ -522,12 +545,12 @@ def test_the_restart_notice_follows_the_record_and_nothing_else(world):
     )
     # Before anything is recorded: a refusal of the parser and one of the operation carry none.
     for fields, text in ((blank, "invalid retire_master payload"), (world.fields, "unfinished")):
-        with pytest.raises(ValueError, match=text) as said:
+        with pytest.raises((ValueError, AgentsRememberError), match=text) as said:
             world.retire(fields=fields)
         assert "Restart required" not in str(said.value)
-    with pytest.raises(ValueError, match=r"differs|removeEdges") as said:
-        case.retire(removeEdges=[{"predecessor": case.ref.model_dump(), "successor": "x"}])
-    assert "Restart required" not in str(said.value)
+    answer = case.retire(removeEdges=[{"predecessor": case.ref.model_dump(), "successor": "x"}])
+    refused(answer, r"differs|removeEdges", code="task-doc-refused")
+    assert "Restart required" not in refusal_message(answer)
     edge = world.edges[1]
     named = {**world.fields, "removeEdges": [{k: edge[k] for k in ("predecessor", "successor")}]}
     with tool_call_context(
@@ -550,9 +573,14 @@ def test_the_restart_notice_follows_the_record_and_nothing_else(world):
         ),
     ]
     for refusal in refusals:
-        with pytest.raises(ValueError) as said:
-            refusal()
-        assert "Restart required" in str(said.value), str(said.value)
+        try:
+            answer = refusal()
+        except (ValueError, AgentsRememberError) as error:
+            said = str(error)
+        else:
+            refused(answer, r"Restart required", code="task-doc-refused")
+            said = refusal_message(answer)
+        assert "Restart required" in said, said
 
 
 def test_a_dry_run_after_a_partial_cleanup_lists_exactly_what_remains(world):
@@ -594,13 +622,18 @@ def test_a_dry_run_after_a_partial_cleanup_lists_exactly_what_remains(world):
 
 def test_a_master_that_is_missing_is_named_with_an_action_that_works(world):
     ghost = {**world.fields, "masterRef": {"repository": REPOSITORY, "path": "ghost/task.json"}}
-    with pytest.raises(ValueError, match=r"ghost/task.json has no task folder: neither .*ghost"):
+    with pytest.raises(
+        (ValueError, AgentsRememberError),
+        match=r"ghost/task.json has no task folder: neither .*ghost",
+    ):
         world.retire(fields=ghost)
     # A commanded master that was moved under 0_archive by hand: every reader names the repair.
     live, archive = world.tasks / "master-a", world.tasks / "0_archive" / "master-a"
     archive.parent.mkdir()
     live.rename(archive)
-    with pytest.raises(ValueError, match=r"0_archive.*task_doc.retire_master"):
+    with pytest.raises(
+        (ValueError, AgentsRememberError), match=r"0_archive.*task_doc.retire_master"
+    ):
         world.validate()
     with tool_call_context("task_doc", {"operation": "linkage_report"}, config=world.cfg):
         report = task_doc_payload(

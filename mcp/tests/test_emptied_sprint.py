@@ -42,6 +42,7 @@ from agents_remember.worktrees.worktree_contract import (
     RepoBranchPlan,
     default_series_contract,
 )
+from task_doc_refusal_test_support import refused
 from test_master_retirement import World
 from test_task_execution_topology import REPOSITORY, _master
 
@@ -192,15 +193,18 @@ def test_an_emptied_sprint_is_edited_and_commands_a_master_again(world):
         ({"integrationBranch": None}, r"must declare integrationBranch"),
         ({"executionNature": "atomic"}, r"an orchestration sprint has no executionNature"),
     ):
-        with pytest.raises(ValueError, match=refusal):
-            _task_doc(world, "set_field", **fields)
-    with pytest.raises(ValueError) as refused:
+        refused(
+            _task_doc(world, "set_field", **fields),
+            refusal,
+            code="task-doc-refused",
+        )
+    with pytest.raises(ValueError) as rejected_graph:
         _task_doc(
             world,
             "author_execution_graph",
             mutations=[{"op": "add_node", "ref": world.refs[1].model_dump()}],
         )
-    assert "requires an orchestration sprint document" not in str(refused.value)
+    assert "requires an orchestration sprint document" not in str(rejected_graph.value)
     # It is no master: it is not retired as one, not attached to another sprint, and no typed
     # row of another sprint may name it.
     with pytest.raises(ValueError, match=r"is a sprint, not a master"):
@@ -209,17 +213,19 @@ def test_an_emptied_sprint_is_edited_and_commands_a_master_again(world):
         update={"integrationBranch": "super-2"}
     )
     write_task_doc(world.tasks / "sprint2", other)
-    with (
-        pytest.raises(ValueError, match=r"task-sprint-linkage-target-is-sprint"),
-        tool_call_context("task_doc", {"operation": "attach_master"}, config=world.cfg),
-    ):
-        task_doc_payload(
+    with tool_call_context("task_doc", {"operation": "attach_master"}, config=world.cfg):
+        answer = task_doc_payload(
             world.cfg,
             TaskDocTarget(repo_id=REPOSITORY, task_name="sprint2"),
             operation="attach_master",
             edit=TaskDocEdit(fields={"masterRef": SPRINT.model_dump(), "number": "9"}),
             call=TaskDocCall(),
         )
+    refused(
+        answer,
+        r"itself orchestrates; a sprint cannot be commanded",
+        code="task-sprint-linkage-target-is-sprint",
+    )
     typed = other.model_copy(
         update={
             "orchestrates": ["master-c", "sprint"],
@@ -228,9 +234,11 @@ def test_an_emptied_sprint_is_edited_and_commands_a_master_again(world):
     )
     topology = TaskDocumentTopology(world.coord)
     sprint2 = TaskDocumentRef(repository=REPOSITORY, path="sprint2/task.json")
-    with pytest.raises(TaskDocumentRefError, match=r"must name a commanded master") as refused:
+    with pytest.raises(
+        TaskDocumentRefError, match=r"must name a commanded master"
+    ) as linkage_error:
         topology.validate_sprint_linkage(sprint2, overrides={sprint2: typed})
-    assert refused.value.status == "task-sprint-linkage-target-not-a-master"
+    assert linkage_error.value.status == "task-sprint-linkage-target-not-a-master"
     _task_doc(world, "attach_master", masterRef=world.refs[1].model_dump(), number="7")
     assert world.sprint().orchestrates == ["master-b"]
     after = _read_as_a_sprint(world)
