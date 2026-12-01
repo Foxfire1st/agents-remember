@@ -423,8 +423,8 @@ schema-level `title`, `default: null`, and top-level `$defs` model descriptions 
 runtime validation), short tool descriptions stay within 500 characters, and six core refusal
 families append Poka-Yoke `See skill://agents-remember/skills/l-01-agent-lifecycles/...#<anchor>.`
 recovery pointers to their refusal payloads. It bounds the size of every
-answer: 1,500 tokens by default, and at most 4,000 for some tools, among them `server_info`,
-`knowledge_read` and `role_message`. An answer holds the
+answer: 1,500 tokens by default, at most 4,000 for some tools, among them `server_info` and
+`role_message`, and 5,000 for `knowledge_read`. An answer holds the
 outcome, what the caller needs for its next step and, when the result is larger, the field `log`:
 the place of the file that holds the whole result. That file lies in the folder of the
 [tool log](concepts.md#tool-log): `<enclosure>/logs/` for a call of a role agent on a task with an

@@ -41,18 +41,28 @@ def stored(root):
 
 
 def held_writes(monkeypatch):
-    """Every file write waits on the returned gate; the list names each one that waited."""
+    """Every file write waits on the returned gate; the list names each one that waited.
+
+    Each entry pairs the writing thread with the read cancellation it saw. The patch is
+    module-wide, so a writer another test left running can write through it as well; a test
+    reads only its own writer's entries through :func:`own`.
+    """
     gate = threading.Event()
     waited = []
     write = module.atomic_write_bytes
 
     def held(path, payload, **kwargs):
-        waited.append(read_cancellation())
+        waited.append((threading.current_thread(), read_cancellation()))
         assert gate.wait(HANG_GUARD_SECONDS)
         write(path, payload, **kwargs)
 
     monkeypatch.setattr(module, "atomic_write_bytes", held)
     return gate, waited
+
+
+def own(waited, writes):
+    """The read cancellations that this test's own writer thread saw, in order."""
+    return [cancellation for thread, cancellation in waited if thread is writes._thread]
 
 
 def test_a_response_is_answered_while_its_answer_is_still_being_stored(tmp_path, monkeypatch):
@@ -86,7 +96,7 @@ def test_a_client_that_leaves_never_cancels_the_write_of_its_kept_answer(tmp_pat
     left.set()  # the client disconnects after its response
     gate.set()
     writes.drain()
-    assert waited == [None], "the write ran in the request's context"
+    assert own(waited, writes) == [None], "the write ran in the request's context"
     assert len(stored(tmp_path)) == 1
 
 
@@ -129,7 +139,7 @@ def test_a_full_write_queue_drops_and_counts_and_never_holds_a_response(
                     codec=CODEC,
                 )
                 if number == 0:  # the first write is being written; the next one waits
-                    wait_until(lambda: waited, "the first write")
+                    wait_until(lambda: own(waited, writes), "the first write")
     finally:
         gate.set()
     writes.drain()

@@ -87,10 +87,10 @@ class MovementFixture:
 
 
 @pytest.fixture(scope="module")
-def movement_fixture(tmp_path_factory: pytest.TempPathFactory) -> MovementFixture:
+def movement_fixture(module_tmp_path: Path) -> MovementFixture:
     """Build the enclosure and record every movement through the text-backed builder."""
 
-    return build_movement_fixture(tmp_path_factory.mktemp("movement"))
+    return build_movement_fixture(module_tmp_path)
 
 
 def build_movement_fixture(directory: Path) -> MovementFixture:

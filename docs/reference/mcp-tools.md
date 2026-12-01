@@ -29,7 +29,8 @@ directly; a chat outside Agents Remember is refused `caller-has-no-binding`. The
 
 A tool answer holds the outcome, what the caller needs for its next step and, when the result is
 larger, `log`: the place of the file that holds the whole result. An answer is bounded at 1,500
-tokens, or at the lower bound of its tool; a few tools have a higher bound of at most 4,000 tokens.
+tokens, or at the lower bound of its tool; a few tools have a higher bound of at most 4,000 tokens,
+and `knowledge_read` one of 5,000 tokens.
 A list in an answer is cut at 20 entries, or at 10 in a status answer, and carries its count. An
 answer over its bound arrives as a short form of at most 400 tokens. If the recorded result's
 path cannot fit after the other droppable fields are removed, the full path and final hint remain
@@ -850,8 +851,17 @@ The full procedure of a sender for held answers and for a full store is
 
 ### The line a parent receives when a turn ends
 
-When a turn of a role agent ends and the turn delivered no `role_message` to the role agent that
-started it, the host's plug-in gives that parent one line:
+When a turn of a role agent ends, the host's plug-in gives the role agent that started it one line
+only when the end concerns that parent: a turn that did not complete, a last line that starts
+`IDENTITY MISMATCH:`, a turn without a [hand-off](../concepts.md#hand-off) by a role agent that
+the plug-in never sends back to its work, the third or a later such end in a row by a Worker, a
+Consolidator, a Reviewer or a Curator, a declared wait that the plug-in stops checking, a declared
+wait on an agent that the role agent has sent nothing, or an end for which the plug-in cannot read
+the host's state and the turn holds no hand-off. A hand-off to anyone, a reply to a sender that
+waits for it, and every other end give the parent no line, and a turn that delivered a
+`role_message` to the parent gives none either. The plug-in keeps a row for every turn end in its
+own log, `turn-ends.jsonl`, and the row of an end that gave no line says `"parentLine": "none"`.
+The line reads:
 
 ```text
 turn ended: <role> <agent id> · <task>; last line: <text>; newest report: <path>

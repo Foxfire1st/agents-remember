@@ -183,7 +183,6 @@ ALLOWED: dict[str, dict[str, tuple[int, str]]] = {
             4,
             RUNTIME_COMMANDS + "owns the listen setting and its restart comparison",
         ),
-        CLI + "paseo_catalog.py": (2, "the catalog cache is keyed by the runtime it was read from"),
         CLI + "role_launch_first_run.py": (
             3,
             "run start reads the prefix and the home of the host it provisioned, to say which "

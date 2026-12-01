@@ -97,7 +97,7 @@ If the item is underspecified, the Architect asks its sender once instead of gue
 
 ## Hand over work and wait for messages
 
-A silent turn end is not an artifact handover. The host treats a Worker, Reviewer or Curator as silent when it supplies no handoff, block or declared helper, background or agent wait. After 60 seconds, each of the first two consecutive silent ends wakes that seat; from the third, the host sends its parent a marked line. Other roles ordinarily give the parent their end line. Permission waits and host-held helper states keep their own boundaries.
+A silent turn end is not an artifact handover. The host treats a Worker, Reviewer or Curator as silent when it supplies no handoff, block or declared helper, background or agent wait. After 60 seconds, each of the first two consecutive silent ends wakes that seat; from the third, the host sends its parent a marked line. Other roles give the parent a line at a silent end; a hand-off or a reply gives it none. Permission waits and host-held helper states keep their own boundaries.
 
 No role watches, polls, nudges or runs a timer loop on its own initiative. This ban has no per-seat exception. Roles wait passively for messages and answer a waking message before ending the turn again.
 

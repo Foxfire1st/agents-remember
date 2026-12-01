@@ -111,8 +111,8 @@ class SourcesFixture:
 
 
 @pytest.fixture(scope="module")
-def fixture(tmp_path_factory: pytest.TempPathFactory) -> SourcesFixture:
-    return build_sources_fixture(tmp_path_factory.mktemp("member-sources"))
+def fixture(module_tmp_path: Path) -> SourcesFixture:
+    return build_sources_fixture(module_tmp_path)
 
 
 def build_sources_fixture(directory: Path) -> SourcesFixture:

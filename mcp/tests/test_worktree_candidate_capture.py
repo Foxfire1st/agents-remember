@@ -115,8 +115,8 @@ HEAD_FILES: dict[str, str] = {
 
 
 @pytest.fixture(scope="module")
-def repository(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    root = tmp_path_factory.mktemp("capture") / "repo"
+def repository(module_tmp_path: Path) -> Path:
+    root = module_tmp_path / "repo"
     root.mkdir()
     git(root, "init", "-q", "-b", "main")
     git(root, "config", "commit.gpgsign", "false")

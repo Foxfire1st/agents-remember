@@ -183,6 +183,7 @@ class TaskDocumentCopyTests(unittest.TestCase):
                 return {}
 
             with (
+                patch.object(preparation, "launcher_catalog", return_value=object()),
                 patch.object(preparation, "_role_defaults", return_value=({}, [])),
                 patch.object(preparation, "resolve_agent_selection", return_value=("codex", {})),
                 patch.object(preparation, "_resolve_workspace", return_value=workspace),
