@@ -28,7 +28,12 @@ from agents_remember.application.knowledge_query_formatting import (
     standing_label,
     trim_statement,
 )
-from agents_remember.application.knowledge_reader.marks import dependent_list, weakness_list
+from agents_remember.application.knowledge_reader.marks import (
+    DependentRead,
+    WeaknessRead,
+    dependent_list,
+    weakness_list,
+)
 from agents_remember.application.knowledge_reader.marks_compact import compact_dependent_rows
 from agents_remember.application.knowledge_reader.paths import states_at
 from agents_remember.application.knowledge_reader.selection import ReaderSelection
@@ -473,7 +478,12 @@ def _scope_weaknesses(
     selection: ReaderSelection, scope_set: set[str], folder: str | None
 ) -> list[dict[str, Any]]:
     norm_folder = None if folder is None else normalize_repo_path(folder)
-    rows = weakness_list(selection, folder=norm_folder, include_closed=False, observe=True)
+    rows = weakness_list(
+        selection,
+        folder=norm_folder,
+        include_closed=False,
+        read=WeaknessRead(paths=None if norm_folder is not None else tuple(scope_set)),
+    )
     matched: list[dict[str, Any]] = []
     for row in rows:
         path = normalize_repo_path(str(row.get("file") or ""))
@@ -499,29 +509,17 @@ def _scope_weaknesses(
 def _scope_dependents(
     selection: ReaderSelection, scope_paths: Sequence[str], matched_invs: set[str]
 ) -> list[dict[str, Any]]:
-    by_id: dict[str, dict[str, Any]] = {}
-    if scope_paths:
-        for row in dependent_list(selection, code_path=scope_paths):
-            by_id[str(row["id"])] = row
-    if matched_invs:
-        for row in dependent_list(selection):
-            rid = str(row["id"])
-            if rid in by_id:
-                continue
-            rec = selection.index.record(rid).value
-            if rec is None:
-                continue
-            stands_on = rec.document.get("stands_on") or ()
-            if any(
-                isinstance(link, Mapping)
-                and link.get("kind") == "record"
-                and link.get("id") in matched_invs
-                for link in stands_on
-            ):
-                by_id[rid] = row
-    ordered = [
-        by_id[k] for k in sorted(by_id, key=lambda key: (str(by_id[key].get("document", "")), key))
-    ]
+    if not scope_paths and not matched_invs:
+        return []
+    rows = dependent_list(
+        selection,
+        read=DependentRead(
+            code_path=tuple(scope_paths),
+            stands_on_records=tuple(matched_invs),
+            include_moving_commit=False,
+        ),
+    )
+    ordered = sorted(rows, key=lambda row: (str(row.get("document", "")), str(row.get("id", ""))))
     return compact_dependent_rows(ordered)
 
 
