@@ -23,7 +23,6 @@ read as a verified-pristine claim, an honest unknown mirrors ``commit``'s ``None
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import sys
 from dataclasses import dataclass
 from functools import cache
@@ -33,6 +32,7 @@ from pathlib import Path
 import agents_remember
 from agents_remember.kernel.git_command import GitRunnerOptions, run_git
 from agents_remember.kernel.primitives.version import SERVER_VERSION
+from agents_remember.kernel.source_digest import runtime_source_digest
 from agents_remember.models.core import ServingBuildPayload
 from agents_remember.observer.events import now_iso
 
@@ -71,34 +71,6 @@ class ServingBuild:
             # "clean" fact -- absence is not a pristine claim.
             dirty=True if self.dirty else None,
         )
-
-
-def runtime_source_digest(package_root: Path) -> str | None:
-    """Content-address the importable Python source without cache or path noise.
-
-    The package version and checkout commit are insufficient for equal-version wheels and
-    dirty source candidates. Hashing sorted relative paths plus file bytes makes those
-    artifacts distinguishable while remaining stable when the same package moves.
-    """
-    with contextlib.suppress(OSError):
-        sources = sorted(
-            path
-            for path in package_root.rglob("*.py")
-            if path.is_file() and "__pycache__" not in path.parts
-        )
-        if not sources:
-            return None
-        digest = hashlib.sha256(b"agents-remember-python-source-v1\0")
-        for path in sources:
-            relative = path.relative_to(package_root).as_posix().encode("utf-8")
-            body = path.read_bytes()
-            digest.update(relative)
-            digest.update(b"\0")
-            digest.update(str(len(body)).encode("ascii"))
-            digest.update(b"\0")
-            digest.update(body)
-        return f"sha256:{digest.hexdigest()}"
-    return None
 
 
 def _git_short_head(anchor: Path) -> str | None:

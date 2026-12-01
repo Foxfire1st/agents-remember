@@ -792,7 +792,9 @@ The press asks first: "Remove the explainer of <task>?" It lists what ends and w
 
 Under "What ends":
 
-- The chat is archived in the host, and every process the explainer started ends.
+- The chat is archived in the host, and every process the explainer started ends. The
+  explainer's [seat server](../concepts.md#seat-server), the one tool server of its chat, is one
+  of them.
 - The workspace is deleted completely: both worktrees, the copied documents and revisions,
   the drafts, the renders and the scratch folder.
 - A draft that was never published is discarded with it.

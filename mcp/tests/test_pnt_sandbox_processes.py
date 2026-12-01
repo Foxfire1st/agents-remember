@@ -8,9 +8,12 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shlex
+import shutil
 import signal
 import socket
 import sys
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -46,6 +49,23 @@ from pnt_sandbox_test_support import (
     write_record,
 )
 
+# A seat server's entry as a test stands it in: it binds and listens as the entry does, beside
+# the socket its options name and under its own process id, unless it is told to stay silent; a
+# deaf one ends only when it is killed. It says when it is ready.
+SEAT_SERVER_STAND_IN = """\
+import os, signal, socket, sys, time
+options = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+behaviour = os.environ["STAND_IN"]
+if behaviour == "deaf":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+if behaviour != "silent":
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(options["--socket"][: -len(".sock")] + f".{os.getpid()}.tmp")
+    listener.listen()
+print("listening", flush=True)
+time.sleep(120)
+"""
+
 
 def open_files(pid: int) -> set[str]:
     """What the descriptors of a process point at; one it closed since the listing is skipped."""
@@ -57,6 +77,8 @@ def open_files(pid: int) -> set[str]:
 
 
 class StartAndStopTests(SandboxCase):
+    _socket_folder: Path | None = None
+
     def start(self, ops: FakeOperations, checkout: Path | None = None) -> int:
         return commands.start(
             self.layout, checkout or self.checkout, ops, self.lines.append, self.root / "no-eve"
@@ -521,6 +543,95 @@ class StartAndStopTests(SandboxCase):
         write_record(self.layout, {"dashboard": leader.as_record()})
         self.assertEqual(self.stop(ops), 0)
         self.assertEqual(port_holders(self.layout.dashboard_port), [])
+
+    def seat_server(self, config: str, behaviour: str = "listens") -> ProcessIdentity:
+        """A process started as a forwarder starts a seat's server, on the stand-in entry.
+
+        ``behaviour``: ``listens`` binds and listens as the entry does, ``deaf`` does so and
+        ignores the request to end, ``silent`` has the command line and no socket.
+        """
+        entry = self.root / "build" / "agents_remember" / "mcp" / "seat" / "serve.py"
+        if not entry.is_file():
+            entry.parent.mkdir(parents=True)
+            entry.write_text(SEAT_SERVER_STAND_IN, encoding="utf-8")
+        # A socket path has 103 bytes: the stand-in's socket is in a short private folder of its
+        # own, whatever the test's own folder is.
+        if self._socket_folder is None:
+            self._socket_folder = Path(tempfile.mkdtemp(prefix="ars-", dir="/tmp"))
+            self.addCleanup(shutil.rmtree, self._socket_folder, True)
+        folder = self._socket_folder
+        options = ["--config", config, "--seat", "seat-a", "--socket", f"{folder}/a.b.sock"]
+        argv = [sys.executable, "-P", entry.as_posix(), *options, "--alive-fd", "9"]
+        return self.program(argv, env={"STAND_IN": behaviour}, listening=True)
+
+    def test_stop_ends_the_seat_servers_of_this_sandbox_and_reset_deletes_under_none(self) -> None:
+        self.mark_built()
+        ops = FakeOperations(self)
+        settings = self.layout.settings_file.as_posix()
+        entry = "/fixture/agents_remember/mcp/seat/serve.py"
+
+        # No record names a seat's server and no parent leads to it: it is known by its command
+        # line and by the socket it listens on.
+        others = {
+            "a seat server on another settings file": self.seat_server("/other/settings.json"),
+            "another program on this settings file": self.child(
+                "-P", "/build/serve.py", "--config", settings
+            ),
+        }
+        for size in (1, 3):
+            with self.subTest(servers=size):
+                servers = [self.seat_server(settings) for _ in range(size)]
+                self.assertEqual(self.stop(ops), 0)
+                for one in servers:
+                    self.assertFalse(is_running(one))
+                    self.assertIn(f"seat tool server: stopped (pid {one.pid})", self.lines)
+        for label, other in others.items():
+            self.assertTrue(is_running(other), label)
+
+        # A process that names the entry and this settings file without being shown a server is
+        # not signalled: the stop names it and fails until it is gone.
+        lookalikes = {
+            "another program naming the entry": lambda: self.child(entry, "--config", settings),
+            "the command line without the server's socket": lambda: self.seat_server(
+                settings, "silent"
+            ),
+        }
+        for label, start in lookalikes.items():
+            with self.subTest(lookalike=label):
+                lookalike = start()
+                self.assertEqual(self.stop(ops), 1)
+                # The refusal names the process by its number and its whole command line.
+                self.assertIn(
+                    f"NOT PROVEN, not signalled (pid {lookalike.pid}, command line "
+                    f"{shlex.join(lookalike.argv)}): ",
+                    self.lines[-1],
+                )
+                self.assertIn("run 'stop' again once it has ended", self.lines[-1])
+                self.assertTrue(is_running(lookalike))
+                self.end(lookalike)
+        self.assertEqual(self.stop(ops), 0)
+
+        # One that does not end when asked is killed once its time is over.
+        with mock.patch.object(commands, "SEAT_SERVER_GRACE_SECONDS", 0.2):
+            deaf = self.seat_server(settings, "deaf")
+            self.assertEqual(self.stop(ops), 0)
+        self.assertIn(f"seat tool server: killed (pid {deaf.pid})", self.lines)
+        self.assertFalse(is_running(deaf))
+
+        # One that is still there afterwards fails the stop, and nothing is deleted under it.
+        survivor = self.seat_server(settings)
+        with mock.patch.object(commands, "terminate", lambda _identity, **_seconds: "alive"):
+            self.assertEqual(self.stop(ops), 1)
+            self.assertIn(f"seat tool server: STILL RUNNING (pid {survivor.pid})", self.lines[-1])
+            self.assertEqual(commands.reset(self.layout, ops, self.lines.append), 1)
+        self.assertIn("was not deleted", self.lines[-1])
+        self.assertTrue(is_running(survivor))
+        self.assertTrue(self.layout.marker.is_file())
+
+        self.assertEqual(commands.reset(self.layout, ops, self.lines.append), 0)
+        self.assertFalse(is_running(survivor))
+        self.assertFalse(self.layout.root.exists())
+        self.assertEqual(ops.calls, [])
 
     def test_a_dashboard_the_record_does_not_name_is_reported_and_keeps_the_directory(self) -> None:
         self.mark_built()

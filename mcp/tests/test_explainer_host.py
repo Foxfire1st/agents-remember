@@ -19,6 +19,7 @@ from agents_remember.canvas.explainer_state import ExplainerRefused
 from agents_remember.cli import paseo_explainer_host as host_module
 from agents_remember.cli.paseo_bridge import PaseoBridgeFailure
 from agents_remember.cli.paseo_catalog import LaunchSelectionRefused
+from agents_remember.cli.paseo_launch import forwarder_file
 from agents_remember.errors import PaseoRuntimeFailure
 from agents_remember.models.tools.public_roster import PUBLIC_TOOLS
 from canvas_host_test_support import REPO, TASK, config
@@ -208,7 +209,7 @@ def test_the_seat_is_created_with_the_capsule_and_no_first_prompt(
     monkeypatch.setattr(host_module, "qualified_launch", lambda _config, _repo: ("claude", {}))
     host = _host(tmp_path, bridge=bridge)
 
-    host.create_seat(
+    provenance = host.create_seat(
         agent_id="agent-1",
         workspace=_workspace(tmp_path),
         title="Explainer · " + LEAF,
@@ -233,10 +234,16 @@ def test_the_seat_is_created_with_the_capsule_and_no_first_prompt(
     assert binding["leaf"] == LEAF and binding["workspace"] == str(_workspace(tmp_path))
     # One server, and it is the normal AR task server of this build -- not a module of its own.
     args = created["mcpServers"][SERVER_NAME]["args"]
-    # The canonical seat spelling (`cli/paseo_launch.py`), so a seat is the same shape everywhere.
-    assert args[:2] == ["-P", "-m"] and args[2] == "agents_remember.mcp"
+    # The canonical seat spelling (`cli/paseo_launch.py`), so a seat is the same shape everywhere:
+    # this build's forwarder, and the seat's own id as the identity of its one server.
+    assert args[:3] == ["-I", "-S", forwarder_file().as_posix()]
+    assert args[3:5] == ["--seat", "agent-1"]
     assert "agents_remember.canvas.explainer_server" not in args
     assert "--config" in args
+    # The seat's provenance names that command and the way it plans to serve the seat.
+    definition = created["mcpServers"][SERVER_NAME]
+    assert provenance["toolServer"]["command"] == [definition["command"], *args]
+    assert provenance["toolServer"]["plannedServing"] == "seat server"
 
 
 def test_the_policy_is_a_task_agents_with_the_four_tools_granted(

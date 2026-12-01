@@ -4,12 +4,17 @@
 running on the sandbox, a reserved port held by a process the sandbox did not start, a running
 Paseo runtime that does not carry the sandbox's environment, or a root that does not resolve
 inside the sandbox directory. It never chooses another port. ``stop`` signals only processes it
-has just proven, from ``/proc``, to be the sandbox's own.
+has just proven, from ``/proc``, to be the sandbox's own. That includes the tool servers of the
+sandbox's seats, which no record names: ``stop`` ends each one it proves to be one, by its command
+line and the socket it listens on, reports a process that only names a seat server's entry and the
+sandbox's settings file without signalling it, and fails while either is running; ``reset``
+deletes nothing then.
 """
 
 from __future__ import annotations
 
 import json
+import shlex
 import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -31,6 +36,7 @@ from .record import (
     port_state,
     read_record,
     recorded_dashboard,
+    seat_servers,
     unrecorded_dashboards,
     unrecorded_supervisors,
     write_record,
@@ -38,6 +44,9 @@ from .record import (
 
 DASHBOARD_GRACE_SECONDS = 15.0
 DASHBOARD_KILL_SECONDS = 5.0
+# A seat's tool server that is asked to end finishes the write it is in; this is how long it has.
+SEAT_SERVER_GRACE_SECONDS = 15.0
+SEAT_SERVER_KILL_SECONDS = 5.0
 # What provision reports when this run brought the daemon process up.
 STARTED_ACTIONS = frozenset({"started", "restarted"})
 
@@ -478,8 +487,40 @@ def _report_unrecorded(layout: SandboxLayout, ops: Operations, out: Out) -> bool
     return bool(dashboards or supervisors)
 
 
+def _stop_seat_servers(layout: SandboxLayout, out: Out) -> bool:
+    """End the tool servers of this sandbox's seats; whether one, or a lookalike, still runs.
+
+    Such a server outlives the agent whose thread started it and would end itself only after it
+    has been idle. It is ended here, after the runtime whose agents could start another one, and
+    only when it is proven to be one (``record.seat_servers``). All processes are read once more
+    afterwards: a server that did not end, one that a thread of a still running agent started
+    meanwhile, and a process that is not shown to be a server are named and fail the stop.
+    """
+    for server in seat_servers(layout).proven:
+        result = terminate(
+            server, grace_seconds=SEAT_SERVER_GRACE_SECONDS, kill_seconds=SEAT_SERVER_KILL_SECONDS
+        )
+        out(f"seat tool server: {result} (pid {server.pid})")
+    remaining = seat_servers(layout)
+    for server in remaining.proven:
+        out(
+            f"seat tool server: STILL RUNNING (pid {server.pid}): it did not end, or an agent of "
+            "this sandbox that still runs started it after the others were ended; stop that "
+            "agent, then run 'stop' again"
+        )
+    for other in remaining.unproven:
+        out(
+            f"seat tool server NOT PROVEN, not signalled (pid {other.pid}, command line "
+            f"{shlex.join(other.argv)}): its command line names a seat server's entry and this "
+            "sandbox's settings file, but it is not one started by a forwarder or holds no seat "
+            "socket (a server in its last calls has closed its socket); run 'stop' again once it "
+            "has ended, or end it yourself"
+        )
+    return bool(remaining.proven or remaining.unproven)
+
+
 def stop(layout: SandboxLayout, ops: Operations, out: Out) -> int:
-    """Stop the sandbox's dashboard and Paseo runtime and report each; 0 when none remains."""
+    """Stop the sandbox's dashboard, Paseo runtime and seat servers; 0 when none remains."""
     if not layout.root.exists():
         out(f"no sandbox at {layout.root}")
         return 0
@@ -495,8 +536,9 @@ def _stop(layout: SandboxLayout, ops: Operations, out: Out) -> int:
     tmux = ops.stop_tmux_server()
     if tmux is not None:
         out(f"terminal multiplexer server of the sandbox: {tmux}")
+    seat_servers_remain = _stop_seat_servers(layout, out)
     unrecorded = _report_unrecorded(layout, ops, out)
-    if dashboard_remains or paseo_remains or unrecorded:
+    if dashboard_remains or paseo_remains or seat_servers_remain or unrecorded:
         return 1
     layout.process_record.unlink(missing_ok=True)
     return 0

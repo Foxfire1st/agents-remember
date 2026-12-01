@@ -278,7 +278,17 @@ class SandboxCase(unittest.TestCase):
         listening: bool = False,
     ) -> ProcessIdentity:
         """A real process, leader of its own session, with the given command line."""
-        argv = [name, "-c", code, *args]
+        return self.program([name, "-c", code, *args], env=env, cwd=cwd, listening=listening)
+
+    def program(
+        self,
+        argv: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        cwd: Path | None = None,
+        listening: bool = False,
+    ) -> ProcessIdentity:
+        """A real process of this interpreter, leader of its own session, running ``argv``."""
         process = subprocess.Popen(
             argv,
             executable=sys.executable,

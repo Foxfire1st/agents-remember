@@ -35,7 +35,7 @@ def logging_server(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> server_module.AgentsRememberMCP:
     monkeypatch.setattr(server_module.server_startup, "start_after_discovery", lambda _: None)
-    monkeypatch.setattr(server_module, "build_currentness", lambda _: None)
+    monkeypatch.setattr(server_module, "build_currentness", lambda _, *, role: None)
     server = _server()
     server._agents_remember_config = McpRuntimeConfig(
         config_path=tmp_path / "settings.json",
@@ -127,7 +127,7 @@ async def test_cancelled_before_dispatch_logs_wait(
         ran.set()
         return {"ok": True}
 
-    def slow_currentness(_: McpRuntimeConfig) -> None:
+    def slow_currentness(_: McpRuntimeConfig, *, role: str) -> None:
         entered.set()
         assert release.wait(HANG_GUARD_SECONDS)
 

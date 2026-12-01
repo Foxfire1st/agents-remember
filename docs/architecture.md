@@ -8,7 +8,7 @@ defines the terms.
 | Part | What it is | Where it lies |
 | --- | --- | --- |
 | The package | the Python package `agents-remember-mcp` with the commands `agents-remember` and `agents-remember-mcp` | where the user installed it |
-| The tool server | the MCP server that a harness starts | a process of the package |
+| The tool server | the MCP server that serves the tools to a harness; a harness starts it, and for a role agent a forwarder starts it | a process of the package |
 | The dashboard | a local web page and the server behind it | a process of the package, by default at `http://127.0.0.1:8765/` |
 | The host | Paseo, the program that runs the role agents | `~/.local/share/agents-remember/` and `~/.local/state/agents-remember/` |
 | The four settings files | JSON files | `~/.config/agents-remember/`, the code repository and the memory repository |
@@ -40,16 +40,28 @@ the source repository and its generated copies.
 
 A harness starts the tool server as a process of its own with the command
 `agents-remember-mcp --config <settings file>` and speaks MCP with it over standard input and
-output. The host gives every role agent a bound tool server under the name `agents-remember-task`,
-which narrows advertised and dispatched tools to that role's static allowlist in `PUBLIC_TOOLS`
-order (an unbound server serves the full public roster; a valid role+explainer launch adds the four
-explainer tools). When a role binding is malformed or unreadable, the server fails closed: it emits
-no launched-server instructions and serves only `server_info` (pruning all other tools including
-explainer tools), and `server_info` reports the binding error. Before role narrowing, the server
-enables listing-time schema compaction so `list_tools` returns losslessly compacted copies of every
-advertised tool's JSON Schema (stripping schema-level `title`, redundant `default: null`, and
-top-level `$defs` model descriptions while preserving runtime validation without mutating stored
-tools) and keeps every tool's short description within 500 characters.
+output.
+
+A role agent has one bound tool server under the name `agents-remember-task`, its
+[seat server](concepts.md#seat-server), which runs apart from the harness, unless the host reports
+that the provider of the role agent takes no tool servers. The start gives the harness a command
+that starts a [forwarder](concepts.md#forwarder), and the harness starts it once for each
+[thread](concepts.md#thread). A forwarder speaks MCP with the harness over standard input and output
+and passes the messages to the seat server, which listens on a Unix socket in a folder of the user.
+The first forwarder starts the seat server, every other one joins it, and the seat server ends by
+itself when it is idle. At its start, a forwarder that can neither reach a seat server nor start one
+serves its thread as a tool server itself. [The host](host.md#the-tool-server-of-a-role-agent)
+describes the seat server.
+
+The bound tool server narrows advertised and dispatched tools to that role's static allowlist in
+`PUBLIC_TOOLS` order (an unbound server serves the full public roster; a valid role+explainer
+launch adds the four explainer tools). When a role binding is malformed or unreadable, the server
+fails closed: it emits no launched-server instructions and serves only `server_info` (pruning all
+other tools including explainer tools), and `server_info` reports the binding error. Before role
+narrowing, the server enables listing-time schema compaction so `list_tools` returns losslessly
+compacted copies of every advertised tool's JSON Schema (stripping schema-level `title`, redundant
+`default: null`, and top-level `$defs` model descriptions while preserving runtime validation
+without mutating stored tools) and keeps every tool's short description within 500 characters.
 
 The tool server owns the deterministic work:
 
@@ -125,7 +137,7 @@ Bootstrap start or the tool `runtime_install` creates it with every folder below
 ```text
 <coordination-root>/
   docs/              the file tool-details.md
-  logs/              the tool log and the dashboard's log
+  logs/              the tool log, the dashboard's log and the file seat-serving.jsonl
   memory-repos/      the memory repositories, one folder ar-<id> for each code repository
   notes/             notes and reports
   runtime/           caches and process records, among them the knowledge index

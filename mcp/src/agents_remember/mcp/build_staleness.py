@@ -7,6 +7,8 @@ from typing import Any
 
 from agents_remember.models.build_currentness import BuildCurrentnessPayload
 
+from .serving_way import SEAT_SERVER, declared_serving_way
+
 _WRITERS = frozenset(
     {
         "worktree_closeout_apply",
@@ -57,6 +59,13 @@ def stale_build_refusal(name: str, reading: BuildCurrentnessPayload) -> dict[str
     """Report both builds and the user-owned server restart, before a writer runs."""
     from agents_remember.application.tool_response import complete_tool_response  # noqa: PLC0415
 
+    # A seat's server is shared by the seat's threads and is not restarted by anyone: the thread
+    # that connects again is served by the installed build.
+    onto_the_installed_build = (
+        "Reconnect the tool server in this thread, or reload the seat,"
+        if declared_serving_way().way == SEAT_SERVER
+        else "Restart or reconnect this MCP server"
+    )
     return complete_tool_response(
         name,
         {
@@ -64,7 +73,7 @@ def stale_build_refusal(name: str, reading: BuildCurrentnessPayload) -> dict[str
             "code": "server-build-stale",
             "error": (
                 f"This MCP server loaded build {reading.loadedDigest}; the installed build is "
-                f"{reading.installedDigest}. Restart or reconnect this MCP server before "
+                f"{reading.installedDigest}. {onto_the_installed_build} before "
                 "publishing changes, or restart the dashboard if it serves this call."
             ),
             "buildCurrentness": reading.model_dump(mode="json", exclude_none=True),

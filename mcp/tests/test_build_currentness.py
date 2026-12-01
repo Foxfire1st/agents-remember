@@ -4,20 +4,49 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import replace
+import uuid
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 import pytest
+from agents_remember.application.agent_binding import AgentBinding
+from agents_remember.application.tool_answer_log import tool_call_context
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.mcp import serving_way
+from agents_remember.mcp.seat import place
+from agents_remember.mcp.tools import core as core_tools
+from agents_remember.mcp.tools.core import server_info_payload
+from agents_remember.models.core import ServingBuildPayload
+from agents_remember.models.task_document_ref import TaskDocumentRef
+from agents_remember.models.tokens import count_response_tokens
+from agents_remember.models.tools.tool_answer import bound_for
 from agents_remember.serving import build_currentness as currentness
 from agents_remember.serving import server_registry as registry
 from agents_remember.serving.build_info import ServingBuild, runtime_source_digest
 
+# What a server_info answer keeps in every way of serving, whatever its list leaves out.
+ALWAYS_KEPT = (
+    "ok",
+    "configPath",
+    "coordinationRoot",
+    "workspaceRoot",
+    "transcriptRoot",
+    "servingBuild",
+    "serving",
+    "buildCurrentness",
+    "runningServers",
+    "toolServer",
+    "agentBinding",
+)
+# The deepest worktree folder of this machine's AR work has 316 characters: paths as long are
+# real, in the ordinary setting as in the scratch one.
+DEEPEST_WORKTREE_CHARACTERS = 316
 
-@pytest.fixture
-def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    package = tmp_path / "package"
-    package.mkdir()
+
+def _world(root: Path, monkeypatch: pytest.MonkeyPatch):
+    package = root / "package"
+    package.mkdir(parents=True)
     (package / "__init__.py").write_text("value = 'A'\n")
     build = ServingBuild(
         version="same",
@@ -27,16 +56,30 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         package_root=str(package),
     )
     config = McpRuntimeConfig(
-        config_path=tmp_path / "settings.json",
-        coordination_root=tmp_path / "coordination",
-        workspace_root=tmp_path,
-        transcript_root=tmp_path / "logs",
+        config_path=root / "settings.json",
+        coordination_root=root / "coordination",
+        workspace_root=root,
+        transcript_root=root / "logs",
     )
     monkeypatch.setattr(currentness, "_COMPARISONS", currentness._BuildComparisons())
     monkeypatch.setattr(currentness.build_info, "process_serving_build", lambda: build)
     monkeypatch.setattr(registry, "process_serving_build", lambda: build)
     monkeypatch.setattr(registry.atexit, "register", lambda _cleanup: None)
     return config, package, build
+
+
+@pytest.fixture
+def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    return _world(tmp_path, monkeypatch)
+
+
+@pytest.fixture
+def deep_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """The world in a folder as deep as the deepest worktree, its log folder with it."""
+    root = tmp_path
+    while len(root.as_posix()) < DEEPEST_WORKTREE_CHARACTERS:
+        root = root / "a-folder-as-deep-as-the-deepest-worktree"
+    return _world(root / "world", monkeypatch)
 
 
 def test_changed_python_is_stale_after_the_cache_expires_with_immutable_loaded_identity(
@@ -178,6 +221,187 @@ def test_inventory_identifies_stale_servers_and_role_specific_remedies(world, mo
         assert server.currentness.remedy == "Restart the dashboard."
     finally:
         cleanup()
+    # Nobody restarts a seat's server: its threads connect again. Every other tool server is
+    # restarted, also one whose role this build does not know (a record of another build).
+    seat = currentness.inspect_build(_build, role="mcp-seat").remedy
+    assert seat is not None and seat.startswith(
+        "Reconnect the tool server in this seat's threads, or reload the seat."
+    )
+    for role in ("mcp", "mcp-fallback", "a-role-of-a-later-build"):
+        remedy = currentness.inspect_build(_build, role=role).remedy
+        assert remedy == "Restart or reconnect this MCP server.", role
+
+
+def _ways() -> tuple[serving_way.ServingWay, ...]:
+    """The three ways of serving, each with its largest values."""
+    longest_socket = place.socket_path(
+        place.folder_candidates(2**32 - 1)[0], "seat", "/settings.json", "sha256:" + "0" * 64
+    )
+    return (
+        serving_way.ServingWay(serving_way.OWN_SERVER),
+        serving_way.ServingWay(serving_way.SEAT_SERVER, socket=longest_socket, sessions=lambda: 20),
+        serving_way.ServingWay(
+            serving_way.FALLBACK, reason="x y " * (serving_way.REASON_CHARACTERS // 4)
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class _Inventory:
+    """The records of the other running servers, beside the answering server's own."""
+
+    directory: Path
+    own: frozenset[str]
+    config_path: str
+    package_root: str
+    loaded: str | None
+    installed: str | None
+
+    def write(self, records: int, every_stale: int) -> int:
+        """Leave ``records`` records, every ``every_stale``-th other one stale; the stale count."""
+        for path in self.directory.glob("*.json"):
+            if path.name not in self.own:
+                path.unlink()
+        for number in range(records - len(self.own)):
+            record = registry._ServerRecord(
+                pid=records * 100 + number,
+                role="mcp-seat",
+                # A stale server runs the files as they were before the change.
+                loadedDigest=self.loaded if number % every_stale == 0 else self.installed,
+                startedAt=f"2026-11-05T01:{number:02d}:00Z",
+                configPath=self.config_path,
+                packageRoot=self.package_root,
+                processStart=None,
+            )
+            (self.directory / f"{record.pid}.json").write_text(record.model_dump_json())
+        assert len(list(self.directory.glob("*.json"))) == records
+        return len(self.own) + len(range(0, records - len(self.own), every_stale))
+
+
+def _assert_whole_list(whole: list[dict[str, Any]], records: int) -> None:
+    """The whole result's list: every running server, the answering process among them."""
+    assert len(whole) == records
+    pids = {server["pid"] for server in whole}
+    assert os.getpid() in pids
+    # The earliest stale server, as a seat server of the files before a change, is listed too.
+    assert records * 100 in pids
+
+
+def _assert_bounded_answer(
+    answer: dict[str, Any], config: McpRuntimeConfig, *, way: str, records: int, stale: int
+) -> None:
+    """The final mapping, its location attached: in its bound, structured, every server counted."""
+    case = (records, way)
+    assert "overflow" not in answer, case
+    assert count_response_tokens(answer) <= bound_for("server_info"), case
+    # The whole result is in the call's record in the log folder.
+    log = Path(answer["log"])
+    assert log.is_relative_to(config.transcript_root), case
+    whole = json.loads(log.read_text(encoding="utf-8"))["runningServers"]
+    _assert_whole_list(whole, records)
+    # The answer counts every server by role and staleness and names the newest five.
+    summary = answer["runningServers"]
+    assert summary["count"] == records and summary["staleCount"] == stale, case
+    assert summary["roles"] == {"mcp-seat": records}, case
+    newest = sorted(whole, key=lambda server: (server["startedAt"], server["pid"]), reverse=True)
+    assert [row["pid"] for row in summary["recent"]] == [row["pid"] for row in newest[:5]], case
+    assert answer["serving"]["way"] == way and answer["serving"]["pid"] == os.getpid(), case
+    assert [field for field in ALWAYS_KEPT if field not in answer] == [], case
+
+
+def test_server_info_keeps_its_bound_in_each_way_of_serving_with_real_long_paths(
+    deep_world, monkeypatch
+):
+    """Ten stale records, forty and sixty-eight, at paths as deep as the deepest worktree.
+
+    Measured on the final mapping the caller gets, the record's location attached: in each
+    way of serving the answer keeps its bound and every structured field, counts every
+    server, and its record lists every server whole.
+    """
+    config, package, build = deep_world
+    root = config.workspace_root.as_posix()
+    assert len(root) >= DEEPEST_WORKTREE_CHARACTERS
+    monkeypatch.setattr(registry, "_alive", lambda _record: True)
+    monkeypatch.setattr(serving_way, "_declared", serving_way.ServingWay())
+    # A role agent's tool server answers with the agent's binding too: the largest answer.
+    binding = AgentBinding(
+        agent_id=str(uuid.uuid4()),
+        role="worker",
+        request_id=str(uuid.uuid4()),
+        report_path=f"{root}/role-reports/worker/report.md",
+        master_ref=TaskDocumentRef(repository="agents-remember", path="a-master/task.json"),
+        task_ref=TaskDocumentRef(repository="agents-remember", path="a-master/a-leaf.json"),
+    )
+    monkeypatch.setattr(core_tools, "read_agent_binding", lambda: binding)
+    registry.register_server(config, "mcp-seat")
+    loaded = build.source_digest
+    (package / "__init__.py").write_text("new = True\n")
+    directory = config.coordination_root / "runtime" / "servers"
+    inventory = _Inventory(
+        directory=directory,
+        own=frozenset(path.name for path in directory.glob("*.json")),
+        config_path=str(config.config_path),
+        package_root=str(package),
+        loaded=loaded,
+        installed=runtime_source_digest(package),
+    )
+    serving_build = ServingBuildPayload(
+        version="0",
+        bootedAt=build.booted_at,
+        sourceDigest=loaded,
+        pythonExecutable=f"{root}/.venv/bin/python",
+        packageRoot=str(package),
+        commit="0" * 40,
+    )
+    # Ten records, all stale. Forty and sixty-eight, every second one stale.
+    for records, every_stale in ((10, 1), (40, 2), (68, 2)):
+        stale = inventory.write(records, every_stale)
+        for way in _ways():
+            serving_way.declare_serving_way(way)
+            with tool_call_context("server_info", {}, config=config):
+                answer = server_info_payload(config, serving_build)
+            _assert_bounded_answer(answer, config, way=way.way, records=records, stale=stale)
+
+
+def test_server_info_answer_counts_its_one_server_and_the_record_lists_it(world, monkeypatch):
+    """Rule 9 in each of the three ways of serving.
+
+    The process registers as the product's processes do, under the role of its way. The answer
+    says how it serves, with the facts of that way, and counts it under that role; the call's
+    record lists it.
+    """
+    config, _package, build = world
+    monkeypatch.setattr(serving_way, "_declared", serving_way.ServingWay())
+    roles = {
+        serving_way.OWN_SERVER: "mcp",
+        serving_way.SEAT_SERVER: "mcp-seat",
+        serving_way.FALLBACK: "mcp-fallback",
+    }
+    facts = {
+        serving_way.OWN_SERVER: set(),
+        serving_way.SEAT_SERVER: {"socket", "sessions"},
+        serving_way.FALLBACK: {"reason"},
+    }
+    for way in _ways():
+        serving_way.declare_serving_way(way)
+        cleanup = registry.register_server(config, serving_way.registry_role())
+        try:
+            with tool_call_context("server_info", {}, config=config):
+                answer = server_info_payload(
+                    config, ServingBuildPayload(version="0", bootedAt=build.booted_at)
+                )
+        finally:
+            cleanup()
+        role = roles[way.way]
+        whole = json.loads(Path(answer["log"]).read_text(encoding="utf-8"))
+        listed = [(server["pid"], server["role"]) for server in whole["runningServers"]]
+        assert listed == [(os.getpid(), role)], way.way
+        summary = answer["runningServers"]
+        assert (summary["count"], summary["staleCount"], summary["roles"]) == (1, 0, {role: 1})
+        assert [row["pid"] for row in summary["recent"]] == [os.getpid()], way.way
+        serving = answer["serving"]
+        assert (serving["way"], serving["pid"]) == (way.way, os.getpid())
+        assert set(serving) - {"way", "pid"} == facts[way.way], way.way
 
 
 def test_closed_server_lifetimes_release_their_atexit_callbacks(world, monkeypatch):

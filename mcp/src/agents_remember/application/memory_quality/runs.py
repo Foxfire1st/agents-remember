@@ -131,6 +131,17 @@ def poll_quality_run(repo_id: str, run_id: str) -> QualityRunSnapshot | None:
         )
 
 
+def running_quality_runs() -> int:
+    """How many admitted runs have not ended.
+
+    A run's result lives only in this process, so a process that ends itself when it has
+    nothing to do must not end under one of these.
+    """
+
+    with _lock:
+        return sum(1 for run in _registry.values() if run.status == "running")
+
+
 def _complete_quality_run(
     run: _QualityRun,
     fn: Callable[[], dict[str, object]],
