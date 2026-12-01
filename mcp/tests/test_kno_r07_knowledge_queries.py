@@ -285,11 +285,13 @@ def test_knowledge_read_impact_search_records_and_compact_dependent(tmp_path: Pa
 
     # 1. view="impact": deduplicated, family-grouped, 1-line out-of-scope sibling, 80-word trim,
     #    weaknesses, dependents, compact mode, 0 unverifiable.
+    # Full impact rows are what this case inspects; the view now defaults to compact.
     impact = knowledge_read_payload(
         ReadToolRequest(
             memory_root=str(world.memory),
             view="impact",
             files=(REVIEW, TESTS),
+            compact=False,
         ),
         workspace_root=str(projects_root),
         coordination_root=str(coord),
@@ -612,6 +614,8 @@ def test_impact_30_member_family_names_every_out_of_scope_sibling(tmp_path: Path
                 view="impact",
                 files=(SEED_PATH,),
                 continuation=cursor,
+                # Full rows carry the familySiblings this case counts; compact is the new default.
+                compact=False,
             ),
             workspace_root=str(projects_root),
             coordination_root=str(coord),

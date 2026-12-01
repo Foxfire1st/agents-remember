@@ -18,7 +18,7 @@ Require before inspecting: mode (`baseline`/`fix-verification`; no whole-review 
 
 Leaf binds leaf: [code-seam](../criteria/code-seam.md), [report-verification](../criteria/report-verification.md), [doctrine](../criteria/doctrine.md) (docs/skills), [onboarding-memory](../criteria/onboarding-memory.md) (memory); briefs!=override; log Catalog Binding.
 
-Briefs (`read_ar_files`), `knowledge_read` (impact/search/records; dependent(staleOnly=true)), inspect all changed/unattributed files, check card dates vs commits, keep Curator producer fields. Focused tests (full/drift if asked/`## Final checks`); curation: full `memory_quality_check` (BLOCK if Curator-actionable); consolidation: edits/code+`stands`. Adjudicate each attempt (accepted/rejected); check `expectedKnowledgeEffects`; append Reviewer row (no Worker edits; classes); same Reviewer post-block; state broken property.
+Briefs (`read_ar_files`); code lane: one `knowledge_read view=impact` over `files=[changed…]` (compact default), not per-file `source_context`; memory lane: `dependent(staleOnly=true)`; `search`/`records` for prior findings and rule text. Inspect all changed/unattributed files, check card dates vs commits, keep Curator producer fields. Focused tests (full/drift if asked/`## Final checks`); curation: full `memory_quality_check` (BLOCK if Curator-actionable); consolidation: edits/code+`stands`. Adjudicate each attempt (accepted/rejected); check `expectedKnowledgeEffects`; append Reviewer row (no Worker edits; classes); same Reviewer post-block; state broken property.
 
 ## Boundaries
 
