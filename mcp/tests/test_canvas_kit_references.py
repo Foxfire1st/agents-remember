@@ -61,7 +61,7 @@ from canvas_host_test_support import LEAF, TASK, config, packet, record
 
 def test_js_extractor_handles_static_reexport_and_dynamic_imports_only() -> None:
     source = """
-    import { createHighlighter } from './kit/shiki/4.5.0/shiki-kit.js';
+    import { createHighlighter } from './kit/shiki/4.6.0/shiki-kit.js';
     import './side-effect.js';
     export { helper } from './reexport.mjs';
     export * from './all.js';
@@ -74,7 +74,7 @@ def test_js_extractor_handles_static_reexport_and_dynamic_imports_only() -> None
     /* import z from './in-block-comment.js'; */
     """
     assert extract_js_references(source) == (
-        "./kit/shiki/4.5.0/shiki-kit.js",
+        "./kit/shiki/4.6.0/shiki-kit.js",
         "./side-effect.js",
         "./reexport.mjs",
         "./all.js",
@@ -86,14 +86,14 @@ def test_js_extractor_handles_static_reexport_and_dynamic_imports_only() -> None
 def test_css_and_html_extractors_handle_imports_inline_blocks_and_comments() -> None:
     css = """
     /* @import "ignored.css"; background: url(ignored.png); */
-    @import "kit/shiki/4.5.0/magic-move.css";
+    @import "kit/shiki/4.6.0/magic-move.css";
     @import 'theme.css' screen;
     @import url("extra.css");
     @import url(bare.css);
     .hero { background-image: url('./img/bg.svg#layer'); }
     """
     assert extract_css_references(css) == (
-        "kit/shiki/4.5.0/magic-move.css",
+        "kit/shiki/4.6.0/magic-move.css",
         "theme.css",
         "extra.css",
         "bare.css",
@@ -132,13 +132,13 @@ def test_css_and_html_extractors_handle_imports_inline_blocks_and_comments() -> 
 def test_extract_references_skips_kit_files_and_resolves_relative_paths() -> None:
     assert (
         extract_references(
-            "kit/shiki/4.5.0/shiki-kit.js",
+            "kit/shiki/4.6.0/shiki-kit.js",
             b"import './anything.js';",
         )
         == ()
     )
-    assert resolve_reference("sub/app.js", "../kit/shiki/4.5.0/shiki-kit.js?v=1#top") == (
-        "kit/shiki/4.5.0/shiki-kit.js"
+    assert resolve_reference("sub/app.js", "../kit/shiki/4.6.0/shiki-kit.js?v=1#top") == (
+        "kit/shiki/4.6.0/shiki-kit.js"
     )
     assert resolve_reference("index.html", "#section") is None
     assert resolve_reference("index.html", "?tab=1") is None
@@ -154,26 +154,26 @@ def test_resolve_and_carry_kit_assets_includes_notices_and_handles_unknown_clean
             b"<!doctype html><link rel='stylesheet' href='app.css'>"
             b"<script type='module' src='app.js'></script><p>hi</p>"
         ),
-        "app.css": b'@import "kit/shiki/4.5.0/magic-move.css";',
+        "app.css": b'@import "kit/shiki/4.6.0/magic-move.css";',
         "app.js": (
-            b"import { createHighlighter } from './kit/shiki/4.5.0/shiki-kit.js';\n"
+            b"import { createHighlighter } from './kit/shiki/4.6.0/shiki-kit.js';\n"
             b"import { col } from './kit/ar-video/23fd71bf/ar-video-vocabulary.js';\n"
         ),
     }
     resolved_direct = resolve_kit_references(draft)
     assert resolved_direct.unknown_kit_paths == ()
-    assert "kit/shiki/4.5.0/shiki-kit.js" in resolved_direct.carried
+    assert "kit/shiki/4.6.0/shiki-kit.js" in resolved_direct.carried
 
     merged, result = carry_kit_assets(draft)
     assert result.unknown_kit_paths == ()
     assert result.kit_problems == ()
     assert set(result.referenced_known) == {
         "ar-video/23fd71bf/ar-video-vocabulary.js",
-        "shiki/4.5.0/magic-move.css",
-        "shiki/4.5.0/shiki-kit.js",
+        "shiki/4.6.0/magic-move.css",
+        "shiki/4.6.0/shiki-kit.js",
     }
-    assert "kit/shiki/4.5.0/LICENSE" in merged
-    assert "kit/shiki/4.5.0/LICENSES/@shikijs__core.txt" in merged
+    assert "kit/shiki/4.6.0/LICENSE" in merged
+    assert "kit/shiki/4.6.0/LICENSES/@shikijs__core.txt" in merged
     assert "kit/ar-video/23fd71bf/VOCABULARY.md" in merged
     assert "kit/ar-video/23fd71bf/PROVENANCE.md" in merged
 
@@ -184,10 +184,10 @@ def test_resolve_and_carry_kit_assets_includes_notices_and_handles_unknown_clean
     # Unknown kit paths never raise KitRefused and fail admitted-assets cleanly.
     unknown_draft = {
         "index.html": b"<!doctype html><script type='module' src='app.js'></script>",
-        "app.js": b"import x from './kit/shiki/4.5.0/does-not-exist.js';",
+        "app.js": b"import x from './kit/shiki/4.6.0/does-not-exist.js';",
     }
     merged_unknown, unknown_result = carry_kit_assets(unknown_draft)
-    assert unknown_result.unknown_kit_paths == ("kit/shiki/4.5.0/does-not-exist.js",)
+    assert unknown_result.unknown_kit_paths == ("kit/shiki/4.6.0/does-not-exist.js",)
     bad_report = check_page(merged_unknown, entrypoint="index.html", packet=packet(record()))
     assert not bad_report.ready
     failed = {check.name: check.detail for check in bad_report.failures}
@@ -198,9 +198,9 @@ def test_resolve_and_carry_kit_assets_includes_notices_and_handles_unknown_clean
 def test_modified_or_custom_kit_file_in_draft_is_refused_with_outside_kit_remedy() -> None:
     tampered = {
         "index.html": (
-            b"<!doctype html><link rel='stylesheet' href='kit/shiki/4.5.0/magic-move.css'>"
+            b"<!doctype html><link rel='stylesheet' href='kit/shiki/4.6.0/magic-move.css'>"
         ),
-        "kit/shiki/4.5.0/magic-move.css": b".shiki-magic-move-container { color: red; }",
+        "kit/shiki/4.6.0/magic-move.css": b".shiki-magic-move-container { color: red; }",
     }
     problems = verify_kit_assets(tampered)
     assert len(problems) == 1
@@ -226,9 +226,9 @@ def test_modified_or_custom_kit_file_in_draft_is_refused_with_outside_kit_remedy
     # Unmodified kit bytes in draft pass verification.
     exact = {
         "index.html": (
-            b"<!doctype html><link rel='stylesheet' href='kit/shiki/4.5.0/magic-move.css'>"
+            b"<!doctype html><link rel='stylesheet' href='kit/shiki/4.6.0/magic-move.css'>"
         ),
-        **kit_assets(["shiki/4.5.0/magic-move.css"]),
+        **kit_assets(["shiki/4.6.0/magic-move.css"]),
     }
     assert verify_kit_assets(exact) == ()
     assert check_page(exact, entrypoint="index.html", packet=packet(record())).ready
@@ -304,16 +304,16 @@ def test_inventory_helpers_and_summary_formatting() -> None:
     assert unused_draft_assets(draft) == ("orphan.png",)
     assert kit_libraries_used(
         draft,
-        carried_paths=("kit/shiki/4.5.0/shiki-kit.js", "kit/shiki/4.5.0/LICENSE"),
+        carried_paths=("kit/shiki/4.6.0/shiki-kit.js", "kit/shiki/4.6.0/LICENSE"),
     ) == ("ar-video",)
     assert kit_libraries_used(
         {},
-        carried_paths=("kit/shiki/4.5.0/shiki-kit.js", "kit/shiki/4.5.0/LICENSE"),
+        carried_paths=("kit/shiki/4.6.0/shiki-kit.js", "kit/shiki/4.6.0/LICENSE"),
     ) == ("shiki",)
 
     static_inv = build_inventory(
         draft,
-        observed_assets=("kit/shiki/4.5.0/shiki-kit.js",),
+        observed_assets=("kit/shiki/4.6.0/shiki-kit.js",),
     )
     assert static_inv == {
         "figures": {
@@ -342,7 +342,7 @@ def test_inventory_helpers_and_summary_formatting() -> None:
         },
         observed_assets=(
             "kit/ar-video/23fd71bf/ar-video-vocabulary.js",
-            "kit/shiki/4.5.0/shiki-kit.js",
+            "kit/shiki/4.6.0/shiki-kit.js",
         ),
     )
     assert "incomplete" not in dom_inv
@@ -414,8 +414,8 @@ def test_workspace_copies_starters_and_exemplar_and_skips_kit_when_seeding_draft
     )
     rev_assets.mkdir(parents=True)
     (rev_assets / "index.html").write_text("<!doctype html><p>v1</p>", encoding="utf-8")
-    (rev_assets / KIT_DIRECTORY / "shiki" / "4.5.0").mkdir(parents=True)
-    (rev_assets / KIT_DIRECTORY / "shiki" / "4.5.0" / "magic-move.css").write_text(
+    (rev_assets / KIT_DIRECTORY / "shiki" / "4.6.0").mkdir(parents=True)
+    (rev_assets / KIT_DIRECTORY / "shiki" / "4.6.0" / "magic-move.css").write_text(
         "/* carried */", encoding="utf-8"
     )
 
@@ -486,7 +486,7 @@ def test_workspace_copies_starters_and_exemplar_and_skips_kit_when_seeding_draft
             / "assets"
             / KIT_DIRECTORY
             / "shiki"
-            / "4.5.0"
+            / "4.6.0"
             / "magic-move.css"
         ).is_file()
 
@@ -527,19 +527,19 @@ def test_copy_folder_skip_top_level_only_skips_named_root_dir(tmp_path: Path) ->
 
 def test_js_and_css_extractors_handle_commented_dynamic_imports_and_css_strings() -> None:
     js = """
-    const mod = await import(/* leading comment */ './kit/shiki/4.5.0/shiki-kit.js');
+    const mod = await import(/* leading comment */ './kit/shiki/4.6.0/shiki-kit.js');
     const second = import(
       // leading line comment
       './kit/ar-video/23fd71bf/ar-video-vocabulary.js'
     );
     """
     assert extract_js_references(js) == (
-        "./kit/shiki/4.5.0/shiki-kit.js",
+        "./kit/shiki/4.6.0/shiki-kit.js",
         "./kit/ar-video/23fd71bf/ar-video-vocabulary.js",
     )
 
-    assert extract_css_references('@import"kit/shiki/4.5.0/magic-move.css";') == (
-        "kit/shiki/4.5.0/magic-move.css",
+    assert extract_css_references('@import"kit/shiki/4.6.0/magic-move.css";') == (
+        "kit/shiki/4.6.0/magic-move.css",
     )
     assert (
         extract_css_references(
@@ -618,7 +618,7 @@ def test_dormant_unused_module_importing_kit_does_not_mark_library_used() -> Non
     pinned_copy = "kit/ar-video/23fd71bf/ar-video-vocabulary.js"
     mixed = {
         "index.html": (
-            b"<!doctype html><link rel='stylesheet' href='kit/shiki/4.5.0/magic-move.css'>"
+            b"<!doctype html><link rel='stylesheet' href='kit/shiki/4.6.0/magic-move.css'>"
             b"<p>Uses shiki only</p>"
         ),
         "unused.js": b"import { col } from './kit/ar-video/23fd71bf/ar-video-vocabulary.js';\n",

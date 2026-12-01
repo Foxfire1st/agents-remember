@@ -34,7 +34,7 @@ OTHER_PRODUCT_TOOL_SERVER = "agents-remember"
 
 
 # What the role start hands the host for one launch so that the agent's harness does not load
-# the tools of the product's other server. The pinned host (0.16.2) offers this for
+# the tools of the product's other server. The pinned host (0.17.4) offers this for
 # Claude alone: it reads ``providerOptions.disallowedTools`` of the create request
 # (``providers/claude/options.js``, ``providers/claude/agent.js``) and hands it to the harness
 # as ``--disallowedTools``. The rule names the server and carries no star: the harness compares
@@ -63,7 +63,7 @@ def launch_server_exclusion(
     carries no task server keeps the other one: without it the agent had none of the
     product's tools.
 
-    Pinned Paseo 0.16.2 has no per-launch switch for a server a harness reads from its own
+    Pinned Paseo 0.17.4 has no per-launch switch for a server a harness reads from its own
     configuration. It narrows tools only along these routes: ``codex/options.js`` and
     ``codex-app-server-agent.js`` for a server the same create request names, and
     ``acp-agent.js`` and ``pi/agent.js``, where a session receives the request's servers and

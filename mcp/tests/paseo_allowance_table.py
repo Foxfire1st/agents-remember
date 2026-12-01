@@ -74,7 +74,10 @@ ALLOWED: dict[str, dict[str, tuple[int, str]]] = {
             1,
             "AR's own runtime CLI subcommand; host provision/stop use the single product runner",
         ),
-        CLI + "__main__.py": (1, "the `paseo` sub-command of AR's own command line (PNT-R01)"),
+        CLI + "paseo_host.py": (
+            1,
+            "the `paseo` sub-command of AR's own command line (PNT-R01), as the host registers it",
+        ),
         "mcp/src/agents_remember/kernel/primitives/fresh_host.py": (
             1,
             "the directory name of the provisioned runtime under the XDG homes",
@@ -182,6 +185,11 @@ ALLOWED: dict[str, dict[str, tuple[int, str]]] = {
         RUNTIME + "paseo_settings.py": (
             4,
             RUNTIME_COMMANDS + "owns the listen setting and its restart comparison",
+        ),
+        CLI + "paseo_host.py": (
+            2,
+            "the host adapter answers the configured host's home and listen address as one typed "
+            "runtime fact; it starts no host",
         ),
         CLI + "role_launch_first_run.py": (
             3,

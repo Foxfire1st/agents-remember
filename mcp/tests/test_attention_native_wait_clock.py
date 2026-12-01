@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+from agents_remember.models.host.port import host_port
 from agents_remember.observer.host_activity import (
     HostActivitySnapshot,
     PublishedAgentActivity,
@@ -29,8 +30,9 @@ def test_the_stall_clock_leaves_a_waiting_seat_alone_until_its_check_passes(tmp_
     config = runtime_config(tmp_path, home)
     _publication(home, {})
     reader = ProjectionInputState(
-        host_activity_reconcile=lambda _config: {"publication": {"bootId": "boot-a"}},
-        host_supervisor_armed=lambda: True,
+        host_activity=host_port().activity_reader(
+            lambda _config: {"publication": {"bootId": "boot-a"}}, lambda: True
+        ),
     )._native_attention_reader
     due = NOW + timedelta(minutes=3)
     seat = PublishedAgentActivity.model_validate(
@@ -69,8 +71,9 @@ def test_a_wait_on_another_agent_shows_waiting_and_does_not_hold_the_stall_clock
     config = runtime_config(tmp_path, home)
     _publication(home, {})
     reader = ProjectionInputState(
-        host_activity_reconcile=lambda _config: {"publication": {"bootId": "boot-a"}},
-        host_supervisor_armed=lambda: True,
+        host_activity=host_port().activity_reader(
+            lambda _config: {"publication": {"bootId": "boot-a"}}, lambda: True
+        ),
     )._native_attention_reader
     seat = PublishedAgentActivity.model_validate(
         {

@@ -254,7 +254,7 @@ def test_dependency_purity_pyproject_uv_lock_and_zero_hardcoded_language_lists()
                 )
 
     catalog = language_catalog.load_language_catalog()
-    assert catalog.tree_sitter.version == "0.26.1"
+    assert catalog.tree_sitter.version == "0.27.0"
     assert ".lean" in catalog.reserved_suffixes
     assert {".h", ".m", ".v"}.issubset(catalog.ambiguous_suffixes)
 

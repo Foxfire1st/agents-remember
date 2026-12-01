@@ -24,6 +24,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from agents_remember.cli.paseo_catalog import resolve_agent_selection
+from agents_remember.models.host.port import host_port
 from agents_remember.models.role_agents import RoleStartCall
 from agents_remember.models.role_identity import canonical_role
 from agents_remember.models.role_launcher import RoleDispatchRequest
@@ -106,7 +107,7 @@ def _host_is_configured(config: Any) -> bool:
     """Whether the settings already name a host this process can ask about its providers."""
 
     try:
-        return config.paseo_runtime is not None
+        return host_port().configured_host(config) is not None
     except ValueError:
         return False
 

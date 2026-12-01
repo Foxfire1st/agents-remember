@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
+from agents_remember.kernel.primitives.runtime_config import configured_paseo_runtime
 from agents_remember.serving.paseo.paseo_command import PaseoRuntimeFailure
 from agents_remember.serving.paseo.paseo_plugin_files import AR_HOME_DIRECTORY
 
@@ -197,7 +198,7 @@ def host_provider_extra_args(
     imports it (rule 19). A read that fails refuses: the file's map alone would present a
     drifted daemon as clean (rule 8).
     """
-    runtime = config.paseo_runtime
+    runtime = configured_paseo_runtime(config)
     if runtime is None:
         return ()
     names = list(provider_extra_args(runtime.home, provider))

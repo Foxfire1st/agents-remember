@@ -30,6 +30,7 @@ from agents_remember.controlplane.attention_notices import (
     confirm_terminal_notice,
     discard_terminal_notice,
 )
+from agents_remember.models.host.port import host_port
 from agents_remember.models.task_document_ref import TaskDocumentRef
 from agents_remember.observer.host_activity import HOST_ACTIVITY_FILE
 from agents_remember.observer.projection import (
@@ -110,8 +111,9 @@ def _state() -> ProjectionInputState:
     """One projection process: a new instance is what a service restart leaves behind."""
 
     return ProjectionInputState(
-        host_activity_reconcile=lambda _config: {"publication": {"bootId": BOOT, "reconcile": 1}},
-        host_supervisor_armed=lambda: True,
+        host_activity=host_port().activity_reader(
+            lambda _config: {"publication": {"bootId": BOOT, "reconcile": 1}}, lambda: True
+        ),
     )
 
 

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from agents_remember.cli.paseo_launch import LaunchExecutionPolicy, run_launch_call
 from agents_remember.cli.role_activity import publish_receipt_role_agent
 from agents_remember.cli.role_deferred_held import (
     is_deferred_held_receipt,
@@ -33,6 +32,7 @@ from agents_remember.cli.role_launch_confirmation import (
     held_open_outcome_extras,
     held_seat_lost_settlement,
     is_held_seat_lost,
+    run_confirmed_launch,
 )
 from agents_remember.cli.role_launch_receipts import (
     _leaf_before_create,
@@ -46,6 +46,7 @@ from agents_remember.cli.role_opening_offload import prepare_held_opening_batch
 from agents_remember.controlplane.held_store_layout import combined_text
 from agents_remember.kernel.agentic_settings import AgenticSettingsError
 from agents_remember.models.role_identity import LEAF_ROLES
+from agents_remember.models.role_launch import LaunchExecutionPolicy
 
 
 def _run_held_open_call(
@@ -54,11 +55,11 @@ def _run_held_open_call(
     """Run the held opening call, fencing leaf seats against a concurrent close."""
 
     if batch.receipt.get("role") not in LEAF_ROLES:
-        return run_launch_call(batch.config, call, execution=policy)
-    outcome = run_launch_call(
+        return run_confirmed_launch(batch.config, call, guard=None, execution=policy)
+    outcome = run_confirmed_launch(
         batch.config,
         call,
-        before_create=lambda: _leaf_before_create(batch.path, batch.receipt, opening_held=True),
+        guard=lambda: _leaf_before_create(batch.path, batch.receipt, opening_held=True),
         execution=policy,
     )
     current = _read_receipt(batch.path)

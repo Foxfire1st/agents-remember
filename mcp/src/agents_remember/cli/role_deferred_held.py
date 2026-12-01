@@ -14,15 +14,15 @@ from typing import Any
 
 from fastapi.responses import JSONResponse
 
-from agents_remember.cli import paseo_launch
-from agents_remember.cli.paseo_bridge import PaseoBridgeFailure
-from agents_remember.cli.paseo_launch import LaunchOutcome
 from agents_remember.cli.role_held_store import settle_held_store
 from agents_remember.cli.role_instructions import instruction_metadata, launch_choice_metadata
 from agents_remember.cli.role_retirement_receipt import finish_replacing_predecessor
 from agents_remember.cli.role_step_up_decisions import record_step_up
+from agents_remember.errors import HostCallFailure
 from agents_remember.kernel.file_lock import exclusive_file_lock
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import host_port
+from agents_remember.models.role_launch import LaunchOutcome
 
 
 def is_deferred_held_receipt(receipt: Mapping[str, Any]) -> bool:
@@ -132,14 +132,14 @@ def _archive_predecessor(config: McpRuntimeConfig, predecessor_id: str) -> tuple
     """Archive a replaced live predecessor before reserving a deferred held seat."""
 
     try:
-        reply = paseo_launch.bridge_call(config, "agent-archive", {"agentId": predecessor_id})
-        settled = reply.get("archived") is True or reply.get("found") is False
+        reply = host_port().archive_seat(config, predecessor_id)
+        settled = reply.archived is True or reply.found is False
         return (
             settled,
             "paseo_archive_unconfirmed",
             f"The archive of predecessor agent {predecessor_id} was not confirmed.",
         )
-    except PaseoBridgeFailure as error:
+    except HostCallFailure as error:
         return False, error.code, str(error)
 
 

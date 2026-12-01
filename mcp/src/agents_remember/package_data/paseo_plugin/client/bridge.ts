@@ -28,7 +28,7 @@ import type { PluginPage } from "./page";
 //
 // A document page names the agent's workspace in `ar.open` for the record; navigation itself
 // carries the agent alone, because the supported `navigation.openAgent({agentId})` resolves the
-// agent's workspace from the application's own session (pinned @getpaseo/server 0.16.2:
+// agent's workspace from the application's own session (@getpaseo/server 0.16.2:
 // resolveNavigateToAgent reads sessions/agents before navigating to that workspace with the
 // agent target). The bridge never invents a workspace hop of its own.
 //
@@ -297,7 +297,7 @@ export function installBridge(
    * It only reads; it writes nothing into the application's storage and calls nothing of
    * the application.
    *
-   * Pinned @getpaseo/server 0.16.2, web build
+   * @getpaseo/server 0.16.2, web build
    * index-3d51f4c450eeff5bd838a646e9c611f2.js: the agent route is
    * `/h/<server>/workspace/<workspace>` with the agent named in the query
    * (`?open=agent:<agent id>`; the value must carry the `agent:` intent and a bare id is
@@ -452,7 +452,7 @@ export function installBridge(
   };
   /**
    * The application's own pane for a host that could not load the agent, with its own Retry
-   * (`agent-load-error`, pinned @getpaseo/server 0.16.2, also 0.11.0-beta.2 to 0.12.0; unsupported, read
+   * (`agent-load-error`, @getpaseo/server 0.16.2, also 0.11.0-beta.2 to 0.12.0; unsupported, read
    * only, like the loading and not-found markers).
    */
   const loadFailed = (): boolean => {

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from agents_remember.cli import paseo_bridge, paseo_catalog
+from agents_remember.cli import paseo_bridge, paseo_catalog, paseo_catalog_reader
 from agents_remember.cli.paseo_bridge import PaseoBridgeFailure, bridge_call, require_bridge_runtime
 from agents_remember.cli.paseo_catalog_store import catalog_store_path
 from agents_remember.kernel.primitives.paseo_host_contract import PASEO_VERSION
@@ -422,7 +422,7 @@ class AgentCommandScriptTests(unittest.TestCase):
             with self.subTest(setting=value):
                 self.assertFalse(saved.exists())
                 with patch.object(
-                    paseo_catalog,
+                    paseo_catalog_reader,
                     "bridge_call",
                     side_effect=PaseoBridgeFailure("paseo_bridge_timeout", "discovery timed out"),
                 ) as discovery:

@@ -4,10 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from agents_remember.cli.paseo_status import ResumeOutcome, resume_agent
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import ResumeOutcome, SeatRegistration, host_port
 from agents_remember.models.role_launcher import RoleSelection
-from agents_remember.serving.paseo.paseo_plugin_files import publish_role_agent
 
 
 def publish_role_agent_for_plugin(
@@ -24,29 +23,20 @@ def publish_role_agent_for_plugin(
     """
     if not report_path:
         return False
-    try:
-        runtime = config.paseo_runtime
-    except Exception:
-        return False
-    if runtime is None:
-        return False
-    try:
-        return publish_role_agent(runtime.home, agent_id, _role_agent_facts(request, report_path))
-    except Exception:
-        return False
+    return host_port().register_seat(config, agent_id, _role_agent_facts(request, report_path))
 
 
-def _role_agent_facts(selection: RoleSelection, report_path: str) -> dict[str, str]:
+def _role_agent_facts(selection: RoleSelection, report_path: str) -> SeatRegistration:
     reference = (
         selection.task_document_ref
         or selection.master_document_ref
         or selection.sprint_document_ref
     )
-    return {
-        "role": selection.role,
-        "task": reference.key if reference is not None else "Projects",
-        "reportPath": report_path,
-    }
+    return SeatRegistration(
+        role=selection.role,
+        task=reference.key if reference is not None else "Projects",
+        report_path=report_path,
+    )
 
 
 def receipt_role_agent(
@@ -70,4 +60,4 @@ def publish_receipt_role_agent(config: McpRuntimeConfig, receipt: dict[str, Any]
 def resume_role_agent(config: McpRuntimeConfig, receipt: dict[str, Any]) -> ResumeOutcome:
     """Restore a role's identity before opening its host session again."""
     publish_receipt_role_agent(config, receipt)
-    return resume_agent(config, receipt["agentId"])
+    return host_port().resume_seat(config, receipt["agentId"])

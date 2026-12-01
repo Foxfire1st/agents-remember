@@ -5,9 +5,10 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from agents_remember.cli.paseo_bridge import PaseoBridgeFailure, bridge_call, require_bridge_runtime
+from agents_remember.cli.paseo_bridge import PaseoBridgeFailure, require_bridge_runtime
 from agents_remember.cli.paseo_catalog_store import catalog_store_path, merge_selected_parts
 from agents_remember.kernel._agentic_settings_core import NON_PERMISSION_FEATURES
+from agents_remember.models.host.port import host_port
 
 if TYPE_CHECKING:
     from agents_remember.cli.paseo_catalog import LauncherCatalog
@@ -24,7 +25,7 @@ def public_model_features(features: list[dict[str, Any]]) -> list[dict[str, Any]
 def launcher_model_options(
     config: McpRuntimeConfig, provider: str, model: str, scope: tuple[str, ...]
 ) -> dict[str, Any]:
-    answer = _question_features(config, (provider, model), scope, bridge_call)
+    answer = host_port().read_selected_model(config, (provider, model), scope)
     return {
         "agentId": provider,
         "modelId": model,
@@ -38,7 +39,6 @@ def selected_model_features(
     catalog: LauncherCatalog,
     selection: tuple[str, str | None],
     model: dict[str, Any] | None,
-    question: Callable[..., dict[str, Any]],
 ) -> dict[str, Any] | None:
     if catalog.model_options == "metadata":
         return None
@@ -47,8 +47,8 @@ def selected_model_features(
         return model
     target = (selection[0], target_model)
     if target not in catalog.feature_answers:
-        catalog.feature_answers[target] = _question_features(
-            config, target, catalog.scope, question
+        catalog.feature_answers[target] = host_port().read_selected_model(
+            config, target, catalog.scope
         )
     result = catalog.feature_answers[target]
     return {

@@ -55,9 +55,13 @@ class _DeathMatrix:
         self.awatch_entries: list[list[Path]] = []
         self.failed_once = False
 
-    def growing_roots(self, cfg: McpRuntimeConfig) -> watcher_module.ProjectionWatchPlan:
+    def growing_roots(
+        self,
+        cfg: McpRuntimeConfig,
+        activity_location: watcher_module.ActivityLocation | None = None,
+    ) -> watcher_module.ProjectionWatchPlan:
         self.derivations += 1
-        roots = self.real_roots(cfg)
+        roots = self.real_roots(cfg, activity_location)
         if self.derivations > 2 and self.added.exists():
             return replace(roots, roots=(*roots.roots, self.added))
         return roots
@@ -118,11 +122,15 @@ class _CommonFailureMatrix:
         self.new_root = drift_snapshot_dir(root)
         self.new_root_file = self.new_root / "repo__main.json"
 
-    def roots(self, cfg: McpRuntimeConfig) -> watcher_module.ProjectionWatchPlan:
+    def roots(
+        self,
+        cfg: McpRuntimeConfig,
+        activity_location: watcher_module.ActivityLocation | None = None,
+    ) -> watcher_module.ProjectionWatchPlan:
         self.attempts["discovery"] += 1
         if self.fault == "discovery" and self.attempts["discovery"] <= 2:
             raise OSError("root discovery failure")
-        return self.real_roots(cfg)
+        return self.real_roots(cfg, activity_location)
 
     async def refresh(self, _current, stop: asyncio.Event, _replan, _replace_watch, _pacer) -> None:
         self.attempts["refresh"] += 1
@@ -241,12 +249,13 @@ class RefresherDeathBesideLiveWatchTests(unittest.IsolatedAsyncioTestCase):
 
             def dying_roots(
                 cfg: McpRuntimeConfig,
+                activity_location: watcher_module.ActivityLocation | None = None,
             ) -> watcher_module.ProjectionWatchPlan:
                 nonlocal derived
                 derived += 1
                 if derived > 1:
                     raise OSError("refresher blew up beside a live watch")
-                return real_roots(cfg)
+                return real_roots(cfg, activity_location)
 
             async def idle_awatch(*roots: Path, stop_event: asyncio.Event, **kwargs: object):
                 while not stop_event.is_set():

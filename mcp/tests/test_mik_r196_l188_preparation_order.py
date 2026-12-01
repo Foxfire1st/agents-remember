@@ -25,16 +25,19 @@ from typing import Any
 
 import pytest
 from agents_remember.application.role_launch_context import selection_binding
+from agents_remember.cli import paseo_bridge, role_start_execution
 from agents_remember.cli import role_launch_first_run as first_run
 from agents_remember.cli import role_launch_routes as routes
 from agents_remember.cli.role_launch_admission import Admission, admit, prepare_first_run_for
 from agents_remember.cli.role_launch_receipts import RECEIPT_SCHEMA, message_binding_projection_path
 from agents_remember.kernel.primitives.runtime_config import (
     McpRuntimeConfig,
+    configured_paseo_runtime,
     load_config,
     load_paseo_runtime_settings,
 )
 from agents_remember.models.role_launcher import RoleDispatchRequest
+from agents_remember.serving.paseo import paseo_plugin_files, paseo_provision
 from agents_remember_test_support.testing.waits import HANG_GUARD_SECONDS
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse
@@ -81,15 +84,17 @@ def _stub_host(
             "changes": [{"step": "daemon", "action": "started"}],
         }
     )
-    monkeypatch.setattr(first_run, "provision_for_install", lambda settings: answer)
+    monkeypatch.setattr(paseo_provision, "provision_for_install", lambda settings: answer)
     monkeypatch.setattr(
-        first_run,
+        paseo_bridge,
         "bridge_call",
         lambda config, command, payload: runtime_info or {"serverId": "server-1"},
     )
-    monkeypatch.setattr(first_run, "read_loaded_stamp", lambda home: {"plugin": stamp})
-    monkeypatch.setattr(first_run, "installed_plugin_path", lambda home: Path(home) / "plugin")
-    monkeypatch.setattr(first_run, "tree_digest", lambda path: stamp)
+    monkeypatch.setattr(paseo_plugin_files, "read_loaded_stamp", lambda home: {"plugin": stamp})
+    monkeypatch.setattr(
+        paseo_plugin_files, "installed_plugin_path", lambda home: Path(home) / "plugin"
+    )
+    monkeypatch.setattr(paseo_plugin_files, "tree_digest", lambda path: stamp)
     return answer
 
 
@@ -180,7 +185,9 @@ def test_the_cold_path_crosses_the_scaffold_gate_to_the_host_stage(
     }
     assert written["coordinationRoot"] == config.coordination_root.as_posix()
     assert written["workspaceRoot"] == config.workspace_root.as_posix()
-    assert config.paseo_runtime is not None, "host_configured must be true after the stage"
+    assert configured_paseo_runtime(config) is not None, (
+        "host_configured must be true after the stage"
+    )
     assert load_paseo_runtime_settings(config.config_path) is not None
     # MIK-R137: the developer's user settings file never receives a host block.
     assert not _user_settings().exists()
@@ -310,7 +317,9 @@ def test_a_plugin_load_failure_carries_the_running_daemon(
 ) -> None:
     config, _mode = cold
     _stub_host(monkeypatch, stamp="installed-digest")
-    monkeypatch.setattr(first_run, "read_loaded_stamp", lambda home: {"plugin": "older-digest"})
+    monkeypatch.setattr(
+        paseo_plugin_files, "read_loaded_stamp", lambda home: {"plugin": "older-digest"}
+    )
 
     with pytest.raises(first_run.FirstRunPreparationError) as failed:
         first_run.prepare_first_run(config)
@@ -474,11 +483,12 @@ def test_an_existing_receipt_is_reconciled_without_a_second_preparation(
         raise AssertionError("an existing execution must not be prepared again")
 
     monkeypatch.setattr(first_run, "prepare_first_run", never)
-    monkeypatch.setattr(
-        routes,
-        "_reconcile_prior_execution",
-        lambda *args, **kwargs: JSONResponse({"status": "running", "reconciled": True}),
-    )
+
+    def reconciled(*_args: Any, **_kwargs: Any) -> JSONResponse:
+        return JSONResponse({"status": "running", "reconciled": True})
+
+    monkeypatch.setattr(routes, "_reconcile_prior_execution", reconciled)
+    monkeypatch.setattr(role_start_execution, "_reconcile_prior_execution", reconciled)
 
     response = routes._role_launch_dispatch_endpoint(config, request)
 

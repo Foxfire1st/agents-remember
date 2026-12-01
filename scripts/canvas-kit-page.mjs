@@ -1,5 +1,5 @@
 /* An authored proof fixture, not a presenter output or a prescribed page template. */
-import { createHighlighter } from "./kit/shiki/4.5.0/shiki-kit.js";
+import { createHighlighter } from "./kit/shiki/4.6.0/shiki-kit.js";
 import {
   scene,
   createKit,

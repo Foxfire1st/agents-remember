@@ -21,6 +21,8 @@ from agents_remember.controlplane.attention_dismissals import (
     AttentionDismissalStore,
     AttentionObservation,
 )
+from agents_remember.models.host.port import ActivityReader
+from agents_remember.observer.host_activity import HostActivitySnapshot
 from agents_remember.observer.native_attention import (
     NativeAttentionFacts,
     observe_terminal_notices,
@@ -52,11 +54,6 @@ from agents_remember.serving.projections.contract_snapshot import (
     ContractSnapshotCache,
 )
 from agents_remember.serving.projections.drift_snapshots import prune_orphaned_drift_snapshots
-from agents_remember.serving.projections.host_activity import (
-    HostActivityInput,
-    HostActivityReconcile,
-    HostActivitySnapshot,
-)
 from agents_remember.serving.projections.native_attention import NativeAttentionInput
 from agents_remember.serving.projections.snapshots import (
     read_drift_snapshots,
@@ -325,8 +322,7 @@ class ProjectionInputState:
         self,
         *,
         contract_cache: ContractSnapshotCache | None = None,
-        host_activity_reconcile: HostActivityReconcile | None = None,
-        host_supervisor_armed: Callable[[], bool] | None = None,
+        host_activity: ActivityReader[HostActivitySnapshot] | None = None,
     ) -> None:
         self._contract_cache = contract_cache or ContractSnapshotCache()
         self._contracts: ContractSnapshot | None = None
@@ -345,9 +341,8 @@ class ProjectionInputState:
         self._surfaces_at: datetime | None = None
         self._engine_groups: set[str] = set()
         self._ages_at: datetime | None = None
-        self._host_activity_reader = HostActivityInput(
-            host_activity_reconcile, host_supervisor_armed
-        )
+        # The configured host's activity reader; without one the host's activity stays unknown.
+        self._host_activity_reader = host_activity
         self._host_activity = HostActivitySnapshot()
         self._host_activity_started = False
         self._native_attention_reader = NativeAttentionInput()
@@ -416,7 +411,10 @@ class ProjectionInputState:
             paths=closeout_paths,
         )
         if not self._host_activity_started or pass_.refresh.affects(ProjectionDomain.HOST_ACTIVITY):
-            self._host_activity = self._host_activity_reader.read(config)
+            reader = self._host_activity_reader
+            self._host_activity = (
+                reader.read(config) if reader is not None else HostActivitySnapshot()
+            )
             self._host_activity_started = True
         engine_groups = active_enclosure_worktree_groups(self._enclosures)
         engines = ActiveGroups(engine_groups, engine_groups != self._engine_groups)

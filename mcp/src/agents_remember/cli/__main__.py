@@ -38,13 +38,13 @@ from agents_remember.cli import (
     memory_backfill,
     memory_briefs,
     memory_citations,
-    paseo_runtime,
-    provider_limit_hold,
     removed_stores,
     tool_log_stats,
     upgrade_user_settings,
 )
+from agents_remember.cli.paseo_host import PaseoHost
 from agents_remember.memory_quality.style.citations.extents import definition_scope
+from agents_remember.models.host.port import bind_host_port, host_port
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -192,19 +192,11 @@ def _register_knowledge_commands(sub: argparse._SubParsersAction) -> None:
 
 
 def _register_runtime_commands(sub: argparse._SubParsersAction) -> None:
-    """The runtime and settings maintenance commands."""
-    paseo = sub.add_parser(
-        "paseo",
-        help="Provision, inspect or stop the pinned Paseo runtime the settings describe.",
-    )
-    paseo_runtime.add_arguments(paseo)
-    paseo.set_defaults(func=paseo_runtime.run)
-    limits = sub.add_parser(
-        "provider-limits",
-        help="Inspect, suppress, or unsuppress active provider-limit windows.",
-    )
-    provider_limit_hold.add_arguments(limits)
-    limits.set_defaults(func=provider_limit_hold.run)
+    """The runtime and settings maintenance commands, the configured host's own commands first."""
+    for host_command in host_port().commands():
+        command = sub.add_parser(host_command.name, help=host_command.help)
+        host_command.add_arguments(command)
+        command.set_defaults(func=host_command.run)
     stats = sub.add_parser(
         "tool-log-stats",
         help="Print per-tool answer sizes from a tool-call log folder (read-only).",
@@ -237,6 +229,7 @@ def _run_finite_command(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    bind_host_port(PaseoHost)
     arguments = sys.argv[1:] if argv is None else list(argv)
     if arguments[:1] == [leaf_enclosure_start.COMMAND]:
         # Internal: the dashboard backend runs it as a child process. It is no sub-command of

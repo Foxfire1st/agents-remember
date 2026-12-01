@@ -184,12 +184,6 @@ class McpRuntimeConfig:
     checkout_binding: CheckoutBinding | None = None
 
     @property
-    def paseo_runtime(self) -> PaseoRuntimeSettings | None:
-        """Host authority is per-use, so adding its block never requires a server restart."""
-        settings = _paseo_runtime_block(self.config_path)
-        return None if settings is None else replace(settings, command_config_path=self.config_path)
-
-    @property
     def allowed_repo_ids(self) -> tuple[str, ...]:
         return tuple(sorted(self.repositories))
 
@@ -282,6 +276,15 @@ def load_paseo_runtime_settings(config_path: str | Path) -> PaseoRuntimeSettings
     path = require_config_path(candidate)
     settings = _paseo_runtime_block(path)
     return None if settings is None else replace(settings, command_config_path=path)
+
+
+def configured_paseo_runtime(config: McpRuntimeConfig) -> PaseoRuntimeSettings | None:
+    """The ``paseoRuntime`` block of the loaded configuration's authority file, read on each use.
+
+    Host authority is per-use, so adding its block never requires a server restart.
+    """
+    settings = _paseo_runtime_block(config.config_path)
+    return None if settings is None else replace(settings, command_config_path=config.config_path)
 
 
 def _paseo_runtime_block(config_path: Path) -> PaseoRuntimeSettings | None:

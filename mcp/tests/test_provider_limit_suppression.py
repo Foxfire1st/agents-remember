@@ -27,7 +27,7 @@ from agents_remember.application.agent_binding import (
     AgentBinding,
 )
 from agents_remember.cli.__main__ import main as cli_main
-from agents_remember.cli.provider_limit_hold import provider_limit_hold
+from agents_remember.cli.provider_limit_drain import provider_limit_hold
 from agents_remember.kernel.primitives.paseo_host_contract import PASEO_VERSION
 from agents_remember.kernel.primitives.paseo_runtime_settings import parse_paseo_runtime_settings
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig, load_config

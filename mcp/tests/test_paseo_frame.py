@@ -5,6 +5,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -13,10 +14,10 @@ from _user_settings_guard import user_settings_path_for_write
 from agents_remember.cli import paseo_frame, role_launch_routes
 from agents_remember.cli.paseo_bridge import PaseoBridgeFailure, bridge_call
 from agents_remember.cli.paseo_frame import (
-    HostFrameFacts,
     frame_descriptor,
     host_frame_facts,
     normalise_origin,
+    projects_folder,
 )
 from agents_remember.kernel.primitives.paseo_host_contract import PASEO_VERSION
 from agents_remember.kernel.primitives.paseo_runtime_settings import (
@@ -24,6 +25,7 @@ from agents_remember.kernel.primitives.paseo_runtime_settings import (
     PaseoRuntimeSettings,
 )
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import HostFrameFacts
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from paseo_runtime_test_support import write_runtime_block
@@ -58,6 +60,12 @@ def runtime_config(root: Path, settings: PaseoRuntimeSettings | None) -> McpRunt
 
 def reachable(_config: McpRuntimeConfig) -> HostFrameFacts:
     return HostFrameFacts(reachable=True, server_id=SERVER_ID, projects_workspace_id="wks_projects")
+
+
+def reachable_facts(config: McpRuntimeConfig, _projects_folder: Any) -> HostFrameFacts:
+    """The host's frame facts as the agent host asks for them, with the Projects folder."""
+
+    return reachable(config)
 
 
 class FakeBridge:
@@ -249,7 +257,7 @@ class PaseoFrameTests(unittest.TestCase):
             ("http://127.0.0.1:9797", {"Sec-Fetch-Site": "same-site"}, "http://127.0.0.1:6820"),
             ("http://127.0.0.1:9797", {"Sec-Fetch-Site": "none"}, "http://127.0.0.1:6820"),
         ]
-        with patch.object(paseo_frame, "host_frame_facts", reachable):
+        with patch.object(paseo_frame, "host_frame_facts", reachable_facts):
             for base_url, headers, expected in cases:
                 with self.subTest(base_url=base_url, headers=headers):
                     response = TestClient(app, base_url=base_url).get(
@@ -394,7 +402,8 @@ class WiredHostFactsTests(unittest.TestCase):
                 )
         self.assertEqual(bridge.calls, [])
         # Asked directly without a runtime, the function reports the bridge's own refusal.
-        direct = host_frame_facts(runtime_config(self.root, None))
+        unconfigured = runtime_config(self.root, None)
+        direct = host_frame_facts(unconfigured, partial(projects_folder, unconfigured))
         self.assertEqual(direct.reachable, False)
         self.assertIn("no Paseo runtime configured", direct.detail or "")
 
@@ -437,7 +446,7 @@ class RuntimeInfoCommandTests(unittest.TestCase):
             self.assertEqual(bridge_call(self.config, "runtime-info", {}), {"serverId": SERVER_ID})
             # The wired function through the real script: the identity is read, and the workspace
             # call, which this client cannot serve, does not take the frame away.
-            facts = host_frame_facts(self.config)
+            facts = host_frame_facts(self.config, partial(projects_folder, self.config))
         self.assertEqual(
             (facts.reachable, facts.server_id, facts.projects_workspace_id),
             (True, SERVER_ID, None),
@@ -454,7 +463,7 @@ class RuntimeInfoCommandTests(unittest.TestCase):
                 with self.assertRaises(PaseoBridgeFailure) as raised:
                     bridge_call(self.config, "runtime-info", {})
                 self.assertEqual(raised.exception.code, code)
-                facts = host_frame_facts(self.config)
+                facts = host_frame_facts(self.config, partial(projects_folder, self.config))
                 self.assertEqual((facts.reachable, facts.server_id), (False, None))
                 self.assertIn(said, facts.detail or "")
 

@@ -19,7 +19,10 @@ from agents_remember.kernel.primitives.paseo_runtime_settings import (
     PaseoRuntimeSettings,
     parse_paseo_runtime_settings,
 )
-from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.kernel.primitives.runtime_config import (
+    McpRuntimeConfig,
+    configured_paseo_runtime,
+)
 from agents_remember.serving.paseo import paseo_running_node
 from agents_remember_test_support.testing.waits import HANG_GUARD_SECONDS
 from paseo_runtime_test_support import write_runtime_block
@@ -676,7 +679,7 @@ class BridgeScriptTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, "paseo_bridge_invalid_reply")
             self.assertTrue(str(raised.exception).endswith("says: TypeError: " + crash))
         with self.subTest("a payload that never arrives is inside the deadline"):
-            settings = self.config.paseo_runtime
+            settings = configured_paseo_runtime(self.config)
             assert settings is not None
             environment = {
                 **paseo_bridge._bridge_environment(settings),

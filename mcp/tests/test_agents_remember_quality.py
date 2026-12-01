@@ -4,11 +4,13 @@ import asyncio
 import importlib
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 from types import ModuleType
 from unittest.mock import patch
 
+from agents_remember.canvas.explainer_browser import PLAYWRIGHT_VERSION
 from agents_remember.certification.models import CandidateIdentity
 from agents_remember.certification.repository_profiles import (
     compile_repository_profile_plan,
@@ -204,3 +206,101 @@ def test_dagger_quality_red_gate_one_still_terminalizes_every_gate_one_sibling()
         assert gate["laterGatesZeroStart"] is False
         assert gate["rails"] == []
     assert payload["runtimeAuthorityDigest"] == TEST_RUNTIME_AUTHORITY_DIGEST
+
+
+def test_timeout_terminal_result_reports_timeout() -> None:
+    module = load_dagger_module()
+    progress = module._QualityProgress(
+        container=FakeContainer([]),
+        exit_code=124,
+        attempted=["python-suite"],
+        step_exit_codes={"python-suite": 124},
+        failure_details={"python-suite": "rail timed out after 3600s (exit 124)"},
+    )
+
+    payload = module._quality_result_payload(
+        progress,
+        started_at="2026-11-29T00:00:00+00:00",
+        mode="targeted",
+        attempt_nonce=VALID_DAGGER_NONCE,
+    )
+
+    assert payload["timedOutSteps"] == ["python-suite"]
+    assert "timed out" in payload["failureDetails"]["python-suite"]
+
+
+def _profile_values(document: object, key: str) -> list[str]:
+    if isinstance(document, dict):
+        return [
+            value for name, value in document.items() if name == key and isinstance(value, str)
+        ] + [found for value in document.values() for found in _profile_values(value, key)]
+    if isinstance(document, list):
+        return [found for value in document for found in _profile_values(value, key)]
+    return []
+
+
+def test_every_playwright_carrier_uses_the_locked_build() -> None:
+    """Every declared Playwright carrier must name the build the dashboard lock resolves."""
+
+    lock = json.loads((REPOSITORY_ROOT / "dashboard/package-lock.json").read_text(encoding="utf-8"))
+    expected = lock["packages"]["node_modules/@playwright/test"]["version"]
+    assert lock["packages"]["node_modules/playwright"]["version"] == expected
+    assert lock["packages"]["node_modules/playwright-core"]["version"] == expected
+    expected_image = f"mcr.microsoft.com/playwright:v{expected}-noble@"
+
+    profile = REPOSITORY_ROOT / "mcp/certification-profile-v1.json"
+    document = json.loads(profile.read_text(encoding="utf-8"))
+    references = _profile_values(document, "imageReference")
+    assert len(references) == 1
+    assert references[0].startswith(expected_image)
+    reference = re.fullmatch(
+        r"mcr\.microsoft\.com/playwright:v([^@]+)@sha256:([0-9a-f]{64})", references[0]
+    )
+    assert reference is not None
+    tag, digest = reference.groups()
+    assert tag == f"{expected}-noble"
+    assert set(_profile_values(document, "imageDigest")) == {digest}
+    node_identities = {
+        value
+        for value in _profile_values(document, "runtimeIdentity")
+        if value.startswith("node-playwright-")
+    }
+    assert node_identities == {f"node-playwright-v{expected}-noble"}
+
+    package = json.loads((REPOSITORY_ROOT / "dashboard/package.json").read_text(encoding="utf-8"))
+    assert package["devDependencies"]["@playwright/test"] == f"^{expected}"
+    assert lock["packages"][""]["devDependencies"]["@playwright/test"] == f"^{expected}"
+    for name in ("@playwright/test", "playwright", "playwright-core"):
+        entry = lock["packages"][f"node_modules/{name}"]
+        assert entry["version"] == expected, f"{name} lock version is {entry['version']!r}"
+        assert entry["resolved"].endswith(f"-{expected}.tgz"), f"{name} resolved URL is stale"
+        assert entry["integrity"].startswith("sha512-"), f"{name} integrity is missing"
+
+    assert (REPOSITORY_ROOT / ".dagger/src/agents_remember_quality/main.py").read_text(
+        encoding="utf-8"
+    ).find(f"v{expected}-noble") != -1
+
+    module = (REPOSITORY_ROOT / "mcp/src/agents_remember/canvas/explainer_browser.py").read_text(
+        encoding="utf-8"
+    )
+    assert re.search(r'PLAYWRIGHT_VERSION\s*=\s*"', module) is None, (
+        "the explainer browser carries a Playwright version literal; it reads the generated lock"
+    )
+    assert expected == PLAYWRIGHT_VERSION
+    generated = json.loads(
+        (
+            REPOSITORY_ROOT
+            / "mcp/src/agents_remember/package_data/canvas/explainer-browser.lock.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert generated["version"] == expected
+    assert generated["source"] == "dashboard/package-lock.json"
+
+    support = (REPOSITORY_ROOT / "mcp/tests/repository_profile_test_support.py").read_text(
+        encoding="utf-8"
+    )
+    assert f"v{expected}-noble" in support
+    assert f"node-playwright-v{expected}-noble" in support
+    assert f"Playwright {expected}" in (
+        REPOSITORY_ROOT / "docs/guides/review-page-and-explainer.md"
+    ).read_text(encoding="utf-8")

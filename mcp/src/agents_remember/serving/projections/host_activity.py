@@ -8,11 +8,15 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import NamedTuple
 
-from agents_remember.kernel.primitives.runtime_config import ConfigError, McpRuntimeConfig
+from agents_remember.kernel.primitives.runtime_config import (
+    ConfigError,
+    McpRuntimeConfig,
+    configured_paseo_runtime,
+)
+from agents_remember.models.host.port import HostActivityReconcile, UsageReadBatch
 from agents_remember.observer.host_activity import (
     HOST_ACTIVITY_FILE,
     HostActivitySnapshot,
@@ -30,23 +34,11 @@ from agents_remember.serving.paseo.paseo_plugin_files import (
 from agents_remember.serving.paseo.provider_limits import claim_due_reports
 
 logger = logging.getLogger(__name__)
-type HostActivityReconcile = Callable[[McpRuntimeConfig], dict[str, Any]]
-# MIK-R190 rule 7's one usage read per tick, as the composition root binds it: the read is a
-# bridge process, and the bridge's caller ranks above this package (rule 19).
-type UsageReadPort = Callable[[McpRuntimeConfig, UsageReadBatch], object]
-
-
-@dataclass(frozen=True)
-class UsageReadBatch:
-    """The stamped ends and the ordered seat candidates for each due report."""
-
-    stamped_agents: list[str]
-    periodic_candidates: dict[str, tuple[str, ...]]
 
 
 def activity_directory(config: McpRuntimeConfig) -> Path | None:
     try:
-        runtime = config.paseo_runtime
+        runtime = configured_paseo_runtime(config)
     except ConfigError:
         return None
     return runtime.home / AR_HOME_DIRECTORY if runtime is not None else None

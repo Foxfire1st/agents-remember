@@ -29,7 +29,8 @@ from agents_remember.application.user_settings_init import (
     role_settings_state,
 )
 from agents_remember.cli import role_agent_override as overrides
-from agents_remember.cli.dashboard_address import chat_address, dashboard_address
+from agents_remember.cli.dashboard_address import dashboard_address
+from agents_remember.cli.paseo_host import chat_address
 from agents_remember.cli.role_launch_first_run import SCAFFOLD_ENTRIES, scaffold_present
 from agents_remember.kernel.primitives.paseo_authority import (
     AUTHORITY_INIT_KEY,

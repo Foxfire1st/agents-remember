@@ -31,7 +31,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from agents_remember.canvas.explainer_service import ExplainerHost
 from agents_remember.kernel.atomic_write import atomic_write_text
 from agents_remember.kernel.file_lock import exclusive_file_lock
 from agents_remember.kernel.primitives.control_vocabulary import (
@@ -44,8 +43,7 @@ from agents_remember.kernel.primitives.control_vocabulary import (
 )
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.kernel.witnessed_memo import WitnessedMemo
-from agents_remember.observer.provider_limits import limited_until, read_provider_limits
-from agents_remember.serving.paseo.provider_limits import provider_limits_path
+from agents_remember.models.host.port import ExplainerHost
 
 __all__ = [
     "ACTS",
@@ -69,7 +67,6 @@ __all__ = [
     "hold_message",
     "leaf_execution_receipts",
     "master_architect_path",
-    "provider_limit_hold",
     "read_execution_receipt",
     "read_record",
     "read_record_architect",
@@ -209,17 +206,16 @@ class HeldMessage:
 
 @dataclass(frozen=True)
 class ExplainerControlHostPorts:
-    """Host and bridge adapters injected from ``cli`` into ``application``."""
+    """The explainer host adapter injected from ``cli`` into ``application``."""
 
     host_factory: Callable[[McpRuntimeConfig], ExplainerHost]
-    bridge_send: Callable[[McpRuntimeConfig, str, dict[str, object]], dict[str, object]]
 
 
 _HOST_PORTS: list[ExplainerControlHostPorts] = []
 
 
 def bind_explainer_control_host(ports: ExplainerControlHostPorts) -> None:
-    """Bind the Paseo host and bridge-send adapters from the CLI layer."""
+    """Bind the explainer host adapter from the CLI layer."""
 
     _HOST_PORTS.clear()
     _HOST_PORTS.append(ports)
@@ -229,27 +225,6 @@ def explainer_control_host(config: McpRuntimeConfig) -> ExplainerHost | None:
     if not _HOST_PORTS:
         return None
     return _HOST_PORTS[0].host_factory(config)
-
-
-def provider_limit_hold(
-    config: McpRuntimeConfig, agent_id: str, now: datetime | None = None
-) -> dict[str, Any] | None:
-    """MIK-R190 rule 9's hold check over the product's one provider-limits file."""
-
-    path = provider_limits_path(config)
-    if path is None:
-        return None
-    until = limited_until(read_provider_limits(path), agent_id, now or datetime.now(UTC))
-    if until is None:
-        return None
-    return {
-        "heldReason": PROVIDER_LIMIT_REASON,
-        "limitedUntil": until.isoformat(),
-        "detail": (
-            f"The recipient's provider usage limit lasts until {until.isoformat()}; "
-            "the message is held and delivered after that moment, in the order it was taken."
-        ),
-    }
 
 
 def read_execution_receipt(path: Path) -> dict[str, Any]:

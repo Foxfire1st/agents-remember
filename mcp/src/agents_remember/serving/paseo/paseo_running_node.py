@@ -4,14 +4,23 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from agents_remember.errors import PaseoRuntimeFailure
-from agents_remember.kernel.primitives.paseo_node_paths import product_node
+from agents_remember.errors import NodeRuntimeFailure, PaseoRuntimeFailure
+from agents_remember.kernel.primitives.paseo_node_paths import NodeRuntime, product_node
 from agents_remember.kernel.primitives.paseo_runtime_settings import PaseoRuntimeSettings
 from agents_remember.serving.paseo.paseo_process_record import (
     ProcessReader,
     inspect_record,
     read_process,
 )
+
+
+def host_node() -> NodeRuntime:
+    """The release Node for host use; a Node this system cannot have fails as the host's step."""
+
+    try:
+        return product_node()
+    except NodeRuntimeFailure as error:
+        raise PaseoRuntimeFailure.from_node(error) from error
 
 
 def communication_node(
@@ -22,7 +31,7 @@ def communication_node(
     This selector grants no authority to start a host on an earlier Node. Callers that start
     one select the product Node directly instead.
     """
-    node = product_node().node
+    node = host_node().node
     if node.is_file():
         return node
     record = inspect_record(settings.home, "node", reader)

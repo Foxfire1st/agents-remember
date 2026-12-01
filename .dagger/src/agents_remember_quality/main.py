@@ -28,10 +28,10 @@ _profile_result_payload = profile_results.profile_result_payload
 _quality_result_payload = profile_results.quality_result_payload
 
 PLAYWRIGHT_IMAGE = (
-    "mcr.microsoft.com/playwright:v1.60.0-noble@"
-    "sha256:83192064c7510f7ee73dd63dc5f22a5e01a92c81a2e6a9c715d9e3fe55471fd9"
+    "mcr.microsoft.com/playwright:v1.65.1-noble@"
+    "sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579"
 )
-CODEX_VERSION = "0.151.0"
+CODEX_VERSION = "0.172.0"
 RETRY_CACHE_ROOT = "/var/cache/agents-remember-quality-retry"
 RUNTIME_PROBE_ROOT = "/opt/ar-runtime-probe"
 RUNTIME_CONTRACT = f"{RUNTIME_PROBE_ROOT}/scripts/python-runtime-contract.env"

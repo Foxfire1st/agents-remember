@@ -17,6 +17,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pytest
+from agents_remember.cli import paseo_role_registry
 from agents_remember.cli import role_registry_recovery as recovery
 from agents_remember.cli.role_activity import publish_role_agent_for_plugin
 from agents_remember.cli.role_launch_receipts import RECEIPT_SCHEMA
@@ -429,8 +430,8 @@ def test_dashboard_heals_from_receipts_before_snapshot_and_does_not_probe_finish
             "exactReads": 4,
         }
 
-    monkeypatch.setattr(recovery, "bridge_call", bridge)
-    answer = recovery.RoleRegistryActivityReader()(config)
+    monkeypatch.setattr(paseo_role_registry, "bridge_call", bridge)
+    answer = paseo_role_registry.RoleRegistryActivityReader(recovery.registration_facts)(config)
     assert calls == ["role-registry", "role-registry", "host-activity-snapshot"]
     assert answer["registryRecovery"]["exactReads"] == 4
     assert answer["registryRecovery"]["unjudgedAgents"] == 1
@@ -464,8 +465,8 @@ def test_dashboard_does_not_read_receipts_without_recovery_work(
             else {"serverId": "host", "publication": {"bootId": boot}}
         )
 
-    monkeypatch.setattr(recovery, "bridge_call", bridge)
-    reader = recovery.RoleRegistryActivityReader()
+    monkeypatch.setattr(paseo_role_registry, "bridge_call", bridge)
+    reader = paseo_role_registry.RoleRegistryActivityReader(recovery.registration_facts)
     assert reader(config)["registryRecovery"]["exactReads"] == 0
     assert "registryRecovery" not in reader(config)
     boot = "two"
@@ -508,8 +509,8 @@ def test_exact_archive_requires_a_complete_usable_reply(
             "complete": exact_status == "complete" if exact_status != "malformed" else "false",
         }
 
-    monkeypatch.setattr(recovery, "bridge_call", bridge)
-    result = recovery.recover_role_registry(config)
+    monkeypatch.setattr(paseo_role_registry, "bridge_call", bridge)
+    result = paseo_role_registry.recover_role_registry(config, recovery.registration_facts)
     if exact_status == "complete":
         assert result.unjudgedAgents == 0
         assert set(read_role_agents(home)) == {PENDING}
@@ -536,6 +537,11 @@ def test_exact_registry_reads_require_canonical_agent_ids(
         lookups.append(payload["agentIds"])
         return {**_host_view(GONE), "absent": [], "exactReads": 1}
 
-    monkeypatch.setattr(recovery, "bridge_call", bridge)
-    assert recovery.recover_role_registry(config).unjudgedAgents == 2
+    monkeypatch.setattr(paseo_role_registry, "bridge_call", bridge)
+    assert (
+        paseo_role_registry.recover_role_registry(
+            config, recovery.registration_facts
+        ).unjudgedAgents
+        == 2
+    )
     assert lookups == [[GONE]]

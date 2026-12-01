@@ -59,6 +59,7 @@ import json
 import os
 import re
 import shutil
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -88,9 +89,9 @@ from agents_remember.application.review_comparison_reclamation import (
 )
 from agents_remember.application.review_frame_store import reclaim_task_frames
 from agents_remember.canvas.explainer_archive import (
+    ARCHIVE_CALL_SECONDS,
     ArchiveRun,
     guard_problem,
-    host_seat_archive,
     reclaimable_environments,
     remove_environment,
     retire_environments,
@@ -99,8 +100,10 @@ from agents_remember.canvas.explainer_paths import EXPLAINER_FRAME
 from agents_remember.canvas.explainer_reopen import reclaimed_explainers
 from agents_remember.errors import CodeObjectRetentionError, ComparisonReclamationError
 from agents_remember.kernel.git_command import run_git
+from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.memory.knowledge.durable_evidence import durable_reports_root
 from agents_remember.memory.knowledge.refusals import KnowledgeStorageError
+from agents_remember.models.host.port import host_port
 from agents_remember.models.knowledge.review_trees import REVIEW_REF_NAMESPACE
 from agents_remember.tasks.task_paths import slugify
 from agents_remember.worktrees.modules.code_object_retention import RETAINED_CODE_REF_NAMESPACE
@@ -233,7 +236,7 @@ def _explainer_retired(request: ReviewArtifactCleanupRequest, config: Any | None
                 task_root=request.task_root,
                 now=_now(),
                 dry_run=request.dry_run,
-                archive_session=host_seat_archive(config),
+                archive_session=_seat_archive(config),
             ),
         )
     except Exception as exc:  # the retirement is committed: a failed retire is reported, not raised
@@ -243,6 +246,30 @@ def _explainer_retired(request: ReviewArtifactCleanupRequest, config: Any | None
                 {"target": root.as_posix(), "detail": f"explainer: {type(exc).__name__}: {exc}"}
             ],
         }
+
+
+def _seat_archive(config: McpRuntimeConfig | None) -> Callable[[str], None] | None:
+    """The seat-archive callable an archive uses, or ``None`` when no host is configured.
+
+    The archive is already committed when it runs, so a host that is missing or unreachable must
+    leave the retire ``pending`` with its receipt (rule 8) rather than stop the retirement. A host
+    that answers for no such agent archives nothing and reports no fault: the seat is gone already.
+    With no configured host there is no archive step at all, so the receipt records none.
+    """
+
+    if config is None:
+        return None
+    host = host_port()
+    if host.configured_host(config) is None:
+        return None
+
+    def archive(seat: str) -> None:
+        reply = host.archive_seat(config, seat, timeout_seconds=ARCHIVE_CALL_SECONDS)
+        if reply.found is False or reply.archived is True:
+            return
+        raise RuntimeError(f"the host did not archive agent {seat}: {reply.text}")
+
+    return archive
 
 
 def _now() -> str:

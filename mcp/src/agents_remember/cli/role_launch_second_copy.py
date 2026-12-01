@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from agents_remember.application.agent_binding import exclusion_keeps_copy_out
+from agents_remember.models.host.port import host_port
 
 SECOND_COPY_WARNING = (
     "This seat may also load the AR tool server registered in your harness configuration. "
@@ -39,7 +39,7 @@ def second_copy_loaded(receipt: dict[str, Any]) -> bool:
     # that instruction keeps the harness's own registration out without an exclusion record.
     if isinstance(instruction, dict) and instruction.get("acp") is True:
         return False
-    return carries_task_server and not exclusion_keeps_copy_out(applied)
+    return carries_task_server and not host_port().keeps_tool_copy_out(applied)
 
 
 def second_copy_warning(receipt: dict[str, Any]) -> str | None:

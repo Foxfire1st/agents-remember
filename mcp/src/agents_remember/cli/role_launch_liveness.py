@@ -15,8 +15,7 @@ from fastapi import HTTPException
 from fastapi.responses import JSONResponse
 
 from agents_remember.application.seat_retirement_scope import retirement_scope_refusal
-from agents_remember.cli.paseo_launch import PASEO_AGENT_KIND, StartingAgent
-from agents_remember.cli.paseo_status import AgentReading, read_agent, status_row
+from agents_remember.cli.paseo_launch import StartingAgent
 from agents_remember.cli.role_activity import resume_role_agent
 from agents_remember.cli.role_held_store import (
     HostClosure,
@@ -47,9 +46,9 @@ from agents_remember.cli.role_retirement_receipt import (
 from agents_remember.cli.role_step_up_decisions import record_step_up
 from agents_remember.kernel.file_lock import exclusive_file_lock
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import AgentReading, host_port
 from agents_remember.models.role_identity import LEAF_ROLES
 from agents_remember.models.role_launcher import RoleDispatchRequest, RoleSelection
-from agents_remember.serving.projections.host_activity import running_subagents
 
 _CLOSED_STATUSES = frozenset({"completed", "failed", "stopped"})
 
@@ -173,7 +172,7 @@ def _restart_closed_execution(
     ref = held_seat_ref(path, receipt)
     host_state = None
     if not receipt_is_closed(receipt):
-        reading = read_agent(config, ref.agent_id)
+        reading = host_port().read_seat(config, ref.agent_id)
         host_state = _host_closure(reading)
         if host_state is None:
             return JSONResponse(_apply_reading(path, receipt, reading))
@@ -219,7 +218,7 @@ def _reconcile_leaf_occupancy(
             )
         _archive_receipt(path, current)
         return None
-    reading = read_agent(config, holder)
+    reading = host_port().read_seat(config, holder)
     if not reading.reachable:
         raise HostUnreachableRefusal(
             "The Paseo runtime cannot be reached, so the holder of this leaf seat "
@@ -407,7 +406,7 @@ def _require_holder_interruptible(
                 "the interruption, or retire it first with retire_child."
             ),
         )
-    subagents = running_subagents(config, holder)
+    subagents = host_port().running_subagents(config, holder)
     if subagents > 0:
         raise HTTPException(
             status_code=409,
@@ -431,7 +430,7 @@ def require_step_up_archive_idle(
     holder = launch_call.get("archiveAgentId")
     if not receipt.get("stepUp") or not isinstance(holder, str) or not holder:
         return
-    reading = read_agent(config, holder)
+    reading = host_port().read_seat(config, holder)
     if not reading.reachable:
         raise HostUnreachableRefusal(
             f"The Paseo runtime cannot be reached, so step-up predecessor agent {holder} "
@@ -462,7 +461,7 @@ def _require_step_up_idle(
         )
     # MIK-R190 rule 4: a holder that works only by its own running subagents is busy
     # too — archiving it cancels them, and a step-up never interrupts.
-    subagents = running_subagents(config, holder)
+    subagents = host_port().running_subagents(config, holder)
     if subagents > 0:
         raise HTTPException(
             status_code=409,
@@ -509,7 +508,7 @@ def _refresh_execution(
 
 def read_execution_agent(config: McpRuntimeConfig, receipt: dict[str, Any]) -> AgentReading | None:
     agent_id = _recorded_agent_id(receipt)
-    return read_agent(config, agent_id) if agent_id is not None else None
+    return host_port().read_seat(config, agent_id) if agent_id is not None else None
 
 
 def apply_execution_reading(
@@ -522,7 +521,7 @@ def _recorded_agent_id(receipt: dict[str, Any]) -> str | None:
     """The id of the agent the runtime confirmed for this execution, if it confirmed one."""
 
     reference = receipt.get("execution")
-    if isinstance(reference, dict) and reference.get("kind") == PASEO_AGENT_KIND:
+    if isinstance(reference, dict) and host_port().owns_execution(reference):
         agent_id = reference.get("agentId")
         if isinstance(agent_id, str) and agent_id:
             return agent_id
@@ -586,7 +585,7 @@ def _apply_status_row(path: Path, receipt: dict[str, Any], reading: AgentReading
         # A host idle reading does not open a held seat or replace its saved handover.
         return _public_execution(receipt)
     refusal = receipt.get("resumeRefused")
-    row = status_row(
+    row = host_port().status_row(
         reading,
         str(receipt.get("status")),
         refusal.get("reason") if isinstance(refusal, dict) else None,
@@ -625,7 +624,7 @@ def _revive_agent(
     session is left alone and answered with the refreshed execution.
     """
 
-    reading = read_agent(config, agent_id)
+    reading = host_port().read_seat(config, agent_id)
     status = _apply_reading(path, receipt, reading)
     if status.get("hostUnreachable") is True:
         raise HostUnreachableRefusal(

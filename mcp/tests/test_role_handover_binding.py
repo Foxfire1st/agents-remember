@@ -18,7 +18,7 @@ from agents_remember.application.skill_resources import CapsuleCompileRequest, c
 from agents_remember.application.task_scoped_mcp import task_scoped_mcp_config_for_task
 from agents_remember.application.worktree_services import build_default_worktree_services
 from agents_remember.cli import (
-    paseo_catalog,
+    paseo_catalog_reader,
     paseo_launch,
     paseo_status,
     role_launch_enclosure,
@@ -27,7 +27,7 @@ from agents_remember.cli import (
     role_launch_routes,
 )
 from agents_remember.cli.paseo_bridge import PaseoBridgeFailure
-from agents_remember.cli.paseo_launch import RoleLaunch, build_launch_call
+from agents_remember.cli.paseo_launch import RoleLaunch, build_launch_call, seat_launch
 from agents_remember.cli.role_handover_projection import (
     PROJECTION_FIELDS,
     PROJECTION_FILE_FIELD,
@@ -804,7 +804,7 @@ class RepeatAfterDocumentEditTests(unittest.TestCase):
             try:
                 with (
                     patch.dict(checkout_coordination._declared, {"mode": "test"}),
-                    patch.object(paseo_catalog, "bridge_call", bridge),
+                    patch.object(paseo_catalog_reader, "bridge_call", bridge),
                     patch.object(paseo_launch, "bridge_call", bridge),
                     patch.object(paseo_status, "bridge_call", bridge),
                 ):
@@ -1160,7 +1160,7 @@ class R71FolderAndGrantTests(unittest.TestCase):
                 handover_artifact={"path": str(self.root / "handover.txt"), "sha256": "a" * 64},
                 settings_file=self.config.config_path,
             )
-            created = build_launch_call(launch)["agent"]
+            created = build_launch_call(seat_launch(launch))["agent"]
             self.assertEqual(set(created["mcpServers"]), {"agents-remember-task"})
             tools = granted_tools.get(provider)
             if tools is None:

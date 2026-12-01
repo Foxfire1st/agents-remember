@@ -14,11 +14,11 @@ import {
 } from "./acp_providers.ts";
 
 /**
- * The Paseo 0.16.2 tree the ACP discovery reads: a copy of the installed `@getpaseo`
+ * The Paseo 0.17.4 tree the ACP discovery reads: a copy of the installed `@getpaseo`
  * distribution's files, written only by `fixtures/renew-paseo-fixture.mjs` and recorded in
- * `fixtures/paseo-0-16/fixture.json` (source, SHA-256, size).
+ * `fixtures/paseo-0-17/fixture.json` (source, SHA-256, size).
  */
-const FIXTURE = fileURLToPath(new URL("./fixtures/paseo-0-16", import.meta.url));
+const FIXTURE = fileURLToPath(new URL("./fixtures/paseo-0-17", import.meta.url));
 /** The plugin's own process path: `argv1` inside the fixture installation. */
 const FIXTURE_ARGV1 = join(
   FIXTURE,
@@ -207,7 +207,7 @@ test("the written file holds the schema, the Paseo version, the files read and e
 
     assert.deepEqual(document, JSON.parse(JSON.stringify(acp.document)));
     assert.equal(document.schema, ACP_PROVIDERS_SCHEMA);
-    assert.equal(document.paseoVersion, "0.16.2");
+    assert.equal(document.paseoVersion, "0.17.4");
     assert.equal(document.readAt, READ_AT.toISOString());
     const agent = join(FIXTURE, "@getpaseo", "server", "dist", "server", "server", "agent");
     for (const file of [

@@ -53,7 +53,7 @@ from agents_remember.worktrees.modules.quality.dagger_runner import (
 HOST_DECLARATION_ENV = "AR_DAGGER_RUNTIME_AUTHORITY"
 HOST_REGISTRY_ROOT_ENV = "AR_DAGGER_AUTHORITY_ROOT"
 DEFAULT_LAYER_STORE = "/var/lib/dagger"
-DEFAULT_ENGINE_VERSION = "v0.21.8"
+DEFAULT_ENGINE_VERSION = "v0.21.12"
 AUTHORITY_SCHEMA_VERSION = "dagger-host-declaration/v1"
 SNAPSHOT_SCHEMA_VERSION = "dagger-runtime-authority/v1"
 STATE_SCHEMA_VERSION = "dagger-authority-state/v1"

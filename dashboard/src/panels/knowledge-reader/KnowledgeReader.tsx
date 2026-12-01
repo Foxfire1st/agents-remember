@@ -18,14 +18,16 @@ import {
   type RefObject,
 } from 'react';
 
-import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels';
+import { Group, Panel, Separator } from 'react-resizable-panels';
 
 import { css, cx } from '../../../styled-system/css';
 import {
   SidebarToggle,
   sidebarHandleProps,
-  sidebarPanelProps,
   useSidebar,
+  useSidebarPanelLayout,
+  useSidebarPanelProps,
+  type SidebarPanelProps,
   type SidebarState,
 } from '../../grammar/SidebarToggle';
 import { fetchRepos } from '../../data/files';
@@ -252,6 +254,10 @@ export const KnowledgeReader = memo(function KnowledgeReader({
   useRestoreReaderScroll(document, ready, restore);
   const sidebars = useReaderSidebars(setCitation);
   const nav = useCitationNavigation(address, go, sidebars.cite, save);
+  // The tree panel is rendered by a child of this Group, so its collapse state is owned here:
+  // the hook's effect must run after the Group's own effects.
+  const treePanel = useSidebarPanelProps(sidebars.tree.open);
+  const layout = useSidebarPanelLayout('knowledge.reader', treePanel, sidebars.tree.setOpen);
   useEffect(() => {
     setCitation(null);
   }, [hash]);
@@ -274,14 +280,16 @@ export const KnowledgeReader = memo(function KnowledgeReader({
           }}
           records={records}
         />
-        <PanelGroup
-          direction="horizontal"
-          autoSaveId="knowledge.reader"
+        <Group
+          orientation="horizontal"
+          groupRef={layout.groupRef}
+          defaultLayout={layout.defaultLayout}
+          onLayoutChanged={layout.onLayoutChanged}
           className={body}
           data-browsing={browsing}
           data-picker={isReference(citation)}
         >
-          <ReaderTree address={address} go={go} loadRecords={records.load} open={sidebars.tree.open} />
+          <ReaderTree address={address} go={go} loadRecords={records.load} open={sidebars.tree.open} panel={treePanel} />
           <ReaderDocument
             paneRef={document}
             hash={hash}
@@ -292,7 +300,7 @@ export const KnowledgeReader = memo(function KnowledgeReader({
             onClose={() => setCitation(null)}
             sidebars={sidebars}
           />
-        </PanelGroup>
+        </Group>
       </div>
     </ReaderNavContext.Provider>
   );
@@ -358,18 +366,20 @@ function ReaderTree({
   go,
   loadRecords,
   open,
+  panel,
 }: {
   address: ReaderAddress;
   go: (next: ReaderAddress) => void;
   loadRecords: ComponentProps<typeof KnowledgeTree>['loadRecords'];
   open: boolean;
+  panel: SidebarPanelProps;
 }) {
   return (
     <>
-      <Panel defaultSize={24} minSize={12} data-reader-tree {...sidebarPanelProps(open)}>
+      <Panel defaultSize="24%" minSize="12%" data-reader-tree {...panel}>
         <KnowledgeTree key={`${address.repo}\0${address.commit}`} address={address} onOpen={go} loadRecords={loadRecords} />
       </Panel>
-      <PanelResizeHandle className={handle} data-reader-handle {...sidebarHandleProps(open)} />
+      <Separator className={handle} data-reader-handle {...sidebarHandleProps(open)} />
     </>
   );
 }
@@ -478,10 +488,17 @@ function ReaderDocument({
   sidebars: { tree: SidebarState; aside: SidebarState };
 }) {
   const asideOpen = sidebars.aside.open;
+  const asidePanel = useSidebarPanelProps(asideOpen);
+  const layout = useSidebarPanelLayout('knowledge.document', asidePanel, sidebars.aside.setOpen);
   return (
-    <Panel minSize={35} data-reader-content data-testid="knowledge-document-pane">
-      <PanelGroup direction="horizontal" autoSaveId="knowledge.document">
-        <Panel defaultSize={76} minSize={35} data-reader-document>
+    <Panel minSize="35%" data-reader-content data-testid="knowledge-document-pane">
+      <Group
+        orientation="horizontal"
+        groupRef={layout.groupRef}
+        defaultLayout={layout.defaultLayout}
+        onLayoutChanged={layout.onLayoutChanged}
+      >
+        <Panel defaultSize="76%" minSize="35%" data-reader-document>
           <div className={documentColumn}>
             <ReaderSidebarToggles tree={sidebars.tree} aside={sidebars.aside} />
             <div ref={paneRef} className={cx(pane, fillPane)} data-testid="knowledge-view" onScroll={save}>
@@ -492,18 +509,18 @@ function ReaderDocument({
             </div>
           </div>
         </Panel>
-        <PanelResizeHandle
+        <Separator
           className={handle}
           data-reader-handle
           data-reader-outline-handle
           {...sidebarHandleProps(asideOpen)}
         />
         <Panel
-          defaultSize={24}
-          minSize={12}
+          defaultSize="24%"
+          minSize="12%"
           data-reader-aside
           data-citation={citation !== null}
-          {...sidebarPanelProps(asideOpen)}
+          {...asidePanel}
         >
           {citation ? (
             <CitationPane citation={citation} onClose={onClose} />
@@ -511,7 +528,7 @@ function ReaderDocument({
             <ReaderOutline pane={paneRef} ready={ready} />
           )}
         </Panel>
-      </PanelGroup>
+      </Group>
     </Panel>
   );
 }

@@ -11,10 +11,10 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from agents_remember.cli.paseo_status import HostStartIdentity
 from agents_remember.cli.paseo_warmup_run import WARMUP_GIVE_UP_SECONDS, WarmupRun
 from agents_remember.kernel.atomic_write import atomic_write_text
 from agents_remember.kernel.file_lock import FileLease, try_file_lease
+from agents_remember.models.host.port import HostStartIdentity
 
 _RECORD_PREFIX = "ar-warmup-"
 _RECORD_SUFFIX = ".json"

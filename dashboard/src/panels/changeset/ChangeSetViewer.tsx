@@ -8,7 +8,7 @@
 // NET base->tip; a `leaf` (+ `mode`) = that leaf's committed (base->code_commit) or working
 // (HEAD->worktree, uncommitted) delta — the L4a doc-reader views, which need no live enclosure.
 import { useEffect, useRef, useState } from 'react';
-import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels';
+import { Group, Panel, Separator } from 'react-resizable-panels';
 
 import { css } from '../../../styled-system/css';
 import {
@@ -24,7 +24,7 @@ import { MasterCounterStatus, CounterRow, SeriesGenerationTag } from './MasterCo
 import { useChangesetLoad } from './useInspectionChangeset';
 import { useWorkingChangesetPoll } from './useWorkingChangeset';
 import { EmptyStateBackdrop } from '../EmptyStateBackdrop';
-import { SidebarToggle, sidebarHandleProps, sidebarPanelProps, useSidebar } from '../../grammar/SidebarToggle';
+import { SidebarToggle, sidebarHandleProps, useSidebar, useSidebarPanelLayout, useSidebarPanelProps } from '../../grammar/SidebarToggle';
 import {
   reviewFileBadges,
   filteredChangeSet,
@@ -448,13 +448,14 @@ function ChangeSetRail({
 
 function workspaceSizes(narrow?: boolean) {
   return narrow
-    ? { defaultSize: 35, minSize: 10, maxSize: 40 }
-    : { defaultSize: 26, minSize: 16 };
+    ? { defaultSize: '35%', minSize: '10%', maxSize: '40%' }
+    : { defaultSize: '26%', minSize: '16%' };
 }
 
 function WorkspacePanels({
   narrow,
   railOpen,
+  onRailOpen,
   data,
   active,
   diff,
@@ -468,6 +469,7 @@ function WorkspacePanels({
 }: {
   narrow?: boolean;
   railOpen: boolean;
+  onRailOpen: (next: boolean) => void;
   data: TaskChangeset | MasterChangeset;
   active: { kind: 'code' | 'memory'; path: string; hasSidecar?: boolean } | null;
   diff: FileDiff | null;
@@ -479,13 +481,17 @@ function WorkspacePanels({
   reviewContext?: ReviewChangeContext;
   mediaSelector?: ChangeSetMediaSelector;
 }) {
+  const railPanel = useSidebarPanelProps(railOpen);
+  const layout = useSidebarPanelLayout(narrow ? 'changeset.narrow' : 'changeset.outer', railPanel, onRailOpen);
   return (
-    <PanelGroup
-      direction={narrow ? 'vertical' : 'horizontal'}
-      autoSaveId={narrow ? 'changeset.narrow' : 'changeset.outer'}
+    <Group
+      orientation={narrow ? 'vertical' : 'horizontal'}
+      groupRef={layout.groupRef}
+      defaultLayout={layout.defaultLayout}
+      onLayoutChanged={layout.onLayoutChanged}
       className={css({ flex: '1', minHeight: '0' })}
     >
-      <Panel {...workspaceSizes(narrow)} {...sidebarPanelProps(railOpen)}>
+      <Panel {...workspaceSizes(narrow)} {...railPanel}>
         <ChangeSetRail
           data={data}
           active={active}
@@ -495,8 +501,8 @@ function WorkspacePanels({
           reviewContext={reviewContext}
         />
       </Panel>
-      <PanelResizeHandle className={handle} {...sidebarHandleProps(railOpen)} />
-      <Panel minSize={20}>
+      <Separator className={handle} {...sidebarHandleProps(railOpen)} />
+      <Panel minSize="20%">
         <ChangeSetMainPane
           diff={diff}
           error={diffError}
@@ -508,8 +514,8 @@ function WorkspacePanels({
       </Panel>
       {partner ? (
         <>
-          <PanelResizeHandle className={handle} />
-          <Panel minSize={20}>
+          <Separator className={handle} />
+          <Panel minSize="20%">
             <ChangeSetPane
               diff={partner}
               keyPrefix="changeset.partner"
@@ -519,7 +525,7 @@ function WorkspacePanels({
           </Panel>
         </>
       ) : null}
-    </PanelGroup>
+    </Group>
   );
 }
 
@@ -536,11 +542,13 @@ function ChangeSetWorkspace({
   onOpenLeaf,
   reviewContext,
   railOpen = true,
+  onRailOpen,
   mediaSelector,
 }: {
   // The changed-file list's shared toggle hid it (MIK-R89 v2 rule 8): it stays mounted, out of
   // the row, and the diff takes its width. Narrow, it is the stacked list above the diff.
   railOpen?: boolean;
+  onRailOpen: (next: boolean) => void;
   error: ReviewFailure | null;
   data: TaskChangeset | MasterChangeset | null;
   active: { kind: 'code' | 'memory'; path: string; hasSidecar?: boolean } | null;
@@ -566,6 +574,7 @@ function ChangeSetWorkspace({
     <WorkspacePanels
       narrow={narrow}
       railOpen={railOpen}
+      onRailOpen={onRailOpen}
       data={data}
       active={active}
       diff={diff}
@@ -856,6 +865,7 @@ export function ChangeSetViewer(
       <ReviewFilters context={reviewContext} data={data} filter={filter} onFilter={setFilter} />
       <ChangeSetWorkspace
         railOpen={rail.open}
+        onRailOpen={rail.setOpen}
         error={error}
         data={shown}
         diffError={diffError}

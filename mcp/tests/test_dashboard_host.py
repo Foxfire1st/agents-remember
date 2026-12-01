@@ -14,9 +14,11 @@ import h11
 import pytest
 from agents_remember.cli import dashboard
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import HostObservation
 from agents_remember.serving import daemon
+from agents_remember.serving.paseo import paseo_start
 from agents_remember.serving.paseo.paseo_settings import daemon_settings
-from agents_remember.serving.paseo.paseo_start import HostObservation, ensure_host
+from agents_remember.serving.paseo.paseo_start import ensure_host
 from agents_remember_test_support.testing.waits import HANG_GUARD_SECONDS
 from paseo_runtime_test_support import FakePaseo, free, runtime_settings, write_runtime_block
 
@@ -52,7 +54,7 @@ def args(**overrides):
 def test_status_exit_codes_print_both_and_do_not_start(monkeypatch, tmp_path, capsys):
     cfg = config(tmp_path)
     start = Mock()
-    monkeypatch.setattr(dashboard, "ensure_host", start)
+    monkeypatch.setattr(paseo_start, "ensure_host", start)
     state = SimpleNamespace(
         pid=42,
         host="127.0.0.1",
@@ -72,7 +74,7 @@ def test_status_exit_codes_print_both_and_do_not_start(monkeypatch, tmp_path, ca
             daemon, "probe", lambda root, endpoint=None, alive=alive: (state, alive)
         )
         monkeypatch.setattr(
-            dashboard,
+            paseo_start,
             "observe_host",
             lambda cfg, host_state=host_state: HostObservation(
                 host_state, f"host {host_state}", {}
@@ -91,7 +93,7 @@ def test_adoption_and_autostart_ensure_host_while_stop_does_not(monkeypatch, tmp
     )
     outcome = HostObservation("not running", "host not running", {})
     host = Mock(return_value=outcome)
-    monkeypatch.setattr(dashboard, "ensure_host", host)
+    monkeypatch.setattr(paseo_start, "ensure_host", host)
     monkeypatch.setattr(daemon, "record_host_outcome", Mock())
     assert dashboard._run_daemon_command(args(daemon=True), cfg, 8765) == 3
     host.assert_called_once_with(cfg)
@@ -99,8 +101,7 @@ def test_adoption_and_autostart_ensure_host_while_stop_does_not(monkeypatch, tmp
     monkeypatch.setattr(daemon, "stop", lambda root: "stopped")
     assert dashboard._run_daemon_command(args(stop=True), cfg, 8765) == 0
     host.assert_not_called()
-    monkeypatch.setattr(daemon, "ensure_host", host)
-    daemon._autostart(cfg)
+    daemon._autostart(cfg, host)
     host.assert_called_once_with(cfg)
 
 
@@ -218,7 +219,7 @@ def test_real_background_function_serves_before_host_outcome_and_logs(
         assert actual is cfg and "listen_port_in_use" in line
         finished.set()
 
-    monkeypatch.setattr(dashboard, "ensure_host", pending)
+    monkeypatch.setattr(paseo_start, "ensure_host", pending)
     monkeypatch.setattr(daemon, "read_state", lambda root: None)
     monkeypatch.setattr(daemon, "record_host_outcome", logged)
     dashboard._start_host_background(cfg)

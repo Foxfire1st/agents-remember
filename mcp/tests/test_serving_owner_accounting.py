@@ -210,10 +210,13 @@ class ProductionOwnerClockTests(unittest.IsolatedAsyncioTestCase):
                 observer_root=Path(tmp),
                 clock=lambda: datetime(2026, 10, 13, tzinfo=UTC),
                 # The fake runtime carries the port the real ``_ServingRuntime`` has
-                # (``_app_common.py``: ``usage_read: UsageReadPort | None = None``).
+                # (``_app_common.py``: ``usage_read: UsageRead | None = None``).
                 # Without it the held sweep's call raised AttributeError, was swallowed
                 # by the loop's except, and never accounted a unit (MIK-R206 items 2-4).
                 usage_read=None,
+                # The configured host the held tick reads turn ends from (``host: HostPort |
+                # None = None``); a fake without it fails the same way before the sweep.
+                host=None,
                 # The explainer's application ports are the second optional port the held
                 # loop reads (``_app_common.py``: ``explainer_application: ... = None``);
                 # leaving it off the fake raised AttributeError before the sweep ran.

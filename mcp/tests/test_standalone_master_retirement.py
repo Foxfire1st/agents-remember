@@ -33,6 +33,7 @@ from agents_remember.worktrees.integration import terminal_enclosure_evidence as
 from agents_remember.worktrees.modules.finalize import FinalizeArgs, finalize_result
 from agents_remember.worktrees.task_resolver import archive_completed_root_task
 from agents_remember.worktrees.worktree_contract import WorktreeContract, load_contract
+from task_doc_refusal_test_support import refused
 from test_master_retirement import World
 from test_task_execution_topology import REPOSITORY, _master
 from test_worktree_support import git
@@ -176,13 +177,22 @@ def test_lone_master_refuses_what_a_sprint_or_its_arguments_make_wrong(world):
     contract, ref = lone(world)
     member = world.refs[1]
     before = world.snapshot()
-    with pytest.raises(ValueError, match=r"commanded by sprint.*sprint/task.json.*on that sprint"):
-        _retire_lone_whole(world, "master-b", member)
-    with pytest.raises(ValueError, match=r"outside/task.json, but master.*master-b.*sprint/task"):
-        _retire_lone_whole(world, "outside", member)
+    refused(
+        _retire_lone_whole(world, "master-b", member),
+        r"commanded by sprint.*sprint/task.json.*on that sprint",
+        code="task-doc-refused",
+    )
+    refused(
+        _retire_lone_whole(world, "outside", member),
+        r"outside/task.json, but master.*master-b.*sprint/task",
+        code="task-doc-refused",
+    )
     edge = {"predecessor": ref.model_dump(), "successor": member.model_dump()}
-    with pytest.raises(ValueError, match=r"commanded by no sprint.*without removeEdges"):
-        _retire_lone_whole(world, "outside", ref, removeEdges=[edge])
+    refused(
+        _retire_lone_whole(world, "outside", ref, removeEdges=[edge]),
+        r"commanded by no sprint.*without removeEdges",
+        code="task-doc-refused",
+    )
     assert world.snapshot() == before and contract.task_root.is_dir()
 
 
@@ -210,8 +220,11 @@ def test_lone_master_with_open_work_refuses_without_writes_and_a_pending_cleanup
     )
     write_contract(leaf.contract_path, leaf)
     before = world.snapshot()
-    with pytest.raises(ValueError, match=r"has open work.*worktree directory .*leaf-worktree"):
-        _retire_lone_whole(world, "outside", ref)
+    refused(
+        _retire_lone_whole(world, "outside", ref),
+        r"has open work.*worktree directory .*leaf-worktree",
+        code="task-doc-refused",
+    )
     assert world.snapshot() == before
     leaf_worktree.rmdir()
     assert _retire_lone_whole(world, "outside", ref)["state"] == "retired"
@@ -230,9 +243,9 @@ def test_lone_master_source_drift_before_publication_refuses_before_any_hook(wor
     with (
         patch.object(retirement, "_admit", side_effect=drift),
         patch.object(retirement_shared, "cleanup_review_artifacts") as cleanup,
-        pytest.raises(ValueError, match=r"changed before publication"),
     ):
-        _retire_lone_whole(world, "outside", ref)
+        answer = _retire_lone_whole(world, "outside", ref)
+    refused(answer, r"changed before publication", code="task-doc-refused")
     cleanup.assert_not_called()
     assert contract.task_root.is_dir() and not (world.tasks / "0_archive").exists()
     assert not (contract.task_root / "notes/reports/master-retirement.json").exists()
@@ -243,9 +256,9 @@ def test_lone_master_failed_move_restores_folder_and_removes_its_proof(world):
     before = world.snapshot()
     with (
         patch.object(Path, "rename", side_effect=OSError("disk refused rename")),
-        pytest.raises(ValueError, match=r"task folder and proof were restored"),
     ):
-        _retire_lone_whole(world, "outside", ref)
+        answer = _retire_lone_whole(world, "outside", ref)
+    refused(answer, r"task folder and proof were restored", code="task-doc-refused")
     assert world.snapshot() == before and not (world.tasks / "0_archive").exists()
     assert not (contract.task_root / "notes/reports/master-retirement.json").exists()
 
@@ -259,8 +272,11 @@ def test_lone_master_interrupted_move_resumes_only_for_the_same_request(world):
         _retire_lone_whole(world, "outside", ref)
     proof = contract.task_root / "notes/reports/master-retirement.json"
     kept = proof.read_bytes()
-    with pytest.raises(ValueError, match=r"differs from its retained proof"):
-        _retire_lone_whole(world, "outside", ref, reason="another reason")
+    refused(
+        _retire_lone_whole(world, "outside", ref, reason="another reason"),
+        r"differs from its retained proof",
+        code="task-doc-refused",
+    )
     assert contract.task_root.is_dir() and proof.read_bytes() == kept
     result = _retire_lone_whole(world, "outside", ref)
     assert result["ok"] and result["retirementResumed"] and not contract.task_root.exists()
@@ -312,8 +328,11 @@ def test_lone_master_partial_hook_failure_keeps_the_retirement_and_retries_clean
             {"masterRef": world.refs[1].model_dump()},
         ]
         for changed in changes:
-            with pytest.raises(ValueError):
-                _retire_lone_whole(world, "outside", ref, **changed)
+            refused(
+                _retire_lone_whole(world, "outside", ref, **changed),
+                r"\w",
+                code="task-doc-refused",
+            )
         retry = _retire_lone_whole(world, "outside", ref)
         assert not retry["ok"] and retry["retirementResumed"] and move.call_count == 1
         assert [e["path"] for e in retry["taskArchive"]["reviewArtifacts"]["datasetCopies"]] == []
@@ -497,13 +516,13 @@ def test_any_exception_before_archival_ends_restored_on_both_routes(world, error
         patch.object(Path, "rename", side_effect=error),
         pytest.raises(ValueError, match=r"before archival"),
     ):
-        world.retire()
+        world.retire()  # direct domain caller: the raise is the record's exclusion
     assert world.snapshot() == before and len(world.validate()) == 3
     with (
         patch.object(Path, "rename", side_effect=error),
-        pytest.raises(ValueError, match=r"before archival"),
     ):
-        _retire_lone_whole(world, "outside", ref)
+        answer = _retire_lone_whole(world, "outside", ref)
+    refused(answer, r"before archival", code="task-doc-refused")
     assert world.snapshot() == before and contract.task_root.is_dir()
 
 
@@ -581,8 +600,7 @@ def test_every_generic_route_to_a_retired_row_refuses_naming_the_row(world):
         ),
     ]
     for operation, edit in attempts:
-        with pytest.raises(ValueError, match=pattern):
-            _generic(world, operation, **edit)
+        refused(_generic(world, operation, **edit), pattern, code="task-doc-refused")
         assert world.snapshot() == before, operation
     # set_field cannot reach the rows at all: the field is refused or ignored, never applied.
     with contextlib.suppress(ValueError):

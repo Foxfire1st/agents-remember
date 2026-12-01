@@ -39,6 +39,7 @@ from agents_remember.application.role_launch_context import (
 from agents_remember.cli import role_launch_first_run as first_run
 from agents_remember.cli import role_launch_receipts as bindings
 from agents_remember.cli import role_launch_routes as route
+from agents_remember.cli.role_launch_receipts import _receipt_path, _refuse_reused_request_id
 from agents_remember.errors import RolePreparationError
 from agents_remember.models.role_identity import canonical_role
 
@@ -78,7 +79,7 @@ def admit(
         # the seat it already prepared and prepares nothing again (ruling 887182ab).
         route._refuse_another_starter(receipt_path, request, started_by)
         return Admission(receipt_path=receipt_path, existing=True)
-    route._refuse_reused_request_id(config, receipt_path, request)
+    _refuse_reused_request_id(config, receipt_path, request)
     return Admission(receipt_path=receipt_path, existing=False)
 
 
@@ -102,7 +103,7 @@ def _binding_holds_this_selection(config: McpRuntimeConfig, request: RoleDispatc
 
 def _receipt_address(config: McpRuntimeConfig, request: RoleDispatchRequest) -> Path:
     taskless_id = request.request_id if request.role in TASKLESS_ROLES else None
-    return route._receipt_path(config, request, taskless_id)
+    return _receipt_path(config, request, taskless_id)
 
 
 def _refuse_parentless_violation(request: RoleDispatchRequest) -> None:

@@ -24,6 +24,7 @@ the explainer's ``render``, and only when something is missing.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -33,10 +34,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from agents_remember.canvas.explainer_errors import ExplainerRefused
-from agents_remember.errors import PaseoRuntimeFailure
+from agents_remember.errors import AgentsRememberError, NodeRuntimeFailure
 from agents_remember.kernel.file_lock import LockCapabilityError, exclusive_file_lock
-from agents_remember.kernel.primitives.host_environment import host_environment
 from agents_remember.kernel.primitives.paseo_node_paths import NodeRuntime, product_node, xdg_home
+from agents_remember.models.host.port import host_port
 
 __all__ = [
     "BROWSERS_PATH_ENV",
@@ -57,10 +58,37 @@ __all__ = [
 
 #: The Node module whose ``index.js`` the load imports.
 PLAYWRIGHT_PACKAGE = "playwright"
-#: The one version this build fetches. A checkout pins the same version in its dashboard lock, and
-#: ``mcp/tests/test_explainer_browser.py`` fails when the two drift: the version is the contract,
-#: not a preference, because a release that lost Ubuntu 26.04 support would publish nothing.
-PLAYWRIGHT_VERSION = "1.65.0"
+#: The generated lock the fetched version is read from. It is derived from the dashboard's
+#: ``@playwright/test`` resolution by ``scripts/sync-playwright-version.py``; the dashboard lock is
+#: its one source, because a release that lost Ubuntu 26.04 support would publish nothing,
+#: ``mcp/tests/test_agents_remember_quality.py::test_every_playwright_carrier_uses_the_locked_build``
+#: fails when the module or this file drifts from the lock, and ``.githooks/_gate.sh:214`` runs
+#: ``generated_check playwright-lock``, which reports a stale copy.
+_PLAYWRIGHT_LOCK = (
+    Path(__file__).resolve().parents[1] / "package_data" / "canvas" / "explainer-browser.lock.json"
+)
+
+
+def _locked_playwright_version() -> str:
+    """The one version this build fetches, read from the generated lock beside this module."""
+
+    try:
+        document = json.loads(_PLAYWRIGHT_LOCK.read_text(encoding="utf-8"))
+        version = document["version"]
+    except (OSError, ValueError, KeyError) as error:
+        raise AgentsRememberError(
+            f"the generated Playwright lock {_PLAYWRIGHT_LOCK.as_posix()} cannot be read: {error}; "
+            "run scripts/sync-playwright-version.py"
+        ) from error
+    if not isinstance(version, str) or not version:
+        raise AgentsRememberError(
+            f"the generated Playwright lock {_PLAYWRIGHT_LOCK.as_posix()} names no version; "
+            "run scripts/sync-playwright-version.py"
+        )
+    return version
+
+
+PLAYWRIGHT_VERSION = _locked_playwright_version()
 #: The browser build the load launches.
 BROWSER_NAME = "chromium"
 #: The variable a user sets to name a module of their own. Never overridden, never replaced.
@@ -108,12 +136,12 @@ def run_bounded(
 ) -> CommandResult:
     """Run one bounded child here, in the canvas tier, and capture its output.
 
-    The environment is the host's with a session identity stripped (the kernel's rule), plus the
-    names this fetch adds for its own child alone. A missing executable and a child that runs out of
+    The environment is this process's with the agent host's session identity stripped (the host
+    names it), plus the names this fetch adds for its own child alone, added after the strip. A missing executable and a child that runs out of
     time are answers, not exceptions: the caller turns them into the two named failures.
     """
 
-    env = host_environment(os.environ)
+    env = host_port().child_environment(os.environ)
     if environment is not None:
         env.update(environment)
     if len(argv) > 1 and str(argv[1]).endswith("/npm/bin/npm-cli.js"):
@@ -243,7 +271,7 @@ def node_executable() -> str:
 
     try:
         runtime = product_node()
-    except PaseoRuntimeFailure:
+    except NodeRuntimeFailure:
         return "node"
     return runtime.node.as_posix() if runtime.node.is_file() else "node"
 
@@ -359,7 +387,7 @@ def _product_runtime() -> NodeRuntime:
 
     try:
         runtime = product_node()
-    except PaseoRuntimeFailure as error:
+    except NodeRuntimeFailure as error:
         raise ExplainerRefused(
             "browser-fetch-refused",
             f"Playwright {PLAYWRIGHT_VERSION} and its Chromium are missing, and this installation "

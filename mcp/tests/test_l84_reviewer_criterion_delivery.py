@@ -15,12 +15,13 @@ from typing import Any
 
 from agents_remember.application.agent_binding import AgentBinding, read_agent_binding
 from agents_remember.application.skill_resources.provider import shipped_composition_corpus
-from agents_remember.cli.paseo_role_tools import send_role_message, start_leaf_set, start_role
+from agents_remember.cli import role_launch_routes
+from agents_remember.cli.paseo_role_tools import send_role_message, start_leaf_set
 from agents_remember.cli.role_launch_receipts import _read_receipt, _receipt_path
-from agents_remember.models.role_agents import RoleMessageCall, RoleStartCall, RoleStartSetCall
+from agents_remember.models.role_agents import RoleMessageCall, RoleStartSetCall
 from agents_remember.models.role_launcher import LauncherRole, RoleSelection
 from agents_remember.tasks import read_task_doc
-from role_first_message_support import FirstMessageMatrixBase
+from role_first_message_support import FIXTURE_HARNESSES, FirstMessageMatrixBase
 from test_worktree_sync import git
 
 
@@ -76,27 +77,26 @@ class ReviewerCriterionDeliveryTests(FirstMessageMatrixBase):
     def _start_manager(
         self,
     ) -> tuple[dict[str, Any], dict[str, Any], dict[str, str], AgentBinding]:
-        # A genuine public Manager start mints the caller, its native receipt and environment.
-        manager_call = RoleStartCall(
-            role="manager",
-            request_id=uuid.uuid4(),
-            sprint_document_ref=self.sprint_ref,
-            master_document_ref=self.master_ref,
-        )
-        manager_answer = start_role(self.config, manager_call, environment={})
-        self.assertTrue(manager_answer.get("ok"), manager_answer)
+        # A genuine public Manager start runs through the launcher's dispatch route, which mints
+        # the caller, its native receipt and environment. The role-start tool is role-only now:
+        # an unbound tool server is refused there, so the launcher path is the public starter.
+        manager_request = self.request("manager", FIXTURE_HARNESSES[0])
+        manager_response = role_launch_routes._start_execution(self.config, manager_request)
+        manager_answer = json.loads(bytes(manager_response.body))
+        self.assertEqual(manager_response.status_code, 200, manager_answer)
         self.assertEqual(manager_answer["status"], "running")
+        self.assertEqual(manager_answer["requestId"], str(manager_request.request_id))
+        self.assertEqual(manager_answer["role"], "manager")
         manager = self._role_receipt("manager")
         self.assertTrue(manager["toolServer"]["applied"])
         environment = manager["toolServer"]["environment"]
         binding = read_agent_binding(environment)
         assert binding is not None
         self.assertEqual(binding.role, "manager")
-        self.assertEqual(binding.agent_id, manager_answer["agentId"])
         self.assertEqual(binding.agent_id, manager["agentId"])
         self.assertEqual(binding.agent_id, manager["execution"]["agentId"])
         self.assertNotIn("replayRequest", manager)
-        self.assertEqual(binding.request_id, str(manager_call.request_id))
+        self.assertEqual(binding.request_id, str(manager_request.request_id))
         self.assertEqual(binding.request_id, manager["requestId"])
         self.assertEqual(binding.report_path, manager["report"]["path"])
         self.assertEqual(binding.sprint_ref, self.sprint_ref)

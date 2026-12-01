@@ -5,7 +5,30 @@ import { afterEach } from "vitest";
 import { configure } from "@testing-library/react";
 import { detachInFlightReads } from "../data/abortableRead";
 
+// Node >=25 defines `localStorage`/`sessionStorage` on globalThis as accessors that return
+// undefined unless `--localstorage-file` is set. Vitest's jsdom environment copies a window
+// property onto the test global only when the name is absent there, so on Node 26 the DOM
+// storages never arrive and `window.localStorage` is undefined even though jsdom provides it.
+// Re-install jsdom's own Storage objects before any test module imports them.
+type JsdomHost = { jsdom?: { window: Window } };
+const jsdomWindow = (globalThis as unknown as JsdomHost).jsdom?.window;
+if (jsdomWindow) {
+  for (const name of ["localStorage", "sessionStorage"] as const) {
+    Object.defineProperty(globalThis, name, {
+      value: jsdomWindow[name],
+      configurable: true,
+      writable: true,
+    });
+  }
+}
+
 configure({ asyncUtilTimeout: 20_000 });
+
+// jsdom omits object URLs. Vitest's compat shim for them reads a private Blob field that jsdom 31
+// renamed, so createObjectURL throws for a jsdom Blob; the tray's thumbnail needs only a stable URL.
+let objectUrlCount = 0;
+URL.createObjectURL = () => `blob:jsdom/${(objectUrlCount += 1)}`;
+URL.revokeObjectURL = () => {};
 
 // Identical reads in flight are shared process-wide (data/abortableRead.ts `sharedRead`). A test's
 // unsettled stub must never be joined by the next test's read of the same URL.

@@ -70,8 +70,9 @@ from agent_evals.artifacts import json_digest
 from agent_evals.graders.helpers import HelperObservation, grade_helpers
 from agent_evals.package_budget import DiskPackageContext, fit_package
 from agent_evals.regrade import _retained_capture
-from agents_remember.cli.paseo_bridge import BRIDGE_TIMEOUT, PaseoBridgeFailure
+from agents_remember.cli.paseo_bridge import PaseoBridgeFailure
 from agents_remember.errors import AuthorityError
+from agents_remember.kernel.primitives.control_vocabulary import BRIDGE_TIMEOUT
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember_test_support.testing.waits import HANG_GUARD_SECONDS
 

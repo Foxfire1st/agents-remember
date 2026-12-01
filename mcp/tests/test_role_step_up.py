@@ -19,9 +19,10 @@ from agents_remember.application.task_docs.task_doc_tools import (
 )
 from agents_remember.application.task_docs.task_review_step_up import with_review_step_up
 from agents_remember.cli import (
-    paseo_catalog,
+    paseo_catalog_reader,
     role_launch_preparation,
     role_launch_routes,
+    role_start_execution,
     role_step_up_decisions,
     role_step_up_runtime,
 )
@@ -234,7 +235,7 @@ def test_step_up_catalog_provenance_and_unoffered_choice(tmp_path: Path) -> None
         "stepUp": {"model": "gpt-b", "mode": None},
     }
     selected = select_step_up(defaults, None, reason="Use a different configured model.")
-    with patch.object(paseo_catalog, "bridge_call", FakeBridge(CATALOG)):
+    with patch.object(paseo_catalog_reader, "bridge_call", FakeBridge(CATALOG)):
         agent, options = resolve_agent_selection(config, selected, HARNESS_ORDER, None)
         assert agent == "codex"
         assert options["model"] == "gpt-b"
@@ -621,6 +622,7 @@ def test_unreadable_review_launches_base_with_warning(launch_world, review) -> N
     world.leaf.path.write_text(json.dumps(raw))
     before = world.leaf.path.read_bytes()
     world.replace(role_launch_routes, "resolve_role_launch_context", resolve_role_launch_context)
+    world.replace(role_start_execution, "resolve_role_launch_context", resolve_role_launch_context)
     world.replace(
         role_launch_preparation, "resolve_role_launch_context", resolve_role_launch_context
     )

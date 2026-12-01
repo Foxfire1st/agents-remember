@@ -30,7 +30,11 @@ from typing import Any
 from agents_remember.cli import role_launch_receipts, role_launch_routes
 from agents_remember.cli.dashboard import serving_collaborators
 from agents_remember.controlplane.held_store_discovery import EXECUTIONS_DIRECTORY
-from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig, load_config
+from agents_remember.kernel.primitives.runtime_config import (
+    McpRuntimeConfig,
+    configured_paseo_runtime,
+    load_config,
+)
 from agents_remember.models.role_launcher import RoleLauncherOptionsRequest
 from agents_remember.serving.app import create_app
 from agents_remember.serving.projector import ProjectionCadence
@@ -50,18 +54,18 @@ SRC = "mcp/src/agents_remember/"
 ALLOWED_IDENTIFIERS: dict[str, tuple[str, ...]] = {
     # A regex anchor cache in the pinned Shiki bundle: the letters cross the two
     # words, not a host name. Keep the upstream bytes and kit manifest unchanged.
-    "_anchorCache": (SRC + "package_data/canvas/kit/shiki/4.5.0/shiki-kit.js",),
-    "_buildAnchorCache": (SRC + "package_data/canvas/kit/shiki/4.5.0/shiki-kit.js",),
-    # Upstream bytes of the Paseo 0.16 fixture, claude agent.js: the letters cross the two
+    "_anchorCache": (SRC + "package_data/canvas/kit/shiki/4.6.0/shiki-kit.js",),
+    "_buildAnchorCache": (SRC + "package_data/canvas/kit/shiki/4.6.0/shiki-kit.js",),
+    # Upstream bytes of the Paseo 0.17 fixture, claude agent.js: the letters cross the two
     # words Descriptor and Cache, not a host name. Keep the upstream bytes unchanged.
     "importDescriptorCache": (
-        SRC + "package_data/paseo_plugin/server/fixtures/paseo-0-16/@getpaseo/server/dist/server/"
+        SRC + "package_data/paseo_plugin/server/fixtures/paseo-0-17/@getpaseo/server/dist/server/"
         "server/agent/providers/claude/agent.js",
     ),
-    # Upstream bytes of the Paseo 0.16 fixture, cursor-acp-agent.js: the letters cross the two
+    # Upstream bytes of the Paseo 0.17 fixture, cursor-acp-agent.js: the letters cross the two
     # words Cursor and Catalog, not a host name. Keep the upstream bytes unchanged.
     "resolveCursorCatalogModels": (
-        SRC + "package_data/paseo_plugin/server/fixtures/paseo-0-16/@getpaseo/server/dist/server/"
+        SRC + "package_data/paseo_plugin/server/fixtures/paseo-0-17/@getpaseo/server/dist/server/"
         "server/agent/providers/cursor-acp-agent.js",
     ),
     "_CuratorCandidateInputs": (
@@ -395,7 +399,7 @@ class LeftoverSettingsBlockTests(unittest.TestCase):
             document = settings_document(root)
             path.write_text(json.dumps(document), encoding="utf-8")
             without = load_config(path)
-            self.assertIsNotNone(without.paseo_runtime)
+            self.assertIsNotNone(configured_paseo_runtime(without))
             leftovers: dict[str, Any] = {
                 "the block as the previous line documented it": {
                     "runtimeRoot": "/opt/previous-host/source",

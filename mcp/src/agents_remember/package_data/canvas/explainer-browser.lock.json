@@ -1,0 +1,8 @@
+{
+  "schema": "ar-explainer-browser-lock/v1",
+  "source": "dashboard/package-lock.json",
+  "package": "playwright",
+  "version": "1.65.1",
+  "resolved": "https://registry.npmjs.org/playwright/-/playwright-1.65.1.tgz",
+  "integrity": "sha512-vJ1FuoOrNwOKHUIVEvSt3jT1L+wjjDpwhwIstKtfvTh8XIG4FG4bIFuvNdMxi81LGfAhUgUZleVFaOLY4RIUUw=="
+}

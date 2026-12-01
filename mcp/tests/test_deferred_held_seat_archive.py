@@ -10,9 +10,11 @@ from unittest.mock import patch
 
 import pytest
 from agents_remember.application import worktree_tools
+from agents_remember.cli import paseo_bridge
 from agents_remember.cli import role_launch_archive as archive
-from agents_remember.cli.paseo_bridge import DAEMON_UNREACHABLE, PaseoBridgeFailure
+from agents_remember.cli.paseo_bridge import PaseoBridgeFailure
 from agents_remember.controlplane.held_store_layout import HeldMessage, hold_message, store_path_for
+from agents_remember.kernel.primitives.control_vocabulary import DAEMON_UNREACHABLE
 from agents_remember.worktrees.modules.finalize import FinalizeArgs, finalize_result
 from agents_remember.worktrees.services import bind_worktree_services, worktree_services
 from test_leaf_agent_archive import LeafAgentArchiveTests
@@ -40,7 +42,7 @@ class DeferredHeldSeatArchiveTests(LeafAgentArchiveTests):
             replace(worktree_services(), leaf_agent_archive=archive.LeafAgentArchive(self.config))
         )
         with patch.object(
-            archive,
+            paseo_bridge,
             "bridge_call",
             side_effect=PaseoBridgeFailure(DAEMON_UNREACHABLE, "Host stopped."),
         ) as host:
@@ -75,7 +77,7 @@ class DeferredHeldSeatArchiveTests(LeafAgentArchiveTests):
                     ),
                 )
                 with patch.object(
-                    archive,
+                    paseo_bridge,
                     "bridge_call",
                     side_effect=PaseoBridgeFailure(DAEMON_UNREACHABLE, "Host stopped."),
                 ) as host:
@@ -106,7 +108,7 @@ class DeferredHeldSeatArchiveTests(LeafAgentArchiveTests):
         contract, config, receipt_path, agent_id = self._native_terminal_receipt(landed=True)
         self._convert_to_deferred_held(receipt_path, held_open_pending=True)
         with patch.object(
-            archive,
+            paseo_bridge,
             "bridge_call",
             side_effect=PaseoBridgeFailure(DAEMON_UNREACHABLE, "Host stopped."),
         ) as host:

@@ -48,7 +48,7 @@ from canvas_host_test_support import packet as host_packet
 from explainer_server_test_support import World, _call, _server, _world
 
 KIT_AR_VIDEO = "kit/ar-video/23fd71bf/ar-video-vocabulary.js"
-KIT_SHIKI_CSS = "kit/shiki/4.5.0/magic-move.css"
+KIT_SHIKI_CSS = "kit/shiki/4.6.0/magic-move.css"
 
 
 def _write_claimed_html(draft_dir: Path, body: str, *, head: str = "", tail: str = "") -> Path:
@@ -468,7 +468,7 @@ def test_render_refuses_publish_when_kit_licence_notice_is_missing(
 
     temp_kit = tmp_path / "temp-kit"
     shutil.copytree(KIT_ROOT, temp_kit)
-    (temp_kit / "shiki" / "4.5.0" / "LICENSE").unlink()
+    (temp_kit / "shiki" / "4.6.0" / "LICENSE").unlink()
     monkeypatch.setattr(kit, "KIT_ROOT", temp_kit)
     monkeypatch.setattr(kit_references, "KIT_ROOT", temp_kit)
 
@@ -481,7 +481,7 @@ def test_render_refuses_publish_when_kit_licence_notice_is_missing(
     # The draft carries the verified shipped CSS file itself, so static readiness alone passes.
     carried_css = draft_dir / KIT_SHIKI_CSS
     carried_css.parent.mkdir(parents=True, exist_ok=True)
-    carried_css.write_bytes((temp_kit / "shiki" / "4.5.0" / "magic-move.css").read_bytes())
+    carried_css.write_bytes((temp_kit / "shiki" / "4.6.0" / "magic-move.css").read_bytes())
 
     rendered = _call(_server(world), "render")
     assert rendered["publication"]["state"] == "refused", rendered

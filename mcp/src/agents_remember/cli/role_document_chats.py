@@ -29,7 +29,6 @@ from agents_remember.canvas.explainer_state import (
     read_binding,
 )
 from agents_remember.canvas.paths import PathRefused
-from agents_remember.cli.paseo_status import read_agent
 from agents_remember.cli.role_agent_override import FREE_AGENT_ROLE
 from agents_remember.cli.role_answers import alias_response
 from agents_remember.cli.role_launch_receipts import (
@@ -39,6 +38,7 @@ from agents_remember.cli.role_launch_receipts import (
     _taskless_execution_receipts,
 )
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import host_port
 from agents_remember.models.role_identity import canonical_role
 from agents_remember.models.role_launcher import RoleResultRequest, RoleSelection
 from agents_remember.models.task_document_ref import TaskDocumentRef
@@ -238,7 +238,11 @@ def _hosted_agent_id(record: dict[str, Any]) -> str | None:
     """The agent of a kept launch record that the host can show in a workspace, else ``None``."""
 
     host = record["execution"]
-    if host.get("kind") != "paseo-agent" or not host.get("agentId") or not host.get("workspaceId"):
+    if (
+        not host_port().owns_execution(host)
+        or not host.get("agentId")
+        or not host.get("workspaceId")
+    ):
         return None
     return host["agentId"]
 
@@ -294,7 +298,7 @@ def document_chats(
             index += 1
             continue
         asked.append(agent_id)
-        reading = read_agent(config, agent_id)
+        reading = host_port().read_seat(config, agent_id)
         if not reading.reachable:
             return {"agents": [], "detail": reading.unreachable_reason, "unavailable": True}
         if not reading.found or reading.archived:
@@ -335,7 +339,7 @@ def _explainer_agents(config: McpRuntimeConfig, selection: RoleSelection) -> lis
     if found is None:
         return []
     environment, binding = found
-    reading = read_agent(config, environment.agent)
+    reading = host_port().read_seat(config, environment.agent)
     if not reading.reachable or not reading.found or reading.archived:
         return []
     return [_explainer_agent(ref, environment, binding)]

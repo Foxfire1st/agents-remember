@@ -39,8 +39,9 @@ from agent_evals.trials import (
     prepare_case_grade,
     run_trials,
 )
-from agents_remember.cli.paseo_bridge import BRIDGE_TIMEOUT, PaseoBridgeFailure
+from agents_remember.cli.paseo_bridge import PaseoBridgeFailure
 from agents_remember.errors import AuthorityError
+from agents_remember.kernel.primitives.control_vocabulary import BRIDGE_TIMEOUT
 
 RUBRIC = [
     "Every named false current claim in all three cards and paired properties is withdrawn; true retained behavior remains.",

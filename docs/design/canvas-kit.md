@@ -17,22 +17,22 @@ names none is still a valid page. The machine-readable form of everything below 
 
 | Entry | Pinned version | License | License quotation (read from the shipped file) | Bytes | What it is for |
 | --- | --- | --- | --- | ---: | --- |
-| Shiki with `@shikijs/magic-move` | `4.5.0` | MIT | “Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction” | 725,730 | Offline syntax highlighting (javascript, typescript, json, bash, python; github-dark and github-light) and code-to-code morphing through the `<shiki-magic-move>` web component, plus its stylesheet |
+| Shiki with `@shikijs/magic-move` | `4.6.0` | MIT | “Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction” | 727,514 | Offline syntax highlighting (javascript, typescript, json, bash, python; github-dark and github-light) and code-to-code morphing through the `<shiki-magic-move>` web component, plus its stylesheet |
 | Motion Canvas | `3.17.2` | MIT | “Copyright (c) 2022 motion-canvas” | 189,896 | Keyframed vector scenes: `Player`, `PlaybackManager`, `Stage`, the 2D node tree (`Rect`, `Txt`, `Layout`, `Node`, `View2D`), the easing set, and a thin adapter (`scene`, `createKit`, `renderFrame`, `paint`) that renders a frame without a project file or the editor |
 | OpenGenerativeUI (its repository's name: OpenIntelligentUI) | `0.1.0-8391a94` | MIT | “Copyright (c) Atai Barkai” | 18,604 | The design system for generated panels: theme tokens (light and dark), SVG diagram classes, form-control styles, first-render stagger, and the generation skill text (the export `OPEN_GEN_UI_DESIGN_SKILL`: design instructions for a model that writes a panel) |
 | ar-video vocabulary | `23fd71bf` | own material (no license file; not third-party) | — (no third-party license to quote) | 12,416 | The project's own `ar-video` repository, a private repository whose code draws a film of the project frame by frame, reduced to a dependency-free ESM module (`col()`, the easing/arithmetic set, the Canvas2D perspective camera `Proj` with fog, `orbit`, `orbitKeys`, `strokeSegs`, `curveSegs`, `spark`) and `VOCABULARY.md` |
 
-Total, entries and dependency license texts: **946,646 bytes**. With `manifest.json` (18,978 bytes),
-the shipped directory is **965,624 bytes**.
+Total, entries and dependency license texts: **948,430 bytes**. With `manifest.json` (18,978 bytes),
+the shipped directory is **967,408 bytes**.
 
 Per-entry files:
 
 | Path | Bytes |
 | --- | ---: |
-| `shiki/4.5.0/shiki-kit.js` | 684,647 |
-| `shiki/4.5.0/magic-move.css` | 1,149 |
-| `shiki/4.5.0/LICENSE` | 1,121 |
-| `shiki/4.5.0/LICENSES/` (26 files, one per bundled package) | 38,813 |
+| `shiki/4.6.0/shiki-kit.js` | 686,436 |
+| `shiki/4.6.0/magic-move.css` | 1,149 |
+| `shiki/4.6.0/LICENSE` | 1,121 |
+| `shiki/4.6.0/LICENSES/` (26 files, one per bundled package) | 38,808 |
 | `motion-canvas/3.17.2/motion-canvas-kit.js` | 184,268 |
 | `motion-canvas/3.17.2/LICENSE` | 1,070 |
 | `motion-canvas/3.17.2/LICENSES/` (3 files) | 4,558 |
@@ -51,7 +51,7 @@ if it stops occurring in it. The files show two things that a field alone hides:
 
 - **`diff-match-patch-es@2.0.1` is Apache-2.0**, not MIT. Its `LICENSE` begins “Apache License /
   Version 2.0, January 2004”. It is inside the Shiki bundle (Magic Move's token diff), so its
-  license is shipped as `shiki/4.5.0/LICENSES/diff-match-patch-es.txt`. Apache-2.0 is permissive and
+  license is shipped as `shiki/4.6.0/LICENSES/diff-match-patch-es.txt`. Apache-2.0 is permissive and
   passes on with attribution; the entry as a whole is therefore *MIT with one Apache-2.0
   dependency*, not “MIT only”.
 - **`chroma-js@2.4.2` declares `(BSD-3-Clause AND Apache-2.0)`**. Its complete shipped
@@ -73,13 +73,13 @@ from the referring file lands under `kit/<library>/<version>/...` at the revisio
 `./kit/...` from a root-level script or `../kit/...` from a nested file such as `sub/app.js`):
 
 ```html
-<link rel="stylesheet" href="kit/shiki/4.5.0/magic-move.css">
+<link rel="stylesheet" href="kit/shiki/4.6.0/magic-move.css">
 <script type="module" src="page.js"></script>
 ```
 
 ```js
 // page.js — every import resolves inside the same revision
-import { createHighlighter } from './kit/shiki/4.5.0/shiki-kit.js'
+import { createHighlighter } from './kit/shiki/4.6.0/shiki-kit.js'
 import { col, Proj, orbit, strokeSegs, curveSegs, v3 } from './kit/ar-video/23fd71bf/ar-video-vocabulary.js'
 
 const highlighter = await createHighlighter()
@@ -148,7 +148,7 @@ explainer workspace when the workspace is built or updated:
 - **`package_data/canvas/starters/`** (copied into the workspace as `starters/`): `README.md` (kit
   reference rules, kit patterns, technique slugs, and accessibility baseline) plus four
   standalone passing starters, one for each kit library:
-  - `shiki-magic-move/` (`code-morph`, Shiki `4.5.0`): Before/After segmented switch,
+  - `shiki-magic-move/` (`code-morph`, Shiki `4.6.0`): Before/After segmented switch,
     `<shiki-magic-move>` token transition, and still form showing both snippets, before above after.
   - `motion-canvas-step-through/` (`step-through`, Motion Canvas `3.17.2`): four-step keyframed 2D
     canvas scene via `createKit`, `renderFrame`, and `paint`, deactivating `Player`'s idle loop

@@ -14,6 +14,7 @@ from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from agents_remember.application.tool_progress import transition_phase
 from agents_remember.kernel.memory_mode import Topology
 from agents_remember.kernel.primitives.gate_policy import (
     DEFAULT_GATE_POLICY,
@@ -108,6 +109,7 @@ class WorktreeArgs:
 
 
 def report_operation_progress(args: WorktreeArgs, phase: str, **evidence: object) -> None:
-    """Advance the plane-owned operation when this call carries one."""
+    """Advance the plane-owned operation when this call carries one, and report the phase."""
+    transition_phase(phase)
     if args.operation_progress is not None:
         args.operation_progress(phase, evidence)

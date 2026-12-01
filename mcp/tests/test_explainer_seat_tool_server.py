@@ -11,6 +11,8 @@ import json
 from pathlib import Path
 
 import pytest
+from agents_remember.canvas.explainer_paths import INSTRUCTIONS_DIRECTORY, SEAT_PROVENANCE_FILE
+from agents_remember.cli import explainer_seat_launch as seat_launch
 from agents_remember.cli import paseo_explainer_host as host_module
 from agents_remember.cli.paseo_bridge import PaseoBridgeFailure
 from agents_remember.cli.paseo_launch import forwarder_file
@@ -36,7 +38,7 @@ def test_an_adopted_seat_records_the_tool_server_its_creation_recorded_and_no_ot
         return {"agent": {"id": "agent-1", "provider": "claude", "workspaceId": "w1"}}
 
     monkeypatch.setattr(host_module, "bridge_call", bridge)
-    monkeypatch.setattr(host_module, "qualified_launch", lambda _config, _repo: ("claude", {}))
+    monkeypatch.setattr(seat_launch, "qualified_launch", lambda _config, _repo: ("claude", {}))
     plain = ["/usr/bin/python3", "-P", "-m", "agents_remember.mcp", "--config", "/s.json"]
     forwarded = ["/usr/bin/python3", "-I", "-S", "/b/agents_remember/mcp/seat/forwarder.py"]
     created = {
@@ -49,7 +51,7 @@ def test_an_adopted_seat_records_the_tool_server_its_creation_recorded_and_no_ot
     }
     for case, (tool_server, planned) in created.items():
         workspace = _workspace(tmp_path / case)
-        record = workspace / host_module.INSTRUCTIONS_DIRECTORY / host_module.PROVENANCE_FILE
+        record = workspace / INSTRUCTIONS_DIRECTORY / SEAT_PROVENANCE_FILE
         record.parent.mkdir()
         record.write_text(json.dumps({"agentId": "agent-1", "toolServer": tool_server}))
 
@@ -110,10 +112,10 @@ def test_a_seat_held_after_a_cancel_or_resume_keeps_its_creations_command(
         }
 
     monkeypatch.setattr(host_module, "bridge_call", bridge)
-    monkeypatch.setattr(host_module, "qualified_launch", lambda _config, _repo: ("claude", {}))
+    monkeypatch.setattr(seat_launch, "qualified_launch", lambda _config, _repo: ("claude", {}))
     plain = ["/usr/bin/python3", "-P", "-m", "agents_remember.mcp", "--config", "/s.json"]
     workspace = _workspace(tmp_path)
-    record = workspace / host_module.INSTRUCTIONS_DIRECTORY / host_module.PROVENANCE_FILE
+    record = workspace / INSTRUCTIONS_DIRECTORY / SEAT_PROVENANCE_FILE
     record.parent.mkdir()
     record.write_text(json.dumps({"agentId": "agent-1", "toolServer": {"command": plain}}))
     host = _host(tmp_path, bridge=bridge)

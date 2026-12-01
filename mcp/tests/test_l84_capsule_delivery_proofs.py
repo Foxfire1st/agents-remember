@@ -31,7 +31,11 @@ from agents_remember.cli.role_brief_message import SHARED_BLOCK_HEADING
 from agents_remember.cli.role_instruction_details import compose_launch_instructions
 from agents_remember.cli.role_instruction_links import compact_skill_uri_links
 from agents_remember.cli.role_launch_preparation import RoleHandoverRequest
-from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig, load_config
+from agents_remember.kernel.primitives.runtime_config import (
+    McpRuntimeConfig,
+    configured_paseo_runtime,
+    load_config,
+)
 from agents_remember.mcp.registration.knowledge import register_knowledge_tools
 from agents_remember.models.role_agents import RoleStartCall
 from agents_remember.models.role_capsules.manifest_derived import compose_manifest
@@ -691,7 +695,7 @@ class PrerequisiteSyncCuratorTests(RoleToolsTestCase):
             write_task_doc(path.parent, TaskDocument.model_validate(document))
             self.assertTrue(path.is_file(), path)
         config_path = self.config.config_path
-        host = self.config.paseo_runtime
+        host = configured_paseo_runtime(self.config)
         settings = json.loads(config_path.read_text(encoding="utf-8"))
         host_block = settings["paseoRuntime"]
         settings.update(
@@ -722,7 +726,7 @@ class PrerequisiteSyncCuratorTests(RoleToolsTestCase):
             repository_identity(configured.memory_root),
             repository_identity(contract.memory_repo_path),
         )
-        self.assertEqual(self.config.paseo_runtime, host)
+        self.assertEqual(configured_paseo_runtime(self.config), host)
         self.assertEqual(
             json.loads(config_path.read_text(encoding="utf-8"))["paseoRuntime"], host_block
         )

@@ -21,6 +21,7 @@ from agents_remember.cli import dashboard_daemon
 from agents_remember.kernel.primitives.runtime_config import ConfigError
 from agents_remember.models.build_currentness import BuildCurrentnessPayload
 from agents_remember.models.core import ServingBuildPayload
+from agents_remember.models.host.port import HostObservation
 from agents_remember.serving import _app_routes, daemon, daemon_identity, daemon_processes
 from agents_remember.serving.app import LiveProjectionInputs, create_app
 from agents_remember.serving.daemon_identity import DashboardIdentity
@@ -327,7 +328,7 @@ def test_repeated_status_prints_served_first_seen_time(tmp_path, monkeypatch, ca
     args = argparse.Namespace(sim=False, reload=False, status=True, host=state.host)
 
     def host(config):
-        return dashboard_daemon.HostObservation("running", "host ready", {})
+        return HostObservation("running", "host ready", {})
 
     expected = (
         "dashboard build: installed stale; loaded loaded; installed new; "

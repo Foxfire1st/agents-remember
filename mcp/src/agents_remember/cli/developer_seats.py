@@ -35,11 +35,11 @@ from typing import Any
 from fastapi import FastAPI, Query
 from fastapi.responses import JSONResponse
 
-from agents_remember.cli.paseo_status import read_live_agents
 from agents_remember.cli.role_document_chat_tree import _read_record, _Reading
 from agents_remember.cli.role_document_chats import _hosted_agent_id
 from agents_remember.controlplane.held_store_discovery import EXECUTIONS_DIRECTORY
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import host_port
 from agents_remember.models.role_identity import canonical_role
 from agents_remember.models.task_document_ref import TaskDocumentRef
 from agents_remember.tasks.document_refs import TaskDocumentRefError, TaskDocumentTopology
@@ -184,7 +184,7 @@ def _seat_record(path: Path, kept: dict[str, Any] | None) -> SeatRecord | None:
 def seat_list(config: McpRuntimeConfig, offset: int) -> dict[str, Any]:
     """One page of the live AR seats, sorted by task, role and start time."""
 
-    live = read_live_agents(config)
+    live = host_port().read_live_seats(config)
     if not live.reachable:
         return {"state": "unavailable", "detail": live.unreachable_reason or "host unreachable"}
     walk = walk_seats(config)

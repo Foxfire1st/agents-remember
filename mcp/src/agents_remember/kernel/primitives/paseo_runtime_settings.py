@@ -17,10 +17,9 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from agents_remember.errors import AgentsRememberError
-from agents_remember.kernel.primitives.paseo_host_contract import (
-    EXTRA_ARGS_PROVIDER_IDS,
-    PASEO_VERSION,
-)
+from agents_remember.kernel._agentic_settings_core import EXTRA_ARGS_PROVIDER_IDS
+from agents_remember.kernel.primitives.control_vocabulary import HOST_NOT_CONFIGURED
+from agents_remember.kernel.primitives.paseo_host_contract import PASEO_VERSION
 from agents_remember.kernel.primitives.user_settings_location import (
     UserSettingsLocationError,
     user_settings_path,
@@ -52,7 +51,7 @@ class PaseoRuntimeSettingsError(AgentsRememberError):
 class PaseoRuntimeNotConfigured(AgentsRememberError):
     """The settings carry no paseoRuntime block; the message names that state."""
 
-    code = "paseo_runtime_not_configured"
+    code = HOST_NOT_CONFIGURED
 
 
 @dataclass(frozen=True)

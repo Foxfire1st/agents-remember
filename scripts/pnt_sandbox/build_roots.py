@@ -120,7 +120,10 @@ def resolve_roots(config_path: str) -> dict[str, Any]:
     already. Imports are local so that a build whose modules moved is reported root by root.
     """
     import agents_remember  # noqa: PLC0415
-    from agents_remember.kernel.primitives.runtime_config import load_config  # noqa: PLC0415
+    from agents_remember.kernel.primitives.runtime_config import (  # noqa: PLC0415
+        configured_paseo_runtime,
+        load_config,
+    )
 
     found = _Roots()
     report: dict[str, Any] = {
@@ -151,7 +154,7 @@ def resolve_roots(config_path: str) -> dict[str, Any]:
     _launch_roots(found, config)
     for repo_id in sorted(config.repositories):
         _repository_roots(found, config, repo_id)
-    paseo = config.paseo_runtime
+    paseo = configured_paseo_runtime(config)
     if paseo is not None:
         found.add("paseoRuntime.home", lambda: paseo.home)
         found.add("paseoRuntime.installPrefix", lambda: paseo.install_prefix)

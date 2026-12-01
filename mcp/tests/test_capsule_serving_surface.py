@@ -221,34 +221,34 @@ async def _drive_exchange(parameters: StdioServerParameters) -> dict[str, Any]:
 
     observed: dict[str, Any] = {}
     with open(os.devnull, "w") as devnull:
-        async with stdio_client(parameters, errlog=devnull) as (read, write):
-            async with ClientSession(read, write) as session:
-                initialized = await session.initialize()
-                observed["capabilities"] = initialized.capabilities.model_dump(
-                    mode="json", exclude_none=True
-                )
-                listed = await session.list_resources()
-                observed["resources"] = [str(item.uri) for item in listed.resources]
-                observed["resourceNames"] = {str(item.uri): item.name for item in listed.resources}
-                observed["resourceMeta"] = {
-                    str(item.uri): item.meta or {} for item in listed.resources
-                }
-                index = await session.read_resource(INDEX_URI)
-                observed["index"] = index.contents[0].text  # type: ignore[union-attr]
-                observed["indexMime"] = index.contents[0].mime_type
-                for label, uri in (("body", _skill_uri()), ("guide", _guide_uri())):
-                    content = (await session.read_resource(uri)).contents[0]
-                    observed[label] = content.text  # type: ignore[union-attr]
-                    observed[f"{label}Mime"] = content.mime_type
-                    observed[f"{label}Meta"] = content.meta or {}
-                try:
-                    await session.read_resource("skill://agents-remember/skills/absent/SKILL.md")
-                except Exception as error:
-                    observed["absent"] = type(error).__name__
-                    observed["absentMessage"] = str(error)
-                tools = await session.list_tools()
-                observed["tools"] = [tool.name for tool in tools.tools]
-                observed["extension"] = await _drive_extension_methods(session)
+        async with (
+            stdio_client(parameters, errlog=devnull) as (read, write),
+            ClientSession(read, write) as session,
+        ):
+            initialized = await session.initialize()
+            observed["capabilities"] = initialized.capabilities.model_dump(
+                mode="json", exclude_none=True
+            )
+            listed = await session.list_resources()
+            observed["resources"] = [str(item.uri) for item in listed.resources]
+            observed["resourceNames"] = {str(item.uri): item.name for item in listed.resources}
+            observed["resourceMeta"] = {str(item.uri): item.meta or {} for item in listed.resources}
+            index = await session.read_resource(INDEX_URI)
+            observed["index"] = index.contents[0].text  # type: ignore[union-attr]
+            observed["indexMime"] = index.contents[0].mime_type
+            for label, uri in (("body", _skill_uri()), ("guide", _guide_uri())):
+                content = (await session.read_resource(uri)).contents[0]
+                observed[label] = content.text  # type: ignore[union-attr]
+                observed[f"{label}Mime"] = content.mime_type
+                observed[f"{label}Meta"] = content.meta or {}
+            try:
+                await session.read_resource("skill://agents-remember/skills/absent/SKILL.md")
+            except Exception as error:
+                observed["absent"] = type(error).__name__
+                observed["absentMessage"] = str(error)
+            tools = await session.list_tools()
+            observed["tools"] = [tool.name for tool in tools.tools]
+            observed["extension"] = await _drive_extension_methods(session)
     return observed
 
 
@@ -399,16 +399,18 @@ def test_the_server_process_never_serves_a_file_outside_a_skill_directory(
 
     async def probe() -> str:
         with open(os.devnull, "w") as devnull:
-            async with stdio_client(parameters, errlog=devnull) as (read, write):
-                async with ClientSession(read, write) as session:
-                    await session.initialize()
-                    try:
-                        await session.read_resource(
-                            "skill://agents-remember/skills/l-01-agent-lifecycles"
-                            "/../../../../etc/passwd"
-                        )
-                    except Exception as error:
-                        return type(error).__name__
+            async with (
+                stdio_client(parameters, errlog=devnull) as (read, write),
+                ClientSession(read, write) as session,
+            ):
+                await session.initialize()
+                try:
+                    await session.read_resource(
+                        "skill://agents-remember/skills/l-01-agent-lifecycles"
+                        "/../../../../etc/passwd"
+                    )
+                except Exception as error:
+                    return type(error).__name__
         return "served"
 
     assert asyncio.run(probe()) != "served"

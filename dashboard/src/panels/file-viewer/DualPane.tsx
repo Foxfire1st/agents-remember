@@ -1,8 +1,8 @@
 // The reusable dual pane: single (code only) or split (code LEFT, sidecar RIGHT). The markdown
 // sidecar reuses grammar/Markdown.tsx (NOT CodeMirror). A missing partner / overview-without-code
 // / binary file renders a STABLE-size placeholder so the layout never flip-flops. Split sizes are
-// persisted by react-resizable-panels (autoSaveId). L4 reuses this shape for the change-set screen.
-import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
+// persisted by react-resizable-panels (useDefaultLayout). L4 reuses this shape for the change-set screen.
+import { Group, Panel, Separator, useDefaultLayout } from "react-resizable-panels";
 
 import { css } from "../../../styled-system/css";
 import type { FileContent } from "../../data/files";
@@ -180,6 +180,7 @@ export function DualPane({
   document?: DocumentContext;
   sidecarDocument?: DocumentContext;
 }) {
+  const layout = useDefaultLayout({ id: "fileviewer.dualpane", onlySaveAfterUserInteractions: true });
   // Nothing opened yet: a faint effects-gated boomerang backdrop fills the whole pane (mirrors the
   // Operations / Chats empty states), replacing the per-side "select a file" placeholders until a code
   // file or onboarding doc is opened.
@@ -205,14 +206,19 @@ export function DualPane({
     );
   }
   return (
-    <PanelGroup direction="horizontal" autoSaveId="fileviewer.dualpane" data-testid="dual-pane">
-      <Panel defaultSize={62} minSize={25}>
+    <Group
+      orientation="horizontal"
+      defaultLayout={layout.defaultLayout}
+      onLayoutChanged={layout.onLayoutChanged}
+      data-testid="dual-pane"
+    >
+      <Panel defaultSize="62%" minSize="25%">
         <CodeSide code={code} repository={repository} mediaUrl={mediaUrl} rendered={rendered} document={document} />
       </Panel>
-      <PanelResizeHandle className={handle} />
-      <Panel defaultSize={38} minSize={20}>
+      <Separator className={handle} />
+      <Panel defaultSize="38%" minSize="20%">
         <SidecarSide sidecar={sidecar} document={sidecarDocument} />
       </Panel>
-    </PanelGroup>
+    </Group>
   );
 }

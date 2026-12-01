@@ -57,9 +57,9 @@ STARTER_SLUGS = (
 )
 STARTER_EXPECTED_KIT: dict[str, tuple[str, ...]] = {
     "shiki-magic-move": (
-        "kit/shiki/4.5.0/shiki-kit.js",
-        "kit/shiki/4.5.0/magic-move.css",
-        "kit/shiki/4.5.0/LICENSE",
+        "kit/shiki/4.6.0/shiki-kit.js",
+        "kit/shiki/4.6.0/magic-move.css",
+        "kit/shiki/4.6.0/LICENSE",
     ),
     "motion-canvas-step-through": (
         "kit/motion-canvas/3.17.2/motion-canvas-kit.js",
@@ -204,8 +204,8 @@ def test_exemplar_passes_non_evidence_checks_and_reports_full_inventory(
         rendered,
         report,
         (
-            "kit/shiki/4.5.0/shiki-kit.js",
-            "kit/shiki/4.5.0/magic-move.css",
+            "kit/shiki/4.6.0/shiki-kit.js",
+            "kit/shiki/4.6.0/magic-move.css",
             "kit/motion-canvas/3.17.2/motion-canvas-kit.js",
             "kit/open-generative-ui/0.1.0-8391a94/open-generative-ui-kit.js",
             "kit/ar-video/23fd71bf/ar-video-vocabulary.js",
@@ -274,7 +274,7 @@ def test_exemplar_passes_non_evidence_checks_and_reports_full_inventory(
     assert b"ar-canvas-binding/v1" in doc_resp.content
     assert "sandbox allow-scripts" in doc_resp.headers.get("content-security-policy", "")
     assert client.get(f"{page_url}exemplar.js").status_code == 200
-    assert client.get(f"{page_url}kit/shiki/4.5.0/shiki-kit.js").status_code == 200
+    assert client.get(f"{page_url}kit/shiki/4.6.0/shiki-kit.js").status_code == 200
 
 
 def test_render_publishes_kit_by_reference_and_persists_inventory_sidecar(
@@ -290,11 +290,11 @@ def test_render_publishes_kit_by_reference_and_persists_inventory_sidecar(
         draft_dir,
         '<figure id="fig-code" data-technique="code-excerpt">'
         '<div id="code-host"><pre><code>const x = 1;</code></pre></div></figure>',
-        head='<link rel="stylesheet" href="kit/shiki/4.5.0/magic-move.css">',
+        head='<link rel="stylesheet" href="kit/shiki/4.6.0/magic-move.css">',
         tail='<script type="module" src="app.js"></script>',
     )
     (draft_dir / "app.js").write_text(
-        "import { createHighlighter } from './kit/shiki/4.5.0/shiki-kit.js';\n"
+        "import { createHighlighter } from './kit/shiki/4.6.0/shiki-kit.js';\n"
         "const hl = await createHighlighter();\n"
         "document.getElementById('code-host').innerHTML = hl.codeToHtml('const x = 1;', { lang: 'javascript', theme: 'github-dark' });\n",
         encoding="utf-8",
@@ -311,9 +311,9 @@ def test_render_publishes_kit_by_reference_and_persists_inventory_sidecar(
         rendered,
         report,
         (
-            "kit/shiki/4.5.0/shiki-kit.js",
-            "kit/shiki/4.5.0/magic-move.css",
-            "kit/shiki/4.5.0/LICENSE",
+            "kit/shiki/4.6.0/shiki-kit.js",
+            "kit/shiki/4.6.0/magic-move.css",
+            "kit/shiki/4.6.0/LICENSE",
         ),
     )
     inv = report["inventory"]
@@ -326,7 +326,7 @@ def test_render_publishes_kit_by_reference_and_persists_inventory_sidecar(
     assert opened.state == "ready" and opened.manifest is not None
     assert opened.manifest.schema_ == FRAME_MANIFEST_SCHEMA
     asset_paths = {asset.path for asset in opened.manifest.assets}
-    assert {"kit/shiki/4.5.0/shiki-kit.js", "kit/shiki/4.5.0/magic-move.css"} <= asset_paths
+    assert {"kit/shiki/4.6.0/shiki-kit.js", "kit/shiki/4.6.0/magic-move.css"} <= asset_paths
     assert INVENTORY_NAME not in asset_paths
     assert revision_inventory(scope.frame_dir, 1) == inv
 
@@ -337,12 +337,12 @@ def test_render_refuses_tampered_draft_kit_copy_with_outside_kit_guidance(
     monkeypatch.setattr(presenter_tools, "browser_missing", lambda: ())
     world = _world(tmp_path)
     draft_dir = world.workspace / "drafts" / "assets"
-    (draft_dir / "kit" / "shiki" / "4.5.0").mkdir(parents=True, exist_ok=True)
-    (draft_dir / "kit" / "shiki" / "4.5.0" / "magic-move.css").write_text(
+    (draft_dir / "kit" / "shiki" / "4.6.0").mkdir(parents=True, exist_ok=True)
+    (draft_dir / "kit" / "shiki" / "4.6.0" / "magic-move.css").write_text(
         "/* tampered */\n", encoding="utf-8"
     )
     _write_claimed_page(
-        draft_dir, "", head='<link rel="stylesheet" href="kit/shiki/4.5.0/magic-move.css">'
+        draft_dir, "", head='<link rel="stylesheet" href="kit/shiki/4.6.0/magic-move.css">'
     )
 
     rendered = _call(_server(world), "render")
@@ -387,7 +387,7 @@ def test_render_carries_commented_dynamic_import_and_unspaced_css_import(
         tail='<script type="module" src="app.js"></script>',
     )
     (draft_dir / "app.css").write_text(
-        '@import"kit/shiki/4.5.0/magic-move.css";\n'
+        '@import"kit/shiki/4.6.0/magic-move.css";\n'
         ".note::after { content: \"@import 'not-a-file.css'; url(not-a-file.png)\"; }\n",
         encoding="utf-8",
     )
@@ -404,7 +404,7 @@ def test_render_carries_commented_dynamic_import_and_unspaced_css_import(
     _assert_kit_assets_surfaced(
         rendered,
         report,
-        ("kit/ar-video/23fd71bf/ar-video-vocabulary.js", "kit/shiki/4.5.0/magic-move.css"),
+        ("kit/ar-video/23fd71bf/ar-video-vocabulary.js", "kit/shiki/4.6.0/magic-move.css"),
     )
     assert report["inventory"]["kitLibraries"] == ["ar-video", "shiki"]
     assert report["inventory"]["unusedAssets"] == []
@@ -494,7 +494,7 @@ def test_render_excludes_script_loaded_asset_and_flags_unreferenced_kit_copy(
     _write_claimed_page(
         draft_dir,
         '<figure id="fig-plot" data-technique="before-and-after"><div id="host"></div></figure>',
-        head='<link rel="stylesheet" href="kit/shiki/4.5.0/magic-move.css">',
+        head='<link rel="stylesheet" href="kit/shiki/4.6.0/magic-move.css">',
         tail='<script type="module" src="app.js"></script>',
     )
     (draft_dir / "app.js").write_text(

@@ -264,6 +264,7 @@ consumers = [
   "mcp/tests/test_definition_scope_boundaries.py",
   "mcp/tests/test_dependency_facts_store.py",
   "mcp/tests/test_dependency_ownership_ast_helpers.py",
+  "mcp/tests/test_dependency_refresh_automation.py",
   "mcp/tests/test_dependent_deferrals.py",
   "mcp/tests/test_dependent_deferrals_gate_and_replay.py",
   "mcp/tests/test_dependent_version_only_change.py",
@@ -583,6 +584,7 @@ consumers = [
   "mcp/tests/test_paseo_daemon_config_guard.py",
   "mcp/tests/test_paseo_frame.py",
   "mcp/tests/test_paseo_harness_homes.py",
+  "mcp/tests/test_paseo_host.py",
   "mcp/tests/test_paseo_host_environment.py",
   "mcp/tests/test_paseo_install_contract.py",
   "mcp/tests/test_paseo_install_no_stop.py",
@@ -882,6 +884,7 @@ consumers = [
   "mcp/tests/test_terminal_preview_expectation.py",
   "mcp/tests/test_terminal_refusal_leaves_everything.py",
   "mcp/tests/test_token_names.py",
+  "mcp/tests/test_tokens.py",
   "mcp/tests/test_tool_answer_guard.py",
   "mcp/tests/test_tool_answer_log.py",
   "mcp/tests/test_tool_answer_rows_citation.py",
@@ -903,6 +906,7 @@ consumers = [
   "mcp/tests/test_tool_entry_point_valid_progression.py",
   "mcp/tests/test_tool_event_river.py",
   "mcp/tests/test_tool_log_budgets.py",
+  "mcp/tests/test_tool_progress.py",
   "mcp/tests/test_tool_refusal_conformance.py",
   "mcp/tests/test_tool_response_budgets.py",
   "mcp/tests/test_tool_response_conformance.py",
@@ -1438,6 +1442,7 @@ consumers = [
   "mcp/tests/test_tool_answer_rows_quality.py",
   "mcp/tests/test_tool_answer_table.py",
   "mcp/tests/test_tool_entry_point_valid_progression.py",
+  "mcp/tests/test_tool_progress.py",
   "mcp/tests/test_tools.py",
   "mcp/tests/test_transaction_only_worktree_delivery.py",
   "mcp/tests/test_transaction_only_worktree_delivery_cache.py",
@@ -2841,6 +2846,7 @@ consumers = [
   "mcp/tests/test_definition_scope_boundaries.py",
   "mcp/tests/test_dependency_facts_store.py",
   "mcp/tests/test_dependency_ownership_ast_helpers.py",
+  "mcp/tests/test_dependency_refresh_automation.py",
   "mcp/tests/test_dependent_deferrals.py",
   "mcp/tests/test_dependent_deferrals_gate_and_replay.py",
   "mcp/tests/test_dependent_version_only_change.py",
@@ -3160,6 +3166,7 @@ consumers = [
   "mcp/tests/test_paseo_daemon_config_guard.py",
   "mcp/tests/test_paseo_frame.py",
   "mcp/tests/test_paseo_harness_homes.py",
+  "mcp/tests/test_paseo_host.py",
   "mcp/tests/test_paseo_host_environment.py",
   "mcp/tests/test_paseo_install_contract.py",
   "mcp/tests/test_paseo_install_no_stop.py",
@@ -3459,6 +3466,7 @@ consumers = [
   "mcp/tests/test_terminal_preview_expectation.py",
   "mcp/tests/test_terminal_refusal_leaves_everything.py",
   "mcp/tests/test_token_names.py",
+  "mcp/tests/test_tokens.py",
   "mcp/tests/test_tool_answer_guard.py",
   "mcp/tests/test_tool_answer_log.py",
   "mcp/tests/test_tool_answer_rows_citation.py",
@@ -3480,6 +3488,7 @@ consumers = [
   "mcp/tests/test_tool_entry_point_valid_progression.py",
   "mcp/tests/test_tool_event_river.py",
   "mcp/tests/test_tool_log_budgets.py",
+  "mcp/tests/test_tool_progress.py",
   "mcp/tests/test_tool_refusal_conformance.py",
   "mcp/tests/test_tool_response_budgets.py",
   "mcp/tests/test_tool_response_conformance.py",
@@ -4613,7 +4622,7 @@ owner = "paseo-runtime-command-cases"
 category = "unit-regression"
 fidelity = "in-process"
 cadence = "affected"
-source_version_or_generator = "a hand-written stand-in for the npm and Paseo command lines of the pinned runtime (0.16.2): `FakePaseo` keeps the daemon configuration in the home's real config.json and models what a running daemon holds, and the settings, plugin and file-state helpers build the fixtures of the runtime cases"
+source_version_or_generator = "a hand-written stand-in for the npm and Paseo command lines of the Paseo runtime it models (0.16.2): `FakePaseo` keeps the daemon configuration in the home's real config.json and models what a running daemon holds, and the settings, plugin and file-state helpers build the fixtures of the runtime cases"
 introduced_by = "261001-PNT-L1"
 lifetime = "permanent"
 permanence_rationale = "The provision, status and stop commands are judged by what a running daemon holds after them, not by the files they wrote: a start-only setting applies at a start, a live one at a reload, a plugin's files when it is loaded. The stand-in keeps exactly that state, so a case can tell a converged runtime from files that merely look right; no real daemon can be started in the unit lane. It is a module of its own because the runtime test module would exceed the file-size limit with it."
@@ -5049,6 +5058,33 @@ consumers = [
   "mcp/tests/test_seat_forwarder_fallback.py",
   "mcp/tests/test_seat_forwarder_processes.py",
   "mcp/tests/test_seat_identity_reader.py",
+]
+
+[[artifact]]
+path = "mcp/tests/task_doc_refusal_test_support.py"
+kind = "shared-support"
+authority = "internal-canonical"
+owner = "task-doc-refusal-repins"
+category = "integration"
+fidelity = "local-composition"
+cadence = "affected"
+source_version_or_generator = "typed task-doc refusal envelope (ok/code/status/detail) from task_doc_payload, asserted by the DEP-L5 repins"
+introduced_by = "261125-DEP-L12"
+lifetime = "permanent"
+permanence_rationale = "Eight test modules share one refusal assertion so every repin pins the same ok/status/code/detail contract."
+replacement_contract = "node:mcp/tests/test_master_retirement_refusals.py::test_public_retirement_refuses_existing_unreadable_canonical_proof_objects"
+consumer_scope = "exact"
+consumers = [
+  "mcp/tests/test_emptied_sprint.py",
+  "mcp/tests/test_master_retirement_refusals.py",
+  "mcp/tests/test_master_retirement_state_machine.py",
+  "mcp/tests/test_series_finalize_rules.py",
+  "mcp/tests/test_sprint_archive.py",
+  "mcp/tests/test_sprint_archive_custody.py",
+  "mcp/tests/test_sprint_archive_enclosures.py",
+  "mcp/tests/test_sprint_archive_phases.py",
+  "mcp/tests/test_standalone_master_retirement.py",
+  "mcp/tests/test_untyped_sprint_rows.py",
 ]
 
 [[artifact]]
@@ -5500,6 +5536,7 @@ consumers = [
   "mcp/tests/test_terminal_enclosure_archive_sync_journal.py",
   "mcp/tests/test_tool_answer_rows_packaging.py",
   "mcp/tests/test_tool_entry_point_valid_progression.py",
+  "mcp/tests/test_tool_progress.py",
   "mcp/tests/test_transaction_only_worktree_delivery.py",
   "mcp/tests/test_transaction_only_worktree_delivery_cache.py",
   "mcp/tests/test_wave1a_tool_inspections.py",

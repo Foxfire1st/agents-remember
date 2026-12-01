@@ -110,6 +110,7 @@ def _build_serving_runtime(
     # The always-on background account (MIK-R81 rule 1): one ledger per app, shared
     # by the projector and every background loop through the runtime below.
     ledger = BackgroundLedger()
+    host = collaborators.host
     landing = LandingStateRefresher(config, ledger=ledger) if enabled.landing_state else None
     projector = Projector(
         config,
@@ -117,9 +118,14 @@ def _build_serving_runtime(
         replay=replay,
         refreshers=ProjectionRefreshers(
             landing=landing,
-            change_watcher=ProjectionInputWatcher(config, ledger=ledger)
+            change_watcher=ProjectionInputWatcher(
+                config,
+                ledger=ledger,
+                activity_location=host.activity_directory if host is not None else None,
+            )
             if enabled.change_watch
             else None,
+            host=host,
             host_activity_reconcile=collaborators.host_activity_reconcile,
         ),
         ledger=ledger,
@@ -138,6 +144,7 @@ def _build_serving_runtime(
         launcher_catalog_prepare=collaborators.launcher_catalog_prepare,
         background_ledger=ledger,
         usage_read=collaborators.usage_read,
+        host=host,
         held_reset_delivery=collaborators.held_reset_delivery,
         explainer_application=collaborators.explainer_application,
     )

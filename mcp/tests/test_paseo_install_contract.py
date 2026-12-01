@@ -9,7 +9,6 @@ from unittest.mock import patch
 
 from _user_settings_guard import user_settings_path_for_write
 from agents_remember.application.runtime.install import RuntimeInstallRequest, run_runtime_install
-from agents_remember.cli.paseo_status import AgentReading
 from agents_remember.cli.role_launch_receipts import RECEIPT_SCHEMA, _write_receipt
 from agents_remember.cli.shared_held_store_reconciliation import reconcile_shared_held_stores
 from agents_remember.controlplane.held_store_discovery import receipt_holder
@@ -17,10 +16,11 @@ from agents_remember.controlplane.held_store_layout import HELD_STORE_SCHEMA, st
 from agents_remember.kernel.file_lock import lock_held, lock_path_for
 from agents_remember.kernel.primitives.paseo_host_contract import PASEO_VERSION
 from agents_remember.kernel.primitives.paseo_node_paths import product_node
-from agents_remember.kernel.primitives.runtime_config import load_config
+from agents_remember.kernel.primitives.runtime_config import configured_paseo_runtime, load_config
 from agents_remember.mcp.tools.core import runtime_install_payload
 from agents_remember.models.build_currentness import BuildCurrentnessPayload
 from agents_remember.models.core import RunningServerPayload
+from agents_remember.models.host.port import AgentReading
 from agents_remember.serving.build_info import ServingBuild
 from agents_remember.serving.paseo import paseo_install
 from agents_remember.serving.paseo.paseo_daemon_config import write_provider_entries
@@ -129,7 +129,7 @@ def test_runtime_install_opt_in_previews_and_settles_only_proven_closed_shared_s
             side_effect=lambda *_: {"ok": True},
         ),
         patch(
-            "agents_remember.application.runtime.install.install_host", return_value={"ok": True}
+            "agents_remember.serving.paseo.paseo_install.install_host", return_value={"ok": True}
         ),
         patch(
             "agents_remember.application.runtime.install.plan_running_dashboard", return_value=None
@@ -144,7 +144,7 @@ def test_runtime_install_opt_in_previews_and_settles_only_proven_closed_shared_s
             return_value=build,
         ),
         patch(
-            "agents_remember.cli.shared_held_store_reconciliation.read_agent",
+            "agents_remember.cli.paseo_status.read_agent",
             side_effect=lambda _, agent_id: readings[agent_id],
         ) as read,
     ):
@@ -223,7 +223,7 @@ def test_runtime_install_preview_preserves_dead_registry_and_shared_store(tmp_pa
             "agents_remember.application.runtime.install.plan_running_dashboard", return_value=None
         ),
         patch(
-            "agents_remember.cli.shared_held_store_reconciliation.read_agent",
+            "agents_remember.cli.paseo_status.read_agent",
             return_value=AgentReading(lifecycle="idle"),
         ),
     ):
@@ -256,7 +256,7 @@ def test_shared_reconciliation_reads_host_before_settling_stopped_seat(tmp_path:
             return_value=build,
         ),
         patch(
-            "agents_remember.cli.shared_held_store_reconciliation.read_agent",
+            "agents_remember.cli.paseo_status.read_agent",
             return_value=AgentReading(found=False),
         ) as read,
     ):
@@ -290,7 +290,7 @@ def test_shared_reconciliation_preserves_new_generation_during_host_probe(tmp_pa
             return_value=build,
         ),
         patch(
-            "agents_remember.cli.shared_held_store_reconciliation.read_agent",
+            "agents_remember.cli.paseo_status.read_agent",
             side_effect=observe,
         ),
     ):
@@ -325,7 +325,7 @@ def test_runtime_install_preserves_shared_lock_until_registered_older_writer_res
             return_value={"ok": True},
         ),
         patch(
-            "agents_remember.application.runtime.install.install_host", return_value={"ok": True}
+            "agents_remember.serving.paseo.paseo_install.install_host", return_value={"ok": True}
         ),
         patch(
             "agents_remember.application.runtime.install.ensure_running_dashboard",
@@ -348,7 +348,7 @@ def test_runtime_install_preserves_shared_lock_until_registered_older_writer_res
 
 def test_install_reads_added_shared_block_at_call_and_provisions_once(tmp_path):
     config = setup_config(tmp_path)
-    assert config.paseo_runtime is None
+    assert configured_paseo_runtime(config) is None
     settings = write_host(config, "latest")
     fake = FakePaseo(settings)
 
@@ -510,7 +510,7 @@ def test_build_pin_wins_all_settings_selectors_and_legacy_harness_block_is_ignor
         variant = setup_config(tmp_path / str(selector))
         settings = write_host(variant, selector)
         fake = FakePaseo(settings)
-        actual = variant.paseo_runtime
+        actual = configured_paseo_runtime(variant)
         assert actual is not None
         assert actual.version == PASEO_VERSION
         report = provision_for_install(actual, runner=fake, reader=fake.reader, probe=free)
@@ -523,7 +523,7 @@ def test_build_pin_wins_all_settings_selectors_and_legacy_harness_block_is_ignor
     legacy.write_text(json.dumps({"paseoRuntime": {"listen": "127.0.0.1:9786"}}))
     # L188 moved the host authority to the MCP settings file: the old user-settings block is
     # ignored, not read, and the authority file remains the only source of `paseoRuntime`.
-    assert load_config(config.config_path).paseo_runtime is None
+    assert configured_paseo_runtime(load_config(config.config_path)) is None
 
 
 def preview_matches_real(settings, fake, source, root):

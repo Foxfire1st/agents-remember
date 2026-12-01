@@ -6,9 +6,9 @@ from typing import Any
 
 from fastapi import FastAPI
 
-from agents_remember.cli.paseo_bridge import PaseoBridgeFailure
 from agents_remember.cli.paseo_catalog import saved_launcher_catalog
 from agents_remember.cli.role_launch_request_rules import bridge_http_error
+from agents_remember.errors import HostCallFailure
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 
 
@@ -19,7 +19,7 @@ def register_saved_catalog_route(app: FastAPI, config: McpRuntimeConfig) -> None
     def saved_catalog() -> dict[str, Any]:
         try:
             catalog = saved_launcher_catalog(config)
-        except PaseoBridgeFailure as error:
+        except HostCallFailure as error:
             raise bridge_http_error(error) from error
         return {
             "agents": [dict(agent) for agent in catalog.agents],

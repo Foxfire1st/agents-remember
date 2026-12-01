@@ -130,6 +130,29 @@ complicates cancellation draining, and risks leaving ambiguous partial state.
   existing `memory_quality_check` start/poll pattern) rather than silent auto-promotion of
   ordinary mutating tools.
 
+### Measured progress and timeout behaviour
+
+First-wave progress streaming is landed: long operations report named phases and send a periodic
+keep-alive while they run, and a call whose client sent no progress token sends nothing extra.
+Measured on this workstation in November 2026:
+
+- The Codex command-line harness sends a progress token and receives every notification, yet its
+  per-server tool timeout still fires while they arrive: a configured two-second limit ended a
+  four-second call that reported progress every half second. This harness does not reset its
+  timer on progress, so its configured ceiling remains the real limit.
+- The OpenCode harness sends a progress token, receives the notifications, and completes the same
+  calls without error.
+- Paseo's Pi bridge requests no progress token and applies the Model Context Protocol client
+  library's sixty-second default request timeout to tool calls; it also does not reset a timer on
+  progress.
+- Claude Code could not be exercised in the isolated matrix because its provider quota was
+  exhausted, and the Antigravity harness declares servers only in its user-home configuration,
+  which the read-only matrix does not modify.
+
+These facts keep the Wave 2 trigger in place: progress streaming alone does not rescue a call on a
+harness whose fixed ceiling sits below a repository gate's duration, and that case still needs the
+explicit job-oriented workflow described above.
+
 ### Concrete triggers
 
 Start explicit start-and-poll job wrappers for additional mutating tools only when:

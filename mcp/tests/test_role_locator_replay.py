@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import pytest
 from agents_remember.application.role_launch_context import RoleLaunchContext
-from agents_remember.cli import role_launch_preparation, role_launch_receipts
+from agents_remember.cli import paseo_launch, role_launch_preparation, role_launch_receipts
 from agents_remember.cli.role_handover_artifacts import first_message
 from agents_remember.cli.role_handover_file import handover_file_reference
 from agents_remember.cli.role_handover_publication import publish_handover_files
@@ -140,7 +140,7 @@ def test_detailed_receipt_rebuilds_only_its_lost_locator_before_host_replay(
         calls.append(args[1])
         raise HostReached
 
-    monkeypatch.setattr(role_launch_receipts, "run_launch_call", host)
+    monkeypatch.setattr(paseo_launch, "run_launch_call", host)
     for _ in range(2):
         locator.unlink()
         # Read only the persisted receipt, as after a process restart or resume.

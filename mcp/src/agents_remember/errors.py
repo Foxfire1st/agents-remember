@@ -692,8 +692,21 @@ class RolePreparationError(AgentsRememberError):
         super().__init__(f"{detail} ({status}). Next: {next_action}")
 
 
-class PaseoRuntimeFailure(AgentsRememberError):
-    """One named provisioning, status or stop step failed; ``detail`` carries Paseo's text."""
+class NodeRuntimeFailure(AgentsRememberError):
+    """The release-owned Node cannot be located on this system; ``code`` and ``step`` name why."""
+
+    def __init__(self, code: str, step: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.step = step
+
+
+class HostRuntimeFailure(AgentsRememberError):
+    """One named step of preparing, observing or stopping the agent host failed.
+
+    ``code`` and ``step`` name the failure in words callers compare; ``detail`` carries the host's
+    own text. The configured host adapter raises its own subclass.
+    """
 
     def __init__(self, code: str, step: str, message: str, detail: str | None = None) -> None:
         super().__init__(message)
@@ -703,6 +716,59 @@ class PaseoRuntimeFailure(AgentsRememberError):
 
     def as_payload(self) -> dict[str, object]:
         return {"code": self.code, "step": self.step, "message": str(self), "detail": self.detail}
+
+
+class HostCallFailure(RuntimeError):
+    """One call to the agent host failed; ``code`` names the reason and the message is short.
+
+    A runtime error, so readers that treat any runtime failure of a host read as unknown keep
+    doing so. The configured host adapter raises its own subclass.
+    """
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class SeatRefusal(ValueError):
+    """A named refusal of one seat operation; ``reason`` is the word callers compare.
+
+    A value error, not an ``AgentsRememberError``, so a handler of the product's own error family
+    does not start catching seat refusals.
+    """
+
+    def __init__(self, reason: str, detail: str) -> None:
+        self.reason = reason
+        self.detail = detail
+        super().__init__(f"{reason}: {detail}")
+
+
+class HostAuthorityRefusal(ValueError):
+    """The authority file's host settings cannot be read, or must not be written.
+
+    ``code`` names the refusal, ``detail`` says why and ``next_action`` says what the user does.
+    The configured host adapter raises its own subclass.
+    """
+
+    def __init__(self, code: str, detail: str, next_action: str) -> None:
+        super().__init__(f"{detail} Next: {next_action}")
+        self.code = code
+        self.detail = detail
+        self.next_action = next_action
+
+
+class HostPortUnbound(AgentsRememberError):
+    """A host operation ran in a process whose composition bound no agent host."""
+
+
+class PaseoRuntimeFailure(HostRuntimeFailure):
+    """One named provisioning, status or stop step failed; ``detail`` carries Paseo's text."""
+
+    @classmethod
+    def from_node(cls, error: NodeRuntimeFailure) -> PaseoRuntimeFailure:
+        """The host's named failure for a Node the host cannot use, keeping its code and step."""
+
+        return cls(error.code, error.step, str(error))
 
 
 class StateConversionError(AgentsRememberError):

@@ -448,12 +448,12 @@ PLANTS: dict[str, tuple[str, str, tuple[str, ...]]] = {
     ),
     "a bridge variable of its own": (PY, 'url = os.environ["AR_PASEO_URL"]', (ADDRESS,)),
     "a file allowed for one rule trips another": (
-        CLI + "__main__.py",
-        'paseo = sub.add_parser("paseo")\nprefix = settings.install_prefix',
-        (ADDRESS,),
+        CLI + "paseo_host.py",
+        'paseo = sub.add_parser("paseo")\ncli = PaseoCli(settings)',
+        (RUNNER,),
     ),
     "a file allowed for a rule uses it once more than its entry counts": (
-        CLI + "__main__.py",
+        CLI + "paseo_host.py",
         'paseo = sub.add_parser("paseo")\nsubprocess.run(["paseo", "daemon", "status"])',
         (LITERAL,),
     ),
@@ -541,7 +541,7 @@ OWN_USES: dict[str, tuple[str, str]] = {
         "from agents_remember.serving.paseo.paseo_daemon import runtime_status, stop_runtime",
     ),
     "AR's own sub-command, where it is defined": (
-        CLI + "__main__.py",
+        CLI + "paseo_host.py",
         'paseo = sub.add_parser(\n    "paseo",\n    help="Paseo runtime")',
     ),
     "the host fields of an execution": (
@@ -549,7 +549,7 @@ OWN_USES: dict[str, tuple[str, str]] = {
         'receipt["execution"] = {"kind": "paseo-agent", "agentId": agent_id}',
     ),
     "the agent binding of contract C5": (PY, 'agent_id = os.environ["AR_PASEO_AGENT_ID"]'),
-    "the settings block as a whole": (PY, "settings = config.paseo_runtime"),
+    "the settings block as a whole": (PY, "settings = configured_paseo_runtime(config)"),
     "a server that listens": (MJS, "server.listen(port);"),
     "AR's own sub-command in a shell script": (
         "scripts/zz-run.sh",
@@ -688,7 +688,7 @@ class SinglePathTests(unittest.TestCase):
         untracked = {"scripts/zz_untracked.py"}
         clean = {
             CLI + "zz_catalog.py": 'reply = bridge_call(config, "catalog", {})\n',
-            CLI + "__main__.py": 'paseo = sub.add_parser("paseo")\n',
+            CLI + "paseo_host.py": 'paseo = sub.add_parser("paseo")\n',
         }
         unread = {
             RUNTIME + "paseo_command.py": 'class PaseoCli:\n    program = "paseo"\n',

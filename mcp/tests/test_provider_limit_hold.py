@@ -16,14 +16,16 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from agents_remember.cli import paseo_status
 from agents_remember.cli import provider_limit_hold as hold
 from agents_remember.cli import role_held_messages as held
 from agents_remember.cli.paseo_bridge import PaseoBridgeFailure
-from agents_remember.cli.paseo_status import AgentReading
 from agents_remember.cli.role_held_messages import HeldMessage, hold_message
 from agents_remember.cli.role_launch_receipts import RECEIPT_SCHEMA
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
-from agents_remember.serving.projections.host_activity import UsageReadBatch
+from agents_remember.models.host.port import AgentReading, UsageReadBatch
+from agents_remember.serving.paseo import provider_limits as writer
+from agents_remember.serving.projections import host_activity
 
 NOW = datetime(2026, 10, 20, 18, 0, tzinfo=UTC)
 RESET = NOW + timedelta(hours=2)
@@ -72,19 +74,19 @@ def _limits(
 
 
 def test_nothing_is_limited_without_a_runtime_or_a_file(monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(hold, "provider_limits_path", lambda config: None)
-    assert hold.provider_limit_hold(NO_CONFIG, AGENT, NOW) is None
+    monkeypatch.setattr(writer, "provider_limits_path", lambda config: None)
+    assert _policy().provider_limit_hold(NO_CONFIG, AGENT, NOW) is None
 
-    monkeypatch.setattr(hold, "provider_limits_path", lambda config: tmp_path / "absent.json")
-    assert hold.provider_limit_hold(NO_CONFIG, AGENT, NOW) is None
+    monkeypatch.setattr(writer, "provider_limits_path", lambda config: tmp_path / "absent.json")
+    assert _policy().provider_limit_hold(NO_CONFIG, AGENT, NOW) is None
 
 
 def test_a_stored_fact_holds_the_message_with_its_reset_time(monkeypatch, tmp_path: Path) -> None:
     path = tmp_path / "provider-limits.json"
     _limits(path)
-    monkeypatch.setattr(hold, "provider_limits_path", lambda config: path)
+    monkeypatch.setattr(writer, "provider_limits_path", lambda config: path)
 
-    answer = hold.provider_limit_hold(NO_CONFIG, AGENT, NOW)
+    answer = _policy().provider_limit_hold(NO_CONFIG, AGENT, NOW)
 
     assert answer is not None
     assert answer["heldReason"] == "provider-limit"
@@ -95,9 +97,9 @@ def test_a_stored_fact_holds_the_message_with_its_reset_time(monkeypatch, tmp_pa
 def test_a_reset_that_has_passed_is_no_limit(monkeypatch, tmp_path: Path) -> None:
     path = tmp_path / "provider-limits.json"
     _limits(path)
-    monkeypatch.setattr(hold, "provider_limits_path", lambda config: path)
+    monkeypatch.setattr(writer, "provider_limits_path", lambda config: path)
 
-    assert hold.provider_limit_hold(NO_CONFIG, AGENT, RESET) is None
+    assert _policy().provider_limit_hold(NO_CONFIG, AGENT, RESET) is None
 
 
 # ── rule 10: the drain waits for the reset ────────────────────────────────────
@@ -157,7 +159,7 @@ def test_a_limited_recipient_costs_no_host_read(monkeypatch, tmp_path: Path) -> 
             "detail": "held until the reset",
         },
     )
-    monkeypatch.setattr(drain_policy, "read_agent", lambda config, agent_id: reads.append(agent_id))
+    monkeypatch.setattr(paseo_status, "read_agent", lambda config, agent_id: reads.append(agent_id))
     monkeypatch.setattr(held, "_release_claim", lambda *args: None)
     monkeypatch.setattr(drain_policy, "ended_stamp", lambda config, agent_id: None)
 
@@ -183,7 +185,7 @@ def test_an_ended_limited_recipient_is_read_once_for_its_stamp(monkeypatch, tmp_
         },
     )
     monkeypatch.setattr(
-        drain_policy, "read_agent", lambda config, agent_id: reads.append(agent_id) or reading
+        paseo_status, "read_agent", lambda config, agent_id: reads.append(agent_id) or reading
     )
     monkeypatch.setattr(held, "_release_claim", lambda *args: None)
     monkeypatch.setattr(drain_policy, "ended_stamp", lambda config, agent_id: "ended-stamp-1")
@@ -211,7 +213,7 @@ def test_a_changed_ended_stamp_earns_one_more_read(monkeypatch, tmp_path: Path) 
         },
     )
     monkeypatch.setattr(
-        drain_policy, "read_agent", lambda config, agent_id: reads.append(agent_id) or reading
+        paseo_status, "read_agent", lambda config, agent_id: reads.append(agent_id) or reading
     )
     monkeypatch.setattr(held, "_release_claim", lambda *args: None)
     monkeypatch.setattr(drain_policy, "ended_stamp", lambda config, agent_id: stamp["value"])
@@ -238,7 +240,7 @@ def test_an_archived_limited_recipient_ends_its_messages(monkeypatch, tmp_path: 
             "detail": "held until the reset",
         },
     )
-    monkeypatch.setattr(drain_policy, "read_agent", lambda config, agent_id: reading)
+    monkeypatch.setattr(paseo_status, "read_agent", lambda config, agent_id: reading)
     monkeypatch.setattr(held, "_release_claim", lambda *args: None)
     monkeypatch.setattr(drain_policy, "ended_stamp", lambda config, agent_id: "ended-stamp-1")
 
@@ -431,7 +433,7 @@ def test_the_owned_policy_is_what_the_readiness_check_reaches(monkeypatch, tmp_p
             "detail": "held until the reset",
         },
     )
-    monkeypatch.setattr(drain_policy, "read_agent", lambda config, agent_id: reads.append(agent_id))
+    monkeypatch.setattr(paseo_status, "read_agent", lambda config, agent_id: reads.append(agent_id))
     monkeypatch.setattr(held, "_release_claim", lambda *args: None)
     monkeypatch.setattr(drain_policy, "ended_stamp", lambda config, agent_id: None)
 
@@ -456,7 +458,7 @@ def test_the_owned_ended_stamp_still_earns_one_read(monkeypatch, tmp_path: Path)
         },
     )
     monkeypatch.setattr(
-        drain_policy, "read_agent", lambda config, agent_id: reads.append(agent_id) or reading
+        paseo_status, "read_agent", lambda config, agent_id: reads.append(agent_id) or reading
     )
     monkeypatch.setattr(held, "_release_claim", lambda *args: None)
     monkeypatch.setattr(drain_policy, "ended_stamp", lambda config, agent_id: "ended-stamp-1")
@@ -546,7 +548,9 @@ def test_a_batch_without_failures_writes_no_warning(monkeypatch, tmp_path: Path,
     assert [record for record in caplog.records if record.levelno == logging.WARNING] == []
 
 
-def _two_usage_report_facts(tmp_path: Path) -> tuple[McpRuntimeConfig, datetime]:
+def _two_usage_report_facts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[McpRuntimeConfig, datetime]:
     directory = tmp_path / "agents-remember"
     directory.mkdir()
     manager = {"role": "manager", "task": "repo/master/leaf.json", "reportPath": "r"}
@@ -556,14 +560,18 @@ def _two_usage_report_facts(tmp_path: Path) -> tuple[McpRuntimeConfig, datetime]
     )
     until = datetime.now(UTC) + timedelta(days=3)
     _limits(directory / "provider-limits.json", until=until, report_ids=("account-a", "account-b"))
-    config = cast(McpRuntimeConfig, SimpleNamespace(paseo_runtime=SimpleNamespace(home=tmp_path)))
+    runtime = SimpleNamespace(home=tmp_path)
+    # The host reads its configured runtime by name where it needs the home.
+    for module in (writer, host_activity):
+        monkeypatch.setattr(module, "configured_paseo_runtime", lambda _config: runtime)
+    config = cast(McpRuntimeConfig, SimpleNamespace())
     return config, until
 
 
 def test_stamped_nonempty_usage_list_retains_the_mapping_during_a_periodic_miss(
     monkeypatch, tmp_path: Path
 ) -> None:
-    config, until = _two_usage_report_facts(tmp_path)
+    config, until = _two_usage_report_facts(tmp_path, monkeypatch)
     monkeypatch.setattr(
         hold,
         "bridge_call",
@@ -590,7 +598,7 @@ def test_stamped_nonempty_usage_list_retains_the_mapping_during_a_periodic_miss(
     assert set(result.reports) == {"account-a"}
     assert set(result.agents[AGENT]) == {"account-a", "account-b"}
     assert AGENT not in result.clearedSeats
-    message = hold.provider_limit_hold(config, AGENT)
+    message = _policy().provider_limit_hold(config, AGENT)
     assert message is not None
     assert message["limitedUntil"] == until.isoformat()
 
@@ -598,7 +606,7 @@ def test_stamped_nonempty_usage_list_retains_the_mapping_during_a_periodic_miss(
 def test_stamped_empty_usage_list_can_remove_the_mapping_during_a_periodic_miss(
     monkeypatch, tmp_path: Path
 ) -> None:
-    config, _ = _two_usage_report_facts(tmp_path)
+    config, _ = _two_usage_report_facts(tmp_path, monkeypatch)
     monkeypatch.setattr(
         hold,
         "bridge_call",
@@ -615,4 +623,4 @@ def test_stamped_empty_usage_list_can_remove_the_mapping_during_a_periodic_miss(
     assert result is not None
     assert set(result.reports) == {"account-a", "account-b"}
     assert AGENT not in result.agents
-    assert hold.provider_limit_hold(config, AGENT) is None
+    assert _policy().provider_limit_hold(config, AGENT) is None

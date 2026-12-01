@@ -13,7 +13,6 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from agents_remember.cli.paseo_status import HostStartIdentity
 from agents_remember.cli.paseo_warmup_driver import WarmupDriver
 from agents_remember.cli.paseo_warmup_run import (
     WARMUP_CONCURRENCY,
@@ -24,6 +23,7 @@ from agents_remember.cli.paseo_warmup_state import (
     WarmupTracker,
     claim_warmup_record,
 )
+from agents_remember.models.host.port import HostStartIdentity
 from agents_remember_test_support.testing.paseo_warmup import (
     _BlockedWorkerResumes,
     _mem_plenty,

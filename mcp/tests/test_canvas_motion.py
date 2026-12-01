@@ -277,15 +277,15 @@ requestAnimationFrame(tick);
 def test_render_publishes_carried_shiki_magic_move_css_without_reduced_motion_rule(
     render_draft,
 ) -> None:
-    """Carrying kit/shiki/4.5.0/magic-move.css without a reduced-motion rule passes and publishes."""
+    """Carrying kit/shiki/4.6.0/magic-move.css without a reduced-motion rule passes and publishes."""
 
-    carried = kit_assets(["shiki/4.5.0/magic-move.css"])
+    carried = kit_assets(["shiki/4.6.0/magic-move.css"])
     html = _html(
         '<main><figure id="fig-magic-move" data-technique="code-morph">'
         '<div class="shiki-magic-move-container">'
         '<span class="shiki-magic-move-item">const x = 1;</span></div>'
         "<figcaption>Carried magic-move stylesheet</figcaption></figure></main>",
-        head='<link rel="stylesheet" href="kit/shiki/4.5.0/magic-move.css" />',
+        head='<link rel="stylesheet" href="kit/shiki/4.6.0/magic-move.css" />',
     )
     static_report = check_page(
         {"index.html": html.encode("utf-8"), **carried},
@@ -300,7 +300,7 @@ def test_render_publishes_carried_shiki_magic_move_css_without_reduced_motion_ru
     assert reply["summary"]["errors"] == 0, reply
     assert _render_error_lines(reply, report) == []
     carried_paths = list(report.get("kitAssets") or [])
-    assert "kit/shiki/4.5.0/magic-move.css" in carried_paths
+    assert "kit/shiki/4.6.0/magic-move.css" in carried_paths
     _assert_no_motion_remark(reply, report)
 
 

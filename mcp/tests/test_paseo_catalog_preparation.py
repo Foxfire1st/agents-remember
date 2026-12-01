@@ -8,7 +8,7 @@ from unittest.mock import patch
 from agents_remember.application.role_launch_context import RoleLaunchContext
 from agents_remember.cli import (
     paseo_bridge,
-    paseo_catalog,
+    paseo_catalog_reader,
     role_launch_preparation,
     role_launch_routes,
 )
@@ -99,7 +99,7 @@ class CatalogPreparationScopeTests(PaseoCatalogTestCase):
             return role, order
 
         with (
-            patch.object(paseo_catalog, "bridge_call", bridge),
+            patch.object(paseo_catalog_reader, "bridge_call", bridge),
             patch.object(paseo_bridge, "bridge_call", bridge),
             patch.object(role_launch_preparation, "_role_defaults", capture),
             patch.object(

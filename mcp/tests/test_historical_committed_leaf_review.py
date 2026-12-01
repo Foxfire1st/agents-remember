@@ -58,12 +58,16 @@ import sys
 from pathlib import Path
 
 from agents_remember.cli.dashboard import serving_collaborators
+from agents_remember.cli.paseo_host import PaseoHost
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import bind_host_port
 from agents_remember.serving.review import register_review_routes
 from agents_remember_test_support.testing.event_loop import new_test_event_loop
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+# This fresh process composes a dashboard app, so it binds the host as the dashboard does.
+bind_host_port(PaseoHost)
 descriptor = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 config = McpRuntimeConfig(
     workspace_root=Path(descriptor["workspace_root"]),

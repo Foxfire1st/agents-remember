@@ -39,10 +39,10 @@ def test_the_shipped_manifest_names_every_entry_with_its_licence_and_size() -> N
 def test_a_named_kit_file_is_carried_under_its_contract_path() -> None:
     """A page names `kit/<entry>/<version>/<file>`; the revision carries exactly those bytes."""
 
-    carried = kit_assets(["shiki/4.5.0/magic-move.css"])
-    prefix = f"{KIT_CONTRACT_PREFIX}shiki/4.5.0/"
+    carried = kit_assets(["shiki/4.6.0/magic-move.css"])
+    prefix = f"{KIT_CONTRACT_PREFIX}shiki/4.6.0/"
     assert (
-        carried[f"{prefix}magic-move.css"] == (KIT_ROOT / "shiki/4.5.0/magic-move.css").read_bytes()
+        carried[f"{prefix}magic-move.css"] == (KIT_ROOT / "shiki/4.6.0/magic-move.css").read_bytes()
     )
     assert f"{prefix}LICENSE" in carried
     entry = next(item for item in kit_manifest() if item.id == "shiki")
@@ -56,7 +56,7 @@ def test_an_unshipped_or_tampered_kit_file_is_refused_by_name(tmp_path: Path) ->
     """The kit cannot carry a file the manifest does not declare, nor bytes that do not match."""
 
     with pytest.raises(KitRefused) as unknown:
-        kit_assets(["shiki/4.5.0/not-a-file.js"])
+        kit_assets(["shiki/4.6.0/not-a-file.js"])
     assert unknown.value.reason == "kit-unknown-file"
 
     # A copy whose bytes differ from the manifest is refused before it becomes an asset.
@@ -64,19 +64,19 @@ def test_an_unshipped_or_tampered_kit_file_is_refused_by_name(tmp_path: Path) ->
     shutil.copytree(KIT_ROOT, shutil_root)
     manifest = json.loads((KIT_ROOT / "manifest.json").read_text(encoding="utf-8"))
     (shutil_root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-    (shutil_root / "shiki/4.5.0/magic-move.css").write_bytes(b"body{color:red}")
+    (shutil_root / "shiki/4.6.0/magic-move.css").write_bytes(b"body{color:red}")
     with pytest.raises(KitRefused) as tampered:
-        kit_assets(["shiki/4.5.0/magic-move.css"], root=shutil_root)
+        kit_assets(["shiki/4.6.0/magic-move.css"], root=shutil_root)
     assert tampered.value.reason in {"kit-size-mismatch", "kit-digest-mismatch"}
 
 
 def test_a_page_that_carries_a_kit_file_is_ready_and_needs_no_network() -> None:
     """Rule 12 + rule 14: the revision renders from its own kit files with no outside request."""
 
-    style = kit_assets(["shiki/4.5.0/magic-move.css"])
+    style = kit_assets(["shiki/4.6.0/magic-move.css"])
     assets = {
         "index.html": (
-            b"<!doctype html><link rel='stylesheet' href='kit/shiki/4.5.0/magic-move.css'>"
+            b"<!doctype html><link rel='stylesheet' href='kit/shiki/4.6.0/magic-move.css'>"
             # The kit animates; a page that uses it owes the reduced-motion rule (rule 14).
             b"<style>@media (prefers-reduced-motion: reduce){*{animation:none!important;"
             b"transition:none!important}}</style><p>a highlighted snippet</p>"

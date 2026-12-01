@@ -11,7 +11,8 @@ from agents_remember.application.review_comparison_preparation import (
 )
 from agents_remember.application.review_evidence_adapter import prepare_evidence
 from agents_remember.application.review_planned_comparison import explainer_application_ports
-from agents_remember.canvas.explainer_service import ExplainerHost, ExplainerRefused, LeafScope
+from agents_remember.canvas.explainer_service import ExplainerRefused, LeafScope
+from agents_remember.models.host.port import ExplainerHost
 from agents_remember.models.knowledge.review_evidence import EvidenceMap
 from agents_remember.serving.explainer import (
     ExplainerWiring,

@@ -20,9 +20,9 @@ from agents_remember.cli import (
     role_launch_receipts,
     role_step_up_runtime,
 )
-from agents_remember.cli.paseo_bridge import BRIDGE_TIMEOUT
 from agents_remember.cli.paseo_role_tools import _started
 from agents_remember.errors import AgentsRememberError
+from agents_remember.kernel.primitives.control_vocabulary import BRIDGE_TIMEOUT
 from agents_remember.models.role_launcher import RoleDispatchRequest
 from agents_remember.tasks.document_refs import TaskDocumentTopology
 

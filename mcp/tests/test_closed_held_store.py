@@ -14,6 +14,7 @@ import pytest
 from agents_remember.cli import developer_delivery, paseo_role_tools, provider_limit_drain
 from agents_remember.cli import role_held_messages as held
 from agents_remember.cli import role_launch_receipts as receipts
+from agents_remember.models.host.port import host_port
 from agents_remember.models.role_agents import RoleStartSetCall
 from agents_remember.serving import _app_lifespan
 from agents_remember.serving.projections import host_activity
@@ -84,7 +85,12 @@ class ClosedHeldStoreTests(RoleToolsTestCase):
         _, worker, path, _, folder = self._closed_worker()
         held.note_held_receipt(self.config, path)
         with patch.object(host_activity, "turn_ended_agents", return_value=[worker]):
-            _app_lifespan._held_delivery_tick(self.config, {}, sweep=False)
+            _app_lifespan._held_delivery_tick(
+                self.config,
+                {},
+                sweep=False,
+                collaborators=_app_lifespan._DeliveryCollaborators(host=host_port()),
+            )
         assert not folder.exists(), "the turn-end tick recreated the closed seat's workspace"
         assert path not in held.held_queue_receipts(self.config)
 

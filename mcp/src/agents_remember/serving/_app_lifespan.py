@@ -26,6 +26,7 @@ from agents_remember.cli.role_launch_archive_recovery import (
     RECOVERY_TICK_SECONDS,
     LeafArchiveRecovery,
 )
+from agents_remember.models.host.port import HostPort, UsageRead
 from agents_remember.observer.event_retention import (
     WORKSPACE_EVENT_COMPACT_INTERVAL_SECONDS,
     compact_workspace_river,
@@ -50,7 +51,6 @@ from agents_remember.serving.heap_diag import (
     trim_malloc,
 )
 from agents_remember.serving.held_reset_scheduler import run_held_reset_scheduler
-from agents_remember.serving.projections.host_activity import UsageReadPort
 from agents_remember.serving.server_registry import register_server
 
 if TYPE_CHECKING:
@@ -104,9 +104,14 @@ async def _leaf_archive_recovery_loop(runtime: _ServingRuntime) -> None:
 
 @dataclass(frozen=True)
 class _DeliveryCollaborators:
-    """The two optional ports one held-delivery tick may call."""
+    """The optional ports one held-delivery tick may call.
 
-    usage_read: UsageReadPort | None = None
+    ``host`` reads the turn ends and claims the due usage reads; without it the tick sees no
+    turn end and makes no usage read. ``usage_read`` is the one usage read itself.
+    """
+
+    host: HostPort | None = None
+    usage_read: UsageRead | None = None
     explainer: ExplainerApplicationPorts | None = None
 
 
@@ -150,6 +155,7 @@ async def _held_delivery_loop(runtime: _ServingRuntime) -> None:
                 usage_seen,
                 sweep=sweep,
                 collaborators=_DeliveryCollaborators(
+                    host=runtime.host,
                     usage_read=runtime.usage_read,
                     explainer=runtime.explainer_application,
                 ),
@@ -183,15 +189,12 @@ def _held_delivery_tick(
         deliver_ended_turns,
         sweep_held_messages,
     )
-    from agents_remember.serving.projections.host_activity import (  # noqa: PLC0415
-        turn_ended_agents,
-        usage_read_batch,
-    )
 
     collaborators = collaborators or _DeliveryCollaborators()
-    ended = turn_ended_agents(config, seen)
-    if usage_seen is not None and collaborators.usage_read is not None:
-        batch = usage_read_batch(config, usage_seen)
+    host = collaborators.host
+    ended = host.turn_ended_agents(config, seen) if host is not None else []
+    if usage_seen is not None and host is not None and collaborators.usage_read is not None:
+        batch = host.usage_read_batch(config, usage_seen)
         if batch.stamped_agents or batch.periodic_candidates:
             # The read comes before this tick's delivery to the same agents.
             collaborators.usage_read(config, batch)

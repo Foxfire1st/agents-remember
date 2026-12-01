@@ -17,8 +17,8 @@ from agents_remember.memory_quality.style.citations.language_scanner import (
     warm_repository_languages,
 )
 from agents_remember.models.core import RunningServerPayload
+from agents_remember.models.host.port import host_port
 from agents_remember.serving.daemon import ensure_running_dashboard, plan_running_dashboard
-from agents_remember.serving.paseo.paseo_install import install_host
 from agents_remember.serving.server_registry import preview_server_inventory, server_inventory
 
 __all__ = ["RuntimeInstallRequest", "open_user_settings_notice", "run_runtime_install"]
@@ -41,9 +41,9 @@ def run_runtime_install(
     reconcile_shared_stores: SharedHeldStoreReconciler | None = None,
 ) -> dict[str, Any]:
     result = install_runtime_from_config(config, request)
-    host = install_host(config, request.dry_run)
-    result["host"] = host
-    result["ok"] = result["ok"] and host["ok"]
+    host = host_port().install_host(config, "preview" if request.dry_run else "install")
+    result["host"] = host.payload
+    result["ok"] = result["ok"] and host.ok
     dashboard = (
         plan_running_dashboard(config) if request.dry_run else ensure_running_dashboard(config)
     )

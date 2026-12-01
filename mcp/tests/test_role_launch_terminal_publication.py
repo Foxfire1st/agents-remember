@@ -9,11 +9,12 @@ from pathlib import Path
 import pytest
 from agents_remember.application import worktree_tools
 from agents_remember.cli import (
-    paseo_catalog,
+    paseo_catalog_reader,
     paseo_launch,
     role_launch_preparation,
     role_launch_receipts,
     role_launch_routes,
+    role_start_execution,
 )
 from agents_remember.cli.role_launch_preparation import PreparedRoleHandover
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig, load_config
@@ -67,7 +68,7 @@ def role_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _RoleStartFix
     receipt_path = role_launch_receipts._receipt_path(config, request)
     runtime = _CatalogRuntime()
     monkeypatch.setenv("HOME", (tmp_path / "home").as_posix())
-    monkeypatch.setattr(paseo_catalog, "bridge_call", runtime)
+    monkeypatch.setattr(paseo_catalog_reader, "bridge_call", runtime)
     monkeypatch.setattr(paseo_launch, "bridge_call", runtime)
     return _RoleStartFixture(contract, config, request, runtime, receipt_path)
 
@@ -83,7 +84,7 @@ def test_cleanup_cannot_be_undone_by_a_prepared_role_start(
         contract.coordination_root / "memory-repos" / f"ar-{contract.code_repo_path.name}"
     )
     memory_alias.symlink_to(memory_repo, target_is_directory=True)
-    prepare = role_launch_routes.prepare_role_handover
+    prepare = role_start_execution.prepare_role_handover
     cleanup_completed = False
 
     def cleanup_after_preparation(*args, **kwargs) -> PreparedRoleHandover:
@@ -95,7 +96,7 @@ def test_cleanup_cannot_be_undone_by_a_prepared_role_start(
         cleanup_completed = True
         return prepared
 
-    monkeypatch.setattr(role_launch_routes, "prepare_role_handover", cleanup_after_preparation)
+    monkeypatch.setattr(role_start_execution, "prepare_role_handover", cleanup_after_preparation)
     with pytest.raises(HTTPException) as refused:
         role_launch_routes._role_launch_dispatch_endpoint(role_start.config, role_start.request)
 

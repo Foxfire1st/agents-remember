@@ -4,12 +4,28 @@
 // The review page's two sides are walked in reviewChatColumn.test.tsx (chat) and by the review
 // surface's own tests (tree).
 import { act, cleanup, fireEvent, render, waitFor, type RenderResult } from '@testing-library/react';
+import { useEffect, useState, type RefObject } from 'react';
+import {
+  Group,
+  Panel,
+  Separator,
+  type GroupImperativeHandle,
+  type Layout,
+  type LayoutChangedMeta,
+  type PanelImperativeHandle,
+} from 'react-resizable-panels';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { dashboardStore } from '../data/store';
 import { readerHash } from '../data/knowledgeReader';
 import { GALLERY } from '../dev/fixtures';
-import { sidebarKey, type SidebarPage, type SidebarSide } from '../grammar/SidebarToggle';
+import {
+  sidebarKey,
+  useSidebarPanelLayout,
+  useSidebarPanelProps,
+  type SidebarPage,
+  type SidebarSide,
+} from '../grammar/SidebarToggle';
 import { ChangeSetViewer } from '../panels/changeset/ChangeSetViewer';
 import { FileViewer } from '../panels/file-viewer/FileViewer';
 import { KnowledgeReader } from '../panels/knowledge-reader/KnowledgeReader';
@@ -69,13 +85,16 @@ interface PageWalk {
   mainTakesWidth: (view: RenderResult, sidebar: HTMLElement) => void;
 }
 
-// A resizable page: the sidebar panel and its handle leave the row, so the main panel is the one
-// shown panel of its group and its flex share fills the row.
+// A resizable page: the sidebar panel collapses to its zero collapsed size and its handle leaves
+// the row, so the main panel is the row's one grown panel and takes the released width.
 function panelGroupFilled(_view: RenderResult, sidebar: HTMLElement) {
   const group = sidebar.parentElement!;
-  const shown = [...group.children].filter((child) => (child as HTMLElement).style.display !== 'none');
-  expect(shown).toHaveLength(1);
-  expect(shown[0].hasAttribute('data-panel')).toBe(true);
+  expect(sidebar.style.flexGrow).toBe('0');
+  const grown = [...group.children].filter((child) => Number((child as HTMLElement).style.flexGrow) > 0);
+  expect(grown).toHaveLength(1);
+  expect(grown[0].hasAttribute('data-panel')).toBe(true);
+  const handle = [...group.children].find((child) => child.hasAttribute('data-separator'))!;
+  expect((handle as HTMLElement).style.display).toBe('none');
 }
 
 function operations(side: SidebarSide, columns: string): PageWalk {
@@ -118,7 +137,7 @@ const PAGES: PageWalk[] = [
     page: 'files',
     side: 'left',
     mount: () => render(<FileViewer />),
-    sidebar: (view) => view.container.querySelector<HTMLElement>('[data-panel-group] > [data-panel]')!,
+    sidebar: (view) => view.container.querySelector<HTMLElement>('[data-group] > [data-panel]')!,
     mainTakesWidth: panelGroupFilled,
   },
   {
@@ -126,7 +145,7 @@ const PAGES: PageWalk[] = [
     page: 'changeset',
     side: 'left',
     mount: () => render(<ChangeSetViewer repo="repo-a" scope="wt-a" onBack={() => {}} />),
-    sidebar: (view) => view.container.querySelector<HTMLElement>('[data-panel-group] > [data-panel]')!,
+    sidebar: (view) => view.container.querySelector<HTMLElement>('[data-group] > [data-panel]')!,
     mainTakesWidth: panelGroupFilled,
   },
   {
@@ -137,7 +156,7 @@ const PAGES: PageWalk[] = [
       render(
         <NotesReaderViewer kind="notes" repo="repo-a" master="ops" folder onSelectNote={() => {}} onBack={() => {}} />,
       ),
-    sidebar: (view) => view.container.querySelector<HTMLElement>('[data-panel-group] > [data-panel]')!,
+    sidebar: (view) => view.container.querySelector<HTMLElement>('[data-group] > [data-panel]')!,
     mainTakesWidth: panelGroupFilled,
   },
 ];
@@ -153,11 +172,10 @@ describe('every sidebar has the one shared toggle (MIK-R89 v2 rule 8)', () => {
     const first = walk.mount();
     const { toggle, sidebar } = await drawn(walk, first);
     expect(toggle.getAttribute('aria-expanded')).toBe('true');
-    expect(sidebar.style.display).not.toBe('none');
+    expect(sidebar.style.flexGrow).not.toBe('0');
 
     fireEvent.click(toggle);
     expect(toggle.getAttribute('aria-expanded')).toBe('false');
-    expect(sidebar.style.display).toBe('none');
     expect(sidebar.getAttribute('aria-hidden')).toBe('true');
     // The toggle is not inside what it hides: it stays in reach at the main column's edge.
     expect(sidebar.contains(toggle)).toBe(false);
@@ -168,13 +186,15 @@ describe('every sidebar has the one shared toggle (MIK-R89 v2 rule 8)', () => {
     first.unmount();
     if (walk.page === 'knowledge') window.location.hash = '';
 
-    // A reload restores the hidden side, and the toggle shows it again.
+    // A reload restores the hidden side, and the toggle shows it again. (The jsdom layout engine
+    // only applies an imperative collapse after its first layout, so the reload asserts the
+    // remembered state and the expand; the released width is asserted on the click above.)
     const second = walk.mount();
     const again = await drawn(walk, second);
     expect(again.toggle.getAttribute('aria-expanded')).toBe('false');
-    expect(again.sidebar.style.display).toBe('none');
+    expect(again.sidebar.getAttribute('aria-hidden')).toBe('true');
     fireEvent.click(again.toggle);
-    expect(again.sidebar.style.display).not.toBe('none');
+    expect(again.sidebar.style.flexGrow).not.toBe('0');
     expect(again.sidebar.getAttribute('aria-hidden')).not.toBe('true');
     expect(window.localStorage.getItem(sidebarKey(walk.page, walk.side))).toBe('1');
   });
@@ -185,5 +205,94 @@ describe('every sidebar has the one shared toggle (MIK-R89 v2 rule 8)', () => {
     );
     expect(view.getByTestId('notes-reader-viewer')).toBeTruthy();
     expect(view.queryByTestId('sidebar-toggle-notes-left')).toBeNull();
+  });
+});
+
+interface LayoutProbe {
+  group: RefObject<GroupImperativeHandle | null>;
+  panel: RefObject<PanelImperativeHandle | null>;
+  changed: (layout: Layout, meta: LayoutChangedMeta) => void;
+}
+
+function PanelLayoutProbe({ probe }: { probe: { current: LayoutProbe | null } }) {
+  const [open, setOpen] = useState(true);
+  const sidebar = useSidebarPanelProps(open);
+  const layout = useSidebarPanelLayout('test.sidebar.layout', sidebar, setOpen);
+  useEffect(() => {
+    probe.current = { group: layout.groupRef, panel: sidebar.panelRef, changed: layout.onLayoutChanged };
+  }, [layout, probe, sidebar.panelRef]);
+  return (
+    <>
+      <button type="button" data-testid="probe-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
+        toggle
+      </button>
+      <Group groupRef={layout.groupRef} defaultLayout={layout.defaultLayout} onLayoutChanged={layout.onLayoutChanged}>
+        <Panel id="probe-side" defaultSize="30%" minSize="15%" {...sidebar}>
+          side
+        </Panel>
+        <Separator />
+        <Panel id="probe-main" defaultSize="70%" minSize="40%">
+          main
+        </Panel>
+      </Group>
+    </>
+  );
+}
+
+// react-resizable-panels 4 collapses a collapsible panel when a separator drag crosses its collapse
+// threshold. Left alone that put the panel at 0 px while the application still said open: no
+// aria-hidden, its focusables in the tab order, the toggle truthy, and the 0/100 layout stored over
+// the split. A drag to the zero edge is the same request as the toggle's hide, so it must leave the
+// same state and keep the split.
+describe('a sidebar drag that collapses the panel', () => {
+  it('is taken as the hide: state, aria and the remembered split agree', () => {
+    const probe: { current: LayoutProbe | null } = { current: null };
+    const view = render(<PanelLayoutProbe probe={probe} />);
+    const p = probe.current!;
+    const split = { 'probe-side': 26, 'probe-main': 74 };
+    // The split the user had before the drag, as the group reports it (jsdom has no pixel layout,
+    // so the callback carries it; the real browser probe measures it).
+    act(() => p.changed(split, { isUserInteraction: false, requestedLayout: split }));
+    act(() => p.panel.current!.collapse());
+
+    const write = vi.spyOn(Storage.prototype, 'setItem');
+    const restore = vi.spyOn(p.group.current!, 'setLayout');
+    act(() =>
+      p.changed(
+        { 'probe-side': 0, 'probe-main': 100 },
+        { isUserInteraction: true, requestedLayout: { 'probe-side': 0, 'probe-main': 100 } },
+      ),
+    );
+
+    expect(view.getByTestId('probe-toggle').getAttribute('aria-expanded')).toBe('false');
+    expect(view.getByTestId('probe-side').getAttribute('aria-hidden')).toBe('true');
+    expect(view.getByTestId('probe-side').hasAttribute('inert')).toBe(true);
+    expect(p.panel.current!.isCollapsed()).toBe(true);
+    // The split before the drag is put back before the panel collapses again, so the library
+    // remembers it, and the collapsed 0/100 layout is not stored.
+    expect(restore).toHaveBeenCalledWith(split);
+    expect(write).not.toHaveBeenCalled();
+    write.mockRestore();
+    restore.mockRestore();
+
+    fireEvent.click(view.getByTestId('probe-toggle'));
+    expect(view.getByTestId('probe-toggle').getAttribute('aria-expanded')).toBe('true');
+    expect(view.getByTestId('probe-side').getAttribute('aria-hidden')).not.toBe('true');
+    expect(p.panel.current!.isCollapsed()).toBe(false);
+  });
+
+  it('still saves an ordinary separator split', () => {
+    const probe: { current: LayoutProbe | null } = { current: null };
+    const view = render(<PanelLayoutProbe probe={probe} />);
+    const p = probe.current!;
+    const dragged = { 'probe-side': 37, 'probe-main': 63 };
+
+    const write = vi.spyOn(Storage.prototype, 'setItem');
+    act(() => p.changed(dragged, { isUserInteraction: true, requestedLayout: dragged }));
+
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(write.mock.calls[0][1]))).toEqual(dragged);
+    expect(view.getByTestId('probe-toggle').getAttribute('aria-expanded')).toBe('true');
+    write.mockRestore();
   });
 });

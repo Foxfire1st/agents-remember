@@ -14,11 +14,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from agents_remember.cli.paseo_status import HostStartIdentity, LiveAgents
 from agents_remember.cli.paseo_warmup_state import (
     WarmupTracker,
     find_warmup_record,
 )
+from agents_remember.models.host.port import HostStartIdentity, LiveAgents
 from agents_remember.serving.background_accounting import (
     OWNER_WARMUP,
     BackgroundLedger,
@@ -91,7 +91,7 @@ def _down(reason: str = "no route") -> Any:
 
 def _runtime_home(home: Path) -> Any:
 
-    return SimpleNamespace(home=home)
+    return SimpleNamespace(home=home, listen="")
 
 
 async def _never_resume(_agent_id: str) -> None:

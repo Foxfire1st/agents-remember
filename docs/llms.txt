@@ -175,6 +175,8 @@ Docker is not needed.
 - [Contributing to Agents Remember](https://github.com/Foxfire1st/agents-remember/blob/main/CONTRIBUTING.md):
   the development environment, the checks and the rules for a change.
 - [Release Checklist](release-checklist.md): what a maintainer checks before a release.
+- [Dependency Policy](dependency-policy.md): the declared-range rule, the documented exceptions
+  and the two lock-refresh paths.
 - [Benchmark Methodology](benchmarks-methodology.md): how the benchmarks compare runs with and
   without memory.
 - [Python test policy and commands](design/python-pytest-bootstrap.md): how the Python tests of
@@ -188,3 +190,5 @@ Docker is not needed.
   the explainer writes the page.
 - [The pinned offline presentation kit](design/canvas-kit.md): the presentation kit, the
   libraries that the product ships for the pages of the explainer.
+- [MCP Wave 2 Roadmap](design/mcp-wave-2-roadmap.md): the planned transport, caching and agentic
+  UI evolution.
