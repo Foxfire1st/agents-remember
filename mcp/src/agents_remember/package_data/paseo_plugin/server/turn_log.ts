@@ -21,7 +21,10 @@ export const TURN_END_LOG_ERROR_FILE = "turn-ends.error.json";
 /** The size at which the file is turned over. */
 export const TURN_END_LOG_LIMIT_BYTES = 2 * 1024 * 1024;
 
-/** One row of the file. Every field rule 7 names is here, and nothing else. */
+/**
+ * One row of the file. Every field rule 7 names is here, and nothing else, save
+ * L77-R3's `parentLine`: an end that gives its parent no line says so.
+ */
 export interface TurnEndLogRow {
   readonly at: string;
   readonly agent: string;
@@ -30,7 +33,11 @@ export interface TurnEndLogRow {
   readonly kind: string;
   readonly count: number;
   readonly reason: string;
+  readonly parentLine?: typeof NO_PARENT_LINE;
 }
+
+/** L77-R3: the value of `parentLine` on an end whose parent was sent nothing. */
+export const NO_PARENT_LINE = "none";
 
 export interface TurnEndLogOptions {
   /** The turnover size, for a test that must not write 2 MiB. */
@@ -126,4 +133,9 @@ export function turnEndRow(
   at: string,
 ): TurnEndLogRow {
   return { at, agent: agentId, role: facts.role, task: facts.task, kind, count: ordinal, reason };
+}
+
+/** The same row, saying that the end gave its parent no line (L77-R3). */
+export function withoutParentLine(row: TurnEndLogRow): TurnEndLogRow {
+  return { ...row, parentLine: NO_PARENT_LINE };
 }

@@ -21,7 +21,7 @@ A role already working on a sprint, master or leaf does not become Bootstrap to 
 
 A task-bound seat is its canonical document plus role. A second live occupant of the same seat collides. Architect starts name no document. Bootstrap is the distinct parentless, taskless setup entry. An Investigator takes its supplied taskless, sprint or master concern, never a leaf. Other starts carry the exact references their role requires.
 
-A started agent's parent is the agent that called `role_start`. A role started from the dashboard or by a chat without a role has no parent.
+A started agent's parent is the agent that called `role_start`. A role started from the dashboard's role launcher has no parent.
 
 A spawned seat keeps its role. Architect direct coordination is available only when the developer chooses it. It grants no Worker, Reviewer or Curator execution, and permits paired closeout only where the existing closeout procedure authorizes it.
 
@@ -52,7 +52,7 @@ When the developer says â€œyou are the orchestrator/manager/worker for task X,â€
 2. Call `role_start` once for that role and its canonical selection. An Architect start names no document: the sprint document holds the request, and the developer names it in the dashboard.
 3. Tell the developer that the agent is in the dashboard.
 
-A chat without a role makes the same call. Takeover never replaces a live incumbent: a start without a binding takes no replacement. If `role_start` refuses the selection, report the missing document or role. Do not improvise another way to attach.
+A chat without a role makes no start call. Takeover never replaces a live incumbent: a start without a binding takes no replacement. If `role_start` refuses the selection, report the missing document or role. Do not improvise another way to attach.
 
 ## Escalate questions through the parent chain
 
@@ -97,7 +97,7 @@ If the item is underspecified, the Architect asks its sender once instead of gue
 
 ## Hand over work and wait for messages
 
-A silent turn end is not an artifact handover. The host treats a Worker, Reviewer or Curator as silent when it supplies no handoff, block or declared helper, background or agent wait. After 60 seconds, each of the first two consecutive silent ends wakes that seat; from the third, the host sends its parent a marked line. Other roles ordinarily give the parent their end line. Permission waits and host-held helper states keep their own boundaries.
+A silent turn end is not an artifact handover. The host treats a Worker, Reviewer or Curator as silent when it supplies no handoff, block or declared helper, background or agent wait. After 60 seconds, each of the first two consecutive silent ends wakes that seat; from the third, the host sends its parent a marked line. Other roles give the parent a line at a silent end; a hand-off or a reply gives it none. Permission waits and host-held helper states keep their own boundaries.
 
 No role watches, polls, nudges or runs a timer loop on its own initiative. This ban has no per-seat exception. Roles wait passively for messages and answer a waking message before ending the turn again.
 

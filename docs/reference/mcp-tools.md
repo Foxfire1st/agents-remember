@@ -20,15 +20,17 @@ to call at which step and what must hold before the call. The
 [curation operation](https://github.com/Foxfire1st/agents-remember/blob/main/skills/l-01-agent-lifecycles/operations/curation.md)
 orders `memory_quality_check` and `curator_coherence`, and the
 [closeout operation](https://github.com/Foxfire1st/agents-remember/blob/main/skills/l-01-agent-lifecycles/operations/closeout.md)
-orders `worktree_closeout_preview` and `worktree_closeout_apply`. A chat without a role calls a
-tool directly. The [Skills reference](skills.md) lists the instruction files, and
+orders `worktree_closeout_preview` and `worktree_closeout_apply`. A role agent calls a tool
+directly; a chat outside Agents Remember is refused `caller-has-no-binding`. The
+[Skills reference](skills.md) lists the instruction files, and
 [Tool details](../tool-details.md) holds the longer explanation of some tools.
 
 ## Tool answers
 
 A tool answer holds the outcome, what the caller needs for its next step and, when the result is
 larger, `log`: the place of the file that holds the whole result. An answer is bounded at 1,500
-tokens, or at the lower bound of its tool; a few tools have a higher bound of at most 4,000 tokens.
+tokens, or at the lower bound of its tool; a few tools have a higher bound of at most 4,000 tokens,
+and `knowledge_read` one of 5,000 tokens.
 A list in an answer is cut at 20 entries, or at 10 in a status answer, and carries its count. An
 answer over its bound arrives as a short form of at most 400 tokens. If the recorded result's
 path cannot fit after the other droppable fields are removed, the full path and final hint remain
@@ -655,8 +657,6 @@ that `user_settings_init` creates.
 
 ### Who can start which role
 
-`role_start` has two kinds of caller.
-
 A role agent starts only the roles that its own role allows:
 
 - An Architect starts an Investigator, an Orchestrator, a Manager, a Worker, a Consolidator, a
@@ -669,9 +669,11 @@ A role agent starts only the roles that its own role allows:
 A start of another role is refused `role-may-not-start-role`. A selection outside the caller's
 own sprint or master is refused `selection-outside-callers-scope`.
 
-A chat without a role is a chat of a harness whose tool server no role start launched. It starts
-every role with that role's selection, as the role launcher of the dashboard does. The role agent
-it starts has no parent, and such a call cannot replace a role agent.
+The role launcher of the dashboard starts every role with that role's selection. The role agent it
+starts has no parent, and such a start cannot replace a role agent. A chat outside Agents Remember
+holds no role and is not a way to start one; every seat starts from the dashboard or from a role
+agent that may start it. A tool server with no role binding is refused `caller-has-no-binding` and
+pointed to the dashboard. The product registers no tool server in a harness.
 
 Each role takes one selection of task documents. An Architect and a Bootstrap name no document.
 An Orchestrator names a sprint. A Manager names a master, and its sprint when a sprint commands
@@ -759,8 +761,12 @@ The whole result, in the file that `log` names, also holds `preparation`, `paren
 
 A role agent that the host runs receives the tools of its role once, from the tool server
 `agents-remember-task` that the start launches for it. `secondCopyLoaded` says whether a second
-copy of the tools was also loaded. The start changes no configuration file of the user or of the
-host for this.
+copy of the tools may also be loaded, and the start's answer and the dashboard carry a `warning`
+that names the old registration and says to remove it. The finding follows the start's receipt: a
+Claude launch records the rule the host applies, and a launch over ACP records that the session is
+given the request's servers alone, so neither warns. A launch with no such record warns, because
+the harness may load its own registration beside the task server. The start changes no
+configuration file of the user or of the host for this.
 
 ### Messages
 
@@ -845,8 +851,17 @@ The full procedure of a sender for held answers and for a full store is
 
 ### The line a parent receives when a turn ends
 
-When a turn of a role agent ends and the turn delivered no `role_message` to the role agent that
-started it, the host's plug-in gives that parent one line:
+When a turn of a role agent ends, the host's plug-in gives the role agent that started it one line
+only when the end concerns that parent: a turn that did not complete, a last line that starts
+`IDENTITY MISMATCH:`, a turn without a [hand-off](../concepts.md#hand-off) by a role agent that
+the plug-in never sends back to its work, the third or a later such end in a row by a Worker, a
+Consolidator, a Reviewer or a Curator, a declared wait that the plug-in stops checking, a declared
+wait on an agent that the role agent has sent nothing, or an end for which the plug-in cannot read
+the host's state and the turn holds no hand-off. A hand-off to anyone, a reply to a sender that
+waits for it, and every other end give the parent no line, and a turn that delivered a
+`role_message` to the parent gives none either. The plug-in keeps a row for every turn end in its
+own log, `turn-ends.jsonl`, and the row of an end that gave no line says `"parentLine": "none"`.
+The line reads:
 
 ```text
 turn ended: <role> <agent id> · <task>; last line: <text>; newest report: <path>

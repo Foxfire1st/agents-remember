@@ -20,8 +20,8 @@ from pydantic import (
 from agents_remember.models.role_identity import canonical_role
 from agents_remember.models.task_document_ref import TaskDocumentRef
 
-# Every role a launch may select (MIK-R196). ``bootstrap`` is the free agent a new user
-# reaches through the one start call: identity-free, parentless and taskless, it sets one
+# Every role a launch may select. ``bootstrap`` is the free agent a new user reaches from
+# the dashboard's role launcher: identity-free, parentless and taskless, it sets one
 # repository up and hands over. ``system-specialist`` is the documented alias of
 # ``investigator`` and keeps the same value here.
 LauncherRole = Literal[
@@ -89,19 +89,15 @@ class RoleDispatchRequest(RoleSelection):
     step_up: str | None = Field(default=None, alias="stepUp", min_length=1, max_length=1000)
     action: Literal["start", "revive"] = "start"
     agent_override: RoleAgentOverride | None = Field(default=None, alias="agentOverride")
-    # The holder this start replaces on its leaf seat (MIK-R100 rule 9): the start
-    # retires that agent first, in the same call, by rule 8. Absent for an ordinary start.
+    # The holder this start replaces on its leaf seat: the start retires that agent first,
+    # in the same call. Absent for an ordinary start.
     replaces_agent_id: str | None = Field(default=None, alias="replacesAgentId")
     # The word that the holder's turn, if it is in one, may be interrupted by the
-    # replacement (rule 8). Without it a running holder is refused, as in retirement.
+    # replacement. Without it a running holder is refused, as in retirement.
     replaces_interrupt_turn: bool = Field(default=False, alias="replacesInterruptTurn")
-    # A chat without a role started this through role_start (MIK-R113 rule 6): no
-    # parent, the parentless table applies, the launch record says so. Absent for
-    # every dashboard start and every role agent's start.
-    chat_started: bool = Field(default=False, alias="chatStarted")
-    # The harness the calling chat itself runs, as the MCP client named itself (MIK-R196
-    # rule 1). It is the honest signal the free seat's harness is chosen from; absent means
-    # the caller did not name one, and nothing substitutes a provider for it.
+    # The harness the calling chat itself runs, as the MCP client named itself. It is the
+    # honest signal a free seat's harness is chosen from for a caller-named start; absent
+    # means the caller did not name one, and nothing substitutes a provider for it.
     caller_harness: str | None = Field(default=None, alias="callerHarness", max_length=120)
 
 

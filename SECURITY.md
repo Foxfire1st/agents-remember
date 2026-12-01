@@ -11,10 +11,10 @@ to your machine, and it serves instructions to coding agents.
 | Dashboard | the local web page that `agents-remember dashboard` serves | `127.0.0.1:8765` by default; `dashboard.port` in the settings file or `--port` sets the port |
 | Host | the program that runs role agents and shows their chats; it is Paseo, installed and started by Agents Remember | `127.0.0.1:8766` by default; `paseoRuntime.listen` in the settings file sets the address |
 
-Installing the package starts none of the three. A harness starts the tool server.
+Installing the package starts none of the three. A role start hands the seat its own tool server;
 `agents-remember dashboard` starts the dashboard and, when the host is installed, the host; a
-[Bootstrap call](docs/concepts.md#bootstrap-call) starts the dashboard too. The first Bootstrap
-call, the tool `runtime_install` and `agents-remember paseo provision` install the host and start
+[Bootstrap start](docs/concepts.md#bootstrap-start) starts the dashboard too. The first Bootstrap
+start, the tool `runtime_install` and `agents-remember paseo provision` install the host and start
 it. When `dashboard.autoStart` in the settings file is `true`, the tool server starts the dashboard
 and the installed host too.
 
@@ -73,8 +73,8 @@ Security fixes are applied to the current default branch.
 
 We do not maintain separate security support windows for older versions of the package. Please
 report issues against the latest branch state, and name the version of the package you run. The
-tool `server_info` reports it under `version`: ask a chat of the harness in which you registered
-the tool server to call it.
+dashboard's status line names its build: `agents-remember dashboard --status` prints it, and the
+tool `server_info` reports the package version under `version` to a role agent.
 
 ## What To Report Here
 

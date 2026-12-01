@@ -3,6 +3,7 @@ import type { TaskDocumentRef,TaskEntry } from '../types/projection';
 
 export type LauncherRole =
   | 'architect'
+  | 'bootstrap'
   | 'investigator'
   | 'system-specialist'
   | 'orchestrator'
@@ -15,6 +16,7 @@ export type RoleAction = 'start' | 'revive';
 
 export const LAUNCHER_ROLES: { id: LauncherRole; label: string }[] = [
   { id: 'architect', label: 'Architect' },
+  { id: 'bootstrap', label: 'Bootstrap' },
   { id: 'investigator', label: 'Investigator' },
   { id: 'orchestrator', label: 'Orchestrator' },
   { id: 'manager', label: 'Manager' },
@@ -35,7 +37,7 @@ export interface RoleEffortChoice {
 }
 
 export interface CatalogDiscoveryState {
-  source: 'fresh' | 'saved' | 'unknown';
+  source: 'fresh' | 'saved' | 'cold' | 'unknown';
   readAt: string | null;
   error?: string;
 }
@@ -105,6 +107,8 @@ export interface RoleDefaults {
   >;
   /** False when the host's catalog does not offer this default; it is never replaced. */
   available?: boolean;
+  /** Present on a Bootstrap answer before the host exists: the start provisions it. */
+  coldStart?: boolean;
 }
 
 export interface RoleAgentOverride {
@@ -133,6 +137,8 @@ export interface RoleScopedExecution {
   } | null;
   status: string;
   detail?: string;
+  /** A warning the receipt carries, for example a user-registered AR server still loaded. */
+  warning?: string;
   requestId?: string;
   retryPayload?: RoleLaunchSelection;
   canStart: boolean;
@@ -172,6 +178,9 @@ export interface RoleLauncherOptions {
   execution?: RoleScopedExecution | null;
   executions?: RoleExecutionReceipt[];
   catalogOrigin?: string;
+  /** True when the host is absent or unreachable and a Bootstrap start provisions it. */
+  coldStart?: boolean;
+  coldStartDetail?: string;
 }
 
 export type SavedRoleCatalog = Pick<RoleLauncherOptions, 'agents' | 'catalogDiscovery' | 'catalogOrigin'>;
@@ -287,7 +296,12 @@ export function taskRefIdentity(ref: TaskDocumentRef | undefined): string | unde
 }
 
 export function roleNeedsSprint(role: LauncherRole): boolean {
-  return role !== 'architect' && role !== 'investigator' && role !== 'system-specialist';
+  return (
+    role !== 'architect' &&
+    role !== 'bootstrap' &&
+    role !== 'investigator' &&
+    role !== 'system-specialist'
+  );
 }
 
 /** Only the Orchestrator names a sprint on its own; every master-naming role may omit it. */
@@ -299,6 +313,7 @@ export function isTasklessRole(selection: LauncherRole | RoleDocumentScope): boo
   const scope = typeof selection === 'string' ? { role: selection } : selection;
   return (
     scope.role === 'architect' ||
+    scope.role === 'bootstrap' ||
     ((scope.role === 'investigator' || scope.role === 'system-specialist') &&
       !scope.sprintDocumentRef &&
       !scope.masterDocumentRef &&
@@ -360,7 +375,7 @@ export function readTasklessActiveRequests(): Partial<
   Record<LauncherRole, RoleTasklessActiveRequest>
 > {
   const active: Partial<Record<LauncherRole, RoleTasklessActiveRequest>> = {};
-  for (const role of ['architect', 'investigator'] as const) {
+  for (const role of ['architect', 'bootstrap', 'investigator'] as const) {
     const stored = sessionStorage.getItem(tasklessRequestStorageKey(role));
     if (!stored) continue;
     try {

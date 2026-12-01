@@ -14,12 +14,10 @@ code repository for resolver, onboarding, workflow, and closeout commands.
 
 Sessions route by role through the `l-01-agent-lifecycles` skill. A role
 agent follows its handover. A developer-facing session is free chat: it answers
-a question inline and, for work on this repository, creates or resolves the sprint
-document, writes the request of the developer into it, starts an Architect with
-`role_start` (the call for an Architect names no document), and tells the developer
-that the agent is in the dashboard and which sprint document holds the request. The
-launcher is never a global architect identity.
-Another role is started this way only when the developer names the role and the task.
+a research question inline and routes work on this repository to the dashboard's
+role launcher (`agents-remember dashboard`, tab "Chats"), where the developer
+starts the role. A free chat starts no role and calls no Agents Remember tool.
+The launcher is never a global architect identity.
 
 The build decision is taken at `decide`. Chat is never a build route — every
 code change lives under an approved task doc:

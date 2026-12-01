@@ -287,10 +287,12 @@ test("a declared end without a hand-off gives the parent nothing", async () => {
   assert.equal(sender.sent.some((message) => message.agentId === "parent"), false);
 });
 
-test("a turn that writes a step and declares is still a wait, and a sibling hand-off reaches the parent", async () => {
+// L77-R2 (revised from "a sibling hand-off reaches the parent"): a declared
+// wait with a hand-off gives the parent nothing, and its row says so.
+test("a turn that writes a step and declares is still a wait, and a sibling hand-off gives the parent nothing", async () => {
   const clock = fakeClock(NOW);
   const sender = makeSender();
-  const rows: { kind: string; reason: string; count: number }[] = [];
+  const rows: { kind: string; reason: string; count: number; parentLine?: string }[] = [];
   const tracker = acpTracker(rows);
   const timeline = [
     { type: "user_message", text: "go on" },
@@ -320,7 +322,12 @@ test("a turn that writes a step and declares is still a wait, and a sibling hand
   ];
   const second = await runSeat(tracker, sender, clock, sibling);
   assert.equal(second.kind, "declared");
-  assert.equal(sender.sent.at(-1)?.agentId, "parent", "the sibling hand-off keeps MIK-R172's line");
+  assert.equal(sender.sent.some((message) => message.agentId === "parent"), false, "the parent is sent nothing");
+  assert.equal(
+    rows.filter((row) => row.kind === "left-alone" && row.reason === "hand-off" && row.parentLine === "none").length,
+    2,
+    "each hand-off end's row says no parent line was sent",
+  );
 });
 
 test("a declared Worker that answers a check with no signal gets the ACP seat message, and it names the declaration", async () => {

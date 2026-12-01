@@ -23,27 +23,24 @@ lists the groups of tools.
 
 ## Install steps
 
-[Getting started](getting-started.md) tells these five steps in full.
+[Getting started](getting-started.md) tells these four steps in full.
 
 1. **Install the package.** Install the published package `agents-remember-mcp` with uv.
 2. **Write the settings file.** Create `~/.config/agents-remember/agents-remember-settings.json`.
    It names the workspace root, the coordination root and your code repositories.
-3. **Register the tool server in your harness.** The harness starts the command
-   `agents-remember-mcp` with the arguments `--config` and the full path of the settings file.
-   The page of your harness shows the file and the form of this declaration.
-4. **Start the setup.** In a chat of that harness, the agent makes one call:
-   `role_start(role="bootstrap", request_id="<a new UUID>")`.
-5. **Open the dashboard.** Open the address that the answer names, by default
-   `http://127.0.0.1:8765/`.
+3. **Start the dashboard.** Run `agents-remember dashboard` and open the address it prints, by
+   default `http://127.0.0.1:8765/`.
+4. **Start Bootstrap from the dashboard.** On the tab "Chats", choose the role Bootstrap in the
+   role launcher and press "Start". The start creates the coordination root, installs and starts
+   the host, and starts one role agent in the role Bootstrap. Continue the setup in that agent's
+   chat below the launcher.
 
 The page of each harness:
 
 - [Install for Claude Code](install/claude-code.md)
 - [Install for Codex](install/codex.md)
-- [Install for Cursor](install/cursor.md)
 - [Install for Hermes](install/hermes.md)
 - [Install for Pi](install/pi.md)
-- [Install for OpenClaw](install/openclaw.md)
 
 ## Work with the product
 

@@ -6220,8 +6220,8 @@
         "bootstrap/orientation": 352,
         "bootstrap/recovery": 350,
         "bootstrap/bootstrap": 536,
-        "launcher/orientation": 643,
-        "launcher/coordination": 626
+        "launcher/orientation": 373,
+        "launcher/coordination": 356
       },
       "step_details": {
         "reference/bootstrap/failure-states.md": 605,
@@ -6351,16 +6351,16 @@
         "sha256": "c6942970364040dcedba7f6b46d6d0ad69244cf2c17826cabddc39c2d745456a"
       },
       "skills/l-01-agent-lifecycles/core/acceptance.md": {
-        "size_words": 1647,
-        "sha256": "579904c9e64af0329dc249bcd3d95cf7af4e306321f1ffce0dca1a3f89dd41af"
+        "size_words": 1708,
+        "sha256": "9e48aff21a6f46631511d0fdbe0917765b26b91f339231ac98f1e3ec87d2c4d5"
       },
       "skills/l-01-agent-lifecycles/core/authority.md": {
-        "size_words": 2288,
-        "sha256": "44719ab8474ff5f1b76932fc24379bfb687c7d28ea80ea262880d88c7f79bff9"
+        "size_words": 2293,
+        "sha256": "65c59261b204f82b39459676d6002fcb47fa8444a21e31676b497f83348e69cf"
       },
       "skills/l-01-agent-lifecycles/core/digest-map.json": {
-        "size_words": 16855,
-        "sha256": "cce537fd27d5cdff264aef15fba4c8e000bcf40ca870c9373bc581dd2e176bd9"
+        "size_words": 16854,
+        "sha256": "a4f54b76c2e740a78aec692de685419fdee147f81d3c1fc03bd6fe63df9173a2"
       },
       "skills/l-01-agent-lifecycles/core/every-role.md": {
         "size_words": 352,
@@ -6371,8 +6371,8 @@
         "sha256": "63fec8a32ae5a69ffa7acb472707122f8eae1f9126ffda60a98c20c0fcf9d753"
       },
       "skills/l-01-agent-lifecycles/core/launcher.md": {
-        "size_words": 530,
-        "sha256": "a12603fbe8a85e641c39e2b851d4be344fbca25ac033a69a0f8dca16071c0bb5"
+        "size_words": 260,
+        "sha256": "05279159a737e3c19903fb904805f54ec7f621d3b6368e34ebe25864935524f8"
       },
       "skills/l-01-agent-lifecycles/core/lifecycle-frame.md": {
         "size_words": 240,
@@ -6742,11 +6742,11 @@
     "compiler_input_revisions": {
       "SKILL.md": "sha256:e7cb60f1a0cde0715476847a15043a78a2bd3f05458dfa9d40a6cb80bdc8fa87",
       "composition-manifest.json": "sha256:c6942970364040dcedba7f6b46d6d0ad69244cf2c17826cabddc39c2d745456a",
-      "core/acceptance.md": "sha256:579904c9e64af0329dc249bcd3d95cf7af4e306321f1ffce0dca1a3f89dd41af",
-      "core/authority.md": "sha256:44719ab8474ff5f1b76932fc24379bfb687c7d28ea80ea262880d88c7f79bff9",
+      "core/acceptance.md": "sha256:9e48aff21a6f46631511d0fdbe0917765b26b91f339231ac98f1e3ec87d2c4d5",
+      "core/authority.md": "sha256:65c59261b204f82b39459676d6002fcb47fa8444a21e31676b497f83348e69cf",
       "core/every-role.md": "sha256:3d50abf896d33c9b23a855fdc5e41d7db598bb06fc848cbd8698ae2568bb2ac6",
       "core/invariants.md": "sha256:63fec8a32ae5a69ffa7acb472707122f8eae1f9126ffda60a98c20c0fcf9d753",
-      "core/launcher.md": "sha256:a12603fbe8a85e641c39e2b851d4be344fbca25ac033a69a0f8dca16071c0bb5",
+      "core/launcher.md": "sha256:05279159a737e3c19903fb904805f54ec7f621d3b6368e34ebe25864935524f8",
       "core/lifecycle-frame.md": "sha256:3f73a468d32a0ca49fb6a95fa9fc71f3c22cce399224496c3016e19ab208eb5c",
       "core/loop.md": "sha256:389672f3e7b64339d0ecc3f1c0cff0d79d3c8173a769cf9e4fa5434cd9bd0e26",
       "operations/bootstrap.md": "sha256:981b8f9bd61063fc2297c7f9d736b156a088487f808417f3cebc212ce4ade333",

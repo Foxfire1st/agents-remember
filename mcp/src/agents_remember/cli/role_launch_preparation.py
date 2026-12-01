@@ -33,7 +33,9 @@ from agents_remember.application.task_scoped_mcp import (
 )
 from agents_remember.cli import role_launch_enclosure
 from agents_remember.cli.leaf_seat_handover import leaf_seats
-from agents_remember.cli.paseo_bridge import PaseoBridgeFailure
+from agents_remember.cli.paseo_bridge import (
+    PaseoBridgeFailure,
+)
 from agents_remember.cli.paseo_catalog import (
     LauncherCatalog,
     launcher_catalog,
@@ -180,9 +182,6 @@ class RoleHandoverRequest:
     request_id: uuid.UUID | None = None
     # The role agent that starts this role; none when the launcher starts it.
     started_by: StartingAgent | None = None
-    # A chat without a role started this through role_start (MIK-R113 rule 6);
-    # the launch record says so. False for every dashboard and role-agent start.
-    chat_started: bool = False
     session_options: dict[str, Any] = field(default_factory=dict)
     # The resolved agent (the host's provider id) this launch will run on; none when
     # unresolved. The brief keeps the server-choice sentence unless this launch hands the
@@ -208,14 +207,13 @@ class PreparedRoleHandover:
     request_id: uuid.UUID
 
 
-def prepare_role_handover(  # noqa: PLR0913 -- chat_started rides the rule-6 launch record
+def prepare_role_handover(  # noqa: PLR0913 -- the launch record's caller fields
     config: McpRuntimeConfig,
     context: RoleLaunchContext,
     *,
     agent_override: RoleAgentOverride | None,
     request_id: uuid.UUID,
     started_by: StartingAgent | None = None,
-    chat_started: bool = False,
     step_up: str | None = None,
     owning_architect_id: str | None = None,
 ) -> PreparedRoleHandover:
@@ -253,7 +251,6 @@ def prepare_role_handover(  # noqa: PLR0913 -- chat_started rides the rule-6 lau
             ar_mcp_context=ar_mcp_context,
             request_id=request_id,
             started_by=started_by,
-            chat_started=chat_started,
             session_options=session_options,
             harness_id=agent_id,
             accepts_tool_servers=handover_accepts,
@@ -680,8 +677,8 @@ def _compile_handover(request: RoleHandoverRequest) -> dict[str, Any]:
     message_binding_projection = _message_binding_projection_reference(
         config, request_id, ar_binding
     )
-    started_by, chat_started = request.started_by, request.chat_started
-    entry_mode = _entry_mode(started_by, chat_started)
+    started_by = request.started_by
+    entry_mode = _entry_mode(started_by)
     handover = {
         "schema": "ar-role-handover/v1",
         "requestId": str(request_id),
@@ -749,7 +746,6 @@ def _compile_handover(request: RoleHandoverRequest) -> dict[str, Any]:
                 started_by,
                 role=context.role,
                 context=context,
-                chat_started=chat_started,
                 owning_architect_id=request.owning_architect_id,
             ),
             "developerQuestions": _developer_questions(started_by, context.role),
@@ -932,12 +928,12 @@ def _address_words(address: dict[str, Any]) -> str:
     return ", ".join(words)
 
 
-def _entry_mode(started_by: StartingAgent | None, chat_started: bool) -> str:
-    """How the launch entered the host, as the launch record says it (MIK-R113 rule 6)."""
+def _entry_mode(started_by: StartingAgent | None) -> str:
+    """How the launch entered the host, as the launch record says it."""
 
     if started_by is not None:
         return "agent-role-start"
-    return "chat-role-start" if chat_started else "dashboard-role-start"
+    return "dashboard-role-start"
 
 
 def _developer_questions(started_by: StartingAgent | None, role: LauncherRole) -> str:
@@ -973,7 +969,6 @@ def _owner_relation(
     *,
     role: LauncherRole,
     context: RoleLaunchContext,
-    chat_started: bool = False,
     owning_architect_id: str | None = None,
 ) -> str:
     """Whom this role answers to: the agent that started it, or nobody but the developer.
@@ -984,14 +979,6 @@ def _owner_relation(
     """
 
     if started_by is None:
-        if chat_started:
-            return (
-                "This role was started by a chat without a role through role_start "
-                "(MIK-R113 rule 6). It has no parent agent and needs none: the "
-                "developer who reads this chat owns its decisions. The developer "
-                "speaks with this agent in the dashboard. The selected AR "
-                "sprint/master/leaf is work scope, not a parent."
-            )
         return (
             "This role was started from the dashboard launcher. It has no parent agent and needs "
             "none: the developer who reads this chat owns its decisions. The selected AR "

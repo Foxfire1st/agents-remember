@@ -41,29 +41,22 @@ Three names stand beside the roles:
 
 ## Start work
 
-You start work in one of three places: a chat of your harness, the chat of the Architect, or the
-role launcher of the dashboard.
+You start work in one of two places: the chat of a role agent, or the role launcher of the
+dashboard.
 
-### A chat of your harness
+### The role launcher of the dashboard
 
-A chat of your harness starts the tool server. Unless the host started that chat as a role agent,
-the chat holds no role. The instructions that the tool server serves tell such a chat what to do
-with a request:
+The role launcher of the dashboard starts a role agent in one of nine roles: Architect,
+Bootstrap, Investigator, Orchestrator, Manager, Worker, Consolidator, Reviewer or Curator.
+[Dashboard](dashboard.md) describes its controls.
 
-- It answers a question that changes no code in the chat itself. Such an answer needs no task
-  document and no worktree.
-- For work on a code repository it decides which sprint of that repository your request belongs
-  to, writes your request into that sprint's task document and starts an Architect with
-  `role_start`. The call names no task document.
-- It tells you that the Architect is in the dashboard and which sprint document holds your
-  request. You name that document to the Architect.
-- For the first sprint of a code repository it first creates the sprint document, a master and
-  the master's first task.
-- It starts another role only when you name both the role and its task.
+The Bootstrap role is the first run's free agent: it sets a repository up and starts no other
+role. Every later role agent starts from the launcher too, or from a role agent that may start it.
+A chat outside Agents Remember holds no role and calls no tool of Agents Remember; the launcher is
+the way in.
 
-A chat without a role cannot send a `role_message`. You speak with a role agent in the agent's own
-chat. The first run starts the Bootstrap role from such a chat; see
-[Getting started](getting-started.md).
+A role agent that the launcher started has no parent, that is, no role agent that started it. It
+puts its questions to you in its own chat.
 
 ### The Architect
 
@@ -75,16 +68,6 @@ work.
 A message in the Architect's chat that begins `From <role> · <task> · agent <id>` comes from a role
 agent. The Architect's instructions tell it not to take such a message as your answer or as your
 approval.
-
-### The role launcher of the dashboard
-
-The role launcher of the dashboard starts a role agent in one of eight roles: Architect,
-Investigator, Orchestrator, Manager, Worker, Consolidator, Reviewer or Curator. It does not start
-Bootstrap.
-[Dashboard](dashboard.md) describes its controls.
-
-A role agent that the launcher or a chat without a role started has no parent, that is, no role
-agent that started it. It puts its questions to you in its own chat.
 
 ### What a start selects
 
@@ -425,19 +408,36 @@ waiting role agent by role, task and agent id.
 
 ## When a turn ends
 
-The host's plug-in tells a parent that a turn of one of its role agents has ended. The parent
-receives one line for each ended turn. The line names the role agent, its task, the last line of
-the role agent's own text shortened to 300 characters, and the place of its newest report:
+The host's plug-in tells a parent that a turn of one of its role agents has ended only when the
+end concerns the parent. The parent receives one line when:
+
+- a Worker, a Consolidator, a Reviewer or a Curator ends a third or later turn in a row without
+  a hand-off, as [A turn that ends without a hand-off](#a-turn-that-ends-without-a-hand-off)
+  describes;
+- any other role agent, which the plug-in never sends back to its work, completes a turn
+  without a hand-off;
+- the turn did not complete (it failed or was cancelled), or its last line starts
+  `IDENTITY MISMATCH:`;
+- the plug-in stops checking a [declared wait](#declared-waits), or the role agent declares a
+  wait on an agent it has sent nothing;
+- the plug-in cannot read the host's state of the role agent, and the turn holds no hand-off.
+
+The line names the role agent, its task, the last line of the role agent's own text shortened to
+300 characters, and the place of its newest report:
 
 ```text
 turn ended: <role> <agent id> · <task>; last line: <text>; newest report: <path>
 ```
 
-The parent receives no line when the turn delivered a `role_message` to the parent, and none
-while the role agent waits at a permission prompt. A role agent that has one of its own role
-agents in a turn gives its line when that turn has ended. A parent that is in a turn receives the
-line when it is free. When the parent of a Worker, a Consolidator, a Reviewer or a Curator is
-archived, the line goes to the current Manager of the task's master.
+Every other end gives the parent no line: a hand-off to anyone, a reply to a sender that waits for
+it, an end while a helper of the role agent runs or one of its own role agents is in a turn, a
+closed or archived role agent, and a permission prompt. A turn that delivered a `role_message` to the parent gives no line either. A role agent
+that has finished its work or meets a problem tells its parent with `role_message`. The plug-in
+keeps a row for every turn end in its own log, `turn-ends.jsonl`
+([runtime layout](reference/runtime-layout.md)); the row of an end that gave the parent no line
+says `"parentLine": "none"`. A parent that is in a turn receives the line when it is free. When
+the parent of a Worker, a Consolidator, a Reviewer or a Curator is archived, the line goes to the
+current Manager of the task's master.
 
 ### A turn that ends without a hand-off
 
