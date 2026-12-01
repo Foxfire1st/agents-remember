@@ -80,7 +80,7 @@ MEMORY_MESSAGE = "260918-TSIP-L9: the extension leaf's memory"
 # The current approved rails are pinned independently of the declaration.
 # Both the declaration and its boundary fixture must follow a deliberate raise;
 # a lower historical pair is no longer a tolerated pending state on this tree.
-RULED_UNIT_BUDGET = 10000
+RULED_UNIT_BUDGET = 10500
 RULED_INTEGRATION_BUDGET = 2000
 
 

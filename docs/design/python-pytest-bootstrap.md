@@ -16,7 +16,7 @@ removing tests; do not hide a large suite behind the pytest marker `integration`
 ## Budgets
 
 `pyproject.toml` at the repository root declares two case budgets, each counted with its
-parameters: `unit_case_budget = 10000` and `integration_case_budget = 2000`.
+parameters: `unit_case_budget = 10500` and `integration_case_budget = 2000`.
 `pytest_collection_finish` in `mcp/tests/conftest.py` counts the selected items of the run
 itself. It starts no second collection, no dependency scan and no further test run. A selection
 over a budget ends the run with a usage error before any test runs. The combined run checks

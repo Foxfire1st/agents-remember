@@ -547,6 +547,20 @@ class RecoveryNoteTests(unittest.TestCase):
             self.assertEqual(len(recovery_note(taskless, artifact_with_path_of(600 - whole))), 600)
             with self.assertRaisesRegex(ValueError, "within 600 characters"):
                 recovery_note(taskless, artifact_with_path_of(601 - whole))
+        home = "/" + "h" * 299
+        with (
+            self.subTest("a locator under the home folder counts that folder as one character"),
+            patch.dict(os.environ, {"HOME": home}),
+        ):
+
+            def under_home(measured: int) -> dict[str, str]:
+                rest = measured - whole - 1 - len("/.handover.txt")
+                return {"path": f"{home}/{'p' * rest}.handover.txt", "sha256": SHA}
+
+            at_limit = recovery_note(taskless, under_home(600))
+            self.assertEqual(len(at_limit), 600 + len(home) - 1)
+            with self.assertRaisesRegex(ValueError, "within 600 characters"):
+                recovery_note(taskless, under_home(601))
         whole = len(recovery_note(full, artifact_with_path_of(100))) - 100
         with self.subTest("references are whole at 600 and shortened from 601"):
             at_limit = recovery_note(full, artifact_with_path_of(600 - whole))

@@ -204,11 +204,16 @@ def assert_detail_holds_whole_result(
             expected = next_from_next_step(raw_step if isinstance(raw_step, dict) else None)
             if expected is not None:
                 expected = dict(expected)
-                if (
-                    isinstance(expected.get("args"), dict)
-                    and answer.get("nextArgs") == expected["args"]
-                ):
-                    del expected["args"]
+                args = expected.get("args")
+                if isinstance(args, dict):
+                    # An enclosure_path that repeats contract_path is the same address.
+                    contract = args.get("contract_path")
+                    if contract is not None and args.get("enclosure_path") == contract:
+                        args = {
+                            key: value for key, value in args.items() if key != "enclosure_path"
+                        }
+                    if answer.get("nextArgs") == args:
+                        del expected["args"]
             case.assertEqual(
                 answer["next"], expected, f"{tool} answer next is not the whole nextStep"
             )
