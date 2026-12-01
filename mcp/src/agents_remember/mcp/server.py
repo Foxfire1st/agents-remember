@@ -34,6 +34,7 @@ from agents_remember.application.tool_answer_log import (
     tool_call_context,
 )
 from agents_remember.application.tool_build_currentness import tool_build_currentness
+from agents_remember.application.tool_progress import CallProgress
 from agents_remember.canvas.explainer_answers import refusal
 from agents_remember.canvas.explainer_binding import LaunchedSeat, require_launched_seat
 from agents_remember.canvas.explainer_state import ExplainerRefused
@@ -48,6 +49,7 @@ from agents_remember.kernel.primitives.runtime_config import (
 from agents_remember.kernel.primitives.version import SERVER_VERSION
 from agents_remember.kernel.request_memo import request_memo_scope
 from agents_remember.memory_quality.style.citations.extents import definition_scope
+from agents_remember.models.host.port import HostPort, bind_host_port, host_port
 from agents_remember.models.task_document_ref import TaskDocumentRef
 from agents_remember.models.tools.role_tool_scope import tools_for_role
 from agents_remember.models.tools.tool_schema_compaction import compact_tool_schema
@@ -79,6 +81,7 @@ from .thread_workers import (
     run_in_request_thread,
     track_worker_cancellation,
 )
+from .tool_progress import tool_progress_scope
 from .tool_results import build_early_refusal_result, structured_output_spec
 from .tool_wrapper import RegisteredToolPolicy, wrap_registered_tool
 
@@ -212,9 +215,15 @@ class AgentsRememberMCP(MCPServer[Any]):
         arguments: dict[str, Any],
         context: Context[Any, Any] | None = None,
     ) -> CallToolResult | InputRequiredResult:
+        progress = CallProgress()
         try:
             with request_memo_scope():
-                return await self._execute_tool_call(name, arguments, context)
+                # The progress reporter is drained inside the memo scope, before that scope
+                # closes and before the allocator trim runs after it.
+                async with tool_progress_scope(context, progress=progress):
+                    return await self._execute_tool_call(
+                        name, arguments, context, progress=progress
+                    )
         finally:
             from agents_remember.serving import heap_diag  # noqa: PLC0415
 
@@ -226,6 +235,8 @@ class AgentsRememberMCP(MCPServer[Any]):
         name: str,
         arguments: dict[str, Any],
         context: Context[Any, Any] | None = None,
+        *,
+        progress: CallProgress | None = None,
     ) -> CallToolResult | InputRequiredResult:
         # Fallback post-discovery start for a client that never lists tools; the once-only
         # latch runs the outside-scratch sweep and (when autoStart is true) dashboard
@@ -235,7 +246,7 @@ class AgentsRememberMCP(MCPServer[Any]):
         # Record every call (including raised dispatch refusals) to the daily tool log.
         with (
             definition_scope(),
-            tool_call_context(name, arguments, config=config),
+            tool_call_context(name, arguments, config=config, progress=progress),
             track_worker_cancellation(
                 partial(_log_raised_tool_call, name, arguments, config, request_cancelled=True),
                 partial(_log_cancelled_wait, name, arguments, config, "worker-thread"),
@@ -279,11 +290,8 @@ class AgentsRememberMCP(MCPServer[Any]):
         if config is None or not isinstance(agent_id, str) or not agent_id:
             return
         with suppress(Exception):
-            from agents_remember.serving.paseo.provider_limits import (  # noqa: PLC0415
-                suppress_provider_limits_for_live_tool_call,
-            )
-
-            await asyncio.to_thread(suppress_provider_limits_for_live_tool_call, config, agent_id)
+            host = host_port()
+            await asyncio.to_thread(host.suppress_limits_for_live_turn, config, agent_id)
 
     async def _dispatch_tool(
         self,
@@ -406,6 +414,7 @@ def _log_failed_tool_call(
                 keep_days=dest.keep_days,
                 max_bytes=dest.max_bytes,
                 enclosure_max_bytes=dest.enclosure_max_bytes,
+                phase_timings_ms=tuple(call.phase_timings_ms()) if call else (),
             )
         )
 
@@ -507,7 +516,21 @@ def _snapshot_bound_agent_id() -> str | None:
     return agent_binding.agent_id if agent_binding is not None else None
 
 
+def _paseo_host() -> HostPort:
+    """This process's agent host, made at its first host operation (PKG RULINGS R14).
+
+    The one bind import of the tool server's composition root: it stays inside this supplier so
+    that starting the server does not load the dashboard-only modules the adapter reaches, and
+    ``host_port`` keeps the one host it makes for the life of the process.
+    """
+
+    from agents_remember.cli.paseo_host import PaseoHost  # noqa: PLC0415
+
+    return PaseoHost()
+
+
 def create_server(config: McpRuntimeConfig) -> AgentsRememberMCP:
+    bind_host_port(_paseo_host)
     # Supply worktree services lazily on the first worktree operation.
     binding = import_module("agents_remember.kernel.worktree_service_binding")
     binding.set_worktree_services_supplier(lambda: _worktree_services(config))

@@ -13,7 +13,12 @@ from unittest.mock import patch
 
 import test_paseo_launch as launch
 from agents_remember.application.role_launch_context import selection_binding
-from agents_remember.cli import role_launch_receipts, role_launch_routes
+from agents_remember.cli import (
+    paseo_launch,
+    role_launch_receipts,
+    role_launch_routes,
+    role_start_execution,
+)
 from agents_remember.cli.paseo_launch import PASEO_AGENT_KIND, agent_title
 from agents_remember.cli.role_handover_artifacts import artifact_line
 from agents_remember.cli.role_launch_preparation import RoleHandoverRequest
@@ -81,7 +86,7 @@ class RepeatTestCase(launch.PaseoLaunchTestCase):
 
         crash = RuntimeError("the process ended here")
         with (
-            patch.object(role_launch_receipts, "run_launch_call", side_effect=crash),
+            patch.object(paseo_launch, "run_launch_call", side_effect=crash),
             self.assertRaises(RuntimeError),
         ):
             self.dispatch(request)
@@ -204,7 +209,7 @@ class RepeatAfterChangeTests(RepeatTestCase):
                 elif state == "starting":
                     crash = RuntimeError("the backend process ended here")
                     with (
-                        patch.object(role_launch_receipts, "run_launch_call", side_effect=crash),
+                        patch.object(paseo_launch, "run_launch_call", side_effect=crash),
                         self.assertRaises(RuntimeError),
                     ):
                         self.dispatch(request)
@@ -289,9 +294,7 @@ class WorkspacePlacementTests(RepeatTestCase):
     def test_persisted_cwd_only_launch_is_replayed_without_new_placement(self) -> None:
         request = self.request("manager")
         with (
-            patch.object(
-                role_launch_receipts, "run_launch_call", side_effect=RuntimeError("crash")
-            ),
+            patch.object(paseo_launch, "run_launch_call", side_effect=RuntimeError("crash")),
             self.assertRaises(RuntimeError),
         ):
             self.dispatch(request)
@@ -523,7 +526,8 @@ class ReplacedExecutionTests(RepeatTestCase):
                     role_launch_routes,
                     "_reconcile_prior_execution",
                     side_effect=[None, unreachable],
-                ),
+                ) as reconcile,
+                patch.object(role_start_execution, "_reconcile_prior_execution", reconcile),
             ):
                 self.assertEqual(self.refused(mine).status_code, 503)
             self.assertNotIn(str(mine.request_id), self.binding_files())
@@ -584,7 +588,8 @@ class ReplacedExecutionTests(RepeatTestCase):
                     role_launch_routes,
                     "_reconcile_prior_execution",
                     side_effect=[None, unreachable],
-                ),
+                ) as reconcile,
+                patch.object(role_start_execution, "_reconcile_prior_execution", reconcile),
             ):
                 self.assertEqual(self.refused(again).status_code, 503)
             self.assertIn(str(mine.request_id), self.binding_files())

@@ -18,6 +18,7 @@ from agents_remember.cli import role_launch_preparation
 from agents_remember.cli.leaf_seat_handover import leaf_seats
 from agents_remember.cli.role_launch_defaults import role_defaults
 from agents_remember.kernel.agentic_settings import AgenticSettingsError, load_agentic_settings
+from agents_remember.kernel.primitives.runtime_config import configured_paseo_runtime
 from agents_remember.serving.paseo.paseo_plugin_files import read_role_agents
 from agents_remember.tasks import TaskDocument, write_task_doc
 from agents_remember.tasks.document_refs import ResolvedTaskDocument
@@ -80,7 +81,7 @@ class ConsolidatorStartTests(ConsolidatorTestCase):
     def assert_starts_a_consolidator(self, caller: str) -> None:
         started = self.start(binding(caller), "consolidator")
         self.assertEqual((started["ok"], started["status"]), (True, "running"))
-        runtime = self.config.paseo_runtime
+        runtime = configured_paseo_runtime(self.config)
         assert runtime is not None
         self.assertEqual(read_role_agents(runtime.home)[started["agentId"]]["role"], "consolidator")
 

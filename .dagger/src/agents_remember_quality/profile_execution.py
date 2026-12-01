@@ -441,4 +441,6 @@ async def _run_profile_rail(
         progress.exit_code = 0
     else:
         progress.exit_code = code or 1
+        if code == 124:
+            progress.failure_details[name] = f"rail timed out after {timeout_seconds}s (exit 124)"
     return True

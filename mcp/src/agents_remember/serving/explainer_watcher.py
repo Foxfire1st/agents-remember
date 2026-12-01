@@ -56,6 +56,7 @@ from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.kernel.read_cancellation import SharedFlights
 from agents_remember.memory.knowledge.read_anchor_memo import BoundedMemo
 from agents_remember.memory.knowledge.tree_observation import TreeChange
+from agents_remember.models.host.port import host_port
 from agents_remember.models.knowledge.review_frame import PLANNED_OWNER, FrameBinding
 from agents_remember.models.knowledge.review_refusal import ReviewRefusal
 from agents_remember.models.knowledge.review_trees import (
@@ -66,8 +67,6 @@ from agents_remember.models.knowledge.review_trees import (
     TreeKnowledge,
 )
 from agents_remember.models.role_identity import LEAF_ROLES
-from agents_remember.serving.paseo.paseo_plugin_files import read_role_agents
-from agents_remember.serving.projections.host_activity import activity_directory
 from agents_remember.tasks.leaf_doc import find_leaf_doc
 from agents_remember.tasks.planned_comparison import (
     contract_branch_lines,
@@ -1104,14 +1103,14 @@ def _plugin_role_seats(
     active_streams: Callable[[LeafSelection], bool] | None,
 ) -> dict[str, LeafSelection]:
     found: dict[str, LeafSelection] = {}
-    activity = activity_directory(config)
-    if activity is None or not activity.parent.is_dir():
+    registrations = host_port().role_seats(config)
+    if registrations is None:
         return found
-    for seat_id, record in read_role_agents(activity.parent).items():
-        if record.get("role") not in LEAF_ROLES:
+    for seat_id, registration in registrations.items():
+        if registration.role not in LEAF_ROLES:
             continue
-        task_key = record.get("task")
-        if not isinstance(task_key, str) or ":" not in task_key or "/" not in task_key:
+        task_key = registration.task
+        if ":" not in task_key or "/" not in task_key:
             continue
         repo, _, rest = task_key.partition(":")
         master, _, leaf_part = rest.partition("/")

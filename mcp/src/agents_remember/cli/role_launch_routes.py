@@ -33,22 +33,14 @@ from agents_remember.application.role_launch_context import (
 from agents_remember.cli import role_launch_progress
 from agents_remember.cli.investigator_receipts import investigator_start_capacity
 from agents_remember.cli.leaf_set_seats import OPEN_AT_ONCE_SEATS, set_seat_roles
-from agents_remember.cli.paseo_bridge import (
-    BRIDGE_UNAVAILABLE,
-    RUNTIME_NOT_CONFIGURED,
-    PaseoBridgeFailure,
-    require_bridge_runtime,
-)
 from agents_remember.cli.paseo_catalog import (
     launcher_catalog_question,
-    paseo_catalog_scope,
     provider_accepts_tool_servers,
 )
 from agents_remember.cli.paseo_catalog_features import launcher_model_options
 from agents_remember.cli.paseo_catalog_snapshot import register_saved_catalog_route
 from agents_remember.cli.paseo_frame import frame_answer
 from agents_remember.cli.paseo_launch import StartingAgent
-from agents_remember.cli.paseo_status import read_agent
 from agents_remember.cli.paseo_warmup import register_warmup_route
 from agents_remember.cli.role_answers import alias_response
 from agents_remember.cli.role_document_chat_tree import register_document_chat_tree_route
@@ -75,7 +67,6 @@ from agents_remember.cli.role_launch_preparation import (
     PreparedRoleHandover,
     _launcher_catalog,
     _verify_leaf_revival_scope,
-    prepare_role_handover,
 )
 from agents_remember.cli.role_launch_publication import (
     LaunchPublication,
@@ -91,9 +82,7 @@ from agents_remember.cli.role_launch_receipts import (
     _read_receipt,
     _receipt_address_matches,
     _receipt_path,
-    _refuse_reused_request_id,
     _replaced_agent_id,
-    _request_digest,
     _verify_message_binding_projection,
 )
 from agents_remember.cli.role_launch_request_rules import (
@@ -105,8 +94,13 @@ from agents_remember.cli.role_report import register_role_report_route
 from agents_remember.cli.role_start_execution import start_execution
 from agents_remember.cli.role_step_up_runtime import bind_step_up_predecessor
 from agents_remember.controlplane.held_store_discovery import EXECUTIONS_DIRECTORY
-from agents_remember.errors import RolePreparationError
+from agents_remember.errors import HostCallFailure, RolePreparationError
+from agents_remember.kernel.primitives.control_vocabulary import (
+    BRIDGE_UNAVAILABLE,
+    HOST_NOT_CONFIGURED,
+)
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import host_port
 from agents_remember.models.role_agents import RoleStartSetCall
 from agents_remember.models.role_identity import LEAF_ROLES, TASKLESS_ROLES, canonical_role
 from agents_remember.models.role_launcher import (
@@ -121,15 +115,13 @@ from agents_remember.observer.acp_providers import (
     acp_providers_path,
     read_acp_providers,
 )
-from agents_remember.serving.paseo.paseo_daemon_config import provider_denied_tools
 from agents_remember.serving.read_disconnect import read_while_connected
 from agents_remember.tasks.document_refs import TaskDocumentRefError
 
 _DISPATCH_LOCK = threading.Lock()
-# A cold Bootstrap view may install the host only when the bridge says the runtime is absent or
-# unreachable. Every other bridge failure is a real error the caller must see.
-COLD_OPTIONS_FAILURES = frozenset({RUNTIME_NOT_CONFIGURED, BRIDGE_UNAVAILABLE})
-__all__ = ["_refuse_reused_request_id", "_request_digest", "prepare_role_handover"]
+# A cold Bootstrap view may install the host only when the host says its runtime is absent or
+# unreachable. Every other host failure is a real error the caller must see.
+COLD_OPTIONS_FAILURES = frozenset({HOST_NOT_CONFIGURED, BRIDGE_UNAVAILABLE})
 
 
 # How a failed bridge call answers a launcher route; every other bridge failure is a bad gateway.
@@ -236,12 +228,12 @@ def _role_launch_options_endpoint(
         context = resolve_role_launch_context(config, request)
         if request.agent_id is not None and request.model_id is not None:
             options = launcher_model_options(
-                config, request.agent_id, request.model_id, paseo_catalog_scope(config)
+                config, request.agent_id, request.model_id, host_port().catalog_scope(config)
             )
             return JSONResponse({"modelOptions": options})
         try:
             response = _launcher_catalog(config, context, request)
-        except PaseoBridgeFailure as error:
+        except HostCallFailure as error:
             if (
                 canonical_role(request.role) != "bootstrap"
                 or error.code not in COLD_OPTIONS_FAILURES
@@ -257,7 +249,7 @@ def _role_launch_options_endpoint(
         return JSONResponse(response)
     except LaunchLockBusy as busy:
         return busy.read_answer()
-    except PaseoBridgeFailure as error:
+    except HostCallFailure as error:
         raise bridge_http_error(error) from error
     except (OSError, ValueError, TaskDocumentRefError) as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
@@ -302,7 +294,7 @@ def _cold_bootstrap_catalog(
         _DISPATCH_LOCK.release()
     try:
         response = _launcher_catalog(config, context, request)
-    except PaseoBridgeFailure as error:
+    except HostCallFailure as error:
         raise bridge_http_error(error) from error
     deadline = time.monotonic() + 120
     while _bootstrap_catalog_needs_host(response) and time.monotonic() < deadline:
@@ -314,7 +306,7 @@ def _cold_bootstrap_catalog(
             response = _launcher_catalog(
                 config, context, request.model_copy(update={"refresh_catalog": True})
             )
-        except PaseoBridgeFailure as error:
+        except HostCallFailure as error:
             raise bridge_http_error(error) from error
     if _bootstrap_catalog_needs_host(response):
         raise HTTPException(
@@ -367,7 +359,7 @@ def _role_launch_dispatch_endpoint(
             return _start_execution(config, request, started_by)
     except HostUnreachableRefusal as refusal:
         return JSONResponse({"detail": refusal.detail, "hostUnreachable": True}, status_code=409)
-    except (HTTPException, OSError, ValueError, TaskDocumentRefError, PaseoBridgeFailure) as error:
+    except (HTTPException, OSError, ValueError, TaskDocumentRefError, HostCallFailure) as error:
         # The receipt/retry owners keep their existing behavior; the refusal also names
         # preparation effects already made by this call before its context is cleared.
         refuse_after_preparation(error)
@@ -381,8 +373,8 @@ def _role_launch_result_endpoint(
     config: McpRuntimeConfig, request: RoleResultRequest
 ) -> JSONResponse:
     try:
-        require_bridge_runtime(config)
-    except PaseoBridgeFailure as error:
+        host_port().require_host(config)
+    except HostCallFailure as error:
         raise bridge_http_error(error) from error
     try:
         if _DISPATCH_LOCK.locked():
@@ -744,16 +736,15 @@ def _require_paseo_runtime(config: McpRuntimeConfig) -> None:
     """Refuse a launch before anything is written when the settings name no Paseo runtime."""
 
     try:
-        require_bridge_runtime(config)
-    except PaseoBridgeFailure as error:
+        host_port().require_host(config)
+    except HostCallFailure as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 
 
 def _host_denied_tools(config: McpRuntimeConfig, provider: str) -> tuple[str, ...]:
     """The tool rules the host's own configuration denies in the options of this provider."""
 
-    runtime = config.paseo_runtime
-    return provider_denied_tools(runtime.home, provider) if runtime is not None else ()
+    return host_port().host_denied_tools(config, provider)
 
 
 def _acp_launch_instruction(
@@ -765,7 +756,7 @@ def _acp_launch_instruction(
     the same answer as no file — nothing is added, and the receipt says the file was unreadable.
     """
 
-    runtime = config.paseo_runtime
+    runtime = host_port().configured_host(config)
     if runtime is None:
         return acp_launch_instruction(None, provider)
     return acp_launch_instruction(read_acp_providers(acp_providers_path(runtime.home)), provider)
@@ -947,7 +938,7 @@ def _start_set_seat(
             "hasTurn": False,
             "detail": str(error.detail),
         }
-    except (OSError, ValueError, PaseoBridgeFailure) as error:
+    except (OSError, ValueError, HostCallFailure) as error:
         return {
             "requestId": str(seat_id),
             "status": "error",
@@ -996,7 +987,7 @@ def _seat_has_turn(config: McpRuntimeConfig, agent_id: Any) -> bool:
     if not isinstance(agent_id, str) or not agent_id:
         return False
     try:
-        reading = read_agent(config, agent_id)
+        reading = host_port().read_seat(config, agent_id)
     except Exception:
         return False
     return reading.reachable and reading.last_turn in {"replied", "unreplied"}

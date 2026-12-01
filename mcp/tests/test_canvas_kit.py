@@ -27,7 +27,7 @@ from canvas_host_test_support import packet, record
 KIT = resources.files("agents_remember").joinpath("package_data", "canvas", "kit")
 MANIFEST: dict[str, Any] = json.loads(KIT.joinpath("manifest.json").read_text(encoding="utf-8"))
 
-SHIKI = "kit/shiki/4.5.0"
+SHIKI = "kit/shiki/4.6.0"
 MOTION = "kit/motion-canvas/3.17.2"
 OGUI = "kit/open-generative-ui/0.1.0-8391a94"
 AR_VIDEO = "kit/ar-video/23fd71bf"
@@ -141,7 +141,7 @@ def test_every_dependency_inside_a_bundle_has_its_licence_beside_it() -> None:
     shipped = {licence["file"] for licence in shiki["dependencyLicences"]}
     for dependency in shiki["dependencies"]:
         assert dependency["licenceFile"] in shipped, dependency["package"]
-        text = _bytes(f"shiki/4.5.0/{dependency['licenceFile']}").decode("utf-8")
+        text = _bytes(f"shiki/4.6.0/{dependency['licenceFile']}").decode("utf-8")
         assert len(text) > 200, dependency["package"]
     # The two licences that are not MIT are named as what their files say, not as the field says.
     motion = _entry("motion-canvas")
@@ -195,7 +195,7 @@ def test_each_bundle_is_the_library_it_says_it_is() -> None:
 
 PAGE = b"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>the change, offline</title>
-<link rel="stylesheet" href="kit/shiki/4.5.0/magic-move.css">
+<link rel="stylesheet" href="kit/shiki/4.6.0/magic-move.css">
 <link rel="stylesheet" href="page.css">
 </head><body>
 <h1>the change</h1>
@@ -210,7 +210,7 @@ h1{transition:opacity .2s}
 @media (prefers-reduced-motion: reduce){h1{transition:none}}
 """
 
-PAGE_JS = b"""import { createHighlighter } from './kit/shiki/4.5.0/shiki-kit.js'
+PAGE_JS = b"""import { createHighlighter } from './kit/shiki/4.6.0/shiki-kit.js'
 import { col, ease, Proj, orbit, strokeSegs, curveSegs, v3 } from './kit/ar-video/23fd71bf/ar-video-vocabulary.js'
 
 const highlighter = await createHighlighter()
@@ -248,8 +248,8 @@ PAGE_FILES = {
 }
 
 PAGE_ASSETS = (
-    "kit/shiki/4.5.0/shiki-kit.js",
-    "kit/shiki/4.5.0/magic-move.css",
+    "kit/shiki/4.6.0/shiki-kit.js",
+    "kit/shiki/4.6.0/magic-move.css",
     "kit/ar-video/23fd71bf/ar-video-vocabulary.js",
 )
 

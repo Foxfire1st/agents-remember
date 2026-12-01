@@ -10,8 +10,7 @@ from typing import Any
 from unittest.mock import patch
 
 from agents_remember.cli import (
-    paseo_catalog,
-    paseo_catalog_features,
+    paseo_catalog_reader,
     role_launch_preparation,
     role_launch_routes,
 )
@@ -152,7 +151,7 @@ class PaseoCatalogTestCase(unittest.TestCase):
 
     def bridge(self, *answers: dict[str, Any] | PaseoBridgeFailure) -> FakeBridge:
         fake = FakeBridge(*(answers or (CATALOG,)))
-        patcher = patch.object(paseo_catalog, "bridge_call", fake)
+        patcher = patch.object(paseo_catalog_reader, "bridge_call", fake)
         patcher.start()
         self.addCleanup(patcher.stop)
         return fake
@@ -239,7 +238,7 @@ class LauncherOptionsTests(PaseoCatalogTestCase):
         request = RoleLauncherOptionsRequest(role="architect", agentId="codex", modelId="gpt-b")
         with (
             patch.object(role_launch_routes, "resolve_role_launch_context", return_value=object()),
-            patch.object(paseo_catalog_features, "bridge_call", selected_read),
+            patch.object(paseo_catalog_reader, "bridge_call", selected_read),
         ):
             answer = role_launch_routes._role_launch_options_endpoint(self.config, request)
         selected = json.loads(bytes(answer.body))["modelOptions"]

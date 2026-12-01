@@ -6,7 +6,6 @@ from typing import Any
 
 from agents_remember.errors import PaseoRuntimeFailure
 from agents_remember.kernel.primitives.paseo_authority import authority_settings_path
-from agents_remember.kernel.primitives.paseo_node_paths import product_node
 from agents_remember.kernel.primitives.paseo_runtime_settings import PaseoRuntimeSettings
 from agents_remember.kernel.primitives.runtime_config import (
     ConfigError,
@@ -38,6 +37,7 @@ from agents_remember.serving.paseo.paseo_run import (
     _check_install_restart,
     _Run,
 )
+from agents_remember.serving.paseo.paseo_running_node import host_node
 
 
 def install_host(config: McpRuntimeConfig, dry_run: bool) -> dict[str, Any]:
@@ -88,7 +88,7 @@ def preview_host(
     reader: ProcessReader = read_process,
 ) -> dict[str, Any]:
     """Observe without a lockfile, download, npm install, setting write or daemon start."""
-    node = product_node()
+    node = host_node()
     cli = PaseoCli(settings, runner, reader=reader)
     run = _Run(settings, cli, plugin_source_root(), bind_error, reader, ProvisionIntent.INSTALL)
     _check_install_restart(run)

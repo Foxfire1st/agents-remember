@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 from typing import Literal
 
+from agents_remember.application.tool_progress import phase
 from agents_remember.models.worktree import SyncSide
 from agents_remember.worktrees.integration.integration_branch_repository import (
     BranchAuthorityUnavailable,
@@ -658,10 +659,13 @@ def _run_automatic(
     try:
         record = _reconcile_completed_sides(store, record)
         if record.phase == "running-code":
-            record = _run_side(store, record, "code")
+            with phase("sync-code"):
+                record = _run_side(store, record, "code")
         if record.phase == "running-memory":
-            record = _run_side(store, record, "memory")
-        return _finish_automatic(contract, store, record, fetch)
+            with phase("sync-memory"):
+                record = _run_side(store, record, "memory")
+        with phase("sync-finalize"):
+            return _finish_automatic(contract, store, record, fetch)
     except SyncFastForwardValidationError as error:
         return _fast_forward_refused(store, record, error, fetch)
     except SyncKnowledgeValidationError as error:
@@ -708,7 +712,8 @@ def _run_side(
     if side_name == "memory" and side.plan == "fast-forward":
         # A fast-forward adopts its incoming tree as it is (MIK-R61 rule 4): a converted
         # incoming tree is judged before anything moves, and a refusal moves no ref.
-        debt = validate_memory_fast_forward(side, _paired_code(record))
+        with phase("sync-knowledge-validation"):
+            debt = validate_memory_fast_forward(side, _paired_code(record))
         if debt:
             side = side.model_copy(update={"repairDebt": debt})
     ensure_temporary_worktree(side)

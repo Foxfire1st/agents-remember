@@ -923,7 +923,7 @@ def test_dom_inventory_and_loaded_assets_survive_round_trip(tmp_path: Path) -> N
 
     answer = {
         **CLEAN,
-        "loadedAssets": ["index.html", "kit/shiki/4.5.0/magic-move.css"],
+        "loadedAssets": ["index.html", "kit/shiki/4.6.0/magic-move.css"],
         "domInventory": {
             "figures": {
                 "total": 2,
@@ -937,7 +937,7 @@ def test_dom_inventory_and_loaded_assets_survive_round_trip(tmp_path: Path) -> N
     assert result.state == "loaded"
     assert result.visible_content_ok is True
     assert result.dom_inventory == answer["domInventory"]
-    assert result.loaded_assets == ("index.html", "kit/shiki/4.5.0/magic-move.css")
+    assert result.loaded_assets == ("index.html", "kit/shiki/4.6.0/magic-move.css")
 
 
 def test_bound_document_omits_effects_flag_and_dataset_bridge() -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from agents_remember.cli.explainer_seat_launch import explainer_seat_supply
 from agents_remember.cli.paseo_explainer_host import PaseoExplainerHost
 from canvas_host_test_support import REPO, TASK, config
 
@@ -38,4 +39,4 @@ def _workspace(tmp_path: Path) -> Path:
 
 def _host(tmp_path: Path, *, bridge) -> PaseoExplainerHost:
     runtime = config(tmp_path)
-    return PaseoExplainerHost(runtime)
+    return PaseoExplainerHost(runtime, explainer_seat_supply(runtime))

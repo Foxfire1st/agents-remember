@@ -13,16 +13,15 @@ from typing import Any
 from unittest.mock import patch, sentinel
 
 from agents_remember.cli import (
-    paseo_catalog,
-    paseo_catalog_features,
+    paseo_catalog_reader,
     paseo_status,
-    role_launch_liveness,
     role_launch_options_receipts,
     role_launch_preparation,
     role_launch_receipts,
     role_launch_routes,
 )
-from agents_remember.cli.paseo_status import SUMMARY_LIMIT, AgentReading, status_row
+from agents_remember.cli.paseo_status import SUMMARY_LIMIT, status_row
+from agents_remember.models.host.port import AgentReading
 from agents_remember.models.role_launcher import (
     RoleDispatchRequest,
     RoleLauncherOptionsRequest,
@@ -503,13 +502,13 @@ class RefreshTests(StatusTestCase):
     def test_reads_leave_the_launch_lock_free_during_host_calls(self) -> None:
         request = self.launched(status="idle", lastTurn=REPLIED)
         held: list[bool] = []
-        read_agent = role_launch_liveness.read_agent
+        read_agent = paseo_status.read_agent
 
         def reading(*args: Any) -> AgentReading:
             held.append(role_launch_routes._DISPATCH_LOCK.locked())
             return read_agent(*args)
 
-        with patch.object(role_launch_liveness, "read_agent", side_effect=reading):
+        with patch.object(paseo_status, "read_agent", side_effect=reading):
             self.refresh(request)
             options = RoleLauncherOptionsRequest.model_validate(
                 {"role": "worker", **ROLE_REFS["worker"]}
@@ -527,7 +526,7 @@ class RefreshTests(StatusTestCase):
                 during.append((command, role_launch_routes._DISPATCH_LOCK.locked()))
                 return bridge(config, command, payload)
 
-            self.replace(paseo_catalog, "bridge_call", watched)
+            self.replace(paseo_catalog_reader, "bridge_call", watched)
             self.replace(paseo_status, "bridge_call", watched)
             role_launch_routes._role_launch_options_endpoint(self.config, options)
             self.assertEqual(during, [("catalog", False), ("agent-state", False)])
@@ -547,7 +546,7 @@ class RefreshTests(StatusTestCase):
         )
         with (
             role_launch_routes._DISPATCH_LOCK,
-            patch.object(paseo_catalog_features, "bridge_call") as selected_read,
+            patch.object(paseo_catalog_reader, "bridge_call") as selected_read,
         ):
             answers = [
                 role_launch_routes._role_launch_result_endpoint(self.config, result),
@@ -634,7 +633,7 @@ class RefreshTests(StatusTestCase):
         observed = threading.Event()
         release = threading.Event()
         start_thread = threading.current_thread()
-        read_agent = role_launch_liveness.read_agent
+        read_agent = paseo_status.read_agent
 
         def read_with_delayed_reply(config: Any, agent_id: str) -> AgentReading:
             reading = read_agent(config, agent_id)
@@ -645,7 +644,7 @@ class RefreshTests(StatusTestCase):
             return reading
 
         with (
-            patch.object(role_launch_liveness, "read_agent", side_effect=read_with_delayed_reply),
+            patch.object(paseo_status, "read_agent", side_effect=read_with_delayed_reply),
             ThreadPoolExecutor(max_workers=1) as pool,
         ):
             reading = pool.submit(

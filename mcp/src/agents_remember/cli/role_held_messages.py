@@ -41,14 +41,6 @@ from typing import Any, Literal
 
 from fastapi import HTTPException
 
-from agents_remember.cli.paseo_bridge import (
-    BRIDGE_REFUSED,
-    BRIDGE_TIMEOUT,
-    SEND_OUTCOME_UNKNOWN,
-    PaseoBridgeFailure,
-    bridge_call,
-)
-from agents_remember.cli.paseo_status import read_agent
 from agents_remember.cli.role_activity import resume_role_agent
 from agents_remember.cli.role_deferred_held import is_deferred_held_receipt
 from agents_remember.cli.role_held_store import (
@@ -109,8 +101,15 @@ from agents_remember.controlplane.held_store_layout import (
     waiting_total,
     withdraw_message,
 )
+from agents_remember.errors import HostCallFailure
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
-from agents_remember.serving.projections.host_activity import agent_in_turn
+from agents_remember.models.host.port import (
+    MessageDelivery,
+    MessageImage,
+    MessageSend,
+    MessageTextAttachment,
+    host_port,
+)
 
 # The store's own names are re-exported here on purpose: this module was their home, and its
 # callers and tests import them from it. They are listed so the surface stays one thing a reader
@@ -350,7 +349,7 @@ def _check_drain_readiness(batch: _DrainBatch) -> None:
     _pause_unfinished_start(batch, batch.receipt)
     if is_deferred_held_receipt(batch.receipt):
         return
-    reading = read_agent(batch.config, batch.agent_id)
+    reading = host_port().read_seat(batch.config, batch.agent_id)
     if not reading.reachable:
         _release_claim(batch.ref, batch.claim)
         raise _DrainPause(
@@ -415,7 +414,7 @@ def _resume_for_drain(batch: _DrainBatch) -> None:
 def _host_reports_a_turn(config: McpRuntimeConfig, agent_id: str) -> bool:
     """Whether the host's activity publication says this agent is in a turn (rule 2)."""
 
-    return agent_in_turn(config, agent_id)
+    return host_port().seat_in_turn(config, agent_id)
 
 
 def _confirmed(batch: _DrainBatch) -> list[dict[str, Any]]:
@@ -522,12 +521,9 @@ def _host_already_holds(config: McpRuntimeConfig, agent_id: str, message_id: str
     """
 
     try:
-        answer = bridge_call(
-            config, "agent-has-message", {"agentId": agent_id, "messageId": message_id}
-        )
-    except PaseoBridgeFailure:
+        return host_port().seat_has_message(config, agent_id, message_id)
+    except HostCallFailure:
         return False
-    return answer.get("present") is True
 
 
 def _greedy_prefix(rows: list[dict[str, Any]], budget: int) -> list[dict[str, Any]]:
@@ -768,45 +764,53 @@ def _resume_for_send(batch: _DrainBatch) -> None:
 
 
 def _send_once(config: McpRuntimeConfig, payload: dict[str, Any]) -> dict[str, Any]:
-    """One combined delivery, tried once more when a turn changed under the send.
+    """One combined delivery; the host retries it once when a turn changed under the send.
 
     A refusal the host answered as busy is its admission answer, and the batch stays
-    held. A call the bridge could not finish -- a timeout, a lost connection, an
-    unreadable answer -- is not busy: it is returned as ``host-unreachable``, so the
+    held. A call the host could not finish -- a timeout, a lost connection, an
+    unreadable answer -- is not busy: it comes back as ``host-unreachable``, so the
     caller keeps the message held for that named reason instead of reporting the host's
     admission (MIK-R171 rules 3 and 5).
     """
 
-    for attempt in (1, 2):
-        try:
-            reply = bridge_call(config, "agent-send", payload)
-        except PaseoBridgeFailure as error:
-            if error.code == BRIDGE_REFUSED and attempt == 1:
-                continue
-            if error.code == BRIDGE_REFUSED:
-                return {"delivered": False, "refused": "busy", "detail": str(error)}
-            # A call that ran out of time, or lost its connection while the message was
-            # being sent, may have delivered it; the sender is told that (rule 3).
-            uncertain = (
-                " It is not known whether the message was delivered."
-                if error.code in {BRIDGE_TIMEOUT, SEND_OUTCOME_UNKNOWN}
-                and "not known whether" not in str(error)
-                else ""
-            )
-            return {
-                "delivered": False,
-                "refused": "host-unreachable",
-                "detail": f"{error.code}: {error}{uncertain}",
-            }
-        delivery = reply.get("delivery")
-        if isinstance(delivery, dict):
-            return delivery
-        return {
-            "delivered": False,
-            "refused": "host-unreachable",
-            "detail": "The Paseo bridge returned an unreadable delivery answer.",
-        }
-    raise AssertionError("unreachable")
+    return delivery_record(host_port().send_message(config, message_send(payload)))
+
+
+def message_send(payload: dict[str, Any]) -> MessageSend:
+    """The host's typed send for one message payload as the send paths compose it."""
+
+    return MessageSend(
+        agent_id=str(payload["agentId"]),
+        message_id=str(payload["messageId"]),
+        text=str(payload["text"]),
+        after_resume=payload.get("afterResume") is True,
+        turn_reported_by_host=payload.get("turnReportedByHost") is True,
+        images=tuple(
+            MessageImage(str(image["data"]), str(image["mimeType"]))
+            for image in payload.get("images") or ()
+        ),
+        attachments=tuple(
+            MessageTextAttachment(item.get("title"), str(item["text"]), str(item["mimeType"]))
+            for item in payload.get("attachments") or ()
+        ),
+    )
+
+
+def delivery_record(delivery: MessageDelivery) -> dict[str, Any]:
+    """The host's answer as the held store and the role answers read it, key by key."""
+
+    record: dict[str, Any] = {
+        "delivered": delivery.delivered,
+        "taken": delivery.taken,
+        "turnId": delivery.turn_id,
+        "refused": delivery.refused,
+        "detail": delivery.detail,
+    }
+    if delivery.permission_pending:
+        record["permissionPending"] = True
+    if delivery.permission is not None:
+        record["permission"] = delivery.permission
+    return record
 
 
 _sweep_queue_cursor = {"index": 0}

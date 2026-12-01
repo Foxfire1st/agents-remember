@@ -126,6 +126,14 @@ a code repository with the id `agents-remember`. An agent then reads the card of
 edits, and your memory updates travel with your code change.
 [Getting Started](docs/getting-started.md) tells how to set up a coordination root.
 
+## Dependencies and lock refresh
+
+A declared dependency is a range; a lockfile is exact. The rule, the documented exact-pin
+exceptions and the two refresh paths are in [Dependency policy](docs/dependency-policy.md).
+Change a declaration, then regenerate its lock (`uv lock` or
+`npm install --package-lock-only`); never edit a lockfile by hand. The release checklist adds
+the release-time checks in [the dependency section](docs/release-checklist.md#dependencies).
+
 ## Generated copies
 
 The package carries copies of files whose source lies elsewhere in the repository. Change the
@@ -138,10 +146,11 @@ source and run the script. Never edit a copy by hand.
 | `benchmarks/`, `system/` | `package_data/benchmarks/` and `package_data/runtime/system/` under `mcp/src/agents_remember/` | `python3 scripts/sync-runtime.py` |
 | The Python models of the dashboard's data | `dashboard/src/types/projection.schema.json`, `dashboard/src/types/projection.ts` | `mcp/.venv/bin/python scripts/sync-projection-types.py` |
 | `dashboard/dist/`, the built dashboard | `mcp/src/agents_remember/package_data/dashboard/` and the file `dashboard.fingerprint` beside it | `python3 scripts/sync-dashboard.py` |
+| `dashboard/package-lock.json`, the `playwright` resolution | `mcp/src/agents_remember/package_data/canvas/explainer-browser.lock.json` | `python3 scripts/sync-playwright-version.py` |
 
 Each script takes `--check`, which compares, reports a difference and writes nothing. The
 instruction, runtime and projection scripts also take `--list-targets`. The pre-commit hook checks
-instruction renewal, runtime copies and projection types with `--check`.
+instruction renewal, runtime copies, projection types and the Playwright lock with `--check`.
 
 Git tracks the instruction, documentation, runtime and projection copies. Git ignores the dashboard's build output and its copy, so
 neither is committed.
@@ -217,7 +226,7 @@ fourth runs one file without parallel workers, for debugging.
 - The default selection is `-m "not integration"`.
 - Four workers run in parallel (`-n=4`), and the tests of one file stay in one worker.
 - An unregistered pytest marker and an unknown settings key each fail the run.
-- A warning fails the test that raises it, except three named warnings of other packages.
+- A warning fails the test that raises it, except the one named warning of another package (starlette's collection-time deprecation notice).
 
 `mcp/tests/conftest.py` gives every run its own environment before collection:
 
@@ -403,7 +412,7 @@ and no release job starts it. It commits nothing.
 
 The run goes through Dagger:
 
-- `dagger.json` pins the Dagger engine `v0.21.8` and names the module in `.dagger/`.
+- `dagger.json` pins the Dagger engine `v0.21.12` and names the module in `.dagger/`.
 - The module's function `quality` rebuilds the candidate from Git in a pinned Ubuntu
   container, installs it from nothing and runs the checks there.
 - `mcp/certification-profile-v1.json` says what runs, in four certification gates in a fixed
@@ -442,7 +451,7 @@ install `dagger` and run an engine. The environment variable `AR_DAGGER_RUNTIME_
 declares the engine to the command, as one JSON object:
 
 ```json
-{"schemaVersion": "dagger-host-declaration/v1", "endpoint": "container://dagger-engine-v0.21.8", "layerStore": "/var/lib/dagger", "engineVersion": "v0.21.8"}
+{"schemaVersion": "dagger-host-declaration/v1", "endpoint": "container://dagger-engine-v0.21.12", "layerStore": "/var/lib/dagger", "engineVersion": "v0.21.12"}
 ```
 
 `endpoint` takes `container://` followed by a container name or ID matching

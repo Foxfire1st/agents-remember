@@ -17,13 +17,14 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from agents_remember.cli import paseo_bridge, paseo_status
 from agents_remember.cli import provider_limit_hold as hold
 from agents_remember.cli import role_held_messages as held
 from agents_remember.cli.paseo_bridge import PaseoBridgeFailure
-from agents_remember.cli.paseo_status import AgentReading
 from agents_remember.cli.role_launch_receipts import RECEIPT_SCHEMA
 from agents_remember.controlplane.held_store_discovery import receipt_holder
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import AgentReading, host_port
 from agents_remember.observer.provider_limits import read_provider_limits
 from agents_remember.serving import _app_lifespan as life
 from agents_remember.serving.paseo import provider_limits as writer
@@ -38,11 +39,11 @@ def _config(tmp_path: Path) -> SimpleNamespace:
 
     home = tmp_path / "home"
     (home / "agents-remember").mkdir(parents=True)
-    return SimpleNamespace(paseo_runtime=SimpleNamespace(home=home), coordination_root=tmp_path)
+    return SimpleNamespace(host_runtime=SimpleNamespace(home=home), coordination_root=tmp_path)
 
 
 def _path(config: SimpleNamespace, name: str) -> Path:
-    return config.paseo_runtime.home / "agents-remember" / name
+    return config.host_runtime.home / "agents-remember" / name
 
 
 def _publish(config: SimpleNamespace, agents: dict[str, dict[str, Any]]) -> None:
@@ -127,7 +128,7 @@ class _Ticker:
             self.seen,
             self.usage_seen,
             sweep=False,
-            collaborators=life._DeliveryCollaborators(usage_read=record_usage),
+            collaborators=life._DeliveryCollaborators(host=host_port(), usage_read=record_usage),
         )
 
 
@@ -135,6 +136,14 @@ class _Ticker:
 def _fresh_caches() -> None:
     activity._ENDINGS.clear()
     getattr(activity, "_ROLE_RECORDS", {}).clear()
+
+
+@pytest.fixture(autouse=True)
+def _stand_in_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Where the host reads its configured runtime, read the stand-in config's own."""
+
+    for module in (activity, writer, paseo_bridge):
+        monkeypatch.setattr(module, "configured_paseo_runtime", lambda config: config.host_runtime)
 
 
 @pytest.mark.parametrize("seats", [1, 40])
@@ -338,16 +347,20 @@ def test_a_due_provider_clear_releases_held_work_without_a_turn_end(tmp_path, mo
         return {"delivery": {"delivered": True, "taken": "started"}}
 
     monkeypatch.setattr(hold, "bridge_call", usage)
-    monkeypatch.setattr(held, "bridge_call", send)
+    monkeypatch.setattr(paseo_bridge, "bridge_call", send)
     monkeypatch.setattr(
-        held, "read_agent", lambda *_: AgentReading(reachable=True, found=True, archived=False)
+        paseo_status,
+        "read_agent",
+        lambda *_: AgentReading(reachable=True, found=True, archived=False),
     )
     life._held_delivery_tick(
         cast(McpRuntimeConfig, config),
         {},
         {},
         sweep=True,
-        collaborators=life._DeliveryCollaborators(usage_read=hold.read_usage_for_agents),
+        collaborators=life._DeliveryCollaborators(
+            host=host_port(), usage_read=hold.read_usage_for_agents
+        ),
     )
 
     assert read_provider_limits(limits_path).reports == {}
@@ -393,7 +406,9 @@ def test_two_due_reports_and_a_stamped_end_share_one_usage_batch(tmp_path, monke
             {},
             seen,
             sweep=False,
-            collaborators=life._DeliveryCollaborators(usage_read=hold.read_usage_for_agents),
+            collaborators=life._DeliveryCollaborators(
+                host=host_port(), usage_read=hold.read_usage_for_agents
+            ),
         )
 
     assert calls == [
@@ -446,7 +461,9 @@ def test_due_report_without_a_registered_seat_logs_once_per_period(
             {},
             {},
             sweep=False,
-            collaborators=life._DeliveryCollaborators(usage_read=hold.read_usage_for_agents),
+            collaborators=life._DeliveryCollaborators(
+                host=host_port(), usage_read=hold.read_usage_for_agents
+            ),
         )
 
     assert sum("weekly: no mapped seat" in record.message for record in caplog.records) == 2
@@ -479,7 +496,9 @@ def test_a_failed_periodic_read_retains_the_fact_and_mapping(
         {},
         {},
         sweep=False,
-        collaborators=life._DeliveryCollaborators(usage_read=hold.read_usage_for_agents),
+        collaborators=life._DeliveryCollaborators(
+            host=host_port(), usage_read=hold.read_usage_for_agents
+        ),
     )
 
     current = read_provider_limits(path)

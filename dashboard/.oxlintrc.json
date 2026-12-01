@@ -103,7 +103,7 @@
         "paths": [
           {
             "name": "typescript-compiler-api",
-            "message": "Only src/test/wireFixtureGuard.ts, src/test/fixtureOverrides.test.ts, and src/test/loadIndependence.test.ts may import the TypeScript 6 compiler-API compatibility alias."
+            "message": "The TypeScript 6 compiler-API alias is retired. Dashboard tests read TypeScript through src/test/compilerProgram.ts (typescript/unstable/*)."
           }
         ]
       }
@@ -467,16 +467,6 @@
       "env": {
         "node": true,
         "browser": true
-      }
-    },
-    {
-      "files": [
-        "src/test/wireFixtureGuard.ts",
-        "src/test/fixtureOverrides.test.ts",
-        "src/test/loadIndependence.test.ts"
-      ],
-      "rules": {
-        "eslint/no-restricted-imports": "off"
       }
     }
   ]

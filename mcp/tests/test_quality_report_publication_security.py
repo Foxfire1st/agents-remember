@@ -5,6 +5,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from agents_remember.certification.repository_profiles.models import (
+    PublishedArtifactDefinition,
+)
 from agents_remember.worktrees.modules.quality import (
     clean_executor,
 )
@@ -121,6 +124,95 @@ class QualityReportPublicationSecurityTests(unittest.TestCase):
             self.assertEqual(
                 (reports / clean_executor.REPORT_SET_MANIFEST).read_bytes(),
                 pointer_before,
+            )
+
+    def test_coverage_parallel_siblings_are_housekeeping_not_inventory(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
+            source = Path(temporary)
+            (source / "coverage.data").write_bytes(b"declared")
+            (source / "coverage.data.dagger.4242.X8PQQmZx").write_bytes(b"worker")
+            (source / "coverage.data.dagger.pid1318922.XSnnTIpx.HDbIuTsrO2rh").write_bytes(
+                b"worker-two"
+            )
+            artifacts = (
+                PublishedArtifactDefinition(
+                    path="coverage.data",
+                    mediaType="application/octet-stream",
+                    maxBytes=4096,
+                    publisherGates=(2,),
+                ),
+            )
+
+            names = clean_executor._validated_export_inventory(source, artifacts)
+
+            self.assertEqual(names, {"coverage.data"})
+
+    def test_coverage_parallel_allowance_is_not_a_wildcard(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
+            source = Path(temporary)
+            (source / "coverage.data").write_bytes(b"declared")
+            (source / "coverage.data.dagger.pid.X8PQQmZx").write_bytes(b"bad")
+            artifacts = (
+                PublishedArtifactDefinition(
+                    path="coverage.data",
+                    mediaType="application/octet-stream",
+                    maxBytes=4096,
+                    publisherGates=(2,),
+                ),
+            )
+
+            with self.assertRaisesRegex(RuntimeError, "unexpected report files"):
+                clean_executor._validated_export_inventory(source, artifacts)
+
+    def test_coverage_data_above_its_declared_ceiling_is_still_refused(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
+            source = Path(temporary)
+            (source / "coverage.data").write_bytes(b"12345678901")
+            artifacts = (
+                PublishedArtifactDefinition(
+                    path="coverage.data",
+                    mediaType="application/octet-stream",
+                    maxBytes=10,
+                    publisherGates=(2,),
+                ),
+            )
+
+            with self.assertRaisesRegex(RuntimeError, "exceed their declared size limits"):
+                clean_executor._validated_export_inventory(source, artifacts)
+
+    def test_timeout_is_annotated_in_the_causal_report(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
+            source = Path(temporary)
+            (source / "clean-quality-results.json").write_text(
+                json.dumps(
+                    {
+                        "status": "failed",
+                        "exitCode": 124,
+                        "failedStep": "python-suite",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (source / "causal-failures.json").write_text(
+                json.dumps({"status": "passed"}) + "\n", encoding="utf-8"
+            )
+            decoder = clean_executor.JsonExitStatusDecoderDefinition(
+                decoderId="terminal-result",
+                artifactPath="clean-quality-results.json",
+                statusField="status",
+                exitCodeField="exitCode",
+                passedValue="passed",
+                failedValue="failed",
+                consumingGates=(1, 2, 3, 4),
+            )
+
+            clean_executor._annotate_causal_timeout(source, decoder, 124)
+
+            payload = json.loads((source / "causal-failures.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                payload["timeout"],
+                {"exitCode": 124, "failedStep": "python-suite"},
             )
 
 

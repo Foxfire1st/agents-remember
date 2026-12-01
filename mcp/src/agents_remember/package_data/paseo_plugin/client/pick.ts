@@ -27,8 +27,8 @@ import type { PluginPage } from "./page";
 // above the box as padding at the end of the chat's scroll root, so the last message can always be
 // scrolled above the tray.
 //
-// Pinned, unsupported Paseo 0.16.2 DOM adapter (the pinned server package's web build
-// index-3d51f4c450eeff5bd838a646e9c611f2.js, whose markers were re-read for the 0.16.2 pin;
+// Unsupported Paseo 0.16.2 DOM adapter (the 0.16.2 server package's web build
+// index-3d51f4c450eeff5bd838a646e9c611f2.js, whose markers were re-read for that pin;
 // the rows' records were first read on 2026-10-20; not yet measured in a running page, unlike
 // the display sign in client/bridge.ts).
 // UNSUPPORTED Paseo behaviour this file relies on:

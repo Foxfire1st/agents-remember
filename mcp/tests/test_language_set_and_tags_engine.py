@@ -60,7 +60,7 @@ def test_lean_suffix_is_permanently_reserved_from_tree_sitter_providers() -> Non
         tags_query_text=_FUNCTIONS_ONLY_PYTHON,
     )
     with pytest.raises(AgentsRememberError, match="reserved for the built-in Lean scanner"):
-        LanguageSet(providers=(rogue_lean,), tree_sitter_version="0.26.1")
+        LanguageSet(providers=(rogue_lean,), tree_sitter_version="0.27.0")
 
     default_provider = grammars.default_language_set().resolve("Proof.lean")
     assert isinstance(default_provider, LeanLanguageProvider)
@@ -73,7 +73,7 @@ def test_language_set_derives_extractor_version_and_isolates_caches(tmp_path: Pa
     default_set = grammars.default_language_set()
     narrow_set = _functions_only_python_set()
     assert default_set.extractor_version != narrow_set.extractor_version
-    assert "tree-sitter=0.26.1" in default_set.extractor_version
+    assert "tree-sitter=0.27.0" in default_set.extractor_version
     assert observe.EXTRACTOR_VERSION.endswith(default_set.extractor_version)
 
     lines = ["CONST = 1", "", "def build():", "    return CONST"]

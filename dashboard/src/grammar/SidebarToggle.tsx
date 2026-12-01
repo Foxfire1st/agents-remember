@@ -1,4 +1,11 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useDefaultLayout,
+  useGroupRef,
+  usePanelRef,
+  type Layout,
+  type LayoutChangedMeta,
+} from "react-resizable-panels";
 
 import { css } from "../../styled-system/css";
 
@@ -68,15 +75,79 @@ export function useSidebar(
 }
 
 // A resizable page's sidebar (react-resizable-panels) is hidden in place: the panel and its
-// handle stay mounted, so the sidebar's own state survives, and leave the row, so the main
-// panel, the group's one shown panel, takes the whole width. The library's saved sizes stay as
-// they were, and showing the sidebar again restores them. A hidden panel is out of reach.
-export function sidebarPanelProps(open: boolean) {
-  return open ? {} : ({ style: { display: "none" }, "aria-hidden": true, inert: true } as const);
+// handle stay mounted, so the sidebar's own state survives, and the panel collapses to its
+// zero collapsed size, so the main panel takes the whole row. The library restores the sidebar's
+// own size when it expands again. A hidden panel is out of reach.
+//
+// v4 hides a panel by collapsing it: its own class and style reach an inner wrapper rather than
+// the element the group lays out, so a display rule on the panel would leave the row unfilled.
+export function useSidebarPanelProps(open: boolean) {
+  const panel = usePanelRef();
+  // After the group's own layout has been applied: a child's layout effect runs before the Group
+  // registers itself, and a mount-time layout effect can be overwritten by the initial layout.
+  useEffect(() => {
+    const handle = panel.current;
+    if (handle === null) return;
+    if (open) handle.expand();
+    else handle.collapse();
+  }, [open, panel]);
+  return {
+    collapsible: true,
+    collapsedSize: "0%",
+    panelRef: panel,
+    "aria-hidden": open ? undefined : true,
+    inert: open ? undefined : true,
+  } as const;
 }
 
 export function sidebarHandleProps(open: boolean) {
   return open ? {} : ({ style: { display: "none" }, disabled: true } as const);
+}
+
+export type SidebarPanelProps = ReturnType<typeof useSidebarPanelProps>;
+
+// A separator drag can cross v4's own collapse threshold and leave a collapsible sidebar at 0 px
+// while the application still says it is open: no aria-hidden, its focusable content in the tab
+// order, the toggle aria-expanded="true", and the collapsed 0/100 layout written over the user's
+// split, so the next expand or mount comes back at minSize. A drag to the zero edge is the same
+// request as the toggle's hide, so it is taken as one: open turns false, the layout from before
+// the drag returns and the panel collapses from there, which makes the remembered size the split.
+// The collapsed layout is never stored. Only a user drag is treated this way; the toggle's own
+// collapse and the library's other layout changes pass through untouched.
+export function useSidebarPanelLayout(
+  layoutId: string,
+  sidebar: SidebarPanelProps,
+  setOpen: (next: boolean) => void,
+) {
+  const group = useGroupRef();
+  const { defaultLayout, onLayoutChanged: persist } = useDefaultLayout({
+    id: layoutId,
+    onlySaveAfterUserInteractions: true,
+  });
+  const openLayout = useRef<Layout | null>(null);
+  // The group's effects run before this one, so its first layout is readable here; a drag that is
+  // the first user action still has a split to return to.
+  useEffect(() => {
+    const current = group.current;
+    if (current !== null && sidebar.panelRef.current?.isCollapsed() !== true) {
+      openLayout.current = current.getLayout();
+    }
+  }, [group, sidebar.panelRef]);
+  const onLayoutChanged = useCallback(
+    (next: Layout, meta: LayoutChangedMeta) => {
+      const handle = sidebar.panelRef.current;
+      if (meta.isUserInteraction && handle?.isCollapsed() === true) {
+        setOpen(false);
+        if (openLayout.current !== null) group.current?.setLayout(openLayout.current);
+        handle.collapse();
+        return;
+      }
+      if (handle?.isCollapsed() !== true) openLayout.current = next;
+      persist(next, meta);
+    },
+    [group, persist, setOpen, sidebar.panelRef],
+  );
+  return { groupRef: group, defaultLayout, onLayoutChanged };
 }
 
 const look = css({

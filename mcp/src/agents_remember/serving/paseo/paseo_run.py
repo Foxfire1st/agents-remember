@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any
 
 from agents_remember.errors import PaseoRuntimeFailure
-from agents_remember.kernel.primitives.paseo_node_paths import product_node
 from agents_remember.kernel.primitives.paseo_runtime_settings import PaseoRuntimeSettings
 from agents_remember.serving.paseo.paseo_command import PaseoCli
 from agents_remember.serving.paseo.paseo_daemon import is_running
@@ -18,6 +17,7 @@ from agents_remember.serving.paseo.paseo_node import node_executable_valid
 from agents_remember.serving.paseo.paseo_packages import installed_lock_matches
 from agents_remember.serving.paseo.paseo_process_record import ProcessReader, inspect_record
 from agents_remember.serving.paseo.paseo_remedy import terminal_provision_remedy
+from agents_remember.serving.paseo.paseo_running_node import host_node
 from agents_remember.serving.paseo.paseo_settings import pending_settings, restart_reasons
 
 
@@ -59,11 +59,11 @@ def _check_install_restart(run: _Run) -> None:
     if (
         facts is not None
         and facts.node_executable is not None
-        and facts.node_executable != product_node().node.as_posix()
+        and facts.node_executable != host_node().node.as_posix()
     ):
         run.restart_reasons = ["node"]
         return
-    if not node_executable_valid(product_node(), run.cli.runner):
+    if not node_executable_valid(host_node(), run.cli.runner):
         run.restart_reasons = ["node"]
         return
     if previous_config_path(run.settings.home).is_file():

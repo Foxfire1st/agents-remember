@@ -8,7 +8,7 @@ reader in rules 9 to 13 reads.
 
 The judgment is deliberately conservative. A fact is set only by a successful
 report, and an ``unavailable`` read never clears one. The one exception is Paseo's
-``lastSuccessful`` (0.12.0 to 0.16.2): an ``error`` entry can carry the newest available report of
+``lastSuccessful`` (0.12.0 to 0.17.4): an ``error`` entry can carry the newest available report of
 that login, and that report is judged as itself (rule 7).
 """
 
@@ -26,7 +26,11 @@ from pathlib import Path
 from typing import Any
 
 from agents_remember.kernel.file_lock import exclusive_file_lock
-from agents_remember.kernel.primitives.runtime_config import ConfigError, McpRuntimeConfig
+from agents_remember.kernel.primitives.runtime_config import (
+    ConfigError,
+    McpRuntimeConfig,
+    configured_paseo_runtime,
+)
 from agents_remember.observer.host_activity import (
     HOST_ACTIVITY_FILE,
     read_host_activity_publication,
@@ -87,7 +91,7 @@ def provider_limits_path(config: McpRuntimeConfig) -> Path | None:
     """
 
     try:
-        runtime = config.paseo_runtime
+        runtime = configured_paseo_runtime(config)
     except ConfigError:
         return None
     if runtime is None:
@@ -114,7 +118,7 @@ def _records(value: object) -> list[dict[str, Any]]:
 
 
 def _extra_usage_enabled(details: list[dict[str, Any]]) -> bool:
-    """Claude's `extra_usage` detail: with it on, a full window does not stop work."""
+    """A provider's `extra_usage` detail: with it on, a full window does not stop work."""
 
     for detail in details:
         if _text(detail.get("id")) != "extra_usage" and _text(detail.get("label")) != "extra_usage":
@@ -126,7 +130,7 @@ def _extra_usage_enabled(details: list[dict[str, Any]]) -> bool:
 
 
 def _credits_remaining(balances: list[dict[str, Any]]) -> bool:
-    """Codex's `credits` balance, treated as Claude's extra usage is."""
+    """A provider's `credits` balance, treated as another provider's extra usage is."""
 
     for balance in balances:
         if _text(balance.get("id")) != "credits" and _text(balance.get("label")) != "credits":

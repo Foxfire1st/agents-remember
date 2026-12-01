@@ -35,24 +35,17 @@ from typing import Any, NoReturn
 
 from fastapi import HTTPException
 
-from agents_remember.cli.paseo_bridge import PaseoBridgeFailure, bridge_call
-from agents_remember.errors import PaseoRuntimeFailure, RolePreparationError
+from agents_remember.errors import (
+    HostAuthorityRefusal,
+    HostCallFailure,
+    HostRuntimeFailure,
+    RolePreparationError,
+)
 from agents_remember.install.effects import capture_install_effects
 from agents_remember.install.experiment import ExperimentError
 from agents_remember.install.runtime import RuntimeInstallRequest, install_runtime_from_config
-from agents_remember.kernel.primitives.paseo_authority import (
-    HostAuthorityRefused,
-    authority_settings_path,
-    establish_authority_paseo_runtime,
-)
-from agents_remember.kernel.primitives.paseo_runtime_settings import PaseoRuntimeSettings
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
-from agents_remember.serving.paseo.paseo_plugin_files import (
-    installed_plugin_path,
-    read_loaded_stamp,
-    tree_digest,
-)
-from agents_remember.serving.paseo.paseo_provision import provision_for_install
+from agents_remember.models.host.port import HostRuntime, host_port
 
 # The retained assets a prepared coordination root holds, as the surviving installer creates them
 # (L188-B01). ``runtime_install`` writes both in the unmodified and in the capsule delivery mode:
@@ -305,12 +298,12 @@ def _install_scaffold(
 
 def _configured_host(
     config: McpRuntimeConfig, report: dict[str, Any], *, stage: str
-) -> PaseoRuntimeSettings | None:
+) -> HostRuntime | None:
     """The host authority as the product reads it now; an unreadable one is a stage failure."""
 
     try:
-        return config.paseo_runtime
-    except HostAuthorityRefused as error:
+        return host_port().configured_host(config)
+    except HostAuthorityRefusal as error:
         raise _fail(
             report, stage, f"The host authority cannot be read: {error.detail}", status=error.code
         ) from error
@@ -326,14 +319,14 @@ def _configured_host(
 def _authority_stage(config: McpRuntimeConfig, report: dict[str, Any]) -> None:
     """Read the host authority first, and create its block once when there is none."""
 
-    path = authority_settings_path(config.config_path)
+    path = host_port().host_authority_path(config)
     if _configured_host(config, report, stage="host-authority") is not None:
         # A configured host is read, not written: the developer decides when real settings change.
         _stage(report, "host-authority", state="present", path=path.as_posix(), changed=False)
         return
     try:
-        written = establish_authority_paseo_runtime(config)
-    except HostAuthorityRefused as error:
+        written = host_port().establish_host_authority(config)
+    except HostAuthorityRefusal as error:
         raise _fail(
             report,
             "host-authority",
@@ -350,58 +343,58 @@ def _authority_stage(config: McpRuntimeConfig, report: dict[str, Any]) -> None:
     _stage(
         report,
         "host-authority",
-        state=written["state"],
-        path=written["path"],
-        changed=written["changed"],
+        state=written.state,
+        path=written.path,
+        changed=written.changed,
     )
 
 
 def _host_stage(config: McpRuntimeConfig, report: dict[str, Any]) -> None:
     # Read the authority again: the block that was just written is only useful if this build
     # loads it back, and a failure here is the state the caller must be told (rule 3).
-    settings = _configured_host(config, report, stage="host")
-    if settings is None:
+    host = _configured_host(config, report, stage="host")
+    if host is None:
         # The write is never read as success: if the product cannot load the block back, this is
         # the state it must be told about, not a configured host (MIK-R196 rule 3).
         raise _fail(
             report,
             "host",
             "The host authority is still absent after this call wrote it; "
-            f"{authority_settings_path(config.config_path)} carries no usable host block for "
+            f"{host_port().host_authority_path(config)} carries no usable host block for "
             "this build.",
             status="host-not-configured",
         )
     try:
-        provisioned = provision_for_install(settings)
-    except (PaseoRuntimeFailure, OSError) as error:
-        payload = error.as_payload() if isinstance(error, PaseoRuntimeFailure) else str(error)
+        provisioned = host_port().provision_host(config)
+    except (HostRuntimeFailure, OSError) as error:
+        payload = error.as_payload() if isinstance(error, HostRuntimeFailure) else str(error)
         raise _fail(
             report,
             "host",
             f"The host could not be provisioned: {payload}",
             status="host-provision-failed",
         ) from error
-    if not provisioned.get("ok"):
+    if not provisioned.ok:
         raise _fail(
             report,
             "host",
-            f"The host provisioner failed at {provisioned.get('error')}",
+            f"The host provisioner failed at {provisioned.error}",
             status="host-provision-failed",
             retained={
-                "daemon": provisioned.get("daemon"),
-                "restartRequired": provisioned.get("restartRequired") or [],
-                "changes": provisioned.get("changes") or [],
+                "daemon": provisioned.daemon,
+                "restartRequired": list(provisioned.restart_required),
+                "changes": provisioned.changes or [],
             },
         )
-    restart_owed = provisioned.get("restartRequired") or []
+    restart_owed = provisioned.restart_required
     _stage(
         report,
         "host",
         state="provisioned",
-        changed=provisioned.get("changed"),
-        daemon=provisioned.get("daemon"),
+        changed=provisioned.changed,
+        daemon=provisioned.daemon,
         restartRequired=list(restart_owed),
-        changes=provisioned.get("changes"),
+        changes=provisioned.changes,
     )
     if restart_owed:
         raise _fail(
@@ -411,49 +404,45 @@ def _host_stage(config: McpRuntimeConfig, report: dict[str, Any]) -> None:
             f"({', '.join(restart_owed)}); a seat started now would run on the old host",
             status="host-restart-required",
             retained={
-                "daemon": provisioned.get("daemon"),
+                "daemon": provisioned.daemon,
                 "restartRequired": list(restart_owed),
-                "changes": provisioned.get("changes") or [],
+                "changes": provisioned.changes or [],
             },
         )
-    _verify_running(config, settings, report)
+    _verify_running(config, host, report)
 
 
-def _verify_running(
-    config: McpRuntimeConfig, settings: PaseoRuntimeSettings, report: dict[str, Any]
-) -> None:
+def _verify_running(config: McpRuntimeConfig, runtime: HostRuntime, report: dict[str, Any]) -> None:
     # The host state a failed check leaves behind is the provisioner's own account, not a guess.
     host = next((entry for entry in report["stages"] if entry.get("stage") == "host"), {})
     retained = {"daemon": host.get("daemon"), "restartRequired": []}
     try:
-        info = bridge_call(config, "runtime-info", {})
-    except PaseoBridgeFailure as error:
+        server_id = host_port().runtime_server_id(config)
+    except HostCallFailure as error:
         raise _fail(
             report,
             "host-verify",
-            f"The daemon at {settings.listen} did not answer after provisioning: {error}",
+            f"The daemon at {runtime.listen} did not answer after provisioning: {error}",
             status="host-not-running",
             retained=retained,
         ) from error
-    server_id = info.get("serverId")
-    if not isinstance(server_id, str) or not server_id:
+    if server_id is None:
         raise _fail(
             report,
             "host-verify",
-            f"The daemon at {settings.listen} answered without its server id",
+            f"The daemon at {runtime.listen} answered without its server id",
             status="host-not-running",
             retained=retained,
         )
-    stamp = read_loaded_stamp(settings.home)
-    source = tree_digest(installed_plugin_path(settings.home))
-    loaded = stamp.get("plugin") if isinstance(stamp, dict) else None
-    if source is None or loaded != source:
+    plugin = host_port().plugin_load(runtime)
+    source = plugin.installed_digest
+    if source is None or plugin.loaded_digest != source:
         raise _fail(
             report,
             "host-verify",
-            f"The AR plug-in at {installed_plugin_path(settings.home)} is not recorded as loaded "
-            f"(stamp {stamp!r}, installed {source!r}); the daemon answers but the tool surface "
-            "the seat needs is not in it",
+            f"The AR plug-in at {plugin.installed_path} is not recorded as loaded "
+            f"(stamp {plugin.loaded_stamp!r}, installed {source!r}); the daemon answers but the "
+            "tool surface the seat needs is not in it",
             status="host-plugin-not-loaded",
             retained=retained,
         )
@@ -462,6 +451,6 @@ def _verify_running(
         "host-verify",
         state="running",
         serverId=server_id,
-        listen=settings.listen,
+        listen=runtime.listen,
         pluginDigest=source,
     )

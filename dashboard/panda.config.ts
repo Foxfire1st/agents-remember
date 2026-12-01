@@ -1,13 +1,23 @@
 import { defineConfig } from "@pandacss/dev";
 
 export default defineConfig({
+  // Panda 2 stopped resolving the default preset list at config load: a config that names no
+  // presets gets the compiler's built-in utilities but none of the preset conditions or tokens,
+  // and every `_hover` / `_focusVisible` block is dropped with an `unknown_condition` warning.
+  // Naming the two defaults restores the v1 condition and token set.
+  presets: ["@pandacss/preset-base", "@pandacss/preset-panda"],
+
   // We keep our own reset during the migration; revisit adopting Panda's preflight once the
   // base/effects layers settle.
   preflight: false,
 
   jsxFramework: "react",
   include: ["./src/**/*.{ts,tsx}"],
-  exclude: [],
+  // Tests and their fixtures hold data objects that look like style objects — a change-set
+  // fixture's `{ content: PY_BEFORE }` became a `content_…` utility whose value is not valid CSS.
+  // Panda 2 resolves cross-file constants, so v1's silent skip became a stylesheet PostCSS refuses.
+  // No production style lives in a test file; keep extraction to the app source.
+  exclude: ["./src/**/*.{test,spec}.{ts,tsx}", "./src/test/**"],
 
   // Generated runtime output. At the dashboard root → gitignored AND outside the
   // `dashboard/src/**` memory scope, so it never needs onboarding.

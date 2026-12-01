@@ -1,13 +1,8 @@
-"""MIK-R190 rule 9: the one check every send path to a seat reaches.
+"""The host's provider usage reads and the ``provider-limits`` command.
 
-A message to a recipient that Paseo's usage report says is limited is held, with
-the reason and the recorded reset, and delivered when the hold clears.
-The fact comes from the product's one limit file and never
-from chat text, an error message or a turn's failure kind.
-
-The check sits here, in its own module, so that `role_message`, the developer's
-tray send and a report to an architect all reach one place: a send path that skips
-it is a defect, not a variant.
+One bridge process reads the stamped ends and the due periodic reports before held delivery,
+and the result is written to the product's one limit file. The rule-9 hold check that every send
+path reaches reads that file in :mod:`agents_remember.cli.provider_limit_drain`.
 """
 
 from __future__ import annotations
@@ -16,14 +11,9 @@ import argparse
 import json
 import logging
 from collections.abc import Mapping
-from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 
 from agents_remember.cli.paseo_bridge import PaseoBridgeFailure, bridge_call
-from agents_remember.kernel.primitives.control_vocabulary import (
-    PROVIDER_LIMIT_REASON,
-)
 from agents_remember.kernel.primitives.paseo_runtime_settings import (
     PaseoRuntimeNotConfigured,
     require_paseo_runtime,
@@ -34,12 +24,9 @@ from agents_remember.kernel.primitives.runtime_config import (
     load_paseo_runtime_settings,
 )
 from agents_remember.kernel.primitives.user_settings_location import user_settings_path
+from agents_remember.models.host.port import UsageReadBatch
 from agents_remember.models.role_identity import LEAF_ROLES
-from agents_remember.observer.provider_limits import (
-    ProviderLimits,
-    limited_until,
-    read_provider_limits,
-)
+from agents_remember.observer.provider_limits import ProviderLimits
 from agents_remember.serving.paseo.paseo_plugin_files import read_role_agents
 from agents_remember.serving.paseo.provider_limit_suppressions import (
     ProviderLimitCommandResult,
@@ -53,47 +40,11 @@ from agents_remember.serving.paseo.provider_limits import (
     suppress_provider_limit_windows,
     unsuppress_provider_limit_windows,
 )
-from agents_remember.serving.projections.host_activity import UsageReadBatch
 
 logger = logging.getLogger(__name__)
 
-# Rule 9's held reason, and the fourth case MIK-R100 rule 4b's three gain.
 # Rule 7's one failed-read line per tick names the batch's failures inside this bound.
 _FAILED_READ_LINE_LIMIT = 500
-
-
-def limited_until_for(
-    config: McpRuntimeConfig, agent_id: str, now: datetime | None = None
-) -> datetime | None:
-    """The recipient's own reset time while it is limited, else ``None``."""
-
-    path = provider_limits_path(config)
-    if path is None:
-        return None
-    return limited_until(read_provider_limits(path), agent_id, now or datetime.now(UTC))
-
-
-def provider_limit_hold(
-    config: McpRuntimeConfig, agent_id: str, now: datetime | None = None
-) -> dict[str, Any] | None:
-    """Rule 9's hold for one recipient, or ``None`` when nothing is limited.
-
-    The answer names the reason and `limitedUntil` as an ISO time with offset, so
-    the sender learns when the recipient can take a message instead of sending
-    again into a limit.
-    """
-
-    until = limited_until_for(config, agent_id, now)
-    if until is None:
-        return None
-    return {
-        "heldReason": PROVIDER_LIMIT_REASON,
-        "limitedUntil": until.isoformat(),
-        "detail": (
-            f"The recipient's provider usage limit is recorded until {until.isoformat()}. "
-            "The message is held until the limit clears and delivered in the order it was taken."
-        ),
-    }
 
 
 def read_usage_for_agents(config: McpRuntimeConfig, batch: UsageReadBatch) -> ProviderLimits | None:

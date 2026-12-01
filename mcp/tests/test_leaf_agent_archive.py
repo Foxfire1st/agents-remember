@@ -17,11 +17,10 @@ from unittest.mock import Mock, patch
 import integration_branch_authority_test_support as authority_fixtures
 import pytest
 from agents_remember.application import worktree_tools
-from agents_remember.cli import paseo_launch, role_launch_receipts
+from agents_remember.cli import paseo_bridge, paseo_launch, role_launch_receipts
 from agents_remember.cli import role_launch_archive as archive
 from agents_remember.cli import role_launch_archive_recovery as recovery
-from agents_remember.cli.paseo_bridge import DAEMON_UNREACHABLE, PaseoBridgeFailure
-from agents_remember.cli.paseo_status import AgentReading
+from agents_remember.cli.paseo_bridge import PaseoBridgeFailure
 from agents_remember.cli.role_launch_liveness import (
     _reconcile_prior_execution,
     apply_execution_reading,
@@ -30,7 +29,10 @@ from agents_remember.cli.role_launch_receipts import RECEIPT_SCHEMA
 from agents_remember.controlplane.held_store_discovery import EXECUTIONS_DIRECTORY
 from agents_remember.controlplane.held_store_layout import HeldMessage, hold_message, store_path_for
 from agents_remember.kernel.file_lock import lock_held
+from agents_remember.kernel.primitives.control_vocabulary import DAEMON_UNREACHABLE
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models import role_launch
+from agents_remember.models.host.port import AgentReading
 from agents_remember.models.role_launcher import RoleDispatchRequest
 from agents_remember.models.task_document_ref import TaskDocumentRef
 from agents_remember.serving import _app_lifespan as lifespan
@@ -154,7 +156,7 @@ class LeafAgentArchiveTests(_FinalizeFixtures):
         host = partial(self._paused_creation_host, state)
         with (
             patch.object(paseo_launch, "bridge_call", side_effect=host),
-            patch.object(archive, "bridge_call", side_effect=host),
+            patch.object(paseo_bridge, "bridge_call", side_effect=host),
         ):
             thread = threading.Thread(target=launch)
             try:
@@ -286,7 +288,7 @@ class LeafAgentArchiveTests(_FinalizeFixtures):
         path, body = self.prepared_receipt()
         body.update(status="unknown", leafCreateEntered=True)
         path.write_text(json.dumps(body))
-        with patch.object(archive, "bridge_call", return_value={"found": False}):
+        with patch.object(paseo_bridge, "bridge_call", return_value={"found": False}):
             closing = archive.LeafAgentArchive(self.config).archive(self.contract)
         self.assertTrue(closing["owed"])
         request = RoleDispatchRequest(
@@ -298,7 +300,7 @@ class LeafAgentArchiveTests(_FinalizeFixtures):
         )
         with (
             patch.object(paseo_launch, "bridge_call") as create,
-            patch.object(archive, "bridge_call", return_value={"found": False}),
+            patch.object(paseo_bridge, "bridge_call", return_value={"found": False}),
         ):
             answer = _reconcile_prior_execution(self.config, path, request, "prepared-request")
         create.assert_not_called()
@@ -324,14 +326,14 @@ class LeafAgentArchiveTests(_FinalizeFixtures):
             path.read_bytes(), json.dumps(saved, ensure_ascii=False, indent=2).encode() + b"\n"
         )
         with patch.object(
-            archive, "bridge_call", return_value={"found": True, "archived": True}
+            paseo_bridge, "bridge_call", return_value={"found": True, "archived": True}
         ) as settle:
             recovery.LeafArchiveRecovery(self.config).tick()
         self.assertEqual(settle.call_args.args[2]["agentId"], body["agentId"])
         settled = json.loads(path.read_text())["leafArchive"]
         with (
             patch.object(paseo_launch, "bridge_call") as create,
-            patch.object(archive, "bridge_call") as settle,
+            patch.object(paseo_bridge, "bridge_call") as settle,
         ):
             answer = _reconcile_prior_execution(self.config, path, request, "prepared-request")
         create.assert_not_called()
@@ -358,7 +360,7 @@ class LeafAgentArchiveTests(_FinalizeFixtures):
 
         with (
             patch.object(paseo_launch, "bridge_call") as create,
-            patch.object(archive, "bridge_call", side_effect=host),
+            patch.object(paseo_bridge, "bridge_call", side_effect=host),
         ):
             archive.LeafAgentArchive(self.config).archive(self.contract)
         create.assert_not_called()
@@ -368,7 +370,7 @@ class LeafAgentArchiveTests(_FinalizeFixtures):
     def test_stale_publication_keeps_archive_and_only_exact_leaf_mark_refuses(self):
         self._allow_prepared_start()
         path, body = self.prepared_receipt()
-        with patch.object(archive, "bridge_call", return_value={"found": False}):
+        with patch.object(paseo_bridge, "bridge_call", return_value={"found": False}):
             archive.LeafAgentArchive(self.config).archive(self.contract)
         marked = json.loads(path.read_text())
         stale = {**body, "status": "running"}
@@ -380,9 +382,9 @@ class LeafAgentArchiveTests(_FinalizeFixtures):
                 saved["leafArchive"] = marked["leafArchive"]
                 foreign.write_text(json.dumps(saved))
                 with patch.object(
-                    role_launch_receipts,
+                    paseo_launch,
                     "run_launch_call",
-                    return_value=paseo_launch.LaunchOutcome(
+                    return_value=role_launch.LaunchOutcome(
                         kind="created",
                         execution={"kind": "paseo-agent", "agentId": saved["agentId"]},
                         applied={},
@@ -411,7 +413,7 @@ class LeafAgentArchiveTests(_FinalizeFixtures):
             self.assertNotIn("retiredBy", json.loads(path.read_text()))
             return {"found": True, "archived": True}
 
-        with patch.object(archive, "bridge_call", side_effect=archive_then_refresh) as call:
+        with patch.object(paseo_bridge, "bridge_call", side_effect=archive_then_refresh) as call:
             result = archive.LeafAgentArchive(self.config).archive(self.contract)
             self.assertEqual(
                 {row["agentId"] for row in result["archived"]},
@@ -437,7 +439,7 @@ class LeafAgentArchiveTests(_FinalizeFixtures):
         path.write_text(json.dumps(receipt))
         expected = path.read_bytes()
         with patch.object(
-            archive, "bridge_call", return_value={"found": True, "archived": True}
+            paseo_bridge, "bridge_call", return_value={"found": True, "archived": True}
         ) as host:
             report = archive.LeafAgentArchive(self.config).archive(contract)
         self.assertEqual(path.read_bytes(), expected, "archive rewrote a successor receipt")
@@ -450,7 +452,7 @@ class LeafAgentArchiveTests(_FinalizeFixtures):
         body["pendingArchiveAgentId"] = predecessor
         path.write_text(json.dumps(body))
         with patch.object(
-            archive,
+            paseo_bridge,
             "bridge_call",
             side_effect=PaseoBridgeFailure(DAEMON_UNREACHABLE, "Host stopped."),
         ):
@@ -458,7 +460,7 @@ class LeafAgentArchiveTests(_FinalizeFixtures):
         self.assertEqual({row["agentId"] for row in result["owed"]}, {predecessor, body["agentId"]})
         self.assertEqual(json.loads(path.read_text())["pendingArchiveAgentId"], predecessor)
         with patch.object(
-            archive, "bridge_call", return_value={"found": True, "archived": True}
+            paseo_bridge, "bridge_call", return_value={"found": True, "archived": True}
         ) as call:
             recovery.LeafArchiveRecovery(self.config).tick()
         self.assertEqual(
@@ -468,7 +470,7 @@ class LeafAgentArchiveTests(_FinalizeFixtures):
         self.assertNotIn("pendingArchiveAgentId", settled)
         self.assertEqual(len(settled["leafArchive"]["outcomes"]), 2)
         settled_bytes = path.read_bytes()
-        with patch.object(archive, "bridge_call") as call:
+        with patch.object(paseo_bridge, "bridge_call") as call:
             repeated = archive.LeafAgentArchive(self.config).archive(self.contract)
         call.assert_not_called()
         self.assertEqual(path.read_bytes(), settled_bytes)
@@ -483,7 +485,7 @@ class LeafAgentArchiveTests(_FinalizeFixtures):
         with (
             patch.object(archive, "_write_receipt", side_effect=PermissionError("Read only.")),
             patch.object(
-                archive,
+                paseo_bridge,
                 "bridge_call",
                 side_effect=PaseoBridgeFailure(DAEMON_UNREACHABLE, "Host stopped."),
             ) as host,
@@ -499,7 +501,7 @@ class LeafAgentArchiveTests(_FinalizeFixtures):
             result,
         )
         self.assertEqual(path.read_bytes(), original)
-        with patch.object(archive, "bridge_call", return_value={"found": False}) as call:
+        with patch.object(paseo_bridge, "bridge_call", return_value={"found": False}) as call:
             recovery.LeafArchiveRecovery(self.config).tick()
         self.assertEqual(call.call_args.args[2]["agentId"], body["agentId"])
         self.assertEqual(
@@ -530,7 +532,7 @@ class LeafAgentArchiveTests(_FinalizeFixtures):
                     background_ledger=BackgroundLedger(),
                 ),
             )
-            with patch.object(archive, "bridge_call", side_effect=host) as call:
+            with patch.object(paseo_bridge, "bridge_call", side_effect=host) as call:
                 owner = asyncio.create_task(lifespan._leaf_archive_recovery_loop(runtime))
                 try:
                     await asyncio.wait_for(observed.wait(), timeout=HANG_GUARD_SECONDS)
@@ -557,7 +559,7 @@ class LeafAgentArchiveTests(_FinalizeFixtures):
         }
         path.write_text(json.dumps(body))
         before = path.read_bytes()
-        with patch.object(archive, "bridge_call") as call:
+        with patch.object(paseo_bridge, "bridge_call") as call:
             result = service.archive(self.contract)
         call.assert_not_called()
         self.assertEqual({row["recordPath"] for row in result["leftAlone"]}, {str(bad), str(path)})
@@ -578,7 +580,7 @@ class LeafAgentArchiveTests(_FinalizeFixtures):
                     patch.object(
                         archive.time, "monotonic", side_effect=lambda clock=clock: clock[0]
                     ),
-                    patch.object(archive, "bridge_call", side_effect=slow_host) as call,
+                    patch.object(paseo_bridge, "bridge_call", side_effect=slow_host) as call,
                 ):
                     for path, body in records:
                         attempt.record(path, body)
@@ -618,7 +620,7 @@ class LeafAgentArchiveTests(_FinalizeFixtures):
             replace(worktree_services(), leaf_agent_archive=archive.LeafAgentArchive(self.config))
         )
         with patch.object(
-            archive, "bridge_call", return_value={"found": True, "archived": True}
+            paseo_bridge, "bridge_call", return_value={"found": True, "archived": True}
         ) as call:
             first = _payload(
                 finalize_result(FinalizeArgs(contract_path=self.contract.contract_path))
@@ -753,7 +755,9 @@ class LeafAgentArchiveTests(_FinalizeFixtures):
                 reason="test",
             ),
         )
-        with patch.object(archive, "bridge_call", return_value={"found": True, "archived": True}):
+        with patch.object(
+            paseo_bridge, "bridge_call", return_value={"found": True, "archived": True}
+        ):
             if force:
                 result = worktree_tools.worktree_abandon_tool(
                     config, contract_path=contract.contract_path.as_posix(), force=True
@@ -777,7 +781,7 @@ class LeafAgentArchiveTests(_FinalizeFixtures):
     def test_cleanup_blocks_on_owed_in_group_seat(self) -> None:
         contract, config, receipt, agent_id = self._native_terminal_receipt(landed=True)
         with patch.object(
-            archive,
+            paseo_bridge,
             "bridge_call",
             side_effect=PaseoBridgeFailure(DAEMON_UNREACHABLE, "Host stopped."),
         ):
@@ -808,7 +812,7 @@ class LeafAgentArchiveTests(_FinalizeFixtures):
         )
         self.assertTrue(store.is_file())
         with patch.object(
-            archive,
+            paseo_bridge,
             "bridge_call",
             side_effect=PaseoBridgeFailure(DAEMON_UNREACHABLE, "Host stopped."),
         ) as host:
@@ -835,7 +839,7 @@ class LeafAgentArchiveTests(_FinalizeFixtures):
             self.assertEqual(command, "agent-archive")
             return {"found": True, "archived": True, "alreadyArchived": True}
 
-        with patch.object(archive, "bridge_call", side_effect=archived) as host:
+        with patch.object(paseo_bridge, "bridge_call", side_effect=archived) as host:
             preview = run(dry_run=True)
             self.assertTrue(preview["ok"], preview)
             self.assertEqual([call.args[1] for call in host.call_args_list], ["agent-state"])

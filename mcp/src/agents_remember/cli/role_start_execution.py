@@ -5,10 +5,19 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from agents_remember.application.role_launch_context import (
+    resolve_role_launch_context,
     selection_binding,
 )
 from agents_remember.cli import role_launch_routes as route
-from agents_remember.cli.role_launch_liveness import _Replacement
+from agents_remember.cli.role_launch_liveness import _reconcile_prior_execution, _Replacement
+from agents_remember.cli.role_launch_preparation import prepare_role_handover
+from agents_remember.cli.role_launch_receipts import (
+    _migrate_taskless_legacy_receipt,
+    _read_receipt,
+    _receipt_path,
+    _refuse_reused_request_id,
+    _request_digest,
+)
 from agents_remember.cli.role_step_up_runtime import step_up_request
 from agents_remember.models.role_identity import TASKLESS_ROLES
 from agents_remember.tasks.launch_review_read import tolerate_unreadable_review
@@ -30,19 +39,20 @@ def start_execution(
     held: bool = False,
     opening_message: str | None = None,
 ) -> JSONResponse:
-    # Keep the route's public seams patchable by existing launch-boundary tests.
+    # The dispatch helpers are read through the route module, where launch-boundary tests
+    # replace them.
 
-    context = route.resolve_role_launch_context(config, request)
+    context = resolve_role_launch_context(config, request)
     binding = selection_binding(request)
-    request_digest = route._request_digest(context, request)
+    request_digest = _request_digest(context, request)
     if request.role in TASKLESS_ROLES:
-        route._migrate_taskless_legacy_receipt(config, request)
-    path = route._receipt_path(
+        _migrate_taskless_legacy_receipt(config, request)
+    path = _receipt_path(
         config, request, request.request_id if request.role in TASKLESS_ROLES else None
     )
     if route._receipt_carries_request(path, request):
         route._refuse_another_starter(path, request, started_by)
-        prior = route._reconcile_prior_execution(
+        prior = _reconcile_prior_execution(
             config,
             path,
             request,
@@ -56,13 +66,13 @@ def start_execution(
         )
         if prior is not None:
             return prior
-    route._refuse_reused_request_id(config, path, request)
+    _refuse_reused_request_id(config, path, request)
     handover_args = {"step_up": request.step_up} if request.step_up is not None else {}
     if request.role == "manager" and started_by is not None:
         architect_id = route._architect_behind(config, started_by)
         if architect_id is not None:
             handover_args["owning_architect_id"] = architect_id
-    role_handover = route.prepare_role_handover(
+    role_handover = prepare_role_handover(
         config,
         context,
         agent_override=request.agent_override,
@@ -70,7 +80,7 @@ def start_execution(
         started_by=started_by,
         **handover_args,
     )
-    request = step_up_request(request, role_handover.session_options, route._read_receipt(path))
+    request = step_up_request(request, role_handover.session_options, _read_receipt(path))
     prepared = role_handover.handover
     prepared["stepUp"] = role_handover.session_options.get("stepUp")
     route._refuse_another_starter(path, request, started_by)

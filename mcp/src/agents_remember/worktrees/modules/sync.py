@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from agents_remember.application.tool_progress import phase
 from agents_remember.worktrees.activation.atomic_series_activation_transaction import (
     sync_selected_atomic_series_under_authority,
 )
@@ -29,36 +30,41 @@ _EXPECTED_SYNC_FAILURES = (
 
 def sync_result(args: WorktreeArgs) -> WorktreeCommandResult:
     fetch: dict[str, object] = {}
+    invalid: WorktreeCommandResult | None = None
     try:
-        contract = load_contract_from_args(args)
-        if is_disabled_contract(contract):
-            # A contract that carries the removed mode never syncs (MIK-R50 R4a).
-            return opt_out_refusal_result(contract, "worktree_sync")
-        require_sync_worktree(contract)
-        if contract.kind == "leaf" and not contract.code_worktree.exists():
-            return WorktreeCommandResult(
-                2,
-                {
-                    "state": "blocked",
-                    "summary": "The code worktree does not exist; sync needs a live worktree.",
-                },
-            )
-        invalid = sync_input_refusal(args, fetch)
+        with phase("sync-validate"):
+            contract = load_contract_from_args(args)
+            if is_disabled_contract(contract):
+                # A contract that carries the removed mode never syncs (MIK-R50 R4a).
+                return opt_out_refusal_result(contract, "worktree_sync")
+            require_sync_worktree(contract)
+            if contract.kind == "leaf" and not contract.code_worktree.exists():
+                return WorktreeCommandResult(
+                    2,
+                    {
+                        "state": "blocked",
+                        "summary": "The code worktree does not exist; sync needs a live worktree.",
+                    },
+                )
+            invalid = sync_input_refusal(args, fetch)
         if invalid is not None:
             return invalid
         # Preview observes exact current state but creates no integration/store lock and
         # cannot fetch refs, publish atomic-series selection, or mutate journal residue.
         if args.dry_run:
-            fetch = {
-                "code": {"state": "skipped-preview"},
-                **(
-                    {"memory": {"state": "skipped-preview"}}
-                    if contract.memory_mode == "external"
-                    else {}
-                ),
-            }
-            return sync_contract_under_authority(contract, args, fetch=fetch)
-        fetch = fetch_source_upstreams(contract, args.sync_source)
+            with phase("sync-fetch-source"):
+                fetch = {
+                    "code": {"state": "skipped-preview"},
+                    **(
+                        {"memory": {"state": "skipped-preview"}}
+                        if contract.memory_mode == "external"
+                        else {}
+                    ),
+                }
+            with phase("sync-transaction"):
+                return sync_contract_under_authority(contract, args, fetch=fetch)
+        with phase("sync-fetch-source"):
+            fetch = fetch_source_upstreams(contract, args.sync_source)
         return _sync_live(contract, args, fetch)
     except _EXPECTED_SYNC_FAILURES as error:
         return WorktreeCommandResult(
@@ -95,10 +101,11 @@ def _sync_live(
             },
         )
     require_sync_worktree(current)
-    if current.kind == "series":
-        return sync_selected_atomic_series_under_authority(
-            current,
-            activation_args=args,
-            fetch=fetch,
-        )
-    return sync_contract_under_authority(current, args, fetch=fetch)
+    with phase("sync-transaction"):
+        if current.kind == "series":
+            return sync_selected_atomic_series_under_authority(
+                current,
+                activation_args=args,
+                fetch=fetch,
+            )
+        return sync_contract_under_authority(current, args, fetch=fetch)

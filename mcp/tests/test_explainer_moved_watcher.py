@@ -40,7 +40,6 @@ from agents_remember.models.knowledge.review_trees import (
     ReviewTreeComparisonRecord,
     ReviewTreeSide,
 )
-from agents_remember.serving import explainer_move_watch
 from agents_remember.serving.explainer_move_watch import MoveNoticeWatch, WatchOptions
 from agents_remember.serving.explainer_watcher import (
     CapturedComparison,
@@ -49,6 +48,7 @@ from agents_remember.serving.explainer_watcher import (
     MovedNotice,
     MoveNoticeChannel,
 )
+from agents_remember.serving.projections import host_activity
 from agents_remember_test_support.testing.waits import HANG_GUARD_SECONDS, async_wait_until
 
 REPO = "agents-remember"
@@ -226,7 +226,7 @@ def test_the_native_turn_end_loop_runs_the_workers_turn_end_without_writes_or_me
             return [WORKER]
         return []
 
-    monkeypatch.setattr(explainer_move_watch, "turn_ended_agents", _turns)
+    monkeypatch.setattr(host_activity, "turn_ended_agents", _turns)
 
     asyncio.run(_drive_run_loop(watch, released))
 

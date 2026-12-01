@@ -21,7 +21,7 @@ from agents_remember.application.agent_binding import (
 from agents_remember.application.role_launch_context import RoleLaunchContext, selection_binding
 from agents_remember.cli import (
     paseo_bridge,
-    paseo_catalog,
+    paseo_catalog_reader,
     paseo_launch,
     paseo_status,
     role_launch_enclosure,
@@ -30,11 +30,13 @@ from agents_remember.cli import (
     role_launch_routes,
     role_launch_workspace,
     role_receipt_files,
+    role_start_execution,
 )
 from agents_remember.cli.paseo_launch import (
     RECOVERY_NOTE_LIMIT,
     RoleLaunch,
     build_launch_call,
+    seat_launch,
 )
 from agents_remember.cli.role_launch_preparation import RoleHandoverRequest
 from agents_remember.cli.role_launch_receipts import _message_binding_projection_reference, digest
@@ -253,10 +255,11 @@ class PaseoLaunchTestCase(GivenToAgentExpectations):
         self.resolve_context = self.replace(
             role_launch_routes, "resolve_role_launch_context", side_effect=self.context
         )
+        self.replace(role_start_execution, "resolve_role_launch_context", self.resolve_context)
         self.replace(
             role_launch_preparation, "resolve_role_launch_context", side_effect=self.context
         )
-        self.replace(paseo_catalog, "bridge_call", self.runtime)
+        self.replace(paseo_catalog_reader, "bridge_call", self.runtime)
         self.replace(paseo_launch, "bridge_call", self.runtime)
         self.replace(paseo_status, "bridge_call", self.runtime)
         self.replace(role_launch_workspace, "worktree_status_tool", self.enclosures.status)
@@ -538,7 +541,7 @@ class LaunchCatalogSharingTests(PaseoLaunchTestCase):
             return self.runtime(config, command, payload)
 
         self.replace(paseo_bridge, "bridge_call", bridge)
-        self.replace(paseo_catalog, "bridge_call", bridge)
+        self.replace(paseo_catalog_reader, "bridge_call", bridge)
         self.replace(
             self.runtime, "_catalog", return_value={**CATALOG, "daemonConfig": configuration}
         )
@@ -581,16 +584,20 @@ class LaunchFeatureValuesTests(unittest.TestCase):
 
     def test_service_tier_merges_into_accepted_feature_values(self) -> None:
         call = build_launch_call(
-            self.launch({"featureValues": {"a": "1", "service_tier": "old"}, "serviceTier": "new"})
+            seat_launch(
+                self.launch(
+                    {"featureValues": {"a": "1", "service_tier": "old"}, "serviceTier": "new"}
+                )
+            )
         )
         self.assertEqual(call["agent"]["featureValues"], {"a": "1", "service_tier": "new"})
 
     def test_feature_values_pass_through_without_tier(self) -> None:
-        call = build_launch_call(self.launch({"featureValues": {"a": "1"}}))
+        call = build_launch_call(seat_launch(self.launch({"featureValues": {"a": "1"}})))
         self.assertEqual(call["agent"]["featureValues"], {"a": "1"})
 
     def test_tier_alone_sets_only_its_key(self) -> None:
-        call = build_launch_call(self.launch({"serviceTier": "new"}))
+        call = build_launch_call(seat_launch(self.launch({"serviceTier": "new"})))
         self.assertEqual(call["agent"]["featureValues"], {"service_tier": "new"})
 
 

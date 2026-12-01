@@ -20,10 +20,9 @@ from typing import Any
 from _user_settings_guard import user_settings_path_for_write
 from agents_remember.kernel.primitives.paseo_host_contract import (
     HOST_DATA,
-    NODE_VERSION,
     PASEO_VERSION,
 )
-from agents_remember.kernel.primitives.paseo_node_paths import product_node
+from agents_remember.kernel.primitives.paseo_node_paths import NODE_VERSION, product_node
 from agents_remember.kernel.primitives.paseo_runtime_settings import (
     PaseoRuntimeSettings,
     parse_paseo_runtime_settings,

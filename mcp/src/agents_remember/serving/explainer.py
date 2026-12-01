@@ -28,7 +28,6 @@ from agents_remember.canvas.explainer_reopen import absent_task_refusal
 from agents_remember.canvas.explainer_service import (
     BoundComparison,
     ExplainerDeps,
-    ExplainerHost,
     ExplainerRefused,
     ExplainerState,
     LeafFacts,
@@ -49,6 +48,7 @@ from agents_remember.canvas.paths import TASK_SEGMENT, PathRefused, path_segment
 from agents_remember.canvas.paths import task_root as leaf_task_root
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.memory.knowledge.durable_evidence import durable_reports_root
+from agents_remember.models.host.port import ExplainerHost
 from agents_remember.models.knowledge.review_evidence import EvidenceMap, SupplementalReceipt
 from agents_remember.models.knowledge.review_frame import (
     COMPARISON_OWNER,

@@ -1,7 +1,7 @@
 """The pinned offline kit the product ships (MIK-R104 rule 12, L104-B13).
 
 A page that wants a kit library names it with a path relative to its own revision — the kit
-manifest's contract, e.g. ``kit/shiki/4.5.0/shiki-kit.js``. The revision then has to **carry** those
+manifest's contract, e.g. ``kit/shiki/4.6.0/shiki-kit.js``. The revision then has to **carry** those
 files as admitted assets under exactly that relative path: the host serves a revision's own assets
 and nothing else (rule 3), so a kit file that is not in the revision is not reachable, and a CDN
 reference is not part of the kit at all.
@@ -95,7 +95,7 @@ def kit_manifest(root: Path | None = None) -> tuple[KitEntry, ...]:
         if not isinstance(raw, dict):
             raise KitRefused("kit-invalid", "a kit entry is not an object")
         # The manifest lists a file's path inside its entry ("shiki-kit.js"); the kit path a page
-        # names carries the entry and version in front of it ("shiki/4.5.0/shiki-kit.js").
+        # names carries the entry and version in front of it ("shiki/4.6.0/shiki-kit.js").
         prefix = f"{raw['id']}/{raw['version']}/"
         files = tuple(
             KitFile(
@@ -129,7 +129,7 @@ def kit_manifest(root: Path | None = None) -> tuple[KitEntry, ...]:
 
 
 def kit_files(root: Path | None = None) -> dict[str, KitFile]:
-    """Every shipped file by kit-relative path, e.g. ``shiki/4.5.0/shiki-kit.js``."""
+    """Every shipped file by kit-relative path, e.g. ``shiki/4.6.0/shiki-kit.js``."""
 
     index: dict[str, KitFile] = {}
     for entry in kit_manifest(root):
@@ -161,8 +161,8 @@ def _read_verified(path: str, expected: KitFile, root: Path) -> bytes:
 def kit_assets(paths: list[str] | tuple[str, ...], root: Path | None = None) -> dict[str, bytes]:
     """The named kit files as revision assets, under the contract path a page names them by.
 
-    ``paths`` are kit-relative (``shiki/4.5.0/shiki-kit.js``); each returned key is prefixed with
-    :data:`KIT_CONTRACT_PREFIX`, so a page's ``kit/shiki/4.5.0/shiki-kit.js`` reference resolves
+    ``paths`` are kit-relative (``shiki/4.6.0/shiki-kit.js``); each returned key is prefixed with
+    :data:`KIT_CONTRACT_PREFIX`, so a page's ``kit/shiki/4.6.0/shiki-kit.js`` reference resolves
     inside its own revision. An unknown path, a wrong size or a wrong digest is refused by name.
     """
 

@@ -23,6 +23,10 @@ import uvicorn.config
 import uvicorn.logging
 
 import agents_remember
+from agents_remember.application.master_architect_record import (
+    ExplainerControlHostPorts,
+    bind_explainer_control_host,
+)
 from agents_remember.application.review_comparison_preparation import (
     SharedComparisonPreparation,
     live_answer_witness,
@@ -35,11 +39,12 @@ from agents_remember.cli.dashboard_daemon import run_daemon_command
 from agents_remember.cli.dashboard_review_summary import review_intent_summary_port
 from agents_remember.cli.developer_messages import register_developer_chat_routes
 from agents_remember.cli.discovery import ConfigDiscoveryError, discover_config
+from agents_remember.cli.explainer_seat_launch import explainer_seat_supply
 from agents_remember.cli.paseo_catalog import launcher_catalog
-from agents_remember.cli.paseo_explainer_host import PaseoExplainerHost
+from agents_remember.cli.paseo_host import PaseoHost
 from agents_remember.cli.role_launch_archive import LeafAgentArchive
 from agents_remember.cli.role_launch_routes import register_role_launch_routes
-from agents_remember.cli.role_registry_recovery import RoleRegistryActivityReader
+from agents_remember.cli.role_registry_recovery import registration_facts
 from agents_remember.controlplane.durable_store import declare_process_role
 from agents_remember.kernel.primitives.runtime_config import (
     ConfigError,
@@ -47,15 +52,11 @@ from agents_remember.kernel.primitives.runtime_config import (
     load_config,
 )
 from agents_remember.kernel.reviewer_worklist_process import ReviewerWorklistProcesses
+from agents_remember.models.host.port import STATUS_TIMEOUT_SECONDS, bind_host_port, host_port
 from agents_remember.serving import daemon as serving_daemon
 from agents_remember.serving._app_common import ServingCollaborators
 from agents_remember.serving.app import create_app
 from agents_remember.serving.change_watcher import DEFAULT_HEARTBEAT_SECONDS
-from agents_remember.serving.paseo.paseo_start import (
-    STATUS_TIMEOUT_SECONDS,
-    ensure_host,
-    observe_host,
-)
 from agents_remember.serving.projector import ProjectionCadence, ProjectionReplay
 from agents_remember.serving.sim import SimError, SimSetup, build_sim, parse_sim_speed
 from agents_remember.worktrees.services import bind_worktree_services
@@ -294,10 +295,8 @@ def serving_collaborators(config: McpRuntimeConfig) -> ServingCollaborators:
     from agents_remember.application.review_source_content import (  # noqa: PLC0415 - composition
         read_review_source_content,
     )
-    from agents_remember.cli.provider_limit_hold import (  # noqa: PLC0415 - composition
-        read_usage_for_agents,
-    )
 
+    host = host_port()
     worklist_processes = ReviewerWorklistProcesses()
     explainer_application, precompute, build_processes = _leaf_build(config)
     recorded_answers = recorded_review_answers(config)
@@ -418,15 +417,25 @@ def serving_collaborators(config: McpRuntimeConfig) -> ServingCollaborators:
 
     from agents_remember.cli.held_reset_delivery import reset_delivery_ports  # noqa: PLC0415
 
+    # The explainer control tool composes its own seat per call, on the configuration it is
+    # handed; only the dashboard binds it, so a tool server leaves explainer control unbound.
+    bind_explainer_control_host(
+        ExplainerControlHostPorts(
+            host_factory=lambda bound: host_port().explainer_host(
+                bound, explainer_seat_supply(bound)
+            ),
+        )
+    )
     collaborators = ServingCollaborators(
         launcher_catalog_prepare=partial(launcher_catalog, config),
-        explainer_host=PaseoExplainerHost(config),
+        explainer_host=host_port().explainer_host(config, explainer_seat_supply(config)),
         explainer_application=explainer_application,
         explainer_preparation=comparisons.prepare,
         explainer_contract_for=partial(_master_contract, config),
         explainer_stale_answers=recorded_answers.stale,
-        host_activity_reconcile=RoleRegistryActivityReader(),
-        usage_read=read_usage_for_agents,
+        host=host,
+        host_activity_reconcile=host.role_registry_reconciler(registration_facts),
+        usage_read=host.read_usage,
         held_reset_delivery=reset_delivery_ports(config),
         review_memory_root=partial(_review_memory_root, config),
         knowledge_review=review_port,
@@ -714,6 +723,7 @@ def _dev_app():
     """
     declare_process_role("dashboard")
     config = load_config(os.environ[_DEV_CONFIG_ENV])
+    bind_host_port(PaseoHost)
     bind_worktree_services(
         build_default_worktree_services(leaf_agent_archive=LeafAgentArchive(config))
     )
@@ -818,6 +828,7 @@ def run(args: argparse.Namespace) -> int:
     if resolved is None:
         return 1
     config_path, config = resolved
+    bind_host_port(PaseoHost)
     bind_worktree_services(
         build_default_worktree_services(leaf_agent_archive=LeafAgentArchive(config))
     )
@@ -931,14 +942,17 @@ def _build_app(
 def _run_daemon_command(
     args: argparse.Namespace, config: serving_daemon.McpRuntimeConfig, port: int
 ) -> int:
-    return run_daemon_command(args, config, port, observe=observe_host, start_host=ensure_host)
+    host = host_port()
+    return run_daemon_command(
+        args, config, port, observe=host.observe_host, start_host=host.ensure_host
+    )
 
 
 def _start_host_background(config: McpRuntimeConfig) -> None:
     """Serving starts immediately; host readiness has its own bounded worker."""
 
     def start():
-        host = ensure_host(config)
+        host = host_port().ensure_host(config)
         print(host.line, flush=True)
         state = serving_daemon.read_state(serving_daemon.daemon_dir(config))
         if state is None or state.pid != os.getpid():

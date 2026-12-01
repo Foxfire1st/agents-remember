@@ -8,8 +8,8 @@ import urllib.request
 from collections.abc import Callable
 
 from agents_remember.kernel.primitives.runtime_config import ConfigError, McpRuntimeConfig
+from agents_remember.models.host.port import STATUS_TIMEOUT_SECONDS, HostObservation
 from agents_remember.serving import daemon as serving_daemon
-from agents_remember.serving.paseo.paseo_start import STATUS_TIMEOUT_SECONDS, HostObservation
 from agents_remember.serving.projector import ProjectionCadence
 
 

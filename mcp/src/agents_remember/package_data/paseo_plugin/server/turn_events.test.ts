@@ -180,7 +180,7 @@ const HAND_OVER = (() => {
   };
 })();
 
-/** The pinned host's (0.16.2) refetch reply: projected entries, each row's item beside its turn id. */
+/** Paseo 0.16.2's refetch reply: projected entries, each row's item beside its turn id. */
 function refetchReply(agentId: string, rows: ReadonlyArray<{ readonly item: unknown; readonly turnId: string }>) {
   return {
     agentId,
@@ -259,8 +259,8 @@ async function endTurnThroughRefetch(
 }
 
 /**
- * The pinned @getpaseo/plugin (0.16.2) type omits `timeline` from `agent.turn.after`
- * (lifecycle.d.ts:107-117) while the server still sends `timeline: []` as compatibility. The contributed handler reads the
+ * The pinned @getpaseo/plugin (0.17.4) type omits `timeline` from `agent.turn.after`
+ * (lifecycle.d.ts:111-122) while the server still sends `timeline: []` as compatibility. The contributed handler reads the
  * ended turn through `agents.ref(id).timeline.refetch`, so a hand-over in the turn
  * is still recognised and a silent end still waits.
  */

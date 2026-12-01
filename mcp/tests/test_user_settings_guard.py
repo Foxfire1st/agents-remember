@@ -281,9 +281,8 @@ def _direct_user_settings_calls(path: Path) -> list[str]:
                 continue
             if function.id in raw:
                 calls.append(f"{path.name}:{node.lineno}: {function.id}()")
-        elif isinstance(function, ast.Attribute):
-            if function.attr in RAW_USER_SETTINGS_FUNCTIONS:
-                calls.append(f"{path.name}:{node.lineno}: {function.attr}()")
+        elif isinstance(function, ast.Attribute) and function.attr in RAW_USER_SETTINGS_FUNCTIONS:
+            calls.append(f"{path.name}:{node.lineno}: {function.attr}()")
     for lineno in _literal_settings_path_lines(tree):
         calls.append(f"{path.name}:{lineno}: literal user settings path")
     return sorted(set(calls))

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from typing import Any
 
 from agents_remember.errors import PaseoRuntimeFailure
@@ -11,12 +11,12 @@ from agents_remember.kernel.primitives.paseo_authority import (
     authority_settings_path,
     load_authority_paseo_runtime,
 )
-from agents_remember.kernel.primitives.paseo_node_paths import product_node
 from agents_remember.kernel.primitives.paseo_runtime_settings import (
     PaseoRuntimeSettings,
     PaseoRuntimeSettingsError,
 )
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import STATUS_TIMEOUT_SECONDS, HostObservation
 from agents_remember.serving.paseo.paseo_command import (
     COMMAND_TIMED_OUT,
     CommandResult,
@@ -45,21 +45,9 @@ from agents_remember.serving.paseo.paseo_run import (
     BindProbe,
     _Run,
 )
+from agents_remember.serving.paseo.paseo_running_node import host_node
 from agents_remember.serving.paseo.paseo_settings import pending_settings
 from agents_remember.serving.paseo.paseo_start_outcome import joined_outcome, write_outcome
-
-STATUS_TIMEOUT_SECONDS = 5.0
-
-
-@dataclass(frozen=True)
-class HostObservation:
-    state: str
-    line: str
-    facts: dict[str, Any]
-
-    @property
-    def ready(self) -> bool:
-        return self.state in {"running", "not configured"}
 
 
 def _bounded_runner(runner: CommandRunner, deadline: float) -> CommandRunner:
@@ -135,7 +123,7 @@ def _observe(
                 listen=status.get("listen"),
             )
             return _line("running", settings, base)
-        node = product_node()
+        node = host_node()
         installed = cli.installed_version()
         if not node_executable_valid(node, cli.runner) or installed != settings.version:
             base["version"] = installed

@@ -13,6 +13,7 @@ from agents_remember.application.agent_binding import read_agent_binding
 from agents_remember.application.tool_caller import snapshot_tool_caller
 from agents_remember.controlplane.durable_store import declare_process_role
 from agents_remember.models.core import ServingBuildPayload
+from agents_remember.models.host.port import HostObservation, host_port
 from agents_remember.observer import EventStore, observer_root
 from agents_remember.observer.tool_events import ToolEventWriter, install_tool_writer
 from agents_remember.serving.build_info import process_serving_build
@@ -202,9 +203,18 @@ class _PostDiscoveryStartLatch:
         if config is None:
             return
         try:
-            maybe_autostart_dashboard(config)
+            maybe_autostart_dashboard(config, _start_bound_host)
         except Exception:  # a dashboard failure must never fail or delay a call
             return
+
+
+def _start_bound_host(config: McpRuntimeConfig) -> HostObservation:
+    """Start the agent host this process's composition bound, once the dashboard is ensured.
+
+    The host is resolved here, in the autostart thread, so a server that never starts a
+    dashboard never loads the host adapter.
+    """
+    return host_port().ensure_host(config)
 
 
 _POST_DISCOVERY_START = _PostDiscoveryStartLatch()

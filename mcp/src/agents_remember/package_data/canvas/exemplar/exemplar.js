@@ -1,4 +1,4 @@
-import { createHighlighter } from './kit/shiki/4.5.0/shiki-kit.js';
+import { createHighlighter } from './kit/shiki/4.6.0/shiki-kit.js';
 import {
   Rect,
   Txt,

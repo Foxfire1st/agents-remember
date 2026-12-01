@@ -26,12 +26,6 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
 from agents_remember.canvas.explainer_archive import seat_ids as explainer_seat_ids
-from agents_remember.cli.paseo_bridge import (
-    PaseoBridgeFailure,
-    bridge_call,
-    require_bridge_runtime,
-)
-from agents_remember.cli.paseo_status import HostStartIdentity, LiveAgents, read_live_agents
 from agents_remember.cli.paseo_warmup_run import (
     WarmupRun,
     collect_warmup_candidates,
@@ -47,7 +41,9 @@ from agents_remember.cli.paseo_warmup_state import (
 from agents_remember.cli.role_activity import publish_receipt_role_agent
 from agents_remember.cli.role_document_chat_tree import _RequestReads, _selection_records
 from agents_remember.cli.role_document_chats import _hosted_agent_id
+from agents_remember.errors import HostCallFailure
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import HostStartIdentity, LiveAgents, host_port
 from agents_remember.models.role_launcher import RoleSelection
 from agents_remember.models.task_document_ref import TaskDocumentRef
 from agents_remember.tasks.document_refs import (
@@ -71,17 +67,11 @@ def resume_agent(config: McpRuntimeConfig, agent_id: str, receipt: dict[str, Any
     """
     publish_receipt_role_agent(config, {**receipt, "agentId": agent_id})
     try:
-        reply = bridge_call(config, "agent-resume", {"agentId": agent_id})
-    except PaseoBridgeFailure as error:
+        load = host_port().load_seat(config, agent_id)
+    except HostCallFailure as error:
         raise RuntimeError(f"{error.code}: {error}") from error
-    resume = reply.get("resume")
-    if not isinstance(resume, dict):
-        raise RuntimeError("the host answered the resume without a resume report")
-    if reply.get("agent") is None:
-        raise RuntimeError("the host has no such agent")
-    if resume.get("attempted") and not resume.get("resumed"):
-        detail = resume.get("error") or "the host did not resume the agent"
-        raise RuntimeError(str(detail)[:800])
+    if load.refusal is not None:
+        raise RuntimeError(load.refusal)
 
 
 def _repository_names(coordination_root: Path) -> list[str]:
@@ -183,7 +173,7 @@ def tree_agent_ids(
     selections = tree_selections(config.coordination_root)
     reads = _RequestReads()
     records = [_selection_records(config, selection, reads) for selection in selections]
-    live = read_live_agents(config) if live is None else live
+    live = host_port().read_live_seats(config) if live is None else live
     if not live.reachable:
         return []
     agent_ids: list[str] = []
@@ -205,8 +195,8 @@ def tree_agent_ids(
 def _read_live_or_note_away(tracker: WarmupTracker, config: McpRuntimeConfig) -> LiveAgents | None:
     """Read the host's live agents, noting an away host distinctly (F25)."""
     try:
-        live = read_live_agents(config)
-    except PaseoBridgeFailure as error:
+        live = host_port().read_live_seats(config)
+    except HostCallFailure as error:
         tracker.host_detail = f"{error.code}: {error}"
         tracker.note_host_away()
         return None
@@ -222,8 +212,8 @@ def _read_live_or_note_away(tracker: WarmupTracker, config: McpRuntimeConfig) ->
 def _intake_home_or_note_failure(tracker: WarmupTracker, config: McpRuntimeConfig) -> Path | None:
     """The daemon home when intake may proceed, else the noted failure."""
     try:
-        home = require_bridge_runtime(config).home
-    except PaseoBridgeFailure as error:
+        home = host_port().require_host(config).home
+    except HostCallFailure as error:
         tracker.note_intake_failure(f"the daemon home cannot be read: {error}")
         return None
     tracker.home = home
@@ -324,7 +314,7 @@ def check_host_once(
             tree_agent_ids(config, live, receipts=receipts),
             live.agent_ids,
         )
-    except (PaseoBridgeFailure, TaskDocumentRefError, OSError) as error:
+    except (HostCallFailure, TaskDocumentRefError, OSError) as error:
         try:
             claim.path.unlink(missing_ok=True)
         finally:

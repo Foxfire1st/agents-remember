@@ -28,12 +28,13 @@ from agents_remember.application.role_launch_context import (
 )
 from agents_remember.application.tool_answer_log import tool_call_context
 from agents_remember.cli import (
-    paseo_catalog,
+    paseo_catalog_reader,
     paseo_role_caller,
     paseo_role_tools,
     role_launch_preparation,
     role_launch_receipts,
     role_launch_routes,
+    role_start_execution,
 )
 from agents_remember.cli.paseo_role_tools import (
     MAY_START,
@@ -478,7 +479,7 @@ class RegisteredRoleToolTests(RoleToolsTestCase):
                     raise AssertionError("the registered read did not release discovery")
             return self.runtime(config, command, payload)
 
-        self.replace(paseo_catalog, "bridge_call", slow_catalog)
+        self.replace(paseo_catalog_reader, "bridge_call", slow_catalog)
 
         async def invoke() -> None:
             server = AgentsRememberMCP("role-catalog-concurrency")
@@ -545,6 +546,9 @@ class RegisteredRoleToolTests(RoleToolsTestCase):
         # The table is read before any document is, so the real resolver answers the
         # launcher's routes here in place of the fixture's stand-in.
         self.replace(role_launch_routes, "resolve_role_launch_context", resolve_role_launch_context)
+        self.replace(
+            role_start_execution, "resolve_role_launch_context", resolve_role_launch_context
+        )
         app = FastAPI()
         role_launch_routes.register_role_launch_routes(app, self.config)
         sprint = {"sprintDocumentRef": SPRINT_REF}

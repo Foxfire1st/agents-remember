@@ -22,6 +22,7 @@ from agents_remember.controlplane.attention_notices import (
     notice_store_path,
     read_notice_store,
 )
+from agents_remember.models.host.port import host_port
 from agents_remember.models.task_document_ref import TaskDocumentRef
 from agents_remember.observer.host_activity import (
     HOST_ACTIVITY_FILE,
@@ -76,8 +77,9 @@ def _publication(
 
 def _state(boot: str = BOOT) -> ProjectionInputState:
     return ProjectionInputState(
-        host_activity_reconcile=lambda _config: {"publication": {"bootId": boot}},
-        host_supervisor_armed=lambda: True,
+        host_activity=host_port().activity_reader(
+            lambda _config: {"publication": {"bootId": boot}}, lambda: True
+        ),
     )
 
 

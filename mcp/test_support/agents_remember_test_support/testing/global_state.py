@@ -343,6 +343,16 @@ PROCESS_MUTABLE_STATES = (
         treatment="quiescent",
     ),
     _row(
+        "models.host.port",
+        "_SUPPLIER",
+        "Forget the agent host a preceding module's composition bound; the bootstrap binds again.",
+    ),
+    _row(
+        "models.host.port",
+        "_BOUND",
+        "Forget the agent host a preceding module resolved; the next use resolves the new binding.",
+    ),
+    _row(
         "memory.knowledge_index.parse_cache",
         "_RESOLVED_CLASSES",
         "Forget the record classes a preceding module's pickle payloads resolved.",

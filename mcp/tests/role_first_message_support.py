@@ -28,9 +28,10 @@ from agents_remember.application.role_launch_context import (
 )
 from agents_remember.application.worktree_services import build_default_worktree_services
 from agents_remember.cli import (
-    paseo_catalog,
+    paseo_catalog_reader,
     paseo_launch,
     paseo_status,
+    role_launch_receipts,
     role_launch_routes,
     role_launch_workspace,
 )
@@ -385,7 +386,7 @@ class FirstMessageMatrixBase(unittest.TestCase):
         # that happened must have a snapshot, and a seat still held has not had one yet.
         self.sent_launches: set[str] = set()
         self.runtime.observer = self._check_paths_at_send
-        for module in (paseo_catalog, paseo_launch, paseo_status):
+        for module in (paseo_catalog_reader, paseo_launch, paseo_status):
             self._patch(module, "bridge_call", new=self.runtime)
         self._patch(
             role_launch_workspace,
@@ -594,7 +595,7 @@ class FirstMessageMatrixBase(unittest.TestCase):
         )
 
     def receipt_path(self, request: RoleDispatchRequest) -> Path:
-        return role_launch_routes._receipt_path(
+        return role_launch_receipts._receipt_path(
             self.config,
             request,
             request.request_id if request.role in TASKLESS_ROLES else None,
@@ -626,7 +627,7 @@ class FirstMessageMatrixBase(unittest.TestCase):
         elif receipt.get("status") == "held" and receipt.get("hostAgentExists") is False:
             selection = receipt.get("selection")
             if isinstance(selection, dict):
-                path = role_launch_routes._receipt_path(
+                path = role_launch_receipts._receipt_path(
                     self.config, RoleSelection.model_validate(selection)
                 )
                 path.unlink(missing_ok=True)

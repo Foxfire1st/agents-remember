@@ -25,11 +25,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agents_remember.errors import PaseoRuntimeFailure
+from agents_remember.errors import HostCallFailure, PaseoRuntimeFailure
 from agents_remember.kernel.primitives.control_vocabulary import (
+    BRIDGE_INVALID_REPLY,
     BRIDGE_REFUSED,
     BRIDGE_TIMEOUT,
-    SEND_OUTCOME_UNKNOWN,
+    BRIDGE_UNAVAILABLE,
+    DAEMON_UNREACHABLE,
 )
 from agents_remember.kernel.primitives.paseo_authority import authority_settings_path
 from agents_remember.kernel.primitives.paseo_runtime_settings import (
@@ -37,7 +39,11 @@ from agents_remember.kernel.primitives.paseo_runtime_settings import (
     PaseoRuntimeNotConfigured,
     PaseoRuntimeSettings,
 )
-from agents_remember.kernel.primitives.runtime_config import ConfigError, McpRuntimeConfig
+from agents_remember.kernel.primitives.runtime_config import (
+    ConfigError,
+    McpRuntimeConfig,
+    configured_paseo_runtime,
+)
 from agents_remember.kernel.read_cancellation import (
     ReadCancelled,
     raise_if_read_cancelled,
@@ -59,9 +65,6 @@ from agents_remember.serving.paseo.paseo_running_node import communication_node
 # Every bridge call ends within this limit; a call that does not is stopped and reported as a
 # timeout. An operation that has to wait longer is a sequence of calls.
 __all__ = [
-    "BRIDGE_REFUSED",
-    "BRIDGE_TIMEOUT",
-    "SEND_OUTCOME_UNKNOWN",
     "PaseoBridgeFailure",
     "bridge_call",
     "daemon_configuration",
@@ -81,23 +84,10 @@ _ERROR_LINE = re.compile(r"^(?:\S*Error\b|FATAL ERROR\b).*", re.MULTILINE)
 _REPORT_NOISE = re.compile(r"\s+at .*|\s*|Node\.js v\S+")
 
 RUNTIME_NOT_CONFIGURED = PaseoRuntimeNotConfigured.code
-DAEMON_UNREACHABLE = "paseo_daemon_unreachable"
-BRIDGE_UNAVAILABLE = "paseo_bridge_unavailable"
-BRIDGE_INVALID_REPLY = "paseo_bridge_invalid_reply"
-# agent-send: the connection was lost while the message was being sent, so the host may
-# have taken it. What the product does with that is MIK-R171 rule 3.
-
-# agent-create: the agent exists without its first message and its closed session cannot be
-# opened again, so no repeat of the call can deliver the message.
-AGENT_WITHOUT_MESSAGE_LOST = "paseo_agent_without_message_lost"
 
 
-class PaseoBridgeFailure(RuntimeError):
+class PaseoBridgeFailure(HostCallFailure):
     """One bridge call failed; ``code`` names the reason and the message is short."""
-
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(message)
-        self.code = code
 
 
 @dataclass(frozen=True)
@@ -338,7 +328,7 @@ def require_bridge_runtime(config: McpRuntimeConfig) -> PaseoRuntimeSettings:
     """Return the configured Paseo runtime or refuse naming the unconfigured state."""
 
     try:
-        settings = config.paseo_runtime
+        settings = configured_paseo_runtime(config)
     except ConfigError as error:
         raise PaseoBridgeFailure(RUNTIME_NOT_CONFIGURED, str(error)) from error
     if settings is None:

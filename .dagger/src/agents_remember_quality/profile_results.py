@@ -143,6 +143,13 @@ def profile_result_payload(
         result["gates"] = list(gates)
     if progress.failure_details:
         result["failureDetails"] = progress.failure_details
+    timed_out_steps = [
+        step
+        for step in progress.attempted
+        if progress.step_exit_codes.get(step) == 124 and step not in progress.skipped
+    ]
+    if timed_out_steps:
+        result["timedOutSteps"] = timed_out_steps
     if progress.selection_results:
         result["selectionResults"] = [
             progress.selection_results[key] for key in sorted(progress.selection_results)

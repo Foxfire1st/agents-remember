@@ -57,6 +57,7 @@ from types import SimpleNamespace
 from agents_remember.application.runtime import startup as server_startup
 from agents_remember.kernel.primitives.runtime_config import load_config
 from agents_remember.mcp.server import create_server
+from agents_remember.models.host.port import bind_host_port
 from agents_remember.serving import daemon
 from agents_remember_test_support.testing.event_loop import new_test_event_loop
 
@@ -113,7 +114,6 @@ def reconcile_outside_scratch_roots():
 
 
 daemon.ensure = ensure
-daemon.ensure_host = ensure_host
 # The real sweep owner is under agents_remember.worktrees; replace the startup seam so this
 # process records the trigger without importing that package.
 server_startup.reconcile_outside_scratch_roots = reconcile_outside_scratch_roots
@@ -123,6 +123,8 @@ server_startup.prepare_mcp_process()
 report["after_prepare"] = snapshot()
 config = load_config(SETTINGS)
 server = create_server(config)
+# The configured host is the recorder: bound after the server's own composition, as its last word.
+bind_host_port(lambda: SimpleNamespace(ensure_host=ensure_host))
 report["after_create"] = snapshot()
 
 loop = new_test_event_loop()

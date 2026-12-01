@@ -1,6 +1,7 @@
 {
   "package": "@getpaseo/cli",
-  "version": "0.16.2",
+  "version": "0.17.4",
+  "extraArgsProviders": ["claude"],
   "node": {
     "version": "26.13.1",
     "archives": {

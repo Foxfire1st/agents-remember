@@ -20,6 +20,7 @@ from agents_remember.application.tool_answer_log import tool_call_context
 from agents_remember.mcp.tools.task_doc import task_doc_payload
 from agents_remember.models.task_document_ref import TaskDocumentRef
 from agents_remember.tasks import SubTaskRef, TaskDocument, read_task_doc, write_task_doc
+from task_doc_refusal_test_support import refusal_message, refused
 from test_task_execution_topology import REPOSITORY, _config, _master
 from test_task_sprint_linkage import _register_section
 from test_worktree_support import git, init_repo
@@ -202,10 +203,11 @@ def test_archive_refuses_non_completed_sprint_naming_file_and_fix(world):
     )
     before = world.snapshot()
     for dry_run in (True, False):
-        with pytest.raises(
-            ValueError, match=r"sprint .* status is 'inProgress'.*task\.json.*Completed"
-        ):
-            world.archive(dry_run=dry_run)
+        refused(
+            world.archive(dry_run=dry_run),
+            r"sprint .* status is 'inProgress'.*task\.json.*Completed",
+            code="task-doc-refused",
+        )
         assert world.snapshot() == before
 
 
@@ -215,10 +217,11 @@ def test_archive_refuses_nonterminal_row_naming_row_and_file(world):
     write_task_doc(world.tasks / "sprint", TaskDocument.model_validate(data))
     before = world.snapshot()
     for dry_run in (True, False):
-        with pytest.raises(
-            ValueError, match=r"row '0'.*master-a.*task\.json.*Completed or abandoned"
-        ):
-            world.archive(dry_run=dry_run)
+        refused(
+            world.archive(dry_run=dry_run),
+            r"row '0'.*master-a.*task\.json.*Completed or abandoned",
+            code="task-doc-refused",
+        )
         assert world.snapshot() == before
 
 
@@ -227,8 +230,11 @@ def test_archive_refuses_open_work_naming_master_and_action(world):
     contract.write_text("not a contract\n")
     before = world.snapshot()
     for dry_run in (True, False):
-        with pytest.raises(ValueError, match=r"master .*master-a/task\.json.*is not ready.*repair"):
-            world.archive(dry_run=dry_run)
+        refused(
+            world.archive(dry_run=dry_run),
+            r"master .*master-a/task\.json.*is not ready.*repair",
+            code="task-doc-refused",
+        )
         assert world.snapshot() == before
 
 
@@ -237,9 +243,9 @@ def test_archive_names_every_blocked_master_in_one_refusal(world):
         (world.tasks / name / "series-contract.md").write_text("not a contract\n")
     before = world.snapshot()
     for dry_run in (True, False):
-        with pytest.raises(ValueError) as raised:
-            world.archive(dry_run=dry_run)
-        message = str(raised.value)
+        answer = world.archive(dry_run=dry_run)
+        refused(answer, r"2 commanded master\(s\)", code="task-doc-refused")
+        message = refusal_message(answer)
         assert "2 commanded master(s)" in message
         assert "master-a/task.json" in message
         assert "master-b/task.json" in message
@@ -279,11 +285,8 @@ def test_only_graphed_master_retire_refusal_names_archive_sprint(world):
     data["sections"] = [_register_section("J-1").model_dump()]
     write_task_doc(world.tasks / "sprint", TaskDocument.model_validate(data))
     before = world.snapshot()
-    with (
-        pytest.raises(ValueError, match=r"a graph cannot be empty.*task_doc\.archive_sprint"),
-        tool_call_context("task_doc", {"operation": "retire_master"}, config=world.cfg),
-    ):
-        task_doc_payload(
+    with tool_call_context("task_doc", {"operation": "retire_master"}, config=world.cfg):
+        answer = task_doc_payload(
             world.cfg,
             world.target,
             operation="retire_master",
@@ -295,6 +298,7 @@ def test_only_graphed_master_retire_refusal_names_archive_sprint(world):
             ),
             call=TaskDocCall(),
         )
+    refused(answer, r"a graph cannot be empty.*task_doc\.archive_sprint", code="task-doc-refused")
     assert world.snapshot() == before
 
 

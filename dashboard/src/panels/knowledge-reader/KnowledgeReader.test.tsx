@@ -560,7 +560,7 @@ it('opens wide citations beside unchanged prose, and phone citations as a page w
   const article = await view.findByTestId('reader-path-view');
   const pane = view.getByTestId('knowledge-view');
   const aside = view.container.querySelector<HTMLElement>('[data-reader-aside]')!;
-  expect(aside.style.display).toBe('none');
+  expect(aside.getAttribute('aria-hidden')).toBe('true');
   const marker = within(article)
     .getAllByTestId('reference-marker')
     .find((row) => row.dataset.reference === '1')!;
@@ -568,7 +568,7 @@ it('opens wide citations beside unchanged prose, and phone citations as a page w
   fireEvent.scroll(pane);
   fireEvent.click(marker);
   await view.findByTestId('reader-citation-pane');
-  expect(aside.style.display).not.toBe('none');
+  expect(aside.getAttribute('aria-hidden')).not.toBe('true');
   expect(view.getByTestId('sidebar-toggle-knowledge-right').getAttribute('aria-expanded')).toBe('true');
   expect(pane.scrollTop).toBe(180);
   expect(parseReaderHash(window.location.hash)?.view).toBe('path');

@@ -2,7 +2,7 @@
 /**
  * Renew the pinned-host fixture from an installed @getpaseo distribution.
  *
- * The fixture at `server/fixtures/paseo-0-16/` is a copy of the files the ACP discovery reads
+ * The fixture at `server/fixtures/paseo-0-17/` is a copy of the files the ACP discovery reads
  * out of the installed `@getpaseo` packages — not a hand-written stand-in. This script is the
  * only supported way to write it:
  *
@@ -36,7 +36,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const FIXTURE = join(HERE, "paseo-0-16");
+const FIXTURE = join(HERE, "paseo-0-17");
 const CONTRACT = join(HERE, "..", "..", "..", "paseo_host", "contract.json");
 const DEFAULT_SOURCE = join(homedir(), ".local", "share", "agents-remember", "paseo", "prefix", "node_modules", "@getpaseo");
 

@@ -11,9 +11,10 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from agents_remember.cli.paseo_bridge import PaseoBridgeFailure, bridge_call
 from agents_remember.cli.role_launch_preparation import ROLE_MESSAGE_TOOL
+from agents_remember.errors import HostCallFailure
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import TurnQuery, TurnRead, host_port
 
 # One bridge call of a wait: well inside the limit every bridge call has to end within.
 WAIT_SLICE_SECONDS = 40
@@ -79,69 +80,57 @@ def wait_for_turn(
         remaining = deadline - _monotonic()
         if remaining <= 0:
             return later(f"The recipient's turn did not end within {timeout_seconds} seconds.")
+        query = TurnQuery(
+            sent.agent_id,
+            sent.message_id,
+            turn_id,
+            sent.steered,
+            max(1, int(min(remaining, WAIT_SLICE_SECONDS) * 1000)),
+        )
         try:
-            reply = bridge_call(
-                config,
-                "agent-wait",
-                {
-                    "agentId": sent.agent_id,
-                    "messageId": sent.message_id,
-                    **({"turnId": turn_id} if turn_id else {}),
-                    **({"steered": True} if sent.steered else {}),
-                    "waitMs": max(1, int(min(remaining, WAIT_SLICE_SECONDS) * 1000)),
-                },
-            )
-        except PaseoBridgeFailure as error:
+            read = host_port().read_turn(config, query)
+        except HostCallFailure as error:
             return later(f"The wait ended early because the host gave no answer ({error.code}).")
-        answer = reply.get("wait")
-        state = answer.get("state") if isinstance(answer, dict) else None
-        if isinstance(answer, dict) and state == "running":
-            followed = answer.get("turnId")
-            turn_id = followed if isinstance(followed, str) and followed else turn_id
+        if read.state == "running":
+            turn_id = read.turn_id or turn_id
             continue
-        if isinstance(answer, dict) and state == "undecided":
+        if read.state == "undecided":
             # No text is returned that cannot be said to answer the message.
             return {
                 "status": "accepted",
                 "detail": "The message was delivered, but the turn that consumed it could not be "
-                f"told from the recipient's timeline ({answer.get('reason')}). {READ_LATER}",
+                f"told from the recipient's timeline ({read.reason}). {READ_LATER}",
                 "waitedSeconds": waited(),
             }
-        if not isinstance(answer, dict) or state not in {"permission", "ended", "unavailable"}:
+        if read.state == "unreadable":
             return later("The wait ended early because the host's answer could not be read.")
-        return {**_turn_result(answer, sent.steered), "waitedSeconds": waited()}
+        return {**_turn_result(read, sent.steered), "waitedSeconds": waited()}
 
 
-def _turn_result(answer: dict[str, Any], steered: bool) -> dict[str, Any]:
+def _turn_result(read: TurnRead, steered: bool) -> dict[str, Any]:
     """The result of a wait that ended: the turn's outcome, or the pending permission.
 
     A finished turn that was already running when the message arrived (``steered``, and no later
     turn was followed) may not have read the message: the detail says what the text rests on.
     """
 
-    state = answer["state"]
-    if state == "permission":
-        name = str(answer.get("permission") or "a tool")
+    if read.state == "permission":
+        name = read.permission or "a tool"
         return {
             "status": "permission-pending",
             "detail": f"The recipient waits for a permission decision: {name}. The developer "
             "answers it in the recipient's chat.",
             "permission": name,
         }
-    if state == "unavailable":
+    if read.state == "unavailable":
         return {
             "status": "turn-cancelled",
             "detail": "The recipient's turn did not finish: during the wait the agent became "
-            f"{_UNAVAILABLE.get(str(answer.get('reason')), 'unavailable')}.",
+            f"{_UNAVAILABLE.get(str(read.reason), 'unavailable')}.",
         }
-    text = answer.get("text")
-    reply = {
-        "text": text if isinstance(text, str) else None,
-        "textTruncated": answer.get("textTruncated") is True,
-    }
-    outcome = answer.get("outcome")
-    if outcome == "finished":
-        running_turn = steered and answer.get("laterTurn") is not True
+    reply = {"text": read.text, "textTruncated": read.text_truncated}
+    if read.outcome == "finished":
+        running_turn = steered and not read.later_turn
         return {
             "status": "turn-finished",
             "detail": "The recipient's turn finished; text is its final text. "
@@ -149,10 +138,10 @@ def _turn_result(answer: dict[str, Any], steered: bool) -> dict[str, Any]:
             "A finished turn is not AR acceptance of any requirement.",
             **reply,
         }
-    if outcome == "failed":
+    if read.outcome == "failed":
         return {
             "status": "turn-failed",
-            "detail": f"The recipient's turn failed: {answer.get('error') or 'no reason given'}",
+            "detail": f"The recipient's turn failed: {read.error or 'no reason given'}",
             **reply,
         }
     return {

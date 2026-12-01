@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import json
 import os
 import platform
 from dataclasses import dataclass
 from pathlib import Path
 
-from agents_remember.errors import PaseoRuntimeFailure
-from agents_remember.kernel.primitives.paseo_host_contract import HOST_CONTRACT, NODE_VERSION
+from agents_remember.errors import NodeRuntimeFailure
+
+# The release pin of the product Node: version, archive and digest. It is shipped in the host's
+# release contract file, and the host's contract reads its Node version from here.
+_NODE_PIN = json.loads(
+    (
+        Path(__file__).resolve().parents[2] / "package_data" / "paseo_host" / "contract.json"
+    ).read_text(encoding="utf-8")
+)["node"]
+NODE_VERSION: str = _NODE_PIN["version"]
 
 
 @dataclass(frozen=True)
@@ -44,13 +53,13 @@ def product_node() -> NodeRuntime:
         or platform.machine() != "x86_64"
         or not Path("/proc/self").is_dir()
     ):
-        raise PaseoRuntimeFailure(
+        raise NodeRuntimeFailure(
             "node_platform_unsupported",
             "node",
             f"Node {NODE_VERSION} for the host supports Linux x86_64 with /proc only; "
             f"this platform is {platform.system()} {platform.machine()}; nothing installed",
         )
-    archive = HOST_CONTRACT["node"]["archives"]["linux-x64"]
+    archive = _NODE_PIN["archives"]["linux-x64"]
     data = xdg_home("XDG_DATA_HOME", Path.home() / ".local/share")
     cache = xdg_home("XDG_CACHE_HOME", Path.home() / ".cache")
     return NodeRuntime(
@@ -65,7 +74,7 @@ def xdg_home(name: str, default: Path) -> Path:
     """Empty and unset use the same home default; a relative override is never cwd authority."""
     path = Path(os.environ.get(name) or default).expanduser()
     if not path.is_absolute():
-        raise PaseoRuntimeFailure(
+        raise NodeRuntimeFailure(
             "xdg_path_invalid", "node", f"{name} must be an absolute path: {path}"
         )
     return path.resolve()

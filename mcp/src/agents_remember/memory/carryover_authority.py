@@ -396,9 +396,13 @@ def _markdown_has_storage_selection(block: str) -> bool:
             in_storage = False
         elif in_onboarding and indent == 2:
             in_storage = stripped == "storage:"
-        elif in_storage and indent == 4 and stripped.startswith(("mode:", "layout:")):
-            if clean_scalar(stripped.split(":", 1)[1]):
-                return True
+        elif (
+            in_storage
+            and indent == 4
+            and stripped.startswith(("mode:", "layout:"))
+            and clean_scalar(stripped.split(":", 1)[1])
+        ):
+            return True
     return False
 
 

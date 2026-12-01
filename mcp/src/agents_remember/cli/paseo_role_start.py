@@ -13,11 +13,6 @@ from pydantic import ValidationError
 from agents_remember.application.agent_binding import AgentBinding
 from agents_remember.cli import role_agent_override as launch_overrides
 from agents_remember.cli.leaf_set_seats import set_seat_roles
-from agents_remember.cli.paseo_bridge import (
-    BRIDGE_REFUSED,
-    RUNTIME_NOT_CONFIGURED,
-    PaseoBridgeFailure,
-)
 from agents_remember.cli.paseo_catalog import launcher_catalog_question
 from agents_remember.cli.paseo_role_caller import (
     _caller,
@@ -44,7 +39,8 @@ from agents_remember.cli.role_start_answer import (
     second_copy_loaded,
     started_answer,
 )
-from agents_remember.errors import RolePreparationError
+from agents_remember.errors import HostCallFailure, RolePreparationError
+from agents_remember.kernel.primitives.control_vocabulary import BRIDGE_REFUSED, HOST_NOT_CONFIGURED
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.models.role_agents import RoleStartCall, RoleStartSetCall
 from agents_remember.models.role_identity import ROLE_ALIAS_NOTICE, canonical_role
@@ -350,8 +346,8 @@ def _start_refusal(error: HTTPException) -> _Refused:
         return _Refused(
             "launch-refused", str(cause), cause.next_action, preparationStatus=cause.status
         )
-    if isinstance(cause, PaseoBridgeFailure):
-        if cause.code == RUNTIME_NOT_CONFIGURED:
+    if isinstance(cause, HostCallFailure):
+        if cause.code == HOST_NOT_CONFIGURED:
             return _Refused(
                 "no-paseo-runtime-configured",
                 detail,

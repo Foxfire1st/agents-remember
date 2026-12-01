@@ -20,7 +20,9 @@ from agents_remember.application.review_tree_knowledge import read_review_trees
 from agents_remember.canvas.explainer_grades import grades_path
 from agents_remember.canvas.explainer_inputs import ExplainerInputs
 from agents_remember.canvas.explainer_paths import leaf_workspace
+from agents_remember.cli import explainer_seat_launch as seat_launch
 from agents_remember.cli import paseo_explainer_host as host_module
+from agents_remember.cli.explainer_seat_launch import explainer_seat_supply
 from agents_remember.cli.paseo_explainer_host import PaseoExplainerHost
 from agents_remember.kernel.primitives.runtime_config import RepositoryScope
 from agents_remember.mcp.registration.explainer_tools import register_bound_explainer_tools
@@ -175,14 +177,14 @@ def test_the_explainer_end_to_end_open_request_grade_retire(
     calls: list[tuple[str, dict]] = []
     monkeypatch.setattr(host_module, "bridge_call", _fake_bridge(agents, calls))
     monkeypatch.setattr(
-        host_module,
+        seat_launch,
         "qualified_launch",
         lambda _config, _repo: (
             "claude",
             {"model": "claude-opus-5-5", "effort": "high", "mode": "auto-review"},
         ),
     )
-    host = PaseoExplainerHost(world.config)
+    host = PaseoExplainerHost(world.config, explainer_seat_supply(world.config))
 
     def port(query: Any) -> Any:
         return read_review_trees(world.config, query)

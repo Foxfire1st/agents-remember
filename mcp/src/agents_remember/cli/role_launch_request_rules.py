@@ -13,21 +13,18 @@ from typing import Any
 from fastapi import HTTPException
 
 from agents_remember.application.caller_harness import provider_for_caller
-from agents_remember.cli.paseo_bridge import (
-    BRIDGE_TIMEOUT,
-    RUNTIME_NOT_CONFIGURED,
-    PaseoBridgeFailure,
-)
 from agents_remember.cli.paseo_catalog import launcher_catalog
+from agents_remember.errors import HostCallFailure
+from agents_remember.kernel.primitives.control_vocabulary import BRIDGE_TIMEOUT, HOST_NOT_CONFIGURED
 from agents_remember.kernel.primitives.named_choices import named as match_choice
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.models.role_identity import canonical_role
 from agents_remember.models.role_launcher import RoleAgentOverride, RoleDispatchRequest
 
-BRIDGE_FAILURE_STATUS = {RUNTIME_NOT_CONFIGURED: 503, BRIDGE_TIMEOUT: 504}
+BRIDGE_FAILURE_STATUS = {HOST_NOT_CONFIGURED: 503, BRIDGE_TIMEOUT: 504}
 
 
-def bridge_http_error(error: PaseoBridgeFailure) -> HTTPException:
+def bridge_http_error(error: HostCallFailure) -> HTTPException:
     """A failed bridge call as a route error whose text names the state (the launcher shows it)."""
 
     return HTTPException(status_code=BRIDGE_FAILURE_STATUS.get(error.code, 502), detail=str(error))
@@ -76,7 +73,7 @@ def with_caller_harness(
     try:
         catalog = launcher_catalog(config)
         offered = [agent["id"] for agent in catalog.agents]
-    except PaseoBridgeFailure as error:
+    except HostCallFailure as error:
         raise bridge_http_error(error) from error
     selected = (
         match_choice(catalog.agents, request.caller_harness) if request.caller_harness else None

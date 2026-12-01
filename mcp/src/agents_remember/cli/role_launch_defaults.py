@@ -8,9 +8,8 @@ from typing import Any
 from agents_remember.application.role_launch_context import (
     RoleLaunchContext,
 )
-from agents_remember.cli.paseo_bridge import daemon_configuration
 from agents_remember.cli.seat_variant_rows import seat_launch_knobs
-from agents_remember.errors import PaseoRuntimeFailure
+from agents_remember.errors import HostCallFailure
 from agents_remember.kernel._agentic_settings_core import EXTRA_ARGS_HARNESSES
 from agents_remember.kernel.agentic_settings import (
     AgenticSettings,
@@ -18,10 +17,7 @@ from agents_remember.kernel.agentic_settings import (
     load_agentic_settings,
 )
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
-from agents_remember.serving.paseo.paseo_daemon_config import (
-    host_provider_extra_args,
-    provider_extra_args,
-)
+from agents_remember.models.host.port import host_port
 
 
 def host_role_profile(role: str, profiles: list[Any], read_at: str | None) -> dict[str, Any]:
@@ -35,6 +31,15 @@ def host_role_profile(role: str, profiles: list[Any], read_at: str | None) -> di
         "reason": None if matches else "the host returned no profile with this exact role name",
         "profileCount": len(profiles),
     }
+
+
+def read_host_role(config: McpRuntimeConfig, role: str) -> dict[str, Any]:
+    """Read matching host profiles; record an unavailable read and use role settings."""
+    try:
+        read = host_port().read_role_profiles(config)
+        return host_role_profile(role, read.profiles, read.read_at)
+    except HostCallFailure as error:
+        return {"profile": {}, "state": "unavailable", "reason": str(error)}
 
 
 def role_defaults(
@@ -126,27 +131,13 @@ def extra_args_statement(
 def _host_configuration(config: McpRuntimeConfig) -> tuple[dict[str, list[str]], list[str]]:
     """The host's own arguments per harness, and the harnesses whose running map was not read.
 
-    The file's map is read always; the running daemon's map is read through the composition root's
-    port (``cli.paseo_bridge.daemon_configuration``), because the serving module that walks the
-    document ranks below the bridge's caller and never imports it (MIK-R192 rule 19). A live read
-    that fails leaves the file's map standing and names the harness, so the launch record says the
-    map was not read instead of presenting the file as the clean whole (rule 7).
+    The host reads both its file's map and its running daemon's map. A live read that fails leaves
+    the file's map standing and names the harness, so the launch record says the map was not read
+    instead of presenting the file as the clean whole (MIK-R192 rule 7).
     """
 
-    runtime = config.paseo_runtime
-    configuration: dict[str, list[str]] = {}
-    unread: list[str] = []
-    for harness in sorted(EXTRA_ARGS_HARNESSES):
-        try:
-            configuration[harness] = list(
-                host_provider_extra_args(config, harness, read_config=daemon_configuration)
-            )
-        except PaseoRuntimeFailure:
-            configuration[harness] = (
-                list(provider_extra_args(runtime.home, harness)) if runtime is not None else []
-            )
-            unread.append(harness)
-    return configuration, unread
+    extra = host_port().host_extra_args(config)
+    return extra.configured, extra.unread
 
 
 def extra_args_plan(

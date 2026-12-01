@@ -41,14 +41,10 @@ from agents_remember.application.review_planned_comparison import (
 )
 from agents_remember.canvas.explainer_maintenance import retire_seat, update_seat
 from agents_remember.canvas.explainer_paths import receipt_id_segment
-from agents_remember.canvas.explainer_service import (
-    ExplainerDeps,
-    ExplainerHost,
-    ExplainerRefused,
-    LeafScope,
-)
+from agents_remember.canvas.explainer_service import ExplainerDeps, ExplainerRefused, LeafScope
 from agents_remember.canvas.paths import PathRefused
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import ExplainerHost
 from agents_remember.models.role_identity import canonical_role
 from agents_remember.serving.explainer import (
     ExplainerComposition,

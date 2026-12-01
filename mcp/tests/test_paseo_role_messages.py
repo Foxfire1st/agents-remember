@@ -1261,7 +1261,7 @@ class RoleMessageTests(RoleToolsTestCase):
                 self.assertEqual(len(self.received(worker)), 1)
         with self.subTest("the send could not name the turn: the wait names none"):
             self.runtime.agents[worker].update(taken=None)
-            self.replace(paseo_role_tools, "bridge_call", self.runtime_that_names_no_turn)
+            self.route_messages(self.runtime_that_names_no_turn)
             self.message_with([{"state": "running", "turnId": "turn-9"}, done], worker)
             self.assertEqual([wait.get("turnId") for wait in self.waited()], [None, "turn-9"])
 

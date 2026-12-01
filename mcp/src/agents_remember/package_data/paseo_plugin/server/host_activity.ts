@@ -306,7 +306,7 @@ export class HostActivityPublisher {
       let cursor: string | undefined;
       for (;;) {
         const page = await paseo.agents.list({
-          // The pinned host (0.16.2) leaves background agents out unless it is asked for
+          // The pinned host (0.17.4) leaves background agents out unless it is asked for
           // them; a role agent's record must never be dropped from the publication.
           filter: { includeArchived: true, includeBackground: true },
           page: { limit: 200, ...(cursor ? { cursor } : {}) },
@@ -594,7 +594,7 @@ export function createHostActivityPublisher(
 
 /**
  * The hook each publication event is heard on (`server.addHook`) on the pinned host
- * (0.16.2); the legacy `server.on` names, kept here as the publication's own event
+ * (0.17.4); the legacy `server.on` names, kept here as the publication's own event
  * names, stop working after 2027-04-30.
  */
 export const HOST_ACTIVITY_HOOKS = [

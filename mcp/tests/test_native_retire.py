@@ -9,10 +9,10 @@ from unittest.mock import patch
 import test_paseo_bridge_agents
 from agents_remember.application.agent_binding import AgentBinding
 from agents_remember.cli import (
+    paseo_bridge,
     paseo_role_tools,
     role_launch_first_run,
     role_receipt_files,
-    role_retire,
 )
 from agents_remember.cli.role_launch_receipts import _read_receipt, _receipt_path
 from agents_remember.cli.role_retire import retire_native_seat
@@ -20,11 +20,26 @@ from agents_remember.controlplane.held_store_layout import HeldMessage, hold_mes
 from agents_remember.mcp.tools.role_agents import retire_child_payload
 from agents_remember.models.role_launcher import LauncherRole, RoleSelection
 from agents_remember.models.structural.agent import RetireChildRequest
+from agents_remember.serving.projections import host_activity
 from agents_remember.tasks import write_task_doc
 from agents_remember.tasks.document import SubTaskRef
 from paseo_role_tools_test_support import OTHER_MASTER, OTHER_SPRINT
 from test_paseo_launch import LEAF_REF, MASTER_REF, ROLE_REFS, SPRINT_REF
 from test_paseo_role_tools import RoleToolsTestCase, binding, selection_of
+
+
+def _archive_only(fake):
+    """Hand only the archive to ``fake``: the adapter's other bridge commands keep their binding."""
+
+    other = paseo_bridge.bridge_call
+
+    def bridge(config, command, payload, **options):
+        if command == "agent-archive":
+            return fake(config, command, payload)
+        return other(config, command, payload, **options)
+
+    return bridge
+
 
 REASON = "the seat is replaced"
 
@@ -223,7 +238,7 @@ class NativeRetireTests(RoleToolsTestCase):
             retire(self, caller, agent_id, role="investigator")["status"], "agent-in-turn"
         )
         self.runtime.agents[agent_id].update(status="idle")
-        with patch.object(role_retire, "running_subagents", return_value=2):
+        with patch.object(host_activity, "running_subagents", return_value=2):
             result = retire(self, caller, agent_id, role="investigator")
             self.assertEqual(result["status"], "agent-in-turn")
             self.assertIn("2 running provider subagent(s)", result["detail"])
@@ -446,7 +461,7 @@ class NativeRetireTests(RoleToolsTestCase):
             )
 
         caller = binding("manager")
-        with patch.object(role_retire, "bridge_call", side_effect=refuse_archive):
+        with patch.object(paseo_bridge, "bridge_call", side_effect=_archive_only(refuse_archive)):
             answer = retire(self, caller, agent_id)
         self.assertEqual(bridge.recorded(), [{"via": "archive", "id": agent_id}])
         self.assertEqual((answer["ok"], answer["status"]), (False, "archive-refused"))
@@ -515,7 +530,9 @@ class NativeRetireTests(RoleToolsTestCase):
 
         request = RetireChildRequest(agent_id=worker, role="worker", reason=REASON)
         with (
-            patch.object(role_retire, "bridge_call", side_effect=archive_while_refresh_reads),
+            patch.object(
+                paseo_bridge, "bridge_call", side_effect=_archive_only(archive_while_refresh_reads)
+            ),
             patch.object(role_receipt_files, "_replace_receipt_bytes", side_effect=fail_settlement),
         ):
             result = retire_child_payload(self.config, request, environ=manager.environment())

@@ -1,8 +1,7 @@
-import ts from 'typescript-compiler-api';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 
-import { buildProgramWithVirtualFiles, dashboardRoot } from './wireFixtureGuard';
+import { dashboardRoot, openCompilerProgram } from './compilerProgram';
 
 // The companion to `wireFixtureGuard.test.ts`, for the one impossible fixture no RULE can see.
 //
@@ -72,15 +71,22 @@ const PROBE_FILES: Record<string, string> = {
   ].join('\n'),
 };
 
-const program = buildProgramWithVirtualFiles(PROBE_FILES, ROOT);
+// The probe directory alone is enough: the probes import `../test/fixtures/wire`, and the compiler
+// pulls that module's whole import graph in behind them. Narrowing the include keeps this file from
+// type-checking the application it is not measuring.
+const program = openCompilerProgram({
+  root: ROOT,
+  include: [PROBE_DIR],
+  files: Object.fromEntries(
+    Object.entries(PROBE_FILES).map(([relative, text]) => [path.join(ROOT, relative), text]),
+  ),
+});
+
+afterAll(() => program.close());
 
 function diagnosticsFor(file: string): string[] {
   const fileName = path.join(ROOT, `${PROBE_DIR}/${file}`);
-  const source = program.getSourceFile(fileName);
-  if (!source) throw new Error(`the probe program did not load ${file}`);
-  return program
-    .getSemanticDiagnostics(source)
-    .map((diagnostic) => ts.flattenDiagnosticMessageText(diagnostic.messageText, ' '));
+  return program.program.getSemanticDiagnostics(fileName).map((diagnostic) => diagnostic.text);
 }
 
 describe('a builder override cannot state that a required field is absent', () => {

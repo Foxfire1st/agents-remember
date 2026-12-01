@@ -9,7 +9,7 @@
 // forward lead through the files opened here, each at the place the reader had scrolled to.
 import { memo, useEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from "react";
 import { Button, ListBox, ListBoxItem, Popover, Select, SelectValue } from "react-aria-components";
-import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
+import { Group, Panel, Separator } from "react-resizable-panels";
 
 import { css, cva } from "../../../styled-system/css";
 import {
@@ -26,7 +26,13 @@ import {
 import { fileMediaUrl } from "../../data/media";
 import { documentAnchor } from "../../grammar/documentMarkdown";
 import type { DocumentContext } from "../../grammar/DocumentMarkdown";
-import { SidebarToggle, sidebarHandleProps, sidebarPanelProps, useSidebar } from "../../grammar/SidebarToggle";
+import {
+  SidebarToggle,
+  sidebarHandleProps,
+  useSidebar,
+  useSidebarPanelLayout,
+  useSidebarPanelProps,
+} from "../../grammar/SidebarToggle";
 import { usePublishPageRepository } from "../../tray/shownChat";
 import { DualPane, type SidecarView } from "./DualPane";
 import { FileTree } from "./FileTree";
@@ -562,9 +568,17 @@ function ViewerBody({
   documentContext: DocumentContext | undefined;
   paneRef: RefObject<HTMLDivElement | null>;
 }) {
+  const explorerPanel = useSidebarPanelProps(explorerSide.open);
+  const layout = useSidebarPanelLayout("fileviewer.outer", explorerPanel, explorerSide.setOpen);
   return (
-    <PanelGroup direction="horizontal" autoSaveId="fileviewer.outer" className={body}>
-      <Panel defaultSize={26} minSize={15} {...sidebarPanelProps(explorerSide.open)}>
+    <Group
+      orientation="horizontal"
+      groupRef={layout.groupRef}
+      defaultLayout={layout.defaultLayout}
+      onLayoutChanged={layout.onLayoutChanged}
+      className={body}
+    >
+      <Panel defaultSize="26%" minSize="15%" {...explorerPanel}>
         <div className={explorer}>
           <div className={treeLabel}>Code</div>
           <FileTree key={`${repo}:${scope}:code`} repo={repo} scope={scope} side="code" onOpen={openCode} />
@@ -572,8 +586,8 @@ function ViewerBody({
           <FileTree key={`${repo}:${scope}:onb`} repo={repo} scope={scope} side="onboarding" onOpen={openSidecar} />
         </div>
       </Panel>
-      <PanelResizeHandle className={vhandle} {...sidebarHandleProps(explorerSide.open)} />
-      <Panel defaultSize={74} minSize={40}>
+      <Separator className={vhandle} {...sidebarHandleProps(explorerSide.open)} />
+      <Panel defaultSize="74%" minSize="40%">
         <div ref={paneRef} className={css({ height: "100%", minHeight: "0" })}>
           <DualPane
             code={code}
@@ -586,7 +600,7 @@ function ViewerBody({
           />
         </div>
       </Panel>
-    </PanelGroup>
+    </Group>
   );
 }
 

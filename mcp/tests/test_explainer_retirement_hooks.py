@@ -58,7 +58,7 @@ from agents_remember.canvas.explainer_workspace import (
     RetireStart,
     retire_workspace,
 )
-from agents_remember.cli import paseo_warmup, role_document_chats
+from agents_remember.cli import paseo_status, paseo_warmup, role_document_chats
 from agents_remember.models.knowledge.review_frame import FrameBinding
 from agents_remember.models.role_launcher import RoleSelection
 from agents_remember.models.task_document_ref import TaskDocumentRef
@@ -268,7 +268,7 @@ def test_a_failed_retire_keeps_the_folder_receipt_and_grades(world: World) -> No
     def unreachable(seat: str) -> None:
         raise RuntimeError(f"the host does not answer for {seat}")
 
-    with mock.patch.object(review_artifact_cleanup, "host_seat_archive", return_value=unreachable):
+    with mock.patch.object(review_artifact_cleanup, "_seat_archive", return_value=unreachable):
         report = archive_hook(world.request(), world.task_root)
 
     assert [entry["state"] for entry in report["environments"]] == ["pending"]
@@ -506,7 +506,7 @@ def test_the_chat_list_lists_the_explainer_after_a_live_seat(world: World) -> No
 
     with (
         mock.patch.object(role_document_chats, "_records", return_value=[worker]),
-        mock.patch.object(role_document_chats, "read_agent", return_value=live),
+        mock.patch.object(paseo_status, "read_agent", return_value=live),
     ):
         answer = role_document_chats.document_chats(
             world.settings, RoleSelection(role="worker", taskDocumentRef=slug_ref), 0

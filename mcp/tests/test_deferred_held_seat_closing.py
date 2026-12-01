@@ -104,7 +104,7 @@ class TestDeferredHeldSeatRetirementAndClosing(RoleToolsTestCase):
         path.write_text(json.dumps(marked), encoding="utf-8")
         self.runtime.calls.clear()
         with patch(
-            "agents_remember.cli.role_launch_archive.bridge_call",
+            "agents_remember.cli.paseo_bridge.bridge_call",
             side_effect=lambda cfg, cmd, payload, **_kw: self.runtime(cfg, cmd, payload),
         ):
             refused = refuse_retired_start(
@@ -210,7 +210,7 @@ class TestDeferredHeldSeatRetirementAndClosing(RoleToolsTestCase):
 
         self.replace(role_launch_confirmation, "confirm_seat_binding", confirm_with_mid_retry_close)
         with patch(
-            "agents_remember.cli.role_launch_archive.bridge_call",
+            "agents_remember.cli.paseo_bridge.bridge_call",
             side_effect=lambda cfg, cmd, payload, **_kw: self.runtime(cfg, cmd, payload),
         ):
             result = role_held_messages.drain_held(self.config, cur_path, cur_receipt)

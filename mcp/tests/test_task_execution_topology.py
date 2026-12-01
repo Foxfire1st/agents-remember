@@ -31,6 +31,7 @@ def _config(coordination_root: Path, code_repository: Path) -> McpRuntimeConfig:
         SimpleNamespace(
             coordination_root=coordination_root,
             repositories={REPOSITORY: scope},
+            config_path=coordination_root / "settings.json",
         ),
     )
 

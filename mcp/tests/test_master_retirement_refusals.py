@@ -30,6 +30,7 @@ from agents_remember.application.task_docs.task_retirement_records import proof_
 from agents_remember.application.tool_answer_log import tool_call_context
 from agents_remember.mcp.tools.task_doc import task_doc_payload
 from agents_remember.tasks import SubTaskRef, TaskDocument, read_task_doc, write_task_doc
+from task_doc_refusal_test_support import refusal_message, refused
 from test_master_retirement import World
 from test_master_retirement_state_machine import Case, _damages, _kill, _refused_without_change
 from test_standalone_master_retirement import REASON, lone, retire_lone
@@ -107,9 +108,25 @@ def _graphless(world: World) -> None:
 
 
 def _refused(call) -> str:
-    with pytest.raises(ValueError) as refused:
-        call()
-    return str(refused.value)
+    """The refusal text, whether the route answers it or still raises it."""
+
+    try:
+        answer = call()
+    except ValueError as error:
+        return str(error)
+    assert answer.get("ok") is False, answer
+    code = answer.get("code")
+    assert isinstance(code, str) and code.strip(), answer
+    assert answer.get("status") == code, answer
+    return refusal_message(answer)
+
+
+def _as_raise(answer: Any) -> Any:
+    """The adapter answers a refusal; this helper's callers read a raised message."""
+
+    if isinstance(answer, dict) and answer.get("ok") is False:
+        raise ValueError(str(answer.get("detail") or ""))
+    return answer
 
 
 def _carry_out_removals(world: World, refusal: str) -> list[str]:
@@ -119,11 +136,13 @@ def _carry_out_removals(world: World, refusal: str) -> list[str]:
     for sprint, master in re.findall(
         typed + r"fields=\{masterRef:agents-remember/(\S+)\}", refusal
     ):
-        _edit(
-            world,
-            sprint,
-            "detach_master",
-            masterRef={"repository": REPOSITORY, "path": master},
+        _as_raise(
+            _edit(
+                world,
+                sprint,
+                "detach_master",
+                masterRef={"repository": REPOSITORY, "path": master},
+            )
         )
         done.append(f"detach_master on {sprint}")
     untyped = (
@@ -146,7 +165,7 @@ def _carry_out_removals(world: World, refusal: str) -> list[str]:
                     if gone not in (edge["predecessor"], edge["successor"])
                 ],
             }
-        _edit(world, sprint, "set_field", **fields)
+        _as_raise(_edit(world, sprint, "set_field", **fields))
         done.append(f"set_field on {sprint}")
     return done
 
@@ -430,11 +449,9 @@ def test_a_refused_first_phase_leaves_no_directory_it_made(world, existing):
     if existing != "nothing":
         (contract.task_root / existing).mkdir(parents=True)
     files, directories = world.snapshot(), _directories(world.tasks)
-    with (
-        patch.object(Path, "rename", side_effect=OSError("disk refused rename")),
-        pytest.raises(ValueError, match=r"task folder and proof were restored"),
-    ):
-        retire_lone(world, "outside", ref)
+    with patch.object(Path, "rename", side_effect=OSError("disk refused rename")):
+        answer = retire_lone(world, "outside", ref)
+    refused(answer, r"task folder and proof were restored", code="task-doc-refused")
     assert world.snapshot() == files and _directories(world.tasks) == directories
 
 

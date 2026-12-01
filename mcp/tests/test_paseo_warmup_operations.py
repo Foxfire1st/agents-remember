@@ -15,9 +15,9 @@ from types import SimpleNamespace
 from typing import cast
 from unittest import mock
 
+from agents_remember.cli import paseo_bridge, paseo_status
 from agents_remember.cli import paseo_warmup as intake
 from agents_remember.cli import paseo_warmup_state as state
-from agents_remember.cli.paseo_status import HostStartIdentity, LiveAgents
 from agents_remember.cli.paseo_warmup_driver import WarmupDriver
 from agents_remember.cli.paseo_warmup_run import WARMUP_MEMORY_FLOOR_BYTES
 from agents_remember.cli.paseo_warmup_state import (
@@ -27,6 +27,7 @@ from agents_remember.cli.paseo_warmup_state import (
 )
 from agents_remember.kernel.file_lock import try_file_lease
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import HostStartIdentity, LiveAgents
 from agents_remember.serving import _app_lifespan as serving
 from agents_remember.serving._app_common import _ServingRuntime
 from agents_remember.serving.background_accounting import OWNER_WARMUP, BackgroundLedger, offload
@@ -87,7 +88,7 @@ class _World:
         )
         stack.enter_context(
             mock.patch.object(
-                intake,
+                paseo_status,
                 "read_live_agents",
                 lambda _: LiveAgents(
                     server_id="same-daemon",
@@ -99,7 +100,9 @@ class _World:
         )
         stack.enter_context(
             mock.patch.object(
-                intake, "require_bridge_runtime", return_value=SimpleNamespace(home=self.home)
+                paseo_bridge,
+                "require_bridge_runtime",
+                return_value=SimpleNamespace(home=self.home, listen=""),
             )
         )
 

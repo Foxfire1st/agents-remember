@@ -44,10 +44,24 @@ Each of these places carries `<version>`:
 
 - [ ] `mcp/.venv/bin/python scripts/renew-instructions.py --check`, `python3 scripts/sync-runtime.py --check` and
       `mcp/.venv/bin/python scripts/sync-projection-types.py --check` report no difference.
+- [ ] `python3 scripts/sync-playwright-version.py --check` reports no difference.
 - [ ] Instruction renewal reports current facts and package copies, including `docs/tool-details.md`.
 
 [Generated copies](https://github.com/Foxfire1st/agents-remember/blob/main/CONTRIBUTING.md#generated-copies)
 names the source of each copy.
+
+## Dependencies
+
+The rule and its documented exceptions are in [Dependency policy](dependency-policy.md).
+
+- [ ] No exact patch pin was added outside the documented exceptions.
+- [ ] `mcp/uv.lock` and `dashboard/package-lock.json` were refreshed inside their declared
+      ranges, not edited by hand, when the release changes a declaration.
+- [ ] `.github/renovate.json5` names the refresh paths, or the weekly fallback
+      `.github/workflows/dependency-refresh.yml` is enabled and documented.
+- [ ] `uv lock --check` in `mcp/` and `npm ci` in `dashboard/` pass.
+- [ ] `python3 scripts/check-host-contract.py` prints
+      `host contract, plugin SDK and whole npm lock agree`.
 
 ## The Host
 

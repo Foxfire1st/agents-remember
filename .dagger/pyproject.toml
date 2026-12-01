@@ -8,5 +8,5 @@ dependencies = ["dagger-io"]
 dagger-io = { path = "sdk", editable = true }
 
 [build-system]
-requires = ["hatchling==1.27.0"]
+requires = ["hatchling>=1.27,<2"]
 build-backend = "hatchling.build"

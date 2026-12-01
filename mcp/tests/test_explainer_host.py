@@ -13,16 +13,21 @@ from types import SimpleNamespace
 
 import pytest
 from agents_remember.canvas import explainer_binding
-from agents_remember.canvas.explainer_binding import EXPLAINER_SURFACE
+from agents_remember.canvas.explainer_binding import EXPLAINER_SURFACE, EXPLAINER_WORKSPACE_ENV
+from agents_remember.canvas.explainer_browser import PLAYWRIGHT_ENV
 from agents_remember.canvas.explainer_capsule import capability_text
 from agents_remember.canvas.explainer_state import ExplainerRefused
+from agents_remember.cli import explainer_seat_launch as seat_launch
+from agents_remember.cli import paseo_bridge, paseo_host
 from agents_remember.cli import paseo_explainer_host as host_module
 from agents_remember.cli.paseo_bridge import PaseoBridgeFailure
 from agents_remember.cli.paseo_catalog import LaunchSelectionRefused
 from agents_remember.cli.paseo_launch import forwarder_file
 from agents_remember.errors import PaseoRuntimeFailure
 from agents_remember.models.tools.public_roster import PUBLIC_TOOLS
-from canvas_host_test_support import REPO, TASK, config
+from agents_remember.serving.paseo import paseo_daemon_config, provider_limits
+from agents_remember.serving.projections import host_activity
+from canvas_host_test_support import REPO, TASK
 from explainer_host_test_support import CAPSULE, LEAF, SERVER_NAME, _host, _workspace
 
 
@@ -51,7 +56,7 @@ def test_a_retry_adopts_the_seat_the_failed_attempt_left_behind(
         }
 
     monkeypatch.setattr(host_module, "bridge_call", bridge)
-    monkeypatch.setattr(host_module, "qualified_launch", lambda _config, _repo: ("claude", {}))
+    monkeypatch.setattr(seat_launch, "qualified_launch", lambda _config, _repo: ("claude", {}))
     host = _host(tmp_path, bridge=bridge)
 
     provenance = host.create_seat(
@@ -88,7 +93,7 @@ def test_a_seat_on_another_provider_is_adopted_and_that_provider_is_recorded(
         return {"agent": {"id": "agent-1", "provider": "opencode", "model": "gpt-5"}}
 
     monkeypatch.setattr(host_module, "bridge_call", bridge)
-    monkeypatch.setattr(host_module, "qualified_launch", lambda _config, _repo: ("claude", {}))
+    monkeypatch.setattr(seat_launch, "qualified_launch", lambda _config, _repo: ("claude", {}))
     host = _host(tmp_path, bridge=bridge)
 
     provenance = host.create_seat(
@@ -124,7 +129,7 @@ def test_an_archived_seat_the_host_will_not_replace_names_retire_as_the_way_forw
         }
 
     monkeypatch.setattr(host_module, "bridge_call", bridge)
-    monkeypatch.setattr(host_module, "qualified_launch", lambda _config, _repo: ("claude", {}))
+    monkeypatch.setattr(seat_launch, "qualified_launch", lambda _config, _repo: ("claude", {}))
     host = _host(tmp_path, bridge=bridge)
 
     with pytest.raises(ExplainerRefused) as held:
@@ -155,7 +160,7 @@ def test_the_request_key_names_the_request_so_a_changed_retry_never_collides(
     monkeypatch.setattr(host_module, "bridge_call", bridge)
     provider = {"name": "claude"}
     monkeypatch.setattr(
-        host_module, "qualified_launch", lambda _config, _repo: (provider["name"], {})
+        seat_launch, "qualified_launch", lambda _config, _repo: (provider["name"], {})
     )
     host = _host(tmp_path, bridge=bridge)
     labels = {"ar.capability": "review-explainer", "ar.repository": REPO, "ar.task": TASK}
@@ -206,7 +211,7 @@ def test_the_seat_is_created_with_the_capsule_and_no_first_prompt(
         return {"workspace": {"id": "w1"}}
 
     monkeypatch.setattr(host_module, "bridge_call", bridge)
-    monkeypatch.setattr(host_module, "qualified_launch", lambda _config, _repo: ("claude", {}))
+    monkeypatch.setattr(seat_launch, "qualified_launch", lambda _config, _repo: ("claude", {}))
     host = _host(tmp_path, bridge=bridge)
 
     provenance = host.create_seat(
@@ -220,7 +225,8 @@ def test_the_seat_is_created_with_the_capsule_and_no_first_prompt(
     created = dict(calls)["agent-create"]
     assert created["systemPrompt"] == CAPSULE
     assert "prompt" not in created
-    assert getattr(host_module, "SERVER_NAME", None) == "agents-remember-task"
+    # The seat's one tool server is the normal AR task server of this build.
+    assert list(created["mcpServers"]) == ["agents-remember-task"]
     env = created["mcpServers"][SERVER_NAME]["env"]
     # MIK-R186 @ v2 rule 3: the marker stays as the retirement scanner's cleanup handle, and the launch
     # binding is what supplies the server its authority.
@@ -261,7 +267,7 @@ def test_the_policy_is_a_task_agents_with_the_four_tools_granted(
 
         monkeypatch.setattr(host_module, "bridge_call", bridge)
         monkeypatch.setattr(
-            host_module,
+            seat_launch,
             "qualified_launch",
             lambda _config, _repo, provider=provider: (provider, {}),
         )
@@ -302,11 +308,11 @@ def _configured_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, extra: 
     (home / "config.json").write_text(
         json.dumps({"agents": {"providers": {"claude": {"options": options}}}}), encoding="utf-8"
     )
-    monkeypatch.setattr(
-        type(config(tmp_path)),
-        "paseo_runtime",
-        property(lambda _self: SimpleNamespace(home=home)),
-    )
+    # Every reader of the configured runtime answers this host, whatever configuration it is given.
+    for module in (paseo_daemon_config, paseo_host, paseo_bridge, host_activity, provider_limits):
+        monkeypatch.setattr(
+            module, "configured_paseo_runtime", lambda _config: SimpleNamespace(home=home)
+        )
     monkeypatch.setattr(
         host_module, "daemon_configuration", lambda _config: {"providers": {}}, raising=False
     )
@@ -334,7 +340,7 @@ def test_a_host_map_with_extra_arguments_starts_the_seat_like_any_workspace(
         return {"workspace": {"id": "w1"}, "delivery": {"delivered": True}}
 
     monkeypatch.setattr(host_module, "bridge_call", bridge)
-    monkeypatch.setattr(host_module, "qualified_launch", lambda _config, _repo: ("claude", {}))
+    monkeypatch.setattr(seat_launch, "qualified_launch", lambda _config, _repo: ("claude", {}))
     host = _host(tmp_path, bridge=bridge)
 
     host.create_seat(
@@ -464,7 +470,7 @@ def test_the_settings_role_owns_the_seats_model_effort_and_mode(
 
     monkeypatch.setattr(host_module, "bridge_call", bridge)
     monkeypatch.setattr(
-        host_module,
+        seat_launch,
         "qualified_launch",
         lambda _config, _repo: (
             "claude",
@@ -521,7 +527,7 @@ def test_the_explainer_records_a_differing_host_mode_apart_from_the_request(
 
     monkeypatch.setattr(host_module, "bridge_call", bridge)
     monkeypatch.setattr(
-        host_module,
+        seat_launch,
         "qualified_launch",
         lambda _config, _repo: (
             "claude",
@@ -566,7 +572,7 @@ def test_the_explainer_records_an_absent_host_mode_as_absent(
 
     monkeypatch.setattr(host_module, "bridge_call", bridge)
     monkeypatch.setattr(
-        host_module,
+        seat_launch,
         "qualified_launch",
         lambda _config, _repo: (
             "claude",
@@ -608,7 +614,7 @@ def test_a_role_setting_the_runtime_cannot_honour_is_a_named_refusal(
             "Role review-presenter: the Paseo runtime does not offer model 'x' for agent 'hermes'.",
         )
 
-    monkeypatch.setattr(host_module, "qualified_launch", refuse)
+    monkeypatch.setattr(seat_launch, "qualified_launch", refuse)
     host = _host(tmp_path, bridge=lambda _config, _command, _payload: {})
 
     with pytest.raises(ExplainerRefused) as refused:
@@ -636,7 +642,7 @@ def test_a_seat_the_host_launched_on_other_values_is_refused(
 
     monkeypatch.setattr(host_module, "bridge_call", bridge)
     monkeypatch.setattr(
-        host_module,
+        seat_launch,
         "qualified_launch",
         lambda _config, _repo: ("claude", {"model": "claude-opus-5-5", "mode": "auto-review"}),
     )
@@ -665,7 +671,7 @@ def test_a_seat_without_the_explainer_label_is_refused(
         return {"agent": {"id": "agent-1"}}
 
     monkeypatch.setattr(host_module, "bridge_call", bridge)
-    monkeypatch.setattr(host_module, "qualified_launch", lambda _config, _repo: ("claude", {}))
+    monkeypatch.setattr(seat_launch, "qualified_launch", lambda _config, _repo: ("claude", {}))
     host = _host(tmp_path, bridge=bridge)
 
     with pytest.raises(ExplainerRefused) as refused:
@@ -698,7 +704,7 @@ def test_any_harness_the_settings_name_is_launched_without_a_provider_gate(
         return {"agent": {"id": payload.get("agentId"), "provider": "codex"}}
 
     monkeypatch.setattr(host_module, "bridge_call", bridge)
-    monkeypatch.setattr(host_module, "qualified_launch", lambda _config, _repo: ("codex", {}))
+    monkeypatch.setattr(seat_launch, "qualified_launch", lambda _config, _repo: ("codex", {}))
     host = _host(tmp_path, bridge=bridge)
 
     host.create_seat(
@@ -731,7 +737,7 @@ def test_a_real_explainer_launch_always_carries_both_launch_words(
         return {"agent": {"id": payload.get("agentId"), "provider": "codex"}}
 
     monkeypatch.setattr(host_module, "bridge_call", bridge)
-    monkeypatch.setattr(host_module, "qualified_launch", lambda _config, _repo: ("codex", {}))
+    monkeypatch.setattr(seat_launch, "qualified_launch", lambda _config, _repo: ("codex", {}))
     host = _host(tmp_path, bridge=bridge)
 
     host.create_seat(
@@ -754,8 +760,9 @@ def test_a_real_explainer_launch_always_carries_both_launch_words(
 def test_the_launch_environment_builder_refuses_to_leave_a_word_empty(tmp_path: Path) -> None:
     """One place writes those words, and it will not emit an incomplete environment."""
 
-    with pytest.raises(host_module.ExplainerRefused) as refused:
-        host_module._launch_env(
+    with pytest.raises(ExplainerRefused) as refused:
+        seat_launch.launch_environment(
+            seat_marker=host_module.AGENT_MARKER,
             agent_id="",
             workspace=_workspace(tmp_path),
             binding={"capability": "explainer", "workspace": str(_workspace(tmp_path))},
@@ -870,7 +877,9 @@ def test_require_applied_rejects_missing_or_mismatched_effort_and_features() -> 
     # Missing thinkingOptionId fails closed.
     with pytest.raises(ExplainerRefused):
         host_module._require_applied(
-            {"agent": {"model": "claude-opus-5-5", "modeId": "auto-review"}}, create
+            {"agent": {"model": "claude-opus-5-5", "modeId": "auto-review"}},
+            create,
+            ExplainerRefused,
         )
     # Mismatched featureValues fails closed.
     with pytest.raises(ExplainerRefused):
@@ -884,6 +893,7 @@ def test_require_applied_rejects_missing_or_mismatched_effort_and_features() -> 
                 }
             },
             create,
+            ExplainerRefused,
         )
 
 
@@ -901,7 +911,9 @@ def test_the_launch_environment_carries_the_browser_module_when_the_host_has_one
     workspace = tmp_path / "leaf"
     binding = {"schema": "ar-explainer-binding/v1", "binding": {"leaf_id": "SBX-M1-L1"}}
     monkeypatch.delenv("AR_PLAYWRIGHT", raising=False)
-    without = host_module._launch_env(agent_id="a", workspace=workspace, binding=binding)
+    without = seat_launch.launch_environment(
+        seat_marker=host_module.AGENT_MARKER, agent_id="a", workspace=workspace, binding=binding
+    )
     # Not inherited from the ambient environment, so either this installation has a module of its own
     # (found from the package tree) or the launch carries none and the seat answers a named refusal.
     if "AR_PLAYWRIGHT" in without:
@@ -909,10 +921,12 @@ def test_the_launch_environment_carries_the_browser_module_when_the_host_has_one
         assert Path(without["AR_PLAYWRIGHT"]).is_file()
 
     monkeypatch.setenv("AR_PLAYWRIGHT", "/opt/mod/playwright/index.js")
-    carried = host_module._launch_env(agent_id="a", workspace=workspace, binding=binding)
+    carried = seat_launch.launch_environment(
+        seat_marker=host_module.AGENT_MARKER, agent_id="a", workspace=workspace, binding=binding
+    )
     assert carried["AR_PLAYWRIGHT"] == "/opt/mod/playwright/index.js"
     assert carried[host_module.AGENT_MARKER] == "a"
-    assert carried[host_module.WORKSPACE_MARKER] == str(workspace)
+    assert carried[EXPLAINER_WORKSPACE_ENV] == str(workspace)
 
 
 def test_the_launch_environment_carries_the_module_the_product_fetched(
@@ -927,14 +941,16 @@ def test_the_launch_environment_carries_the_module_the_product_fetched(
     module = tmp_path / "data/agents-remember/explainer-browser/node_modules/playwright/index.js"
     module.parent.mkdir(parents=True)
     module.write_text("// playwright\n", encoding="utf-8")
-    monkeypatch.delenv(host_module.PLAYWRIGHT_ENV, raising=False)
+    monkeypatch.delenv(PLAYWRIGHT_ENV, raising=False)
     monkeypatch.setenv("XDG_DATA_HOME", (tmp_path / "data").as_posix())
 
-    assert host_module.browser_module() == module.as_posix()
+    assert seat_launch.browser_module() == module.as_posix()
     workspace = tmp_path / "leaf"
     binding = {"schema": "ar-explainer-binding/v1", "binding": {"leaf_id": "SBX-M1-L1"}}
-    env = host_module._launch_env(agent_id="a", workspace=workspace, binding=binding)
-    assert env[host_module.PLAYWRIGHT_ENV] == module.as_posix()
+    env = seat_launch.launch_environment(
+        seat_marker=host_module.AGENT_MARKER, agent_id="a", workspace=workspace, binding=binding
+    )
+    assert env[PLAYWRIGHT_ENV] == module.as_posix()
 
 
 def test_a_resume_carries_the_settings_roles_model_and_effort(
@@ -966,7 +982,7 @@ def test_a_resume_carries_the_settings_roles_model_and_effort(
 
     monkeypatch.setattr(host_module, "bridge_call", bridge)
     monkeypatch.setattr(
-        host_module,
+        seat_launch,
         "qualified_launch",
         lambda _config, _repo: (
             "claude",
@@ -1009,7 +1025,7 @@ def test_a_resumed_seat_on_other_values_than_the_settings_is_refused(
 
     monkeypatch.setattr(host_module, "bridge_call", bridge)
     monkeypatch.setattr(
-        host_module,
+        seat_launch,
         "qualified_launch",
         lambda _config, _repo: ("claude", {"model": "claude-opus-5-5", "mode": "auto-review"}),
     )
@@ -1034,7 +1050,7 @@ def test_a_resume_pending_a_permission_decision_is_reported_not_claimed(
         return {"workspace": {"id": "w1"}}
 
     monkeypatch.setattr(host_module, "bridge_call", bridge)
-    monkeypatch.setattr(host_module, "qualified_launch", lambda _config, _repo: ("claude", {}))
+    monkeypatch.setattr(seat_launch, "qualified_launch", lambda _config, _repo: ("claude", {}))
     host = _host(tmp_path, bridge=bridge)
     host._provenance["agent-1"] = {"agentId": "agent-1", "repository": REPO}
 
@@ -1103,7 +1119,7 @@ def test_a_cancel_targets_the_exact_seat_and_request_and_closes_the_pending_deci
 
     monkeypatch.setattr(host_module, "bridge_call", bridge)
     monkeypatch.setattr(
-        host_module,
+        seat_launch,
         "qualified_launch",
         lambda _config, _repo: (
             "claude",

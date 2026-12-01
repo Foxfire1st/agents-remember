@@ -30,7 +30,6 @@ from agents_remember.cli.investigator_receipts import (
     investigator_has_document,
     open_investigator_receipts,
 )
-from agents_remember.cli.paseo_status import read_agent
 from agents_remember.cli.role_held_store import HeldSeatRef, open_held_store, receipt_is_closed
 from agents_remember.cli.role_launch_preparation import (
     ROLE_START_TOOL,
@@ -56,6 +55,7 @@ from agents_remember.cli.role_message_files import (
     utc_stem,
 )
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import host_port
 from agents_remember.models.role_agents import RoleMessageCall
 from agents_remember.models.role_identity import TASKLESS_ROLES, canonical_role
 from agents_remember.models.role_launcher import RoleSelection
@@ -356,7 +356,7 @@ def _candidate_state(config: McpRuntimeConfig, receipt: dict[str, Any]) -> tuple
         return ("archived", agent_id)
     if is_deferred_held_receipt(receipt):
         return ("archived" if receipt_is_closed(receipt) else "live", agent_id)
-    reading = read_agent(config, agent_id)
+    reading = host_port().read_seat(config, agent_id)
     if not reading.reachable:
         raise _host_unreachable(str(reading.unreachable_reason))
     if reading.found and reading.archived:

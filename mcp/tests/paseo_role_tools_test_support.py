@@ -9,18 +9,18 @@ role tables and the request helpers have one home.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from typing import Any, cast
 
 from agents_remember.application.agent_binding import (
     AgentBinding,
 )
 from agents_remember.cli import (
+    paseo_bridge,
     paseo_role_caller,
     paseo_role_recipients,
     paseo_role_tools,
     paseo_role_wait,
-    role_held_messages,
-    role_retire,
 )
 from agents_remember.cli.paseo_role_tools import (
     send_role_message,
@@ -88,17 +88,18 @@ def selection_of(role: str) -> dict[str, Any]:
     return {CALL_REFS[key]: ref for key, ref in ROLE_REFS[role].items()}
 
 
+# The bridge commands of role messaging that the fake runtime answers.
+MESSAGE_COMMANDS = frozenset({"agent-send", "agent-wait", "agent-has-message", "agent-archive"})
+
+
 class RoleToolsTestCase(StatusTestCase):
     """Both tools against the fake runtime, which here also takes messages and waits."""
 
     def setUp(self) -> None:
         super().setUp()
-        self.replace(paseo_role_tools, "bridge_call", self.runtime)
-        self.replace(paseo_role_wait, "bridge_call", self.runtime)
-        # The held-message store and native retirement call the bridge from their own
-        # modules (MIK-R100 rules 4/8): the fake runtime answers there too.
-        self.replace(role_held_messages, "bridge_call", self.runtime)
-        self.replace(role_retire, "bridge_call", self.runtime)
+        # Sends, waits, held-message checks and archives reach the host through the adapter's
+        # bridge (MIK-R100 rules 4/8): the fake runtime answers them there.
+        self.route_messages(self.runtime)
         self.replace(paseo_role_tools, "resolve_role_launch_context", side_effect=self.context)
         self.replace(paseo_role_caller, "TaskDocumentTopology", self.topology)
         self.replace(paseo_role_recipients, "resolve_role_launch_context", side_effect=self.context)
@@ -109,6 +110,22 @@ class RoleToolsTestCase(StatusTestCase):
         self.clock = 0.0
         self.replace(paseo_role_wait, "_monotonic", lambda: self.clock)
         self.architect = binding("architect")
+
+    def route_messages(self, runtime: Callable[[Any, str, dict[str, Any]], dict[str, Any]]) -> None:
+        """Answer the adapter's message, wait and archive commands with ``runtime``.
+
+        Every other bridge command keeps the binding it had, so a launch's own reads (the
+        daemon configuration among them) are answered exactly as before.
+        """
+
+        other = paseo_bridge.bridge_call
+
+        def bridge(config: Any, command: str, payload: dict[str, Any], **options: Any) -> Any:
+            if command in MESSAGE_COMMANDS:
+                return runtime(config, command, payload)
+            return other(config, command, payload, **options)
+
+        self.replace(paseo_bridge, "bridge_call", bridge)
 
     def topology(self, _root: Any) -> Any:
         documents = {SPRINT_REF: self.sprint, MASTER_REF: self.master, LEAF_REF: self.leaf}

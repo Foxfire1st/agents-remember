@@ -6,6 +6,7 @@ import asyncio
 import os
 from asyncio import events
 from collections.abc import Iterator
+from typing import TYPE_CHECKING
 from unittest import mock
 
 import pytest
@@ -20,6 +21,9 @@ from agents_remember_test_support.testing.global_state import (
 )
 from agents_remember_test_support.testing.random_order import shuffle_items
 
+if TYPE_CHECKING:
+    from agents_remember.models.host.port import HostPort
+
 begin_pytest_process()
 
 
@@ -29,6 +33,9 @@ def pytest_configure(config: pytest.Config) -> None:
         factory = mock.patch.object(module, "new_event_loop", new_test_event_loop)
         factory.start()
         config.add_cleanup(factory.stop)
+    # A test module may build the command line while it is collected, and the command line asks
+    # the bound host for its commands, so the host is bound before collection as well.
+    _bind_test_host()
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
@@ -82,6 +89,24 @@ def reject_owned_global_state_leaks() -> Iterator[None]:
         )
 
 
+def _paseo_host() -> HostPort:
+    from agents_remember.cli.paseo_host import PaseoHost  # noqa: PLC0415
+
+    return PaseoHost()
+
+
+def _bind_test_host() -> None:
+    """Bind the agent host the way the product's composition roots do: the port, on the adapter.
+
+    The adapter looks its native bindings up at call time, so a test's replacement of one still
+    applies.
+    """
+
+    from agents_remember.models.host.port import bind_host_port  # noqa: PLC0415
+
+    bind_host_port(_paseo_host)
+
+
 @pytest.fixture(scope="module", autouse=True)
 def reset_process_state_at_module_boundaries() -> Iterator[None]:
     def reset() -> None:
@@ -95,6 +120,7 @@ def reset_process_state_at_module_boundaries() -> Iterator[None]:
         )
 
         reset_worktree_services()
+        _bind_test_host()
 
     reset()
     try:

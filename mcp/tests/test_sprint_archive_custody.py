@@ -23,6 +23,7 @@ from agents_remember.models.task_document_ref import TaskDocumentRef
 from agents_remember.models.tokens import count_response_tokens
 from agents_remember.models.tools.tool_answer import bound_for
 from agents_remember.tasks import SubTaskRef, TaskDocument, write_task_doc
+from task_doc_refusal_test_support import refused
 from test_sprint_archive import ArchiveWorld
 from test_task_execution_topology import REPOSITORY, _master
 
@@ -85,8 +86,11 @@ def test_recorded_retry_refuses_missing_master_custody(world):
         shutil.rmtree(world.tasks / name)
     before = world.snapshot()
     for dry_run in (True, False):
-        with pytest.raises(ValueError, match=r"master-a/task\.json.*restore that master's folder"):
-            world.archive(dry_run=dry_run)
+        refused(
+            world.archive(dry_run=dry_run),
+            r"master-a/task\.json.*restore that master's folder",
+            code="task-doc-refused",
+        )
         assert world.snapshot() == before
     assert [path.name for path in (world.tasks / "0_archive").iterdir()] == ["sprint"]
 
@@ -99,11 +103,11 @@ def test_recorded_retry_refuses_changed_archived_sprint_bytes(world):
     data["status"] = "inProgress"
     sprint_json.write_text(json.dumps(data))
     for dry_run in (True, False):
-        with pytest.raises(
-            ValueError,
-            match=r"0_archive/sprint/task\.json.*changed since archive admission",
-        ):
-            world.archive(dry_run=dry_run)
+        refused(
+            world.archive(dry_run=dry_run),
+            r"0_archive/sprint/task\.json.*changed since archive admission",
+            code="task-doc-refused",
+        )
     assert (world.tasks / "0_archive" / "sprint").is_dir()
 
 
@@ -125,11 +129,9 @@ def test_resumed_prefix_failure_restores_all_and_removes_record(world):
             raise OSError("retry move failed")
         return real_rename(path, target)
 
-    with (
-        patch.object(Path, "rename", autospec=True, side_effect=fail_master_b),
-        pytest.raises(ValueError, match=r"archive failed before archival.*restored"),
-    ):
-        world.archive()
+    with patch.object(Path, "rename", autospec=True, side_effect=fail_master_b):
+        answer = world.archive()
+    refused(answer, r"archive failed before archival.*restored", code="task-doc-refused")
     # The whole record prefix came back: master-a and the sprint, masters first.
     assert (world.tasks / "sprint").is_dir()
     assert (world.tasks / "master-a").is_dir()
@@ -187,10 +189,11 @@ def test_open_legacy_seat_row_refuses_and_terminal_passes(world):
     write_task_doc(world.tasks / "sprint", sprint)
     before = world.snapshot()
     for dry_run in (True, False):
-        with pytest.raises(
-            ValueError, match=r"row '0'.*master-a/task\.json.*'inProgress'.*Completed or abandoned"
-        ):
-            world.archive(dry_run=dry_run)
+        refused(
+            world.archive(dry_run=dry_run),
+            r"row '0'.*master-a/task\.json.*'inProgress'.*Completed or abandoned",
+            code="task-doc-refused",
+        )
         assert world.snapshot() == before
     assert not (world.tasks / "0_archive").exists()
     # The same correlated seat row, terminal, archives like a typed row.
@@ -218,8 +221,11 @@ def test_unknown_seat_row_refuses(world):
     )
     write_task_doc(world.tasks / "sprint", sprint)
     before = world.snapshot()
-    with pytest.raises(ValueError, match=r"row '7'.*00_ghost-seat.*cannot be read"):
-        world.archive()
+    refused(
+        world.archive(),
+        r"row '7'.*00_ghost-seat.*cannot be read",
+        code="task-doc-refused",
+    )
     assert world.snapshot() == before
 
 
@@ -260,8 +266,11 @@ def test_ambiguous_legacy_rows_refuse(world):
     )
     write_task_doc(world.tasks / "sprint", sprint)
     before = world.snapshot()
-    with pytest.raises(ValueError, match=r"2 seat rows.*master-a/task\.json.*exactly one row"):
-        world.archive()
+    refused(
+        world.archive(),
+        r"2 seat rows.*master-a/task\.json.*exactly one row",
+        code="task-doc-refused",
+    )
     assert world.snapshot() == before
 
 

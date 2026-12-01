@@ -1,0 +1,64 @@
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  extends: ["config:recommended"],
+  timezone: "Europe/Amsterdam",
+  schedule: ["before 5am on monday"],
+  labels: ["dependencies"],
+  lockFileMaintenance: {
+    enabled: true,
+    schedule: ["before 5am on monday"],
+  },
+  vulnerabilityAlerts: {
+    enabled: true,
+    schedule: ["at any time"],
+    labels: ["dependencies", "security"],
+  },
+  osvVulnerabilityAlerts: true,
+  packageRules: [
+    {
+      description: "One weekly pull request for all non-major updates",
+      matchUpdateTypes: ["minor", "patch", "pin", "digest"],
+      groupName: "non-major dependencies",
+      schedule: ["before 5am on monday"],
+    },
+    {
+      description: "A major update is a deliberate change, not a background pull request",
+      matchUpdateTypes: ["major"],
+      dependencyDashboardApproval: true,
+    },
+    {
+      // The host contract's exact version is not opened to an ordinary Renovate
+      // update. Lockfile maintenance stays enabled: it re-resolves the lock from
+      // the unchanged package.json and cannot move the pinned host version.
+      description: "The Paseo host contract takes no ordinary version update",
+      matchFileNames: [
+        "mcp/src/agents_remember/package_data/paseo_host/package.json",
+        "mcp/src/agents_remember/package_data/paseo_host/package-lock.json",
+      ],
+      matchUpdateTypes: ["major", "minor", "patch", "pin", "digest"],
+      enabled: false,
+    },
+    {
+      description: "The plugin SDK is pinned to the host contract",
+      matchFileNames: ["mcp/src/agents_remember/package_data/paseo_plugin/package.json"],
+      matchPackageNames: ["@getpaseo/plugin"],
+      enabled: false,
+    },
+  ],
+  customManagers: [
+    {
+      customType: "regex",
+      description: "The Dagger Playwright image tag and digest in the module and the profile",
+      managerFilePatterns: [
+        "/^\\.dagger/src/agents_remember_quality/main\\.py$/",
+        "/^mcp/certification-profile-v1\\.json$/",
+      ],
+      matchStrings: [
+        "mcr\\.microsoft\\.com/playwright:v?(?<currentValue>[0-9.]+-noble)@[\"\\s]*sha256:(?<currentDigest>[0-9a-f]{64})",
+      ],
+      datasourceTemplate: "docker",
+      depNameTemplate: "mcr.microsoft.com/playwright",
+      versioningTemplate: "docker",
+    },
+  ],
+}

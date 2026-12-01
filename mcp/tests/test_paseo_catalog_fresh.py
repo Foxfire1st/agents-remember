@@ -13,7 +13,12 @@ from pathlib import Path
 from unittest import mock
 
 import test_paseo_catalog as fixtures
-from agents_remember.cli import paseo_catalog, paseo_catalog_store
+from agents_remember.cli import (
+    paseo_bridge,
+    paseo_catalog,
+    paseo_catalog_reader,
+    paseo_catalog_store,
+)
 from agents_remember.cli.paseo_bridge import PaseoBridgeFailure, require_bridge_runtime
 from agents_remember.cli.paseo_catalog_store import catalog_store_path, merge_catalog_parts
 from agents_remember.models.role_launcher import RoleAgentOverride
@@ -82,7 +87,7 @@ class FreshCatalogTests(unittest.TestCase):
         self.config.coordination_root.mkdir()
 
     def read(self, *replies):
-        with mock.patch.object(paseo_catalog, "bridge_call", fixtures.FakeBridge(*replies)):
+        with mock.patch.object(paseo_catalog_reader, "bridge_call", fixtures.FakeBridge(*replies)):
             return paseo_catalog.launcher_catalog(self.config)
 
     def test_next_view_asks_fresh_and_replaces_changed_choices(self) -> None:
@@ -90,7 +95,7 @@ class FreshCatalogTests(unittest.TestCase):
         second = catalog()
         second["providers"][0]["models"][0]["label"] = "Changed now"
         bridge = fixtures.FakeBridge(first, second)
-        with mock.patch.object(paseo_catalog, "bridge_call", bridge):
+        with mock.patch.object(paseo_catalog_reader, "bridge_call", bridge):
             a = paseo_catalog.launcher_options(
                 self.config, fixtures.defaults(), fixtures.HARNESS_ORDER
             )
@@ -109,10 +114,13 @@ class FreshCatalogTests(unittest.TestCase):
 from pathlib import Path
 from unittest import mock
 from test_paseo_catalog import runtime_config
-from agents_remember.cli import paseo_catalog, paseo_catalog_store
+from agents_remember.cli import paseo_catalog, paseo_catalog_reader, paseo_catalog_store
 from agents_remember.cli.paseo_bridge import PaseoBridgeFailure, require_bridge_runtime
+from agents_remember.cli.paseo_host import PaseoHost
+from agents_remember.models.host.port import bind_host_port
+bind_host_port(PaseoHost)
 config=runtime_config(Path(sys.argv[1]))
-with mock.patch.object(paseo_catalog,'bridge_call',side_effect=PaseoBridgeFailure('paseo_bridge_timeout','timed out')):
+with mock.patch.object(paseo_catalog_reader,'bridge_call',side_effect=PaseoBridgeFailure('paseo_bridge_timeout','timed out')):
     result=paseo_catalog.launcher_catalog(config)
 print(json.dumps({'state':result.discovery,'agents':result.agents}))
 """
@@ -180,7 +188,7 @@ print(json.dumps({'state':result.discovery,'agents':result.agents}))
             "serviceTier": "unknown-tier",
         }
         with mock.patch.object(
-            paseo_catalog,
+            paseo_catalog_reader,
             "bridge_call",
             side_effect=PaseoBridgeFailure("paseo_bridge_timeout", "timed out"),
         ):
@@ -199,7 +207,7 @@ print(json.dumps({'state':result.discovery,'agents':result.agents}))
         partial = catalog()
         partial["providers"][0]["models"][0].pop("features")
         partial["providers"][0]["models"][0].pop("serviceTiers")
-        with mock.patch.object(paseo_catalog, "bridge_call", return_value=partial):
+        with mock.patch.object(paseo_catalog_reader, "bridge_call", return_value=partial):
             _agent, options = paseo_catalog.resolve_agent_selection(
                 self.config,
                 {**fixtures.defaults("codex", "gpt-a", "high"), "serviceTier": "new-tier"},
@@ -209,7 +217,7 @@ print(json.dumps({'state':result.discovery,'agents':result.agents}))
         self.assertEqual(options["serviceTier"], "new-tier")
 
     def test_names_match_ids_or_labels_without_case_and_conflicts_use_ids(self) -> None:
-        with mock.patch.object(paseo_catalog, "bridge_call", return_value=catalog()):
+        with mock.patch.object(paseo_catalog_reader, "bridge_call", return_value=catalog()):
             values = {
                 **fixtures.defaults("CODEX", "GPT A", "HIGH"),
                 "mode": "automatic",
@@ -242,7 +250,7 @@ print(json.dumps({'state':result.discovery,'agents':result.agents}))
                 {"id": "standard", "label": "Regular"}
             )
         with (
-            mock.patch.object(paseo_catalog, "bridge_call", return_value=unknown),
+            mock.patch.object(paseo_catalog_reader, "bridge_call", return_value=unknown),
             self.assertRaisesRegex(paseo_catalog.LaunchSelectionRefused, "different Paseo"),
         ):
             paseo_catalog.resolve_agent_selection(
@@ -251,7 +259,7 @@ print(json.dumps({'state':result.discovery,'agents':result.agents}))
 
     def test_request_scope_asks_once_then_discards_its_answer(self) -> None:
         bridge = fixtures.FakeBridge(catalog())
-        with mock.patch.object(paseo_catalog, "bridge_call", bridge):
+        with mock.patch.object(paseo_catalog_reader, "bridge_call", bridge):
             for _ in range(2):
                 with paseo_catalog.launcher_catalog_question():
                     first = paseo_catalog.launcher_catalog(self.config)
@@ -357,7 +365,7 @@ print(json.dumps({'state':result.discovery,'agents':result.agents}))
                     }
 
                 with (
-                    mock.patch.object(paseo_catalog, "bridge_call", side_effect=answer),
+                    mock.patch.object(paseo_catalog_reader, "bridge_call", side_effect=answer),
                     paseo_catalog.launcher_catalog_question(),
                 ):
                     agent, options = paseo_catalog.resolve_agent_selection(
@@ -383,7 +391,7 @@ print(json.dumps({'state':result.discovery,'agents':result.agents}))
                 if seeded:
                     self.read(full)
                 bridge = fixtures.FakeBridge(metadata, failure)
-                with mock.patch.object(paseo_catalog, "bridge_call", bridge):
+                with mock.patch.object(paseo_catalog_reader, "bridge_call", bridge):
                     _, options = paseo_catalog.resolve_agent_selection(
                         self.config,
                         {**fixtures.defaults("codex", "gpt-a"), "serviceTier": tier},
@@ -401,7 +409,7 @@ print(json.dumps({'state':result.discovery,'agents':result.agents}))
         """MIK-R215 rule 4: a start's narrow question never replaces the saved full answer with
         less, and with Paseo silent the launcher offers every choice the full answer had."""
         full = catalog()
-        with mock.patch.object(paseo_catalog, "bridge_call", fixtures.FakeBridge(full)):
+        with mock.patch.object(paseo_catalog_reader, "bridge_call", fixtures.FakeBridge(full)):
             answered = paseo_catalog.launcher_options(
                 self.config, fixtures.defaults(), fixtures.HARNESS_ORDER
             )
@@ -422,7 +430,7 @@ print(json.dumps({'state':result.discovery,'agents':result.agents}))
         }
         start = fixtures.FakeBridge(metadata, narrow)
         with (
-            mock.patch.object(paseo_catalog, "bridge_call", start),
+            mock.patch.object(paseo_catalog_reader, "bridge_call", start),
             paseo_catalog.launcher_catalog_question(),
         ):
             paseo_catalog.resolve_agent_selection(
@@ -430,7 +438,7 @@ print(json.dumps({'state':result.discovery,'agents':result.agents}))
             )
         self.assertEqual([payload["mode"] for _, payload in start.calls], ["metadata", "selected"])
         silent = PaseoBridgeFailure("paseo_daemon_unreachable", "Paseo does not answer")
-        with mock.patch.object(paseo_catalog, "bridge_call", side_effect=silent):
+        with mock.patch.object(paseo_catalog_reader, "bridge_call", side_effect=silent):
             fallback = paseo_catalog.launcher_options(
                 self.config, fixtures.defaults(), fixtures.HARNESS_ORDER
             )
@@ -447,7 +455,7 @@ print(json.dumps({'state':result.discovery,'agents':result.agents}))
         path = catalog_store_path(require_bridge_runtime(self.config).home)
         with (
             mock.patch.object(
-                paseo_catalog, "bridge_call", side_effect=AssertionError("network query")
+                paseo_catalog_reader, "bridge_call", side_effect=AssertionError("network query")
             ),
             mock.patch.object(
                 paseo_catalog_store, "exclusive_file_lock", side_effect=AssertionError("lock write")
@@ -466,7 +474,7 @@ print(json.dumps({'state':result.discovery,'agents':result.agents}))
         before = (path.read_bytes(), path.stat().st_mtime_ns)
         with (
             mock.patch.object(
-                paseo_catalog, "bridge_call", side_effect=AssertionError("network query")
+                paseo_catalog_reader, "bridge_call", side_effect=AssertionError("network query")
             ),
             mock.patch.object(
                 paseo_catalog_store, "exclusive_file_lock", side_effect=AssertionError("lock write")
@@ -483,7 +491,7 @@ print(json.dumps({'state':result.discovery,'agents':result.agents}))
         self.assertEqual(saved.discovery["readAt"], catalog()["readAt"])
         self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
         bridge = fixtures.FakeBridge(catalog())
-        with mock.patch.object(paseo_catalog, "bridge_call", bridge):
+        with mock.patch.object(paseo_catalog_reader, "bridge_call", bridge):
             paseo_catalog.resolve_agent_selection(
                 self.config, fixtures.defaults("codex", "gpt-a"), (), None, catalog=saved
             )
@@ -495,7 +503,7 @@ print(json.dumps({'state':result.discovery,'agents':result.agents}))
 
     def test_concurrent_processes_merge_disjoint_successful_parts(self) -> None:
         path = catalog_store_path(require_bridge_runtime(self.config).home)
-        scope = paseo_catalog.paseo_catalog_scope(self.config)
+        scope = paseo_bridge.paseo_catalog_scope(self.config)
         a = catalog()
         a["providers"][0].pop("modes")
         b = {

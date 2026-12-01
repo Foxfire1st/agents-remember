@@ -9,9 +9,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
-from agents_remember.cli import dashboard, role_registry_recovery
+from agents_remember.cli import dashboard, paseo_role_registry
 from agents_remember.cli.paseo_bridge import PaseoBridgeFailure
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import host_port
 from agents_remember.serving import change_watcher as watcher
 from agents_remember.serving.change_watcher import ChangePacer
 from agents_remember.serving.paseo.paseo_plugin_files import publish_role_agent
@@ -37,15 +38,16 @@ def test_supervisor_lease_heartbeat_is_not_a_host_activity_input(
     publication = home / "agents-remember" / host_activity.HOST_ACTIVITY_FILE
     record = home / "paseo.pid"
     record.write_text('{"pid": 123, "heartbeat": true}')
-    roots = watcher.projection_watch_plan(config).roots
+    location = host_port().activity_directory
+    roots = watcher.projection_watch_plan(config, location).roots
     assert home / "agents-remember" in roots
     assert record not in roots
     assert not any(
         root == home or root in home.parents
         for root in roots
-        if root not in watcher.projection_watch_plan(config).shallow
+        if root not in watcher.projection_watch_plan(config, location).shallow
     )
-    assert watcher.projection_domains_for_paths(config, {str(publication)}) == frozenset(
+    assert watcher.projection_domains_for_paths(config, {str(publication)}, location) == frozenset(
         {watcher.ProjectionDomain.HOST_ACTIVITY}
     )
 
@@ -56,7 +58,7 @@ def test_dashboard_composition_binds_the_existing_bridge(tmp_path: Path) -> None
     publish(home, "current")
     snapshot = {"serverId": "host", "publication": {"bootId": "current"}}
     with patch.object(
-        role_registry_recovery,
+        paseo_role_registry,
         "bridge_call",
         side_effect=[{"serverId": "host", "complete": True, "agents": []}, snapshot],
     ) as bridge:
@@ -196,7 +198,7 @@ def test_idle_heartbeats_do_not_read_activity_or_launch_another_snapshot(
     config = runtime_config(tmp_path, home)
     publish(home)
     bridge = Mock(return_value={"publication": {"bootId": "boot-a"}})
-    state = ProjectionInputState(host_activity_reconcile=bridge, host_supervisor_armed=lambda: True)
+    state = ProjectionInputState(host_activity=host_port().activity_reader(bridge, lambda: True))
     readers = ProjectionReaders(repo_surfaces=lambda _config, _now: ([], []))
     observer = config.coordination_root / "logs" / "observer"
     state.read(
@@ -227,8 +229,9 @@ def test_periodic_full_and_degraded_wakes_retain_host_without_reads(
     config = runtime_config(tmp_path, tmp_path / "host")
     publish(tmp_path / "host")
     state = ProjectionInputState(
-        host_activity_reconcile=Mock(return_value={"publication": {"bootId": "boot-a"}}),
-        host_supervisor_armed=lambda: True,
+        host_activity=host_port().activity_reader(
+            Mock(return_value={"publication": {"bootId": "boot-a"}}), lambda: True
+        ),
     )
     readers = ProjectionReaders(repo_surfaces=lambda _config, _now: ([], []))
     observer = config.coordination_root / "logs" / "observer"

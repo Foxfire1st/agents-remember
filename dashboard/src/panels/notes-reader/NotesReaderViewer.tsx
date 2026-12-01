@@ -18,10 +18,10 @@ import { ancestorsOf, isMoreRow, useNotesFolderCache } from './useNotesFolderCac
 import type { RoleReportContent } from '../../data/roleReport';
 import { readRoleReport } from '../../data/roleReport';
 import type { LauncherRole } from '../../cockpit/roleLaunchModel';
-import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels';
+import { Group, Panel, Separator } from 'react-resizable-panels';
 
 import { css } from '../../../styled-system/css';
-import { SidebarToggle, sidebarHandleProps, sidebarPanelProps, useSidebar } from '../../grammar/SidebarToggle';
+import { SidebarToggle, sidebarHandleProps, useSidebar, useSidebarPanelLayout, useSidebarPanelProps } from '../../grammar/SidebarToggle';
 import type { FileContent } from '../../data/files';
 import { readNote, resolveNoteReferences, type NoteContent } from '../../data/notes';
 import { noteMediaUrl } from '../../data/media';
@@ -559,6 +559,8 @@ function ReaderLayout({ kind, heading, path, onBack, failed, content, rail, deci
 }) {
   // MIK-R89 v2 rule 8: the rail's shared toggle, only where the reader has a rail.
   const railSide = useSidebar('notes', 'left');
+  const railPanel = useSidebarPanelProps(railSide.open);
+  const layout = useSidebarPanelLayout('notesreader.outer', railPanel, railSide.setOpen);
   return (
     <div className={screen} data-testid="notes-reader-viewer" data-artifact-kind={kind}>
       <header className={header}>
@@ -579,23 +581,29 @@ function ReaderLayout({ kind, heading, path, onBack, failed, content, rail, deci
           {kind === 'role-report' ? path : kind + '/' + path}
         </span>
       </header>
-      <PanelGroup direction="horizontal" autoSaveId="notesreader.outer" className={css({ flex: "1", minHeight: "0" })}>
+      <Group
+        orientation="horizontal"
+        groupRef={layout.groupRef}
+        defaultLayout={layout.defaultLayout}
+        onLayoutChanged={layout.onLayoutChanged}
+        className={css({ flex: "1", minHeight: "0" })}
+      >
         {rail ? (
           <>
-            <Panel defaultSize={26} minSize={16} {...sidebarPanelProps(railSide.open)}>
+            <Panel defaultSize="26%" minSize="16%" {...railPanel}>
               {rail}
             </Panel>
-            <PanelResizeHandle className={handle} {...sidebarHandleProps(railSide.open)} />
+            <Separator className={handle} {...sidebarHandleProps(railSide.open)} />
           </>
         ) : null}
-        <Panel minSize={30}>
+        <Panel minSize="30%">
           {decisions ? (
             <DecisionsPane decisions={decisions} />
           ) : (
             <NotePane failed={failed} note={content} kind={kind} documentContext={documentContext} />
           )}
         </Panel>
-      </PanelGroup>
+      </Group>
     </div>
   );
 }

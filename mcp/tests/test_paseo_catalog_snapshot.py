@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agents_remember.cli import paseo_catalog
+from agents_remember.cli import paseo_catalog, paseo_catalog_reader
 from agents_remember.cli.paseo_bridge import require_bridge_runtime
 from agents_remember.cli.paseo_catalog_snapshot import register_saved_catalog_route
 from agents_remember.cli.paseo_catalog_store import catalog_store_path
@@ -34,7 +34,10 @@ class SavedCatalogRouteTests(unittest.TestCase):
                     if item.is_file()
                 }
 
-            with patch.object(paseo_catalog, "bridge_call", bridge), TestClient(app) as client:
+            with (
+                patch.object(paseo_catalog_reader, "bridge_call", bridge),
+                TestClient(app) as client,
+            ):
                 before = files()
                 empty = client.get("/api/role-launch/saved-catalog").json()
                 self.assertEqual(empty["catalogDiscovery"]["source"], "unknown")

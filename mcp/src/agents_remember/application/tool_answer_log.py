@@ -36,6 +36,11 @@ from pathlib import Path
 from typing import Any
 
 from agents_remember.application.agent_binding import read_agent_binding
+from agents_remember.application.tool_progress import (
+    CallProgress,
+    activate_progress,
+    reset_progress,
+)
 from agents_remember.kernel.atomic_write import atomic_write_text
 from agents_remember.kernel.primitives.runtime_config import TOOL_LOG_KEEP_DAYS_DEFAULT
 from agents_remember.kernel.primitives.tool_reports import redact_secrets
@@ -133,6 +138,11 @@ class ToolCallContext:
     arguments: Mapping[str, Any]
     started_perf: float
     config: Any | None = None
+    progress: CallProgress = field(default_factory=CallProgress)
+
+    def phase_timings_ms(self) -> list[dict[str, Any]]:
+        """This call's completed phases, in start order; empty outside a tracked phase."""
+        return self.progress.timings()
 
 
 _CURRENT_TOOL_CALL: ContextVar[ToolCallContext | None] = ContextVar(
@@ -151,19 +161,22 @@ def tool_call_context(
     arguments: Mapping[str, Any] | None = None,
     *,
     config: Any | None = None,
+    progress: CallProgress | None = None,
 ) -> Iterator[ToolCallContext]:
     """Install one tool-call context (the server dispatch; tests)."""
-    token = _CURRENT_TOOL_CALL.set(
-        ToolCallContext(
-            tool_name=tool_name,
-            arguments=dict(arguments or {}),
-            started_perf=time.perf_counter(),
-            config=config,
-        )
+    context = ToolCallContext(
+        tool_name=tool_name,
+        arguments=dict(arguments or {}),
+        started_perf=time.perf_counter(),
+        config=config,
+        progress=progress if progress is not None else CallProgress(),
     )
+    token = _CURRENT_TOOL_CALL.set(context)
+    progress_token = activate_progress(context.progress)
     try:
-        yield _CURRENT_TOOL_CALL.get()  # type: ignore[misc]
+        yield context
     finally:
+        reset_progress(progress_token)
         _CURRENT_TOOL_CALL.reset(token)
 
 
@@ -868,6 +881,7 @@ class ToolCallRecord:
     detail_id: str | None = None
     day: str | None = None
     now: float | None = None
+    phase_timings_ms: tuple[Mapping[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1025,7 +1039,7 @@ def _call_line_dict(
     ``resultDigest`` is the whole result's digest on every line, so a line
     kept after its detail file is gone still identifies the answer.
     """
-    return {
+    line: dict[str, Any] = {
         "time": _utc_stamp(),
         "tool": record.tool_name,
         "operation": record.operation or record.tool_name,
@@ -1045,6 +1059,10 @@ def _call_line_dict(
         "dropped": dropped,
         "arguments": shorten_long_arguments(record.arguments),
     }
+    # The daily log carries observed phase durations; the inline answer never does.
+    if record.phase_timings_ms:
+        line["phaseTimingsMs"] = [dict(row) for row in record.phase_timings_ms]
+    return line
 
 
 @_serialized_budget()
