@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, MutableMapping
 from pathlib import Path
 from unittest import mock
 
@@ -65,27 +65,70 @@ _OUTSIDE_SCRATCH_PARENT = _ISOLATED_ROOT / "outside-scratch"
 _OUTSIDE_SCRATCH_PARENT.mkdir(mode=0o700)
 for directory in ("home", "config", "data", "cache", "codex", "tmux"):
     (_ISOLATED_ROOT / directory).mkdir()
-# Inherited live opt-ins and credentials must never make an ordinary run contact a service.
-# Tests that exercise these inputs construct their own local environment explicitly.
-for name in tuple(os.environ):
-    if (
-        name.startswith(("AR_RUN_", "AR_SPAWN_", "AR_HOSTED_"))
-        or name.endswith(("_API_KEY", "_ACCESS_TOKEN", "_AUTH_TOKEN"))
-        or name
-        in {
-            "AGENTS_REMEMBER_REAL_MCP_CONFIG",
-            "AR_CLAUDE_STREAM_SMOKE",
-            "AR_CODEX_APP_SERVER_LIVE_SMOKE",
-            "AR_CODEX_APP_SERVER_LIVE_CONFORMANCE",
-            "SSH_AUTH_SOCK",
-            "TMUX",
-            "TMUX_PANE",
-            "GITHUB_TOKEN",
-            "GH_TOKEN",
-            "AWS_PROFILE",
-        }
-    ):
-        os.environ.pop(name, None)
+
+# Harness and cloud credentials whose names the suffix rule below misses (`_OAUTH_TOKEN`,
+# `_KEY_ID`, `_CREDENTIALS` and others), as the pinned Paseo host's provider code and its bundled
+# Claude SDK read them: Claude login and session tokens, the Bedrock and Vertex credentials a
+# harness can run on, and the GitHub Enterprise and MCP client secrets.
+_HARNESS_CREDENTIALS = frozenset(
+    {
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+        "CLAUDE_CODE_SESSIONS_OAUTH_TOKEN",
+        "CLAUDE_BRIDGE_OAUTH_TOKEN",
+        "CLAUDE_TRUSTED_DEVICE_TOKEN",
+        "CLAUDE_CODE_MESSAGING_TOKEN",
+        "CLAUDE_CODE_CLIENT_KEY",
+        "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE",
+        "CLAUDE_CODE_ARTIFACTS_API_TOKEN",
+        "CLAUDE_CODE_MEMORY_API_TOKEN",
+        "CLAUDE_CODE_HFI_BEARER_TOKEN",
+        "CLAUDE_CODE_SLACK_TAG_TOKEN",
+        "ANTHROPIC_IDENTITY_TOKEN",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GITHUB_ENTERPRISE_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "MCP_CLIENT_SECRET",
+        "MCP_XAA_IDP_CLIENT_SECRET",
+    }
+)
+
+
+def _strip_inherited_service_inputs(environment: MutableMapping[str, str]) -> None:
+    """Inherited live opt-ins and credentials must never make a run contact a service.
+
+    Tests that exercise these inputs construct their own local environment explicitly; a live
+    lane opts in with a pytest option on its own command line, which no run can inherit.
+    """
+    for name in tuple(environment):
+        if (
+            name.startswith(("AR_RUN_", "AR_SPAWN_", "AR_HOSTED_"))
+            or name.endswith(("_API_KEY", "_ACCESS_TOKEN", "_AUTH_TOKEN"))
+            or name in _HARNESS_CREDENTIALS
+            or name
+            in {
+                "AGENTS_REMEMBER_REAL_MCP_CONFIG",
+                "AR_CLAUDE_STREAM_SMOKE",
+                "AR_CODEX_APP_SERVER_LIVE_SMOKE",
+                "AR_CODEX_APP_SERVER_LIVE_CONFORMANCE",
+                "AR_LIVE_PASEO_HOST",
+                "SSH_AUTH_SOCK",
+                "TMUX",
+                "TMUX_PANE",
+                "GITHUB_TOKEN",
+                "GH_TOKEN",
+                "AWS_PROFILE",
+            }
+        ):
+            environment.pop(name, None)
+
+
+_strip_inherited_service_inputs(os.environ)
 
 # The lane manifest is the registry every module must appear in, and `evidence_lanes`
 # carries the hook that enforces it: `pytest_collection_modifyitems` calls
@@ -182,6 +225,11 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--certify",
         action="store_true",
         help="load delivery evidence services after genuine Dagger admission",
+    )
+    parser.addoption(
+        "--live-paseo-host",
+        action="store_true",
+        help="run the live-host evidence lane against the build's pinned Paseo host",
     )
 
 
