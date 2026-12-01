@@ -134,10 +134,14 @@ These directions stay with code. Each starts from what the product does today.
   code: what it is, what it touches and what governs it.
 - **Memory that compounds.** Today a landed task leaves its invariants, decisions and proofs in
   the memory, and a later task finds them through the files it works on: the tools name the card
-  and the knowledge records of a path and read a record by its id, and no tool searches the
-  memory by words. The direction is that this understanding becomes more useful
+  and the knowledge records of a path and read a record by its id, and a tool searches the
+  records by words. The direction is that this understanding becomes more useful
   with every task: agents draw on more of it when they plan and build, and the memory stays
   consistent as it grows.
+- **A local model for routine curation.** Today a frontier model runs every curation turn, and
+  the memory's Git history records each curation change alongside the invariants, families,
+  decisions and proofs they govern. The direction is a local decision model trained on that
+  history for repeatable curation judgments, and maybe a full local Curator model.
 - **One truth across repositories.** Today the context of one repository can include the code
   and the memory of another repository that its settings allow. The direction is that the
   memories of several repositories refer to each other, so that an invariant reaches every
