@@ -588,6 +588,8 @@ consumers = [
   "mcp/tests/test_paseo_launch_outcomes.py",
   "mcp/tests/test_paseo_launch_repeat.py",
   "mcp/tests/test_paseo_launch_roles.py",
+  "mcp/tests/test_paseo_live_host_evidence.py",
+  "mcp/tests/test_paseo_live_host_world.py",
   "mcp/tests/test_paseo_no_harness_name.py",
   "mcp/tests/test_paseo_node.py",
   "mcp/tests/test_paseo_reopened_workspace.py",
@@ -3156,6 +3158,8 @@ consumers = [
   "mcp/tests/test_paseo_launch_outcomes.py",
   "mcp/tests/test_paseo_launch_repeat.py",
   "mcp/tests/test_paseo_launch_roles.py",
+  "mcp/tests/test_paseo_live_host_evidence.py",
+  "mcp/tests/test_paseo_live_host_world.py",
   "mcp/tests/test_paseo_no_harness_name.py",
   "mcp/tests/test_paseo_node.py",
   "mcp/tests/test_paseo_reopened_workspace.py",
@@ -4307,6 +4311,25 @@ consumers = [
 ]
 
 [[artifact]]
+path = "mcp/tests/live_host_role_stub.py"
+kind = "shared-support"
+authority = "internal-hand-authored"
+owner = "paseo-live-host-world"
+category = "provider-conformance"
+fidelity = "independent-boundary"
+cadence = "provider-bump"
+source_version_or_generator = "a standard-library stdio MCP server named agents-remember-task whose only tool, role_message, answers accepted and records each call"
+introduced_by = "261112-BUG-L69"
+lifetime = "permanent"
+permanence_rationale = "A live seat must end a turn with a hand-off the plugin recognises without a full role launch; the stub gives it the one tool and records the real call."
+replacement_contract = "contract:paseo-live-host-world"
+consumer_scope = "exact"
+consumers = [
+  "mcp/tests/test_paseo_live_host_evidence.py",
+  "mcp/tests/test_paseo_live_host_world.py",
+]
+
+[[artifact]]
 path = "mcp/tests/mcp_memory_bounded_corpus.py"
 kind = "shared-support"
 authority = "internal-canonical"
@@ -4497,6 +4520,25 @@ consumers = [
   "mcp/tests/test_role_wire_token_budgets.py",
   "mcp/tests/test_step_up_choice_validation.py",
   "mcp/tests/test_step_up_recovery.py",
+]
+
+[[artifact]]
+path = "mcp/tests/paseo_live_host.py"
+kind = "shared-support"
+authority = "internal-hand-authored"
+owner = "paseo-live-host-world"
+category = "provider-conformance"
+fidelity = "independent-boundary"
+cadence = "provider-bump"
+source_version_or_generator = "a disposable world that installs and starts the build's own pinned Paseo host with the packaged plugin through the product's paseo provision and paseo stop commands, on a free port, with every XDG, npm and home folder inside the world"
+introduced_by = "261112-BUG-L69"
+lifetime = "permanent"
+permanence_rationale = "The plugin's turn read and the bridge's cancel are host behaviour; only the pinned host itself, with real seats, shows that what the host-free fakes assume is what the host does. The world is reused by every live case, so the costly install runs once per module."
+replacement_contract = "contract:paseo-live-host-world"
+consumer_scope = "exact"
+consumers = [
+  "mcp/tests/test_paseo_live_host_evidence.py",
+  "mcp/tests/test_paseo_live_host_world.py",
 ]
 
 [[artifact]]
@@ -5559,6 +5601,11 @@ evidence_node = "mcp/tests/test_landing_report_closeout.py::test_clean_check_rep
 id = "paseo-launch-given-to-agent-cases"
 owner = "mcp/tests/paseo_launch_test_support.py"
 evidence_node = "mcp/tests/test_paseo_launch_roles.py::RoleFolderAndIdentityTests::test_each_role_class_gets_one_agent_in_its_folder_with_title_and_labels"
+
+[[contract]]
+id = "paseo-live-host-world"
+owner = "mcp/tests/paseo_live_host.py"
+evidence_node = "mcp/tests/test_paseo_live_host_evidence.py::test_a_hand_off_turn_is_read_through_refetch_and_a_later_turn_keeps_its_own_rows"
 
 [[contract]]
 id = "paseo-role-tool-fixture-cases"

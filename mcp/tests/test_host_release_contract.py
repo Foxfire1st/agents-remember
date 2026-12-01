@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import shutil
 import stat
 from argparse import Namespace
@@ -52,6 +53,37 @@ def test_plugin_pin_drift_fails_release_concordance(tmp_path):
     assert module.check(tmp_path) == [
         "plugin development SDK version does not match the build host"
     ]
+
+
+def _release(text: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in text.split("."))
+
+
+def test_host_contract_manifest_lock_and_plugin_sdk_name_one_host_release():
+    data = Path(__file__).resolve().parents[2] / "mcp/src/agents_remember/package_data"
+    contract = json.loads((data / "paseo_host/contract.json").read_text())
+    manifest = json.loads((data / "paseo_host/package.json").read_text())
+    lock = json.loads((data / "paseo_host/package-lock.json").read_text())
+    plugin = json.loads((data / "paseo_plugin/package.json").read_text())
+    plugin_manifest = json.loads((data / "paseo_plugin/paseo-plugin.json").read_text())
+    release = contract["version"]
+    assert contract["package"] == "@getpaseo/cli"
+    assert manifest["dependencies"] == {"@getpaseo/cli": release}
+    assert lock["packages"][""]["dependencies"] == {"@getpaseo/cli": release}
+    # Paseo publishes its packages together; the host the lock installs is one release only if
+    # every top-level @getpaseo package it locks is that release, not just the CLI entry.
+    paseo_packages = {
+        path: entry["version"]
+        for path, entry in lock["packages"].items()
+        if re.fullmatch(r"node_modules/@getpaseo/[^/]+", path)
+    }
+    assert {"node_modules/@getpaseo/cli", "node_modules/@getpaseo/server"} <= set(paseo_packages)
+    assert "node_modules/@getpaseo/plugin" in paseo_packages
+    assert set(paseo_packages.values()) == {release}
+    assert plugin["devDependencies"]["@getpaseo/plugin"] == release
+    minimum = re.fullmatch(r">=(\d+\.\d+\.\d+)", plugin_manifest["requirements"]["paseo"])
+    assert minimum is not None
+    assert _release(release) >= _release(minimum.group(1))
 
 
 @pytest.mark.parametrize("mutation", ["host-lock", "node-url"])
