@@ -384,11 +384,13 @@ class GivenToAgentExpectations(unittest.TestCase):
         return {
             "type": "stdio",
             "command": sys.executable,
-            # The working directory is kept off the module search path.
+            # The launching build's forwarder, run isolated, for this seat and these settings.
             "args": [
-                "-P",
-                "-m",
-                "agents_remember.mcp",
+                "-I",
+                "-S",
+                (self.source / "mcp" / "seat" / "forwarder.py").as_posix(),
+                "--seat",
+                agent_id,
                 "--config",
                 self.config.config_path.as_posix(),
             ],
@@ -445,6 +447,7 @@ class GivenToAgentExpectations(unittest.TestCase):
                 "name": "agents-remember-task",
                 "applied": True,
                 "detail": "tool server applied",
+                "plannedServing": "seat server",
                 "command": [definition["command"], *definition["args"]],
                 "environment": definition["env"],
                 "sourceRoot": self.source.as_posix(),

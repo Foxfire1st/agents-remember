@@ -228,6 +228,10 @@ A role agent may use the helpers that its own harness offers, often called sub-a
 helper is not a role agent: it holds no role and starts none. The instructions of every role say
 that a helper runs on the model of its role agent unless you name another.
 
+A helper calls the tools of Agents Remember on the [seat server](concepts.md#seat-server) of its
+role agent. The role agent and its helpers share that server, so a long call of one of them
+slows the calls of the others.
+
 ## What a role agent receives at its start
 
 The first message of a role agent holds its Tier-1 instructions and a slimmed projection of its
@@ -242,6 +246,12 @@ handover:
   folder, the parent, and how to reach the other role agents of the task. The first message
   carries a slimmed inline wire projection (deduplicated reader arguments, the active bound
   document, and compact fields); the complete handover object stands in `.handover.json`.
+
+The start also gives the role agent its tool server, `agents-remember-task`. The harness starts
+it as a [forwarder](concepts.md#forwarder), which joins the role agent's one
+[seat server](concepts.md#seat-server). The first forwarder starts the seat server, and the seat
+server ends by itself when it has been idle for 30 seconds.
+[The host](host.md#the-tool-server-of-a-role-agent) describes it.
 
 The product stores this message before it sends the start. Launch files lie in the folder
 `role-launch` of the role agent's report folder. For a role agent of a task, each name begins with
@@ -500,6 +510,8 @@ While the wait is open, the dashboard shows the task with the status `waiting fo
 - A message to an archived role agent is refused with `recipient-archived` and appends a
   `See skill://agents-remember/skills/l-01-agent-lifecycles/reference/message-handover.md#find-filed-messages-and-receipts.`
   pointer to `nextAction`.
+- No call stops the seat server of a role agent. It ends by itself when it has been idle for 30
+  seconds, as [Seat server](concepts.md#seat-server) describes.
 - When a leaf is finalized, cleaned up or abandoned, the product archives its leaf role agents.
 - When the developer archives an agent in Paseo, AR records its retirement on the next host-state
   refresh. The AR dashboard offers "Revive" for closed role agents. See [Dashboard](dashboard.md).

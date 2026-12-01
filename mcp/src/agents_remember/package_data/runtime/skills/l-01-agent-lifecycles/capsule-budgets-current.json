@@ -6255,7 +6255,7 @@
         "reference/curator/worklist.md": 541,
         "reference/instruction-shortfall-review.md": 514,
         "reference/knowledge/commands.md": 2741,
-        "reference/knowledge/serving-build.md": 272,
+        "reference/knowledge/serving-build.md": 355,
         "reference/knowledge/use.md": 1181,
         "reference/message-handover.md": 314,
         "reference/refused-write.md": 564,
@@ -6343,8 +6343,8 @@
     ],
     "approved_source_sizes": {
       "skills/l-01-agent-lifecycles/SKILL.md": {
-        "size_words": 1042,
-        "sha256": "e7cb60f1a0cde0715476847a15043a78a2bd3f05458dfa9d40a6cb80bdc8fa87"
+        "size_words": 1037,
+        "sha256": "a8405ccc439f75ab64b1a544888ddc730b2e5290b71624b8173f2fad3f8a63b6"
       },
       "skills/l-01-agent-lifecycles/composition-manifest.json": {
         "size_words": 3791,
@@ -6575,8 +6575,8 @@
         "sha256": "7861b2a75576a5ad96a9e01f8236cc5578f5bc106d85d56a6989e83b7ce806e3"
       },
       "skills/l-01-agent-lifecycles/reference/knowledge/serving-build.md": {
-        "size_words": 272,
-        "sha256": "51389e0ea154c66cd67bfc9fe836f05d427d91cf6acfa1c1d0ad55a53fdd7517"
+        "size_words": 355,
+        "sha256": "79a1761a40073452f21a7fb4927a350ea1b9988b4fe3899cc47b2995b9028ea1"
       },
       "skills/l-01-agent-lifecycles/reference/knowledge/use.md": {
         "size_words": 1181,
@@ -6740,7 +6740,7 @@
       }
     },
     "compiler_input_revisions": {
-      "SKILL.md": "sha256:e7cb60f1a0cde0715476847a15043a78a2bd3f05458dfa9d40a6cb80bdc8fa87",
+      "SKILL.md": "sha256:a8405ccc439f75ab64b1a544888ddc730b2e5290b71624b8173f2fad3f8a63b6",
       "composition-manifest.json": "sha256:c6942970364040dcedba7f6b46d6d0ad69244cf2c17826cabddc39c2d745456a",
       "core/acceptance.md": "sha256:9e48aff21a6f46631511d0fdbe0917765b26b91f339231ac98f1e3ec87d2c4d5",
       "core/authority.md": "sha256:65c59261b204f82b39459676d6002fcb47fa8444a21e31676b497f83348e69cf",
@@ -6790,7 +6790,7 @@
       "reference/curator/worklist.md": "sha256:a372e2808481c24c969cee74daa1c77dcea30984aca15a985af471d810932b13",
       "reference/instruction-shortfall-review.md": "sha256:445d398f29d81662c2c82584b04d96cdf7ff23a3b758880f092a9cf0e286a703",
       "reference/knowledge/commands.md": "sha256:7861b2a75576a5ad96a9e01f8236cc5578f5bc106d85d56a6989e83b7ce806e3",
-      "reference/knowledge/serving-build.md": "sha256:51389e0ea154c66cd67bfc9fe836f05d427d91cf6acfa1c1d0ad55a53fdd7517",
+      "reference/knowledge/serving-build.md": "sha256:79a1761a40073452f21a7fb4927a350ea1b9988b4fe3899cc47b2995b9028ea1",
       "reference/knowledge/use.md": "sha256:feb043b8a547edd5349bab15c7076b38ea26c959571946b9cb3f3e739768b453",
       "reference/message-handover.md": "sha256:12f9b61c2bf425072d2de5cae97279cefbf5b8d10a12751964c00489d51d22dc",
       "reference/refused-write.md": "sha256:83d69507881a091ffbaaa473a3deb5e9b87c86593df19ce16067dbd0bc9e7fb0",

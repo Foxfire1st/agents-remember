@@ -332,9 +332,15 @@ const REPLY_TAIL = 200
 const TURN_ENDS = { turn_completed: 'finished', turn_failed: 'failed', turn_canceled: 'cancelled' }
 // agent-create and agent-send: how long an agent with tool servers is given between the opening
 // of its session and a message, and what makes the first message's id out of the idempotency
-// key. The build's tool server had answered its tool list 2.2 s after the creation of one agent,
-// 3.2 s with three agents created at once and 5.3 s with six (261001-PNT master pass, 2026-10-02).
-const TOOL_SERVER_START_MS = 6000
+// key. The time is what the first thread of a role agent needs: its forwarder starts the role
+// agent's tool server, and the server had answered its tool list at the latest 4.4 s after the
+// forwarder's start. That is the latest of runs with one, three and six role agents started at
+// once, on compiled and on uncompiled bytecode, on an idle machine of 20 processors and beside
+// eight processes that compute without pause; the time is that figure rounded up to the next
+// second. A harness starts the forwarder 0.1 s after its own start. It does not cover a slower or
+// busier machine: a turn that begins before the server has answered has no AR tools at its
+// start, and they appear during the turn, once the server has answered.
+const TOOL_SERVER_START_MS = 5000
 const FIRST_MESSAGE_SUFFIX = ':first-message'
 // Standard output carries the reply and nothing else: the client's log lines, and anything a
 // command or a package prints through the console, go to standard error.

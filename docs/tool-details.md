@@ -9,14 +9,16 @@ this one place, `docs/tool-details.md`, in both layouts.
 ## `server_info`
 
 Report the resolved configuration of this tool server: the build, the roots, the allowed
-repositories, the build state of the running servers, and, on a tool server that a role start
-launched, the tool server name and the agent binding. It does not list the tools.
+repositories, the way the calling thread is served, the build state of the
+running servers, and, on the tool server of a role agent, the tool server name and the agent
+binding. It does not list the tools.
 
 Arguments: none.
 
 Answer fields:
 
-- `ok`, `server` (this package's own name), `version`, `transport`;
+- `ok`, `server` (this package's own name), `version`, `transport` (`stdio`, also for a thread
+  that a seat server serves);
 - `configPath`, `coordinationRoot`, `workspaceRoot`, `transcriptRoot`;
 - `allowedRepoIds`: the configured repositories;
 - `unusedSettingsKeys`: the settings keys that the files hold and that nothing reads;
@@ -36,11 +38,25 @@ Answer fields:
 - `buildCurrentness`: the loaded Python code compared with the files at its package root: `mode`
   (`installed` or `checkout`), `state` (`current`, `stale` or `unknown`), `loadedDigest`,
   `installedDigest`, `firstSeenAt`, `reason` and `remedy`;
+- `serving`: the process that answers the call, in `pid`, and the way it serves the thread that
+  called, in `way`:
+  - `seat server`: the seat server of a role agent, its one shared tool server, answers, and the
+    thread reaches it through a forwarder. `socket` is the path of its
+    socket, and `sessions` is the number of tool sessions that are open on it at the call;
+  - `fallback`: a forwarder that could neither reach a seat server nor start one answers as a
+    tool server itself. `reason` tells the cause, in at most 400 characters;
+  - `own server`: a tool server that a harness or a user started with the command of the tool
+    server answers;
 - `runningServers`: a compact summary of live tool servers and dashboards registered on the
   coordination root: `count`, `staleCount`, `roles` (counts by role), and `recent` (at most the
   five most recent entries, each with `pid`, `role`, `loadedDigest`, `startedAt`, and `state`).
-  The full per-server inventory remains in the tool log detail file;
-- `toolServer` and `agentBinding`, only on a tool server that a role start launched.
+  The full per-server inventory remains in the tool log detail file. `role` is `mcp-seat` for a
+  seat server, `mcp-fallback` for a forwarder that serves its thread itself, `mcp` for another
+  tool server and `dashboard` for the dashboard's server. A role agent has one `mcp-seat` server
+  for each build that its threads are served with (two of one build when a thread starts after
+  `/run/user/<uid>` has gone, until the first of them has ended by itself), and one
+  `mcp-fallback` server for each thread that fell back;
+- `toolServer` and `agentBinding`, only on the tool server of a role agent.
 
 Operations: one (report). The call is read-only; it reflects the settings
 and runtime loaded at startup, and the modes of the user settings file and its
@@ -56,11 +72,17 @@ runs in the same way prints the same fact as one line on standard error.
 
 A tool server of an installed build can run Python code that is older than the installed files,
 for example after an upgrade of the package. Its `buildCurrentness.state` is then `stale`, and it
-refuses every call that publishes with the code `server-build-stale`. The refusal names both
-builds and says to restart or reconnect the tool server. The calls that publish are closeout,
-landing, sync and finalize, the writers of knowledge records and cards, the `task_doc` operations except
-`linkage_report`, `task_reopen`, and the `publish` action of `curator_coherence`. A read and a
-call with `dry_run=true` are answered.
+refuses every call that publishes with the code `server-build-stale`. The calls that publish are
+closeout, landing, sync and finalize, the writers of knowledge records and cards, the `task_doc`
+operations except `linkage_report`, `task_reopen`, and the `publish` action of
+`curator_coherence`. A read and a call with `dry_run=true` are answered.
+
+The refusal names both builds and says what to do before publishing: "Restart or reconnect this
+MCP server", or, when a seat server answers, "Reconnect the tool server in this thread, or reload
+the seat". A thread that connects again gets a seat server of the installed files. For a stale
+seat server, `currentness.remedy` of its entry in the full inventory says "Reconnect the tool
+server in this seat's threads, or reload the seat. This server ends by itself when its last thread
+has left."
 
 Refusals: none in the ordinary path — the call cannot fail on arguments
 (it takes none). A tool server that cannot read its own configuration refuses at

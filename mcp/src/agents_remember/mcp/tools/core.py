@@ -37,6 +37,7 @@ from agents_remember.serving.build_currentness import build_currentness
 from agents_remember.serving.server_registry import server_inventory
 
 from .. import SERVER_NAME, SERVER_VERSION
+from ..serving_way import registry_role, serving_way_payload
 from .base import TRANSPORT, _tool_payload
 
 
@@ -115,7 +116,7 @@ def server_info_payload(
     # The user's settings file or its folder, named only while it is open to writing, with
     # the user's two commands (MIK-R137 rule 5). The answer changes no mode and no byte.
     open_settings = open_user_settings_notice()
-    currentness = build_currentness(config, inspect_checkout=True)
+    currentness = build_currentness(config, inspect_checkout=True, role=registry_role())
     payload: dict[str, Any] = {
         "ok": True,
         "server": SERVER_NAME,
@@ -134,6 +135,7 @@ def server_info_payload(
         ),
         **({"openUserSettings": open_settings} if open_settings is not None else {}),
         "servingBuild": serving_build.model_dump(mode="json", exclude_none=True),
+        "serving": serving_way_payload().model_dump(mode="json", exclude_none=True),
         "buildCurrentness": (
             currentness.model_dump(mode="json", exclude_none=True)
             if currentness is not None

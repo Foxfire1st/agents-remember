@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 from typing import Literal
 
+import agents_remember
 import pytest
 from agents_remember.application.agent_binding import AGENT_ID_VARIABLE, AgentBinding
+from agents_remember.cli.paseo_launch import tool_server_definition
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.mcp import server as mcp_server
 from agents_remember.models.task_document_ref import TaskDocumentRef
@@ -471,3 +475,113 @@ def test_harness_root_pids_absent_proc_and_synthetic_proc_filtering(
         bindings.ProcessAncestor(pid=106, processStart="s106"),
     ]
     assert bindings.harness_root_pids("") == []
+
+
+def _forwarder_module() -> ModuleType:
+    """The forwarder as a harness runs it: loaded by its path, outside the product's packages."""
+
+    path = Path(agents_remember.__file__).resolve().parent / "mcp" / "seat" / "forwarder.py"
+    spec = importlib.util.spec_from_file_location("_ar_seat_forwarder_markers", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_harness_root_pids_excludes_seat_forwarder_and_detached_serve_processes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each marker keeps its own process out of the harness roots.
+
+    The command lines are the product's own: the launch's tool-server definition for the forwarder
+    and the forwarder's builder for the seat server. Each case is one where the process would be a
+    root without its marker, which the end of the test shows by taking each marker away.
+    """
+
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
+    monkeypatch.setattr(bindings, "PROC_ROOT", proc_root)
+    settings = tmp_path / "settings.json"
+    binding = AgentBinding(
+        agent_id=_AGENT_ID, role="worker", request_id=_REQUEST_ID, report_path="/tmp/report.md"
+    )
+    definition = tool_server_definition(settings, binding)
+    forwarder_command = [definition["command"], *definition["args"]]
+    forwarder = _forwarder_module()
+    seat = forwarder.Seat({"--seat": _AGENT_ID, "--config": str(settings)})
+    seat.path = str(tmp_path / "seat.sock")
+    server_command = forwarder.server_command(seat, 4)
+    seat_env = {"PASEO_AGENT_ID": _AGENT_ID}
+
+    # The harness root (kept) and the forwarder it started.
+    _write_proc_entry(
+        proc_root, 200, _FakeProc(ppid=1, start="s200", environ=seat_env, cmdline=["codex", "exec"])
+    )
+    _write_proc_entry(
+        proc_root,
+        201,
+        _FakeProc(ppid=200, start="s201", environ=seat_env, cmdline=forwarder_command),
+    )
+    # A forwarder whose parent does not carry the seat's variable, as a harness that keeps it from
+    # its own environment and gives it to the tool server: a root but for the forwarder's marker.
+    _write_proc_entry(
+        proc_root, 300, _FakeProc(ppid=1, start="s300", environ={}, cmdline=["node", "harness"])
+    )
+    _write_proc_entry(
+        proc_root,
+        301,
+        _FakeProc(ppid=300, start="s301", environ=seat_env, cmdline=forwarder_command),
+    )
+    # Detached seat servers, reparented to PID 1 and to a systemd --user subreaper: roots but for
+    # the seat server's marker.
+    _write_proc_entry(
+        proc_root, 202, _FakeProc(ppid=1, start="s202", environ=seat_env, cmdline=server_command)
+    )
+    _write_proc_entry(
+        proc_root, 55, _FakeProc(ppid=1, start="s55", environ={}, cmdline=["systemd", "--user"])
+    )
+    _write_proc_entry(
+        proc_root, 203, _FakeProc(ppid=55, start="s203", environ=seat_env, cmdline=server_command)
+    )
+
+    assert bindings.harness_root_pids(_AGENT_ID) == [
+        bindings.ProcessAncestor(pid=200, processStart="s200")
+    ]
+    markers = bindings._MCP_SERVER_CMDLINE_MARKERS
+    for taken, exposed in (
+        (b"agents_remember/mcp/seat/forwarder.py", [200, 301]),
+        (b"agents_remember/mcp/seat/serve.py", [200, 202, 203]),
+    ):
+        assert taken in markers
+        monkeypatch.setattr(
+            bindings, "_MCP_SERVER_CMDLINE_MARKERS", tuple(m for m in markers if m != taken)
+        )
+        roots = bindings.harness_root_pids(_AGENT_ID)
+        assert roots is not None
+        assert [root.pid for root in roots] == exposed
+    monkeypatch.setattr(bindings, "_MCP_SERVER_CMDLINE_MARKERS", markers)
+
+
+def test_detached_binding_record_serialization_keeps_plain_json_compatible(
+    world: McpRuntimeConfig,
+) -> None:
+    record_path = bindings.bindings_directory(world) / f"{os.getpid()}.json"
+    plain_cleanup = bindings.register_server_binding(world, binding_state="unbound")
+    try:
+        raw_plain = json.loads(record_path.read_text(encoding="utf-8"))
+        assert "detached" not in raw_plain
+        live_plain = bindings.live_server_bindings(world)
+        assert len(live_plain) == 1 and live_plain[0].detached is False
+    finally:
+        plain_cleanup()
+
+    detached_cleanup = bindings.register_server_binding(
+        world, binding_state="unbound", detached=True
+    )
+    try:
+        raw_detached = json.loads(record_path.read_text(encoding="utf-8"))
+        assert raw_detached["detached"] is True
+        live_detached = bindings.live_server_bindings(world)
+        assert len(live_detached) == 1 and live_detached[0].detached is True
+    finally:
+        detached_cleanup()

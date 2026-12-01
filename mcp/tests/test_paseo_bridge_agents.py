@@ -827,7 +827,7 @@ class AgentCommandScriptTests(unittest.TestCase):
             "id": AGENT_ID,
             "options": {"direction": "tail", "limit": 1},
         }
-        self.assertEqual(TOOL_SERVER_START_MS, 6000)
+        self.assertEqual(TOOL_SERVER_START_MS, 5000)
         with self.subTest("a new agent with tool servers: created, given the time, then sent to"):
             self.call("agent-create", payload)
             creation, *afterwards = self.recorded()

@@ -43,8 +43,9 @@ More folders appear when the product is used:
 | --- | --- | --- |
 | `<coordination-root>/logs/dashboard/` | the dashboard's state `daemon.json`, its log `dashboard.log`, the log of the start before as `dashboard.log.1`, and `ensure.lock` | `agents-remember dashboard --daemon` |
 | `<coordination-root>/logs/observer/` | the records the dashboard reads, among them `workspace/events.jsonl` | the product's own processes |
+| `<coordination-root>/logs/seat-serving.jsonl` | one JSON line for each [forwarder](../concepts.md#forwarder) that became a tool server itself and for each [thread](../concepts.md#thread) that came to a [seat server](../concepts.md#seat-server) after it had lost one. A line holds `at`, `seat` (the id of the role agent), `pid`, `way` (`fallback` or `seat server`), `build` and `reason`. The file keeps its newest 500 lines | the tool server that serves the thread |
 | `<coordination-root>/runtime/servers/<pid>.json` | one record for each running tool server and dashboard | each of those processes |
-| `<coordination-root>/runtime/server-bindings/<pid>.json` | one binding and process-ancestry record for each running MCP tool server; see [Server binding records](#server-binding-records) | each MCP tool server |
+| `<coordination-root>/runtime/server-bindings/<pid>.json` | one binding and process-ancestry record for each running MCP tool server and each [forwarder](../concepts.md#forwarder); see [Server binding records](#server-binding-records) | each MCP tool server and each forwarder |
 | `<coordination-root>/runtime/knowledge-index/` | the cache that `agents-remember knowledge-index` keeps when it is called with `--coordination-root <coordination-root>` | that command |
 | `<coordination-root>/runtime/review-answers/`, `runtime/review-memos/`, `runtime/changeset-ranges/` and `runtime/capture-indexes/` | what the product keeps for the review page: prepared answers, memos, the ranges of change sets and the indexes of kept comparisons | the product's own processes |
 | `<coordination-root>/controlplane/` | state that the product keeps between calls, among them `attention-notices.json` and the folder `lifecycle-enclosures/` | the product's own processes |
@@ -56,9 +57,14 @@ More folders appear when the product is used:
 ### Server binding records
 
 Each running MCP tool server writes one JSON file at
-`<coordination-root>/runtime/server-bindings/<pid>.json` before its transport loop starts. These
-files stand in their own directory rather than `<coordination-root>/runtime/servers/` so older
-builds reading server inventory continue to see the unchanged `<pid>.json` records there.
+`<coordination-root>/runtime/server-bindings/<pid>.json` before it starts serving. A
+[seat server](../concepts.md#seat-server) runs apart from the harness that started its first
+thread, so its parent is not that harness; its record says so with `"detached": true`. Each
+[forwarder](../concepts.md#forwarder) writes a record of its own under its own PID once its seat
+server has greeted it: the seat server's binding, with the forwarder's own parent and ancestry. It
+writes it again when it joins a new seat server. These files stand in their own directory rather
+than `<coordination-root>/runtime/servers/` so older builds reading server inventory continue to
+see the unchanged `<pid>.json` records there.
 
 Each record holds:
 
@@ -74,11 +80,16 @@ Each record holds:
   validation;
 - `binding`: for `bound` servers, `{agentId, requestId, role, sprintDocumentRef, masterDocumentRef,
   taskDocumentRef}` (`null` otherwise);
-- `unreadableReason`: for `unreadable` servers, the validation error message (`null` otherwise).
+- `unreadableReason`: for `unreadable` servers, the validation error message (`null` otherwise);
+- `detached`: `true` on a seat server's record. Other records leave the key out: a forwarder's, and
+  that of a tool server the harness runs itself.
 
-Each server removes its own file on normal exit through an idempotent cleanup hook. When readers
-list live binding records, they verify liveness against `pid` and `processStart` and unlink records
-belonging to exited or recycled processes.
+Each server and each forwarder removes its own file on normal exit through an idempotent cleanup
+hook. When readers list live binding records, they verify liveness against `pid` and
+`processStart` and unlink records belonging to exited or recycled processes. A role start's
+confirmation of a seat leaves detached records out of its checks of the harness: such a record
+neither confirms the seat nor counts against it, and the seat is confirmed on its forwarder's
+record.
 
 ## What `runtime_install` writes, removes and leaves
 
@@ -123,7 +134,9 @@ After the files, the call turns to the programs that run:
   dashboard under `runningServers` with `currentness`. Its `state` is `current` when the process
   runs the Python files that its package holds now, `stale` when those files changed after the
   process loaded them, and `unknown` when the two cannot be compared. For a stale tool server the
-  answer says "Restart or reconnect this MCP server."
+  answer says "Restart or reconnect this MCP server." For a stale
+  [seat server](../concepts.md#seat-server) it says "Reconnect the tool server in this seat's
+  threads, or reload the seat. This server ends by itself when its last thread has left."
 
 ## What the install does for the host
 
@@ -207,6 +220,30 @@ Agents Remember removes the folder when the enclosure's work has ended.
 
 The settings file and the user settings file stand under `XDG_CONFIG_HOME` when that variable is
 set.
+
+### The socket folder of the seat servers
+
+The [seat servers](../concepts.md#seat-server) of your user listen in one folder:
+`/run/user/<uid>/agents-remember/` when `/run/user/<uid>` is a folder that belongs to you, and
+`/tmp/agents-remember-<uid>/` otherwise. `<uid>` is the number of your user. No environment
+variable changes the place. A [forwarder](../concepts.md#forwarder) creates the folder with the
+mode 0700. It uses no folder that belongs to another user, that other users can open or that is
+a link; it then serves its thread itself. A forwarder also looks for its seat server in the other
+of the two folders, without creating it, and starts a seat server only in the folder named
+first. A role agent whose seat server started in `/tmp/agents-remember-<uid>/` therefore keeps it
+when `/run/user/<uid>` appears; when `/run/user/<uid>` goes, the socket goes with it, and the role
+agent has a second seat server in `/tmp/agents-remember-<uid>/` until the first one has ended.
+
+| File | What it is | Written by |
+| --- | --- | --- |
+| `<seat>.<build>.sock` | the socket of one seat server, with the mode 0600. `<seat>` is 20 hexadecimal digits made from the id of the role agent and the path of the settings file; `<build>` is the first 12 digits of the digest of the package's Python files | the seat server; it removes the file when it ends |
+| `<seat>.<build>.log` | what that seat server writes to its standard output and standard error. Once a minute the seat server looks at the file, and when it has grown over 1 MiB it keeps the last 64 KiB; between two looks the file can grow beyond that. A seat server that ends renames the file to `<seat>.<build>.<pid>.log`, with the number of its process, and removes that file when it has ended without an error | the seat server |
+| `lock` | the lock that one process at a time holds: a forwarder while it removes what dead seat servers left and starts a seat server, and a seat server while it removes its socket at its end. A seat server waits at most 5 seconds for the lock at its end and removes its socket without it after that | the forwarders and the seat servers |
+| `crashes.log` | the ends of the logs of seat servers that left their files behind, at most 64 KiB of each and 256 KiB in all | a forwarder, when it removes those files |
+
+A seat server that starts holds its socket under a name that ends in `.tmp` until it listens.
+A forwarder that starts a seat server first removes the socket and the log that a dead seat
+server left.
 
 ## Benchmarks
 

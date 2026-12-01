@@ -23,7 +23,7 @@ from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypeGuard, cast
 
 from agents_remember.application.agent_binding import TOOL_SERVER_NAME
 from agents_remember.application.master_architect_record import (
@@ -48,7 +48,9 @@ from agents_remember.cli.paseo_bridge import (
 from agents_remember.cli.paseo_catalog import LaunchSelectionRefused
 from agents_remember.cli.paseo_catalog import settings_role_launch as qualified_launch
 from agents_remember.cli.paseo_launch import (
+    PLANNED_SERVING,
     launching_source_root,
+    planned_serving,
     tool_server_definition,
 )
 from agents_remember.cli.paseo_seat_policy import preapproval_policy
@@ -77,8 +79,13 @@ PROVENANCE_SCHEMA = "ar-explainer-seat-provenance/v1"
 
 @dataclass(frozen=True)
 class _ExplainerServerBinding:
-    """Adapter supplying the explainer launch environment to :func:`tool_server_definition`."""
+    """Adapter supplying the explainer's seat and launch environment to :func:`tool_server_definition`.
 
+    The explainer seat has no binding of the ordinary kind; its agent id is the identity under
+    which its forwarders find its one server.
+    """
+
+    agent_id: str
     env: dict[str, str]
 
     def environment(self) -> dict[str, str]:
@@ -287,6 +294,59 @@ def _write_provenance(workspace: Path, provenance: Mapping[str, Any]) -> None:
         atomic_write_text(target, json.dumps(dict(provenance), indent=2, sort_keys=True) + "\n")
 
 
+_NO_CREATION_RECORD = (
+    "the host already held this seat and reports no tool-server definition, and no provenance "
+    "of the seat's creation names its command"
+)
+_NOT_THIS_PRODUCTS_COMMAND = (
+    "the seat's creation recorded a command that is neither this product's forwarder nor its "
+    "plain server"
+)
+
+
+def _is_command(value: object) -> TypeGuard[list[str]]:
+    return isinstance(value, list) and bool(value) and all(isinstance(part, str) for part in value)
+
+
+def _creation_tool_server(record: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
+    """The tool server a seat's record names with the command it was created with, if it does.
+
+    A record this host holds in memory can be a cancel's or a resume's state of a seat it did not
+    create (the seat's id and a flag), with no tool server in it: that record names no command.
+    """
+
+    created = (record or {}).get("toolServer")
+    if isinstance(created, Mapping) and _is_command(created.get("command")):
+        return created
+    return None
+
+
+def _created_tool_server(server: Mapping[str, Any]) -> dict[str, Any]:
+    """The tool server of a seat this call created: the definition it was created with."""
+
+    return {
+        "name": SERVER_NAME,
+        "plannedServing": PLANNED_SERVING,
+        "command": [server["command"], *server["args"]],
+        "pythonpath": server["env"].get("PYTHONPATH", ""),
+        "sourceRoot": launching_source_root().as_posix(),
+    }
+
+
+def _read_provenance(workspace: Path, agent_id: str) -> Mapping[str, Any] | None:
+    """The provenance a seat's creation wrote in its workspace, when it names this seat."""
+
+    target = workspace / INSTRUCTIONS_DIRECTORY / PROVENANCE_FILE
+    try:
+        guard_explainer_path(target, root=workspace.parent, label="explainer seat provenance")
+        recorded = json.loads(target.read_text(encoding="utf-8"))
+    except (PathRefused, OSError, ValueError):
+        return None
+    if not isinstance(recorded, dict) or recorded.get("agentId") != agent_id:
+        return None
+    return recorded
+
+
 def _resume_payload(config: McpRuntimeConfig, agent_id: str, repository_id: str) -> dict[str, Any]:
     """The resume call's payload: the seat's id, plus the settings role's model/effort/mode."""
 
@@ -394,7 +454,7 @@ class PaseoExplainerHost:
             coordination_root=self._config.coordination_root,
         )
         server = tool_server_definition(
-            self._config.config_path, cast("Any", _ExplainerServerBinding(launch_env))
+            self._config.config_path, cast("Any", _ExplainerServerBinding(agent_id, launch_env))
         )
         create: dict[str, Any] = {
             "agentId": agent_id,
@@ -515,16 +575,51 @@ class PaseoExplainerHost:
                 "mode": {"value": stated.get("modeId"), "source": "host report"},
             },
             "extraArgs": dict(options.get("extraArgs") or {}),
-            "toolServer": {
-                "name": SERVER_NAME,
-                "command": [server["command"], *server["args"]],
-                "pythonpath": server["env"].get("PYTHONPATH", ""),
-                "sourceRoot": launching_source_root().as_posix(),
-            },
+            "toolServer": (
+                self._held_tool_server(agent_id, workspace, server)
+                if adopted
+                else _created_tool_server(server)
+            ),
         }
         self._provenance[agent_id] = provenance
         _write_provenance(workspace, provenance)
         return provenance
+
+    def _held_tool_server(
+        self, agent_id: str, workspace: Path, requested: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """The tool server of a seat the host already held, as the seat's creation recorded it.
+
+        The host keeps the definition it created the seat with and reports none of it, so this
+        call's definition is not the seat's. The seat's own provenance names the command it was
+        created with: the record this host holds when that one names it, else the record of the
+        seat's creation on disk. Without either the plan is unknown, and the requested command
+        stands beside it.
+        """
+
+        created = _creation_tool_server(self._provenance.get(agent_id)) or _creation_tool_server(
+            _read_provenance(workspace, agent_id)
+        )
+        if created is not None:
+            command = created["command"]
+            plan = planned_serving(command)
+            return {
+                "name": SERVER_NAME,
+                "plannedServing": plan,
+                **(
+                    {"plannedServingReason": _NOT_THIS_PRODUCTS_COMMAND}
+                    if plan == "unknown"
+                    else {}
+                ),
+                "command": command,
+                **{key: created[key] for key in ("pythonpath", "sourceRoot") if key in created},
+            }
+        return {
+            "name": SERVER_NAME,
+            "plannedServing": "unknown",
+            "plannedServingReason": _NO_CREATION_RECORD,
+            "requestedCommand": [requested["command"], *requested["args"]],
+        }
 
     def send(self, agent_id: str, text: str, *, message_id: str | None = None) -> dict[str, Any]:
         resolved_id = message_id or str(uuid.uuid4())

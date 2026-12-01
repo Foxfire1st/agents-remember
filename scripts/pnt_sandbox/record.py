@@ -9,6 +9,14 @@ by start time, command line, working directory and boot; the supervisor by its c
 by its own environment naming this home. A Paseo record that fails this is stale and is deleted
 before any runtime command reads it. What the records do not name is looked for as well: a
 dashboard or a supervisor of this sandbox that runs unrecorded is reported, never signalled.
+
+A seat's tool server has no record at all. A forwarder of the seat starts it in a session of its
+own, and it ends itself when it has been idle. It is looked for over all processes. A command line
+proves nothing by itself, so a server is taken for one of this sandbox's only when both hold: its
+command line is the one a forwarder starts (an interpreter, ``-P``, the server's entry file and its
+options) on this sandbox's settings file, and the process listens on the socket that entry binds
+under the process's own id beside the socket its options name. A process whose command line names
+the entry and this settings file but that is not shown so is reported, never signalled.
 """
 
 from __future__ import annotations
@@ -28,6 +36,7 @@ from .procfs import (
     lineage,
     port_holders,
     read_identity,
+    unix_listeners,
     working_directory,
 )
 
@@ -36,6 +45,13 @@ PASEO_PROCESS_RECORD = "paseo.pid"
 SUPERVISOR_COMMAND = "Paseo Supervisor"
 PASEO_HOME_VARIABLE = "PASEO_HOME"
 DASHBOARD_COMMAND = ("agents_remember.cli", "dashboard", "--config")
+# The last parts of the path of a seat server's entry file; the options a forwarder gives it and
+# the one its usage adds; the names its socket and the socket it binds first end with.
+SEAT_SERVER_ENTRY = ("mcp", "seat", "serve.py")
+SEAT_SERVER_REQUIRED = ("--config", "--seat", "--socket", "--alive-fd")
+SEAT_SERVER_OPTIONAL = ("--idle-seconds",)
+SEAT_SOCKET_SUFFIX = ".sock"
+SEAT_BINDING_SUFFIX = ".tmp"
 
 
 def read_record(layout: SandboxLayout) -> dict[str, Any]:
@@ -106,6 +122,68 @@ def unrecorded_dashboards(layout: SandboxLayout, known: ProcessIdentity | None) 
         for pid in _process_ids()
         if (known is None or pid != known.pid) and is_sandbox_dashboard(pid, layout)
     ]
+
+
+def _seat_server_options(argv: tuple[str, ...]) -> dict[str, str] | None:
+    """The options of a command line shaped as a forwarder starts a seat's server, else ``None``."""
+    if len(argv) < 3 or argv[1] != "-P" or Path(argv[2]).parts[-3:] != SEAT_SERVER_ENTRY:
+        return None
+    pairs = argv[3:]
+    options = dict(zip(pairs[0::2], pairs[1::2], strict=False))
+    known = {*SEAT_SERVER_REQUIRED, *SEAT_SERVER_OPTIONAL}
+    if len(pairs) % 2 or len(options) * 2 != len(pairs) or not set(options) <= known:
+        return None
+    return options if all(name in options for name in SEAT_SERVER_REQUIRED) else None
+
+
+def _names_entry_and_settings(argv: tuple[str, ...], settings: Path) -> bool:
+    """Whether a command line names a seat server's entry file and, after it, ``settings``."""
+    for index, part in enumerate(argv):
+        if Path(part).parts[-len(SEAT_SERVER_ENTRY) :] == SEAT_SERVER_ENTRY:
+            return any(Path(later).resolve() == settings for later in argv[index + 1 :])
+    return False
+
+
+def _listens_as_seat_server(identity: ProcessIdentity, options: dict[str, str]) -> bool:
+    """Whether the process listens on the socket the entry binds under its own id."""
+    socket = options["--socket"]
+    if not socket.endswith(SEAT_SOCKET_SUFFIX):
+        return False
+    bound = f"{socket[: -len(SEAT_SOCKET_SUFFIX)]}.{identity.pid}{SEAT_BINDING_SUFFIX}"
+    return bound in unix_listeners(identity.pid)
+
+
+@dataclass(frozen=True)
+class SeatServers:
+    """The seat servers of a sandbox, and the processes that only look like one."""
+
+    proven: list[ProcessIdentity]
+    unproven: list[ProcessIdentity]
+
+
+def seat_servers(layout: SandboxLayout) -> SeatServers:
+    """The running tool servers of this sandbox's seats, looked for over all processes.
+
+    ``proven`` are shown to be such servers by command line and listening socket; ``unproven``
+    name the server's entry file and this sandbox's settings file and are not shown so.
+    """
+    settings = layout.settings_file.resolve()
+    proven: list[ProcessIdentity] = []
+    unproven: list[ProcessIdentity] = []
+    for pid in _process_ids():
+        identity = read_identity(pid)
+        if identity is None or not _names_entry_and_settings(identity.argv, settings):
+            continue
+        options = _seat_server_options(identity.argv)
+        if (
+            options is not None
+            and Path(options["--config"]).resolve() == settings
+            and _listens_as_seat_server(identity, options)
+        ):
+            proven.append(identity)
+        else:
+            unproven.append(identity)
+    return SeatServers(proven, unproven)
 
 
 def paseo_record_pid(home: Path) -> int | None:

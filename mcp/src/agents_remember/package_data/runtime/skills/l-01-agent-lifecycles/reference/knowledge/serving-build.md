@@ -8,6 +8,8 @@ Prefer the mounted `knowledge_write` tool. Before a command-line interface (CLI)
 
 Obtain the original interpreter from `toolServer.command[0]` in the role-launch receipt, or from `command` in the selected server's startup definition. Preserve that spelling. The resolved `servingBuild.pythonExecutable` may follow a virtual-environment symbolic link to an interpreter without its dependencies.
 
+The rest of a seat's launch command starts a forwarder, not the server. The server that answers runs on the same interpreter: the seat's one server, or the forwarder itself after a fallback. `server_info.serving` names which and its process; `servingBuild` is that process's build.
+
 If the admitted launch command is unavailable, report that the CLI binding is unavailable. Do not infer it from the resolved path or install another build.
 
 Fill these values from the launch and starting `server_info`, then print the CLI identity:
@@ -23,6 +25,8 @@ PYTHONPATH="$AR_SERVING_PARENT" "$AR_SERVING_PYTHON" -P -c \
 ## Compare the identity and invoke commands
 
 Compare `version`, `sourceDigest`, `packageRoot`, `pythonExecutable` and `commit` with the starting stamp before using this CLI to decide or write. A missing identity or mismatch does not establish the serving build. Report it and use the mounted tool when that tool admits the operation. Keep an unreported commit unknown; never call it a verified clean checkout.
+
+A seat's server that is lost is replaced by a server of the files installed at that moment. Call `server_info` again directly before a deciding run or write; a `sourceDigest` that differs from the starting stamp is a mismatch.
 
 Use the same interpreter and explicit package path for public CLI commands:
 

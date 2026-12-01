@@ -97,7 +97,7 @@ that asks before a write can tell the reads apart.
 
 | Tool | Purpose | Main arguments |
 | --- | --- | --- |
-| `server_info` | Report the resolved configuration: the build, the roots, the allowed repositories, the build state of the running tool servers and dashboards, and, on a tool server that a role start launched, the tool server name and the agent binding. It does not list the tools. | none |
+| `server_info` | Report the resolved configuration: the build, the roots, the allowed repositories, the way the calling [thread](../concepts.md#thread) is served, a summary of the running tool servers and dashboards (how many run, how many run an old build, how many of each role, and the newest five, with the whole list in the call's record), and, on the tool server of a role agent, the tool server name and the agent binding. It does not list the tools. | none |
 | `context_packet` | Where the caller works and what needs action: the roots, the task, action lines only when needed, the serving build commit and the pair's two commits. | `repo_id`, `include_drift=false`, `include_freshness=false`, `task_context` for a task |
 | `read_ar_files` | Name which knowledge governs up to 20 paths. Compact replies keep each path, its existence and card status where applicable, and the `brief` pointer and saved freshness where available. When space permits, the reply can also give the governing card's memory-worktree location, record counts by state, action-asking records by ID, kind, state and card heading, and overviews once per call, nearest first. `openWeaknesses` and `dependentDocuments` count items per path when shown and are omitted at zero. For eligible files with recorded knowledge, a fuller short answer of the file's [brief](../concepts.md#brief) can include rule titles, state, proof, anchors and text, open weaknesses with their sentence, standing documents and families as space permits. The answer points to the brief for omitted content and reports whether a saved brief is missing, older or of unknown freshness. The next write covering the file or folder renews it. Read source, card and overview text with your own tools. | `repo_id`, `files` (a list of paths), `task_context` for a task |
 | `runtime_install` | Install or refresh the files that the package owns in the coordination root; safe to run again. The install mirrors the packaged documentation into `<coordination-root>/docs/`, creates the folders for tasks, memory repositories, worktrees, notes and logs, and creates `<workspace-root>/.agents-remember/role-executions/`. Leftover provider folders from earlier installations are reported without reading or deleting them; `agents-remember removed-stores` removes them. The tool server serves the skills as resources from the package. The `host` part installs or updates the host that the `paseoRuntime` block of the settings file names and reports the outcome and an owed restart; the install never writes that block, names a missing block and never restarts a running host. With `dry_run=true` the install changes nothing. **Preserves** user data (`<coordination-root>/memory-repos/`) and **replaces** the managed documentation (`<coordination-root>/docs/`). `experiment` selects an experimental install for one call and is never a setting. | `dry_run=false`, `include_benchmarks=false`, `experiment`, `reconcile_shared_held_stores=false` |
@@ -760,13 +760,28 @@ The whole result, in the file that `log` names, also holds `preparation`, `paren
 `reportPath`, the `choices` of the launch, `taskDocumentFiles` and `secondCopyLoaded`.
 
 A role agent that the host runs receives the tools of its role once, from the tool server
-`agents-remember-task` that the start launches for it. `secondCopyLoaded` says whether a second
-copy of the tools may also be loaded, and the start's answer and the dashboard carry a `warning`
-that names the old registration and says to remove it. The finding follows the start's receipt: a
-Claude launch records the rule the host applies, and a launch over ACP records that the session is
-given the request's servers alone, so neither warns. A launch with no such record warns, because
-the harness may load its own registration beside the task server. The start changes no
-configuration file of the user or of the host for this.
+`agents-remember-task` that the start gives it. `secondCopyLoaded` says whether the role agent's
+harness may also load a second copy of the tools, and the start's answer and the dashboard carry a
+`warning` that names the old registration and says to remove it. The finding follows the start's
+receipt: a Claude launch records the rule the host applies, and a launch over ACP records that the
+session is given the request's servers alone, so neither warns. A launch with no such record warns,
+because the harness may load its own registration beside the task server. The start changes no
+configuration file of the user or of the harness for this.
+
+The harness of the role agent starts `agents-remember-task` as a
+[forwarder](../concepts.md#forwarder) for each of its threads, and every forwarder joins the
+role agent's one [seat server](../concepts.md#seat-server). When that seat server is lost, the
+forwarder starts or joins another and opens the tool session again by itself, and the next call
+is answered. A call that the loss met gets an MCP error in place of a tool answer:
+
+| Code | What it says | What the caller does |
+| --- | --- | --- |
+| `-32001` | the seat server was lost while the call ran; the outcome of the call is not known, and it may have run | check the result before calling again |
+| `-32002` | no seat server could be reached or started; the call was not sent | call again |
+| `-32003` | the seat server runs a build that this thread's forwarder cannot talk to; the call was not sent | reload the role agent |
+
+After a seat server of another build took the thread over, the forwarder also tells the harness
+that the list of tools may have changed.
 
 ### Messages
 

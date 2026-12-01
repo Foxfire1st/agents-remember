@@ -479,8 +479,10 @@ The [settings reference](reference/settings-json.md) lists the keys of `settings
 
 The dashboard starts every seat, the first Bootstrap included. Agents Remember registers no tool
 server in a harness: each start hands the host one bound `agents-remember-task` server that serves
-exactly that role's tools. The tool server serves the skill `l-01-agent-lifecycles`, which holds
-the instructions of the roles, from its package.
+exactly that role's tools, unless the seat's provider takes no tool servers. That server is a
+forwarder: it joins the one tool server of its seat, and when it can neither join nor start that
+server, it serves its thread with the plain tool server itself. The tool server serves the skill
+`l-01-agent-lifecycles`, which holds the instructions of the roles, from its package.
 
 The role launcher's Bootstrap start begins the setup. It prepares the coordination root and writes
 the host block `paseoRuntime` into the [settings file](concepts.md#settings-file),
