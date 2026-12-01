@@ -202,6 +202,19 @@ def _append_answer_line(
     )
 
 
+def _without_repeated_enclosure(args: dict[str, Any]) -> dict[str, Any]:
+    """``args`` without an ``enclosure_path`` that repeats ``contract_path`` byte for byte.
+
+    The rule of ``landing_answer_shapes._strip_redundant_answer_addresses``: no tool takes
+    ``enclosure_path`` as an argument, so the repeat carries nothing the next call needs.
+    """
+
+    enclosure = args.get("enclosure_path")
+    if isinstance(enclosure, str) and enclosure == args.get("contract_path"):
+        return {key: value for key, value in args.items() if key != "enclosure_path"}
+    return args
+
+
 def _apply_answer_guard(
     answer: dict[str, Any],
     *,
@@ -461,14 +474,15 @@ def complete_tool_response(
     raw_next_step = answer.pop("nextStep", None)
     next_value = next_from_next_step(raw_next_step if isinstance(raw_next_step, dict) else None)
     if next_value is not None:
-        if (
-            isinstance(next_value.get("args"), dict)
-            and answer.get("nextArgs") == next_value["args"]
-        ):
+        if isinstance(next_value.get("args"), dict) and answer.get(
+            "nextArgs"
+        ) == _without_repeated_enclosure(next_value["args"]):
             # The derived ``next`` repeats the top-level next-step address
             # the role-launch flow reads; the copy in ``next`` goes and the
             # actionable ``nextArgs`` stays, so a deep-root refusal still
-            # fits its bound with its blockers.
+            # fits its bound with its blockers. An ``enclosure_path`` that
+            # repeats ``contract_path`` is the same address, which the
+            # top-level ``nextArgs`` already lost to the shaping stripper.
             del next_value["args"]
         answer["next"] = next_value
     answer_tokens = count_response_tokens(answer)

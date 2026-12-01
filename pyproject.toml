@@ -373,7 +373,8 @@ minversion = "9.0"
 # (lines/bytes). These runs measure the stated shapes, not a speedup.
 # No new support file or whole-suite runtime claim. Both over-budget
 # refusal directions remain enforced; only the declared rail moves.
-unit_case_budget = 10000
+# 2026-12-01 -- unit 10000 -> 10500: main 66a84d13 collects 10013 unit cases; every case added since the last count under 10000 belongs in the unit lane.
+unit_case_budget = 10500
 integration_case_budget = 2000
 
 # The single declaration of where the suite lives. `code_quality/check.py` reads this

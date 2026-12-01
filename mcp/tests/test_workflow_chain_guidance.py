@@ -161,21 +161,29 @@ class WorkflowChainTests(unittest.TestCase):
         """`T54`: guidance must name the response's own place, on every channel it uses."""
 
         own = self.observation.world.contract.resolve()
-        checked = 0
         for hop in self.observation.hops:
+            named = 0
             for channel, args in hop.channels:
                 for key in ("contract_path", "enclosure_path", "contractPath", "enclosurePath"):
                     path = args.get(key)
                     if not path:
                         continue
-                    checked += 1
+                    named += 1
                     self.assertTrue(
                         _names_same_place(str(path), own),
                         f"{hop.tool}'s {channel} guidance named {path}, not this task's {own}",
                     )
-        self.assertGreaterEqual(
-            checked, len(self.observation.hops), "no guidance channel carried a path at all"
-        )
+            # Per hop, not a count over the walk: a total of path keys was met by one answer that
+            # repeated its contract under two keys, while another hop could lose its path unseen.
+            publishes = hop.top_next_tool is not None or (
+                hop.emitted_next is not None and hop.emitted_next.nextTool is not None
+            )
+            if publishes:
+                self.assertGreaterEqual(
+                    named,
+                    1,
+                    f"{hop.tool} publishes a next step but names no contract on any channel",
+                )
 
     def test_a_concurrent_siblings_guidance_never_reaches_this_task(self) -> None:
         """A sibling's addressed contract yields its own hint and cannot redirect this response.

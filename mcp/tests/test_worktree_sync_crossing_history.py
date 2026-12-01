@@ -23,6 +23,7 @@ from agents_remember.worktrees.sync_transaction_authority import side_record
 from agents_remember.worktrees.sync_transaction_git import (
     SyncKnowledgeValidationError,
     continue_side_merge,
+    park_stash_message,
     park_worktree_wip,
     path_fingerprint,
     start_side_merge,
@@ -368,7 +369,10 @@ def test_post_commit_memory_restore_conflict_has_no_crossing_history(tmp_path: P
     assert side is not None
     write(fixture.memory, {"other.txt": "Parked bytes for the incoming path.\n"})
     git(fixture.memory, "add", "--", "other.txt")
-    stash = park_worktree_wip(side, message="Parked memory")
+    # The sync's own park message: since two syncs may share a stash stack, a restore re-applies
+    # only an entry whose subject names this side, task and contract.
+    message = park_stash_message("memory", fixture.record.taskId, fixture.record.contractPath)
+    stash = park_worktree_wip(side, message=message)
     parked = side.model_copy(update={"wipState": "parked", "wipStash": stash})
     record = fixture.record.model_copy(update={"memory": parked})
     fixture.store.write(record)

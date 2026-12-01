@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -87,6 +88,10 @@ def test_archive_renews_predecessor_read_on_every_recovery(recovery_world, recov
 def test_retryable_empty_seat_tool_answer_preserves_same_request():
     world = registered_support.RegisteredRoleToolTests()
     world.setUp()
+    # A bound role agent starts the seat; a tool server outside AR starts nothing (INV-85VB61).
+    caller = patch.dict(os.environ, world.architect.environment())
+    caller.start()
+    world.addCleanup(caller.stop)
     try:
         catalog = json.loads(json.dumps(step_up_support.LAUNCH_CATALOG))
         catalog["providers"][0]["models"].append(
