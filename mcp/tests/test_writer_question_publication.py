@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pytest
 from agents_remember.application.knowledge_writer import (
@@ -424,3 +427,118 @@ def test_waiting_question_writer_prepares_after_failed_batch_rollback(
         *before,
         "[foreign] kept after rollback",
     ]
+
+
+@dataclass(frozen=True)
+class _TwoProcessRun:
+    """What both forked writers share: the port, the task file and the cross-process signals."""
+
+    port: TaskDocOpenQuestions
+    path: Path
+    a_holds: Any
+    b_excluded: Any
+    b_finished: Any
+    outcomes: Path
+
+    def record(self, name: str, outcome: dict[str, object]) -> None:
+        (self.outcomes / f"{name}.json").write_text(json.dumps(outcome), encoding="utf-8")
+
+    def outcome(self, name: str) -> dict[str, Any]:
+        return json.loads((self.outcomes / f"{name}.json").read_text(encoding="utf-8"))
+
+
+def _process_a_fails_and_rolls_back(run: _TwoProcessRun) -> None:
+    """Process A: a batch whose copy refresh fails while process B waits on the same lock."""
+    outcome: dict[str, object] = {}
+    entered = []
+    original_publish = task_doc_publication.publish_task_doc_transaction_and_refresh
+
+    def counted_publish(transaction):
+        entered.append(transaction)
+        return original_publish(transaction)
+
+    def fail_refresh(*_args, **_kwargs):
+        written = run.path.read_bytes()
+        nested = task_doc_tool(
+            run.port.config,
+            TaskDocTarget(
+                run.port.repo_id, contract_path=str(run.port.contract_path), slug="99_leaf"
+            ),
+            operation="put_open_question",
+            edit=TaskDocEdit(fields={"key": "[nested]", "text": "[nested] inside A"}),
+            call=TaskDocCall(),
+        )
+        outcome["nested"] = {"code": nested.get("code"), "publications": len(entered)}
+        outcome["nestedLeftBytes"] = run.path.read_bytes() == written
+        run.a_holds.set()
+        outcome["bExcludedSeen"] = run.b_excluded.wait(HANG_GUARD_SECONDS)
+        outcome["bFinishedWhileHeld"] = run.b_finished.is_set()
+        raise OSError("A's copy refresh fails while B waits on the repository lock")
+
+    # The forked child exits after this function, so its patches never need undoing.
+    patch = pytest.MonkeyPatch()
+    patch.setattr(task_doc_publication, "publish_task_doc_transaction_and_refresh", counted_publish)
+    patch.setattr(task_doc_publication, "refresh_task_document_copies", fail_refresh)
+    outcome["refusal"] = run.port.append_many([("[own]", "[own] changed"), ("[a]", "[a] new")])
+    outcome["activeAfter"] = task_doc_publication._publication_active.get()
+    run.record("a", outcome)
+
+
+def _process_b_waits_then_publishes(run: _TwoProcessRun) -> None:
+    """Process B: the same repository's lock is held by A, so B waits and reads after A's restore."""
+    outcome: dict[str, object] = {}
+    native_lock = task_doc_publication.exclusive_file_lock
+
+    @contextmanager
+    def observe_lock(resource_path: Path, resource: str) -> Iterator[None]:
+        if "excludedByA" not in outcome:
+            lease = try_file_lease(resource_path, resource)
+            outcome["excludedByA"] = lease is None
+            if lease is not None:
+                lease.close()
+            run.b_excluded.set()
+            with native_lock(resource_path, resource):
+                outcome["readAtEntry"] = json.loads(run.path.read_bytes())["openQuestions"]
+                yield
+            return
+        with native_lock(resource_path, resource):
+            yield
+
+    pytest.MonkeyPatch().setattr(task_doc_publication, "exclusive_file_lock", observe_lock)
+    outcome["result"] = run.port.append("[foreign]", "[foreign] published by B")
+    run.record("b", outcome)
+    run.b_finished.set()
+
+
+def test_second_process_waits_through_first_process_rollback_then_publishes(
+    tmp_path: Path,
+) -> None:
+    port, path = setup_port(tmp_path / "questions")
+    assert port.append("[own]", "[own] original") is None
+    before = json.loads(path.read_bytes())["openQuestions"]
+    context = multiprocessing.get_context("fork")
+    outcomes = tmp_path / "outcomes"
+    outcomes.mkdir()
+    run = _TwoProcessRun(port, path, context.Event(), context.Event(), context.Event(), outcomes)
+    process_a = context.Process(target=_process_a_fails_and_rolls_back, args=(run,))
+    process_a.start()
+    assert run.a_holds.wait(HANG_GUARD_SECONDS), "A never reached its failing refresh"
+    process_b = context.Process(target=_process_b_waits_then_publishes, args=(run,))
+    process_b.start()
+    for process in (process_a, process_b):
+        process.join(HANG_GUARD_SECONDS)
+    assert [process_a.exitcode, process_b.exitcode] == [0, 0]
+    a, b = run.outcome("a"), run.outcome("b")
+    # A's nested publication refused at the call boundary: no second transaction was entered
+    # and the task file kept A's own uncommitted candidate bytes.
+    assert a["nested"] == {"code": "task-document-publication-in-progress", "publications": 1}
+    assert a["nestedLeftBytes"] is True
+    # B was excluded by A's lock from another process and was still waiting when A failed.
+    assert a["bExcludedSeen"] is True and b["excludedByA"] is True
+    assert a["bFinishedWhileHeld"] is False
+    assert "A's copy refresh fails" in str(a["refusal"])
+    assert a["activeAfter"] is False
+    # B entered after A's rollback: it read the restored list, then published its question.
+    assert b["readAtEntry"] == before
+    assert b["result"] is None
+    assert json.loads(path.read_bytes())["openQuestions"] == [*before, "[foreign] published by B"]
