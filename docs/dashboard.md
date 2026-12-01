@@ -124,7 +124,7 @@ mode the start takes when you choose none, with that same source; its hover text
 
 | Control | Accessible name | What it offers | When it shows |
 | --- | --- | --- | --- |
-| Role | "Role" | "Architect", "Investigator", "Orchestrator", "Manager", "Worker", "Consolidator", "Reviewer", "Curator". The launcher opens on "Architect". | Always. |
+| Role | "Role" | "Architect", "Bootstrap", "Investigator", "Orchestrator", "Manager", "Worker", "Consolidator", "Reviewer", "Curator". The launcher opens on "Architect". | Always. |
 | Sprint | "AR sprint" | The sprint documents, and "No sprint" for a master that no sprint commands. | For Orchestrator, Manager, Worker, Consolidator, Reviewer and Curator. |
 | Master | "AR master" | The masters of the chosen sprint, or, while "No sprint" is chosen, the masters that no sprint commands; "Select master…", or "No linked masters". | For Manager, Worker, Consolidator, Reviewer and Curator. |
 | Task | "AR task" | The tasks of the chosen master; "Select task…", or "No leaf tasks". | For Worker, Consolidator, Reviewer and Curator, after a master is chosen. |
@@ -138,8 +138,16 @@ mode the start takes when you choose none, with that same source; its hover text
 
 Some texts of the dashboard say "leaf" for a [task](concepts.md#task), for example "No leaf tasks".
 
-The launcher offers eight roles. Bootstrap is not among them. [Roles](roles.md) describes each
-role and the document it works on.
+The launcher offers nine roles, the Bootstrap included. Bootstrap is taskless: it shows no sprint,
+master or task selector, and it is how a machine whose host does not run yet starts. [Roles](roles.md)
+describes each role and the document it works on.
+
+On a machine whose host is not installed or not running, the launcher's first view installs the
+host before it shows any choices: the same scaffold, runtime block and host provision the start
+runs. It then shows the host's real harness, model, effort and mode choices like every role. The
+row's status line names that one step: "The host was not installed or not running, so this
+launcher view installed and started it. Choose the harness, model, effort and mode the host
+offers."
 
 The model selector can show a placeholder in place of a choice: "Pick an agent first", "Agent
 capabilities loading" or "No model choices".

@@ -29,12 +29,22 @@ export function RoleExecutionStatus({
   showStepUp?: boolean;
 }) {
   const message = [failure, executionFailure(execution)].filter(Boolean).join(" ");
-  if (!message) return showStepUp ? <StepUpStatus execution={execution} /> : null;
-  return (
-    <div className={className} role="alert" data-testid={failure ? failureTestId : "role-host-unreachable"} style={{ color: "var(--alarm)" }}>
-      {message}
-    </div>
-  );
+  if (message) {
+    return (
+      <div className={className} role="alert" data-testid={failure ? failureTestId : "role-host-unreachable"} style={{ color: "var(--alarm)" }}>
+        {message}
+      </div>
+    );
+  }
+  const warning = execution?.warning?.trim();
+  if (warning) {
+    return (
+      <div className={className} role="status" data-testid="role-execution-warning">
+        {warning}
+      </div>
+    );
+  }
+  return showStepUp ? <StepUpStatus execution={execution} /> : null;
 }
 
 /** Revive is offered only for an execution the backend calls revivable. */

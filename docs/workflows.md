@@ -6,8 +6,8 @@ task documents, the steps a task passes, and the tools and settings behind each 
 
 ## From a request to a landed task
 
-1. **Request.** You state what you want, in a chat of your harness
-   ([a chat without a role](concepts.md#chat-without-a-role)) or in the chat of the Architect. A
+1. **Request.** You state what you want in the chat of the Architect, or in the chat of the
+   Bootstrap role agent while it sets a repository up. A
    question that changes no code is answered in the chat; it needs no task document and no
    worktree.
 2. **Requirements.** The Architect writes requirement packets and asks for your approval.

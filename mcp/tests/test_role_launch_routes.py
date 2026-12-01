@@ -23,6 +23,11 @@ from agents_remember.cli import (
     role_launch_routes,
     role_launch_workspace,
 )
+from agents_remember.cli.paseo_bridge import (
+    BRIDGE_REFUSED,
+    RUNTIME_NOT_CONFIGURED,
+    PaseoBridgeFailure,
+)
 from agents_remember.cli.paseo_role_start import _set_selections
 from agents_remember.cli.role_handover_file import planned_handover_file
 from agents_remember.cli.role_launch_preparation import (
@@ -172,7 +177,7 @@ class MessageBindingProjectionTests(unittest.TestCase):
                 config, request_id, binding
             )
             # The complete hand-over the real builder returns with its message: its reference and
-            # the text that file holds, planned by the product's own planner (MIK-R193 rule 2).
+            # the text that file holds, planned by the product's own planner.
             handover = {"schema": "ar-role-handover/v1", "requestId": str(request_id)}
             handover_file, handover_file_content = planned_handover_file(
                 (root / "report.md").as_posix(), handover
@@ -290,7 +295,7 @@ class RoleExecutionResultTests(unittest.TestCase):
                 "reviewer",
                 "curator",
                 "consolidator",
-                # The free agent this leaf admits to native launch (MIK-R196 rule 1).
+                # The free agent the dashboard's launcher admits.
                 "bootstrap",
             },
         )
@@ -805,6 +810,178 @@ class StandaloneMasterSelectionTests(unittest.TestCase):
             taskDocumentRef=self.commanded_leaf,
         )
         self.assertEqual(role_launch_workspace._recorded_parent(context), "sprint")
+
+
+class BootstrapColdLauncherTests(unittest.TestCase):
+    """The launcher installs the host first, then serves Bootstrap's real choices."""
+
+    def cold_config(self, root: Path) -> McpRuntimeConfig:
+        return McpRuntimeConfig(
+            config_path=root / "settings" / "ar.json",
+            coordination_root=root / "coordination",
+            workspace_root=root / "projects",
+            transcript_root=root / "logs",
+        )
+
+    @staticmethod
+    def host_options() -> dict[str, object]:
+        return {
+            "roleDefaults": {
+                "available": True,
+                "role": "bootstrap",
+                "agent": "hermes",
+                "model": "hermes-large",
+                "effort": "high",
+                "mode": "default",
+            },
+            "agents": [
+                {
+                    "id": "hermes",
+                    "label": "Hermes",
+                    "models": [
+                        {
+                            "id": "hermes-large",
+                            "label": "Hermes Large",
+                            "efforts": [{"id": "high", "label": "High"}],
+                        }
+                    ],
+                    "modes": [{"id": "default", "label": "Default"}],
+                }
+            ],
+            "catalogDiscovery": {"source": "fresh", "readAt": "2026-11-30T17:00:00Z"},
+            "catalogOrigin": "paseo:installed",
+        }
+
+    def test_a_hostless_launcher_installs_the_host_then_reads_real_options(self) -> None:
+        with TemporaryDirectory() as temporary:
+            config = self.cold_config(Path(temporary))
+            missing = PaseoBridgeFailure(RUNTIME_NOT_CONFIGURED, "no Paseo runtime configured")
+            with (
+                patch.object(
+                    role_launch_routes,
+                    "_launcher_catalog",
+                    side_effect=[missing, self.host_options()],
+                ),
+                patch.object(
+                    role_launch_routes,
+                    "provision_bootstrap_host",
+                    return_value={"stages": [{"stage": "host", "state": "provisioned"}]},
+                ) as provision,
+            ):
+                response = role_launch_routes._role_launch_options_endpoint(
+                    config, RoleLauncherOptionsRequest(role="bootstrap")
+                )
+
+            self.assertTrue(provision.called)
+            self.assertEqual(response.status_code, 200)
+            body = json.loads(bytes(response.body))
+            self.assertTrue(body["coldStart"])
+            self.assertEqual([agent["id"] for agent in body["agents"]], ["hermes"])
+            self.assertEqual(body["roleDefaults"]["model"], "hermes-large")
+            self.assertEqual(body["agents"][0]["models"][0]["id"], "hermes-large")
+            self.assertNotIn("host-default", json.dumps(body))
+            self.assertIn("installed and started", body["coldStartDetail"])
+
+    def test_a_real_bridge_failure_is_not_turned_into_a_cold_install(self) -> None:
+        with TemporaryDirectory() as temporary:
+            config = self.cold_config(Path(temporary))
+            refused = PaseoBridgeFailure(BRIDGE_REFUSED, "the runtime refused the catalog")
+            with (
+                patch.object(role_launch_routes, "_launcher_catalog", side_effect=refused),
+                patch.object(role_launch_routes, "provision_bootstrap_host") as provision,
+                self.assertRaises(HTTPException) as raised,
+            ):
+                role_launch_routes._role_launch_options_endpoint(
+                    config, RoleLauncherOptionsRequest(role="bootstrap")
+                )
+
+            self.assertEqual(raised.exception.status_code, 502)
+            self.assertIn("the runtime refused the catalog", str(raised.exception.detail))
+            self.assertFalse(provision.called)
+
+    def test_a_block_present_soft_catalog_installs_the_host_then_reads_choices(self) -> None:
+        with TemporaryDirectory() as temporary:
+            config = self.cold_config(Path(temporary))
+            soft = {
+                "roleDefaults": {"available": False, "role": "bootstrap"},
+                "agents": [],
+                "catalogDiscovery": {
+                    "source": "unknown",
+                    "readAt": None,
+                    "error": "Neither the product Node nor the host exists; run runtime_install",
+                },
+                "catalogOrigin": "paseo:uninstalled",
+            }
+            with (
+                patch.object(
+                    role_launch_routes,
+                    "_launcher_catalog",
+                    side_effect=[soft, self.host_options()],
+                ),
+                patch.object(
+                    role_launch_routes,
+                    "provision_bootstrap_host",
+                    return_value={"stages": [{"stage": "host", "state": "provisioned"}]},
+                ) as provision,
+            ):
+                response = role_launch_routes._role_launch_options_endpoint(
+                    config, RoleLauncherOptionsRequest(role="bootstrap")
+                )
+
+            self.assertTrue(provision.called)
+            body = json.loads(bytes(response.body))
+            self.assertTrue(body["coldStart"])
+            self.assertEqual(body["roleDefaults"]["agent"], "hermes")
+            self.assertEqual(body["agents"][0]["models"][0]["id"], "hermes-large")
+
+    def test_a_selected_cold_payload_reaches_the_start(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config = self.cold_config(root)
+            request = RoleDispatchRequest(
+                role="bootstrap",
+                requestId=uuid.uuid4(),
+                agentOverride={
+                    "agentId": "hermes",
+                    "modelId": "hermes-large",
+                    "effortId": "high",
+                    "modeId": "default",
+                },
+            )
+            seen: list[RoleDispatchRequest] = []
+            with (
+                patch.object(
+                    role_launch_routes,
+                    "admit",
+                    return_value=type("Admission", (), {"existing": False})(),
+                ),
+                patch.object(role_launch_routes, "prepare_first_run_for"),
+                patch.object(
+                    role_launch_routes, "with_caller_harness", side_effect=lambda _c, r: r
+                ),
+                patch.object(
+                    role_launch_routes,
+                    "_start_execution",
+                    side_effect=lambda _c, r, _s: seen.append(r) or JSONResponse({"ok": True}),
+                ),
+            ):
+                role_launch_routes._role_launch_dispatch_endpoint(config, request)
+
+            assert seen[0].agent_override is not None
+            self.assertEqual(seen[0].agent_override.agent_id, "hermes")
+            self.assertEqual(seen[0].agent_override.model_id, "hermes-large")
+            self.assertEqual(seen[0].agent_override.effort_id, "high")
+            self.assertEqual(seen[0].agent_override.mode_id, "default")
+
+    def test_another_role_still_refuses_a_missing_host(self) -> None:
+        with TemporaryDirectory() as temporary:
+            config = self.cold_config(Path(temporary))
+            with self.assertRaises(HTTPException) as raised:
+                role_launch_routes._role_launch_options_endpoint(
+                    config, RoleLauncherOptionsRequest(role="architect")
+                )
+
+            self.assertEqual(raised.exception.status_code, 503)
 
 
 if __name__ == "__main__":

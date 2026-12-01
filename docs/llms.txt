@@ -12,12 +12,12 @@ this file uses.
 ## The product in short
 
 - **Tool server.** The MCP server that the command `agents-remember-mcp --config <settings file>`
-  starts. A harness starts it and calls its tools. The tools stand in eight groups: server and
-  context, memory, knowledge, worktrees, closeout and landing, task documents, role agents and the
-  review page. The tool server also serves the skill `l-01-agent-lifecycles`, the instructions of
-  the roles, to the harness as MCP resources.
-- **Harness.** A coding-agent program: Claude Code, Codex, Cursor, Hermes, Pi or OpenClaw. The user
-  registers the tool server in a harness. The host starts a harness for each role agent.
+  starts. Each role seat is launched with its own bound server, `agents-remember-task`, and calls
+  its tools. The tools stand in eight groups: server and context, memory, knowledge, worktrees,
+  closeout and landing, task documents, role agents and the review page. The tool server also
+  serves the skill `l-01-agent-lifecycles`, the instructions of the roles, as MCP resources.
+- **Harness.** A coding-agent program: Claude Code, Codex, Hermes or Pi. The host starts a harness
+  for each role agent. Agents Remember registers no tool server in a harness.
 - **Host.** The program that runs role agents and shows their chats. It is Paseo. Agents Remember
   installs a pinned version of it and starts it. The host supports Linux x86_64 only.
 - **Dashboard.** The local web page that `agents-remember dashboard` serves, by default at
@@ -67,7 +67,7 @@ Docker is not needed.
 
 ## Install steps
 
-[Getting started](getting-started.md) tells these five steps in full.
+[Getting started](getting-started.md) tells these four steps in full.
 
 1. **Install the package.** Install the published package `agents-remember-mcp` with one command:
 
@@ -81,16 +81,12 @@ Docker is not needed.
 2. **Write the settings file.** Create `~/.config/agents-remember/agents-remember-settings.json`
    with the keys `coordinationRoot`, `workspaceRoot` and `repositories`. Both roots are absolute
    paths. Each key of `repositories` is the name of a folder directly under the workspace root.
-3. **Register the tool server in your harness.** The harness starts the command
-   `agents-remember-mcp` with the arguments `--config` and the full path of the settings file.
-   The page of each harness shows the file and the form of this declaration. Restart the harness.
-4. **Start the setup.** In a chat of that harness, the agent makes one call:
-   `role_start(role="bootstrap", request_id="<a new UUID>")`. The call creates the coordination
-   root, installs and starts the host, starts one role agent in the role Bootstrap and starts the
-   dashboard.
-5. **Open the dashboard.** Open the address that the answer names in `dashboardAddress`, by
-   default `http://127.0.0.1:8765/`. The setup of the repository continues in the chat of the
-   Bootstrap role agent.
+3. **Start the dashboard.** Run `agents-remember dashboard` and open the address it prints, by
+   default `http://127.0.0.1:8765/`.
+4. **Start Bootstrap from the dashboard.** Choose the role Bootstrap in the role launcher on the
+   tab "Chats" and press "Start". The start creates the coordination root, installs and starts the
+   host, and starts one role agent in the role Bootstrap. The setup of the repository continues in
+   that agent's chat below the launcher.
 
 ## Start here
 
@@ -107,10 +103,8 @@ Docker is not needed.
 
 - [Install for Claude Code](install/claude-code.md)
 - [Install for Codex](install/codex.md)
-- [Install for Cursor](install/cursor.md)
 - [Install for Hermes](install/hermes.md)
 - [Install for Pi](install/pi.md)
-- [Install for OpenClaw](install/openclaw.md)
 
 ## Work with the product
 

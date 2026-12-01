@@ -113,21 +113,22 @@ intent review.
 
 ## Try it
 
-Five steps lead from the install of the package to the dashboard in your browser. You need:
+Four steps lead from the install of the package to the dashboard in your browser. You need:
 
 - A Linux x86_64 machine. WSL 2 on Windows counts as Linux.
 - [uv](https://docs.astral.sh/uv/) and Git. uv supplies Python 3.14 during installation.
-- One harness, installed and logged in: Claude Code, Codex, Cursor, Hermes, Pi or OpenClaw. The
-  host starts no role agent on Cursor or OpenClaw.
+- One harness, installed and logged in: Claude Code, Codex, Hermes or Pi. The host starts role
+  agents with it.
 - Network access during the setup, and the free ports 8765 and 8766 on the loopback address.
 
 Docker is not needed. [Getting started](docs/getting-started.md#what-you-need) gives the details.
 
 ### Install steps
 
-[Getting started](docs/getting-started.md) tells these five steps in full. The page
-[Install](docs/install/README.md) links the page of each harness, which shows how the
-[tool server](docs/concepts.md#tool-server) is registered in it.
+[Getting started](docs/getting-started.md) tells these four steps in full. The page
+[Install](docs/install/README.md) links the page of each harness, which shows what AR's own seats
+need there. Agents Remember registers no tool server in a harness: every seat is started with its
+own bound server.
 
 1. **Install the package.** Install the published package with one command:
 
@@ -152,20 +153,12 @@ Docker is not needed. [Getting started](docs/getting-started.md#what-you-need) g
    }
    ```
 
-3. **Register the tool server in your harness.** The harness starts the command
-   `agents-remember-mcp` with the arguments `--config` and the full path of the settings file.
-   Restart the harness.
-4. **Start the setup.** In a [chat](docs/concepts.md#chat) of that harness, ask the agent to make
-   one call:
-
-   ```text
-   role_start(role="bootstrap", request_id="<a new UUID>")
-   ```
-
-   The call creates the coordination root, installs and starts the host, starts one role agent
-   in the role Bootstrap and starts the dashboard.
-5. **Open the dashboard.** Open the address that the answer names, by default
-   `http://127.0.0.1:8765/`, and continue the setup in the chat of the Bootstrap role agent.
+3. **Start the dashboard.** Run `agents-remember dashboard` and open the address it prints, by
+   default `http://127.0.0.1:8765/`.
+4. **Start Bootstrap from the dashboard.** On the tab "Chats", choose the role Bootstrap in the
+   role launcher and press "Start". The start creates the coordination root, installs and starts
+   the host, and starts one role agent in the role Bootstrap. Continue the setup in that agent's
+   chat below the launcher.
 
 From there [Getting started](docs/getting-started.md#set-up-a-repository-with-bootstrap) goes on
 with the setup of a repository and the first task. [The Host](docs/host.md#stop-and-start) gives
