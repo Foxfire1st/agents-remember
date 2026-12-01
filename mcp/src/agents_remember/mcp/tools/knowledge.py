@@ -88,6 +88,7 @@ from agents_remember.application.knowledge_queries import (
 )
 from agents_remember.application.knowledge_read import open_read_context
 from agents_remember.application.knowledge_reader.marks import (
+    DependentRead,
     compact_dependent_rows,
     dependent_list,
     weakness_list,
@@ -468,6 +469,7 @@ def _marks_rows(request: ReadToolRequest, selection: Any) -> list[dict[str, Any]
         folder=folder,
         stale_only=request.stale_only,
         stands_on=request.stands_on,
+        read=DependentRead(include_moving_commit=not request.compact),
     )
     return compact_dependent_rows(rows) if request.compact else rows
 
