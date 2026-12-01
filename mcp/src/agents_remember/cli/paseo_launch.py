@@ -310,10 +310,12 @@ def launching_source_root() -> Path:
 def recovery_note(context: RoleLaunchContext, artifact: dict[str, Any]) -> str:
     """Role, task references, and where the complete first message is stored; no task content.
 
-    The note never exceeds ``RECOVERY_NOTE_LIMIT`` characters. The locator it names and the
-    SHA-256 are always complete; the locator is the product's own link of the report folder
-    (:mod:`agents_remember.worktrees.role_handover_locator`), so its length does not depend on how deep
-    that folder is. Task references that would not fit are shortened (``_fitted``).
+    The note never exceeds ``RECOVERY_NOTE_LIMIT`` characters, measured with the home folder's
+    path counted as one character, as if spelled ``~`` (``_measured``). The locator it names and
+    the SHA-256 are always complete; the locator is the product's own link of the report folder
+    (:mod:`agents_remember.worktrees.role_handover_locator`), so its length does not depend on how
+    deep that folder is, and its home-folder part is not counted, so neither does the measure.
+    Task references that would not fit are shortened (``_fitted``).
     """
 
     references = [
@@ -338,15 +340,31 @@ def recovery_note(context: RoleLaunchContext, artifact: dict[str, Any]) -> str:
         )
 
     keys = [key for _label, key in references]
-    text = note(_fitted(keys, RECOVERY_NOTE_LIMIT - len(note(["" for _key in keys]))))
-    if len(text) > RECOVERY_NOTE_LIMIT:
+    home_part = _home_part(artifact["path"])
+    room = RECOVERY_NOTE_LIMIT - _measured(note(["" for _key in keys]), home_part)
+    text = note(_fitted(keys, room))
+    if _measured(text, home_part) > RECOVERY_NOTE_LIMIT:
         raise ValueError(
             f"The recovery note of this launch cannot name its handover artifact within "
-            f"{RECOVERY_NOTE_LIMIT} characters: the role's task references and the artifact's "
-            "locator together exceed it. The locator has a fixed length, so the folder the "
-            "handover lives in is not the cause."
+            f"{RECOVERY_NOTE_LIMIT} characters, with the home folder counted as one: the role's "
+            "task references and the artifact's locator together exceed it. The locator has a "
+            "fixed length besides the home folder, so the folder the handover lives in is not "
+            "the cause."
         )
     return text
+
+
+def _home_part(locator: str) -> int:
+    """How many characters of ``locator`` are the home folder's path; 0 when it is not under it."""
+
+    home = Path.home().as_posix().rstrip("/")
+    return len(home) if home and locator.startswith(f"{home}/") else 0
+
+
+def _measured(text: str, home_part: int) -> int:
+    """The note's length with the locator's home-folder path counted as one character."""
+
+    return len(text) - home_part + 1 if home_part else len(text)
 
 
 def _fitted(references: list[str], room: int) -> list[str]:

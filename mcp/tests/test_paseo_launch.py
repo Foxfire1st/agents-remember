@@ -665,6 +665,41 @@ class DeepLaunchFolderTests(PaseoLaunchTestCase):
         )
         self.assertEqual(len(named[0]), len(named[1]))
 
+    def test_the_note_has_one_shape_and_measure_at_a_short_and_a_long_home_folder(self) -> None:
+        """The home folder's path counts as one character of the 600."""
+
+        # Four folders of 99 (each under the file system's 255) add 400 characters to the root.
+        long_home = self.root.joinpath(*("h" * 99 for _ in range(4)))
+        self.assertGreaterEqual(len(long_home.as_posix()), 400)
+        homes = (
+            ("a short home folder", "reviewer", self.root / "h"),
+            ("a home folder of at least 400 characters", "worker", long_home),
+        )
+        shapes: list[str] = []
+        written: list[int] = []
+        for label, role, home in homes:
+            with self.subTest(label), patch.dict(os.environ, {"HOME": home.as_posix()}):
+                home.mkdir(parents=True, exist_ok=True)
+                request = self.request(role)
+                self.assertEqual(self.dispatch(request)[1]["status"], "running")
+                artifact = self.receipt(request)["handoverArtifact"]
+                # The note names the absolute locator under this home, which opens the bytes.
+                self.assertTrue(artifact["path"].startswith(f"{home.as_posix()}/projects/"))
+                self.assertEqual(Path(artifact["path"]).read_text(encoding="utf-8"), self.prompt)
+                note = self.runtime.launch_calls()[-1][1]["systemPrompt"]
+                self.assertIn(f"Assignment file: {artifact['path']} (SHA-256 ", note)
+                measured = note.replace(home.as_posix(), "~")
+                written.append(len(note))
+                self.assertLessEqual(len(measured), RECOVERY_NOTE_LIMIT, note)
+                shapes.append(
+                    measured.replace(role, "<role>")
+                    .replace(str(request.request_id), "<request>")
+                    .replace(artifact["sha256"], "<sha256>")
+                )
+        # The long home makes the written note longer than 600; the measure is what bounds it.
+        self.assertGreater(written[1], RECOVERY_NOTE_LIMIT)
+        self.assertEqual(shapes[0], shapes[1], "one shape at either home folder")
+
     def test_a_locator_that_would_lead_elsewhere_refuses_the_launch_before_it_starts(self) -> None:
         # A name this product did not make for this folder: a collision or a retarget.
         elsewhere = self.root / "elsewhere"

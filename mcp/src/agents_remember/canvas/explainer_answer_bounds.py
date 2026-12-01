@@ -45,8 +45,14 @@ def answer_tokens(answer: Mapping[str, Any]) -> int:
 
 
 def write_scratch(workspace: Path, folder: str, stem: str, payload: Any) -> str:
-    """Write ``payload`` whole to the next free ``<folder>/<stem>-NNN.json``; answer its path."""
+    """Write ``payload`` whole to the next free ``<folder>/<stem>-NNN.json``; answer its path.
 
+    The workspace itself is never created here: a removed environment stays removed, and the
+    write raises ``FileNotFoundError`` instead.
+    """
+
+    if not workspace.is_dir():
+        raise FileNotFoundError(f"the explainer workspace {workspace} does not exist")
     base = workspace / folder
     base.mkdir(parents=True, exist_ok=True)
     taken = [
@@ -63,15 +69,25 @@ def bounded(tool: str, answer: dict[str, Any], workspace: Path) -> dict[str, Any
     """``answer`` when it is within ``tool``'s bound; otherwise its outcome and the file holding it.
 
     The outcome (state, refusal) stays in the reply, so the agent still knows what happened; the
-    whole answer is written to ``scratch/answers/`` and named, never cut.
+    whole answer is written to ``scratch/answers/`` and named, never cut. A removed workspace is
+    not made again for it: the reply then keeps the outcome and says the whole answer was not kept.
     """
 
     bound = EXPLAINER_ANSWER_BOUNDS[tool]
     size = answer_tokens(answer)
     if size <= bound:
         return answer
-    path = write_scratch(workspace, ANSWERS_FOLDER, tool, answer)
     outcome = {key: answer[key] for key in ("state", "refusal") if key in answer}
+    try:
+        path = write_scratch(workspace, ANSWERS_FOLDER, tool, answer)
+    except FileNotFoundError:
+        return {
+            **outcome,
+            "notKept": (
+                f"the environment is removed, so the whole answer ({size} tokens) was not kept; "
+                f"this tool answers {bound}"
+            ),
+        }
     return {
         **outcome,
         "answer": path,

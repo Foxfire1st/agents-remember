@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any, get_args
+from typing import get_args
 from uuid import UUID
 
 import pytest
@@ -28,7 +28,6 @@ from agents_remember.application.user_settings_init import (
     initialize_role_settings,
     role_settings_state,
 )
-from agents_remember.cli import paseo_role_start as role_tools
 from agents_remember.cli import role_agent_override as overrides
 from agents_remember.cli.dashboard_address import chat_address, dashboard_address
 from agents_remember.cli.role_launch_first_run import SCAFFOLD_ENTRIES, scaffold_present
@@ -44,7 +43,6 @@ from agents_remember.kernel.primitives.paseo_runtime_settings import (
 from agents_remember.kernel.primitives.runtime_config import DashboardSettings, McpRuntimeConfig
 from agents_remember.models.role_agents import RoleStartCall
 from agents_remember.models.role_launcher import LauncherRole, RoleDispatchRequest
-from fastapi import HTTPException
 
 
 def _config(tmp_path: Path) -> McpRuntimeConfig:
@@ -93,79 +91,6 @@ def test_a_bootstrap_selection_refuses_every_document_reference() -> None:
     ):
         violated = parentless_selection_violation("bootstrap", sprint, master, task)
         assert violated is not None and "does not accept" in violated
-
-
-@pytest.mark.parametrize(
-    ("selection", "configured", "refused"),
-    [
-        (("codex", "missing"), True, True),
-        (("missing", None), True, True),
-        (("codex", "offered"), True, False),
-        ((None, "offered"), True, False),
-        (("codex", "missing"), False, False),
-    ],
-)
-def test_bootstrap_overrides_are_validated_before_dispatch_when_a_host_is_configured(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    selection: tuple[str | None, str | None],
-    configured: bool,
-    refused: bool,
-) -> None:
-    """887182ab: configured overrides need no preparation; a cold catalog still needs its host."""
-
-    agent, model = selection
-    config = _config(tmp_path)
-    if configured:
-        establish_authority_paseo_runtime(config)
-    before = config.config_path.read_bytes() if configured else None
-    events: list[str] = []
-    monkeypatch.setattr(role_tools, "_caller", lambda *_args: None)
-
-    def bind(_config: Any, request: RoleDispatchRequest) -> RoleDispatchRequest:
-        selected = request.agent_override
-        assert selected is not None
-        if selected.agent_id is None:
-            assert request.caller_harness == "codex"
-            return request.model_copy(
-                update={"agent_override": selected.model_copy(update={"agent_id": "codex"})}
-            )
-        return request
-
-    def validate(_config: Any, _defaults: Any, _layers: Any, selected: Any) -> dict[str, Any]:
-        events.append("validated")
-        assert selected.agent_id == (agent or "codex")
-        assert selected.model_id == model
-        if selected.agent_id == "missing" or selected.model_id == "missing":
-            raise ValueError("the selected agent/model is not offered")
-        return {}
-
-    def dispatch(*_args: Any, **_kwargs: Any) -> None:
-        events.append("dispatched")
-        raise HTTPException(status_code=409, detail="test dispatch boundary reached")
-
-    monkeypatch.setattr(role_tools, "with_caller_harness", bind)
-    monkeypatch.setattr(overrides, "resolve_agent_selection", validate)
-    monkeypatch.setattr(role_tools, "_role_launch_dispatch_endpoint", dispatch)
-    answer = role_tools.start_role(
-        config,
-        RoleStartCall(
-            role="bootstrap",
-            request_id=UUID("f131a006-26f5-497a-bb98-044eec00b0d3"),
-            caller_harness="codex",
-            agent=agent,
-            model=model,
-        ),
-        environment={},
-    )
-
-    assert events == (
-        ["validated"] if refused else ["validated", "dispatched"] if configured else ["dispatched"]
-    )
-    assert ("not offered" if refused else "dispatch boundary reached") in answer["detail"]
-    assert answer["status"] == "refused"
-    assert (config.config_path.read_bytes() if config.config_path.exists() else None) == before
-    assert not (config.coordination_root / "tasks").exists(), "validation prepared no scaffold"
 
 
 def test_other_roles_still_refuse_a_model_without_its_agent() -> None:

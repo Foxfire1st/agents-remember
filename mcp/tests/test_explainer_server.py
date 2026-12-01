@@ -325,7 +325,7 @@ def test_the_grade_tools_keep_the_scale_shape_and_bound_no_count_or_reason(tmp_p
 
 
 def test_each_tool_answer_is_held_to_its_bound_and_what_passes_it_is_a_named_file(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """MIK-R211 v5 rule 11: each of the four answers within its own bound (render 1,000, define and
     remove 150, grade 400 -- never above 1,000). An answer that would pass its bound is not cut: the
@@ -351,6 +351,15 @@ def test_each_tool_answer_is_held_to_its_bound_and_what_passes_it_is_a_named_fil
     assert kept == whole  # the next grade call's names, whole, where the reply says
     small = _call(server, "define_category", {"name": "risk", "scale": SCALE, "binding": "#7"})
     assert "answer" not in small and small["grades"] == ["sound", "thin"]
+    # A removed environment is not made again to hold an over-bound answer: the reply keeps its
+    # outcome and says the whole answer was not kept. The small bound makes the refusal pass it
+    # whatever the length of the path it quotes.
+    shutil.rmtree(world.workspace)
+    monkeypatch.setitem(EXPLAINER_ANSWER_BOUNDS, "define_category", 10)
+    late = _call(server, "define_category", {"name": "late", "scale": SCALE, "binding": "#7"})
+    assert (late["state"], late["refusal"]) == ("refused", "explainer-missing")
+    assert "answer" not in late and "was not kept" in late["notKept"]
+    assert not world.workspace.exists()
 
 
 def test_the_explainer_registration_adds_exactly_its_four_tools(tmp_path: Path) -> None:

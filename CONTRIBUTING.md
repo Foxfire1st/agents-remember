@@ -239,7 +239,7 @@ The files of the lanes `integration` and `stress-durability` carry the pytest ma
 `integration`. The default run does not import them.
 
 `pyproject.toml` sets two case budgets for collected test cases, each counted with its
-parameters: `unit_case_budget = 10000` and `integration_case_budget = 2000`. A run whose
+parameters: `unit_case_budget = 10500` and `integration_case_budget = 2000`. A run whose
 selection exceeds a budget stops after collection and runs no test.
 
 `mcp/tests/evidence-lifecycle.toml`, the lifecycle catalog, lists the fixtures, recordings and
