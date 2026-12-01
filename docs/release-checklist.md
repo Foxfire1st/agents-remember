@@ -44,6 +44,7 @@ Each of these places carries `<version>`:
 
 - [ ] `mcp/.venv/bin/python scripts/renew-instructions.py --check`, `python3 scripts/sync-runtime.py --check` and
       `mcp/.venv/bin/python scripts/sync-projection-types.py --check` report no difference.
+- [ ] `python3 scripts/sync-playwright-version.py --check` reports no difference.
 - [ ] Instruction renewal reports current facts and package copies, including `docs/tool-details.md`.
 
 [Generated copies](https://github.com/Foxfire1st/agents-remember/blob/main/CONTRIBUTING.md#generated-copies)

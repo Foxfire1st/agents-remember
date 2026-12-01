@@ -146,10 +146,11 @@ source and run the script. Never edit a copy by hand.
 | `benchmarks/`, `system/` | `package_data/benchmarks/` and `package_data/runtime/system/` under `mcp/src/agents_remember/` | `python3 scripts/sync-runtime.py` |
 | The Python models of the dashboard's data | `dashboard/src/types/projection.schema.json`, `dashboard/src/types/projection.ts` | `mcp/.venv/bin/python scripts/sync-projection-types.py` |
 | `dashboard/dist/`, the built dashboard | `mcp/src/agents_remember/package_data/dashboard/` and the file `dashboard.fingerprint` beside it | `python3 scripts/sync-dashboard.py` |
+| `dashboard/package-lock.json`, the `playwright` resolution | `mcp/src/agents_remember/package_data/canvas/explainer-browser.lock.json` | `python3 scripts/sync-playwright-version.py` |
 
 Each script takes `--check`, which compares, reports a difference and writes nothing. The
 instruction, runtime and projection scripts also take `--list-targets`. The pre-commit hook checks
-instruction renewal, runtime copies and projection types with `--check`.
+instruction renewal, runtime copies, projection types and the Playwright lock with `--check`.
 
 Git tracks the instruction, documentation, runtime and projection copies. Git ignores the dashboard's build output and its copy, so
 neither is committed.

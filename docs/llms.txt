@@ -190,3 +190,5 @@ Docker is not needed.
   the explainer writes the page.
 - [The pinned offline presentation kit](design/canvas-kit.md): the presentation kit, the
   libraries that the product ships for the pages of the explainer.
+- [MCP Wave 2 Roadmap](design/mcp-wave-2-roadmap.md): the planned transport, caching and agentic
+  UI evolution.

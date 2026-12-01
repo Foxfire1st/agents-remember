@@ -94,6 +94,7 @@ def test_present_dependencies_keep_the_check_order(hook_tree: tuple[Path, dict[s
         "[pre-commit] result: generated-projection PASS",
         "[pre-commit] result: generated-skills PASS",
         "[pre-commit] result: generated-runtime PASS",
+        "[pre-commit] result: generated-playwright-lock PASS",
         "[pre-commit] result: ruff PASS",
         "[pre-commit] result: ruff-format PASS",
         "[pre-commit] result: pyrefly PASS",
