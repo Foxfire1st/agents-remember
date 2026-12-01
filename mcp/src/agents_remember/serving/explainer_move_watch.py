@@ -21,6 +21,7 @@ from agents_remember.canvas.explainer_state import (
 )
 from agents_remember.canvas.paths import PathRefused, task_root
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import host_port
 from agents_remember.models.knowledge.review_refusal import ReviewRefusal
 from agents_remember.models.knowledge.review_trees import ReviewTreeComparisonRecord
 from agents_remember.serving.explainer_watcher import (
@@ -41,7 +42,6 @@ from agents_remember.serving.explainer_watcher import (
     unexplained_turn_notice,
 )
 from agents_remember.serving.leaf_worktree_watch import process_worktree_watch
-from agents_remember.serving.projections.host_activity import turn_ended_agents
 
 logger = logging.getLogger(__name__)
 
@@ -102,7 +102,7 @@ class MoveNoticeWatch:
     """Show that a leaf moved past its explainer's binding, and wake nothing (MIK-R186 rule 7).
 
     Two triggers, one comparison. A review page opening or refreshing calls :meth:`page_opened`;
-    :meth:`run` reads the host's turn ends with :func:`turn_ended_agents` and calls
+    :meth:`run` reads the agent host's turn ends with its ``turn_ended_agents`` and calls
     :meth:`after_turn_ends`. A ``planning`` leaf is checked only when the page opens: its planned
     binding is compared with the master line's two tips, and nothing is captured.
 
@@ -310,7 +310,9 @@ class MoveNoticeWatch:
             try:
                 if self._ports.coverage is not None and ticks % COVERAGE_TICKS == 0:
                     await asyncio.to_thread(self.sync_coverage)
-                ended = await asyncio.to_thread(turn_ended_agents, self._config, self._seen)
+                ended = await asyncio.to_thread(
+                    host_port().turn_ended_agents, self._config, self._seen
+                )
                 if ended:
                     await asyncio.to_thread(self.after_turn_ends, ended)
             except Exception:  # a watcher must never take the dashboard down with it

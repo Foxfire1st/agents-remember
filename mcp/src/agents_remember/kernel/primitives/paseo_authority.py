@@ -22,6 +22,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from agents_remember.errors import HostAuthorityRefusal
 from agents_remember.kernel.primitives.fresh_host import fresh_host_block
 from agents_remember.kernel.primitives.paseo_runtime_settings import (
     PaseoRuntimeSettings,
@@ -35,14 +36,8 @@ AUTHORITY_INIT_KEY = "settingsInit"
 AUTHORITY_INIT_STATE = "host-authority"
 
 
-class HostAuthorityRefused(ValueError):
+class HostAuthorityRefused(HostAuthorityRefusal):
     """A host authority that must not be written, with its own recovery action."""
-
-    def __init__(self, code: str, detail: str, next_action: str) -> None:
-        super().__init__(f"{detail} Next: {next_action}")
-        self.code = code
-        self.detail = detail
-        self.next_action = next_action
 
 
 def authority_settings_path(config_path: str | Path) -> Path:

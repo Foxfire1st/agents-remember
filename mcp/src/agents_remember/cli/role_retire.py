@@ -15,8 +15,6 @@ from typing import Any
 from agents_remember.application.agent_binding import AgentBinding, read_agent_binding
 from agents_remember.application.role_capsules.refusal_references import with_refusal_reference
 from agents_remember.application.seat_retirement_scope import retirement_scope_refusal
-from agents_remember.cli.paseo_bridge import PaseoBridgeFailure, bridge_call
-from agents_remember.cli.paseo_status import AgentReading, read_agent
 from agents_remember.cli.role_held_store import held_seat_ref, receipt_is_closed, settle_held_store
 from agents_remember.cli.role_launch_receipts import (
     is_deferred_held_receipt,
@@ -29,10 +27,12 @@ from agents_remember.cli.role_retirement_receipt import (
     settle_retirement,
 )
 from agents_remember.controlplane.held_store_discovery import EXECUTIONS_DIRECTORY
+from agents_remember.errors import HostCallFailure
+from agents_remember.kernel.primitives.control_vocabulary import ARCHIVE_REFUSED
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import AgentReading, host_port
 from agents_remember.models.role_launcher import RoleSelection
 from agents_remember.models.structural.agent import RetireChildRequest
-from agents_remember.serving.projections.host_activity import running_subagents
 
 
 class _RetireTerminal(Exception):
@@ -201,9 +201,9 @@ def _archive_retiree(
 
 def _archive_on_host(config: McpRuntimeConfig, seat: _RetireSeat, intent: Retirement) -> None:
     try:
-        reply = bridge_call(config, "agent-archive", {"agentId": seat.agent_id})
-    except PaseoBridgeFailure as error:
-        if error.code == "paseo_archive_refused":
+        reply = host_port().archive_seat(config, seat.agent_id)
+    except HostCallFailure as error:
+        if error.code == ARCHIVE_REFUSED:
             raise _RetireTerminal(_clear_refused_archive(seat, intent, str(error))) from error
         raise _RetireTerminal(
             seat.answer(
@@ -213,7 +213,7 @@ def _archive_on_host(config: McpRuntimeConfig, seat: _RetireSeat, intent: Retire
                 "Retry the identical retirement to reconcile the receipt.",
             )
         ) from error
-    if reply.get("archived") is True or reply.get("found") is False:
+    if reply.archived is True or reply.found is False:
         return
     raise _RetireTerminal(
         seat.answer(
@@ -292,7 +292,7 @@ def _require_interruptible(
         return
     if reading.turn_active or reading.lifecycle == "running":
         detail = f"Agent {seat.agent_id} is in a turn."
-    elif subagents := running_subagents(config, seat.agent_id):
+    elif subagents := host_port().running_subagents(config, seat.agent_id):
         detail = f"Agent {seat.agent_id} has {subagents} running provider subagent(s)."
     else:
         return
@@ -342,7 +342,7 @@ def _require_no_open_children(config: McpRuntimeConfig, seat: _RetireSeat) -> No
 
 
 def _read_host(config: McpRuntimeConfig, seat: _RetireSeat, agent_id: str) -> AgentReading:
-    reading = read_agent(config, agent_id)
+    reading = host_port().read_seat(config, agent_id)
     if not reading.reachable:
         raise _RetireTerminal(
             seat.answer(

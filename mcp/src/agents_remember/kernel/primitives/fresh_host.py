@@ -12,6 +12,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from agents_remember.errors import NodeRuntimeFailure, PaseoRuntimeFailure
 from agents_remember.kernel.primitives.paseo_node_paths import xdg_home
 from agents_remember.kernel.primitives.paseo_runtime_settings import (
     DASHBOARD_ORIGINS,
@@ -46,8 +47,11 @@ def _installed_providers() -> dict[str, Any]:
 def fresh_host_block(port: int) -> dict[str, Any]:
     """The complete ``paseoRuntime`` block of a fresh installation (the installed setup procedure's step 3)."""
 
-    data = xdg_home("XDG_DATA_HOME", Path.home() / ".local/share")
-    state = xdg_home("XDG_STATE_HOME", Path.home() / ".local/state")
+    try:
+        data = xdg_home("XDG_DATA_HOME", Path.home() / ".local/share")
+        state = xdg_home("XDG_STATE_HOME", Path.home() / ".local/state")
+    except NodeRuntimeFailure as error:
+        raise PaseoRuntimeFailure.from_node(error) from error
     return {
         "installPrefix": (data / "agents-remember" / RUNTIME_DIRECTORY / "prefix").as_posix(),
         "home": (state / "agents-remember" / RUNTIME_DIRECTORY).as_posix(),

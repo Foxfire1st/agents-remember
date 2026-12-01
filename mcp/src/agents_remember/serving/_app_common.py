@@ -12,6 +12,7 @@ from fastapi.sse import ServerSentEvent
 from pydantic import BaseModel
 
 from agents_remember.models.build_currentness import BuildCurrentnessPayload
+from agents_remember.models.host.port import HostActivityReconcile, HostPort, UsageRead
 from agents_remember.observer import observer_root
 from agents_remember.serving.background_accounting import BackgroundLedger
 from agents_remember.serving.build_info import ServingBuild
@@ -19,10 +20,6 @@ from agents_remember.serving.explainer_comparison import ComparisonPreparationPo
 from agents_remember.serving.held_reset_scheduler import ResetDeliveryPorts
 from agents_remember.serving.intent_summary_cache import ReviewIntentSummaryPort
 from agents_remember.serving.knowledge_reader import KnowledgeBytesPort, KnowledgeReaderPort
-from agents_remember.serving.projections.host_activity import (
-    HostActivityReconcile,
-    UsageReadPort,
-)
 from agents_remember.serving.projector import ProjectionReplay, Projector
 from agents_remember.serving.review import (
     KnowledgeReviewEntriesPort,
@@ -182,6 +179,12 @@ class ServingCollaborators:
     root. ``None`` on a port refuses that port's route by name.
     """
 
+    host: HostPort | None = None
+    """The configured agent host: its activity location, exit wake, activity reader and reads.
+
+    ``None`` serves no host activity: no watched host folder, no exit wake, no turn-end read.
+    """
+
     host_activity_reconcile: HostActivityReconcile | None = None
     """The existing Paseo bridge's full-host read, bound by the CLI composition root."""
 
@@ -301,13 +304,12 @@ class ServingCollaborators:
 
     held_reset_delivery: ResetDeliveryPorts | None = None
 
-    usage_read: UsageReadPort | None = None
+    usage_read: UsageRead | None = None
     """MIK-R190 rule 7's usage read: one bridge process per tick that saw a new end.
 
-    Another port rather than a call the loop makes itself: the bridge caller
-    (:mod:`agents_remember.cli.paseo_bridge`) is a ``cli``-rank module and ``serving`` may not
-    import it (rule 19), so the composition root that already binds this app's Paseo reads binds
-    this one too. Omitting it costs the tick its one read and nothing else -- every send path's
+    Another port rather than a call the loop makes itself: the read belongs to the configured
+    host, which ``serving`` may not import (rule 19), so the composition root that already binds
+    this app's host binds this one too. Omitting it costs the tick its one read and nothing else -- every send path's
     own check (rule 9) still sees whatever fact the last read stored."""
 
 
@@ -339,7 +341,9 @@ class _ServingRuntime:
     # composition root bound it (``None`` when this process was given no such port).
     held_reset_delivery: ResetDeliveryPorts | None = None
 
-    usage_read: UsageReadPort | None = None
+    usage_read: UsageRead | None = None
+    #: The configured agent host the background loops read turn ends and usage batches from.
+    host: HostPort | None = None
     #: The application-tier explainer ports: the routes and the moved watcher read them from here.
     explainer_application: ExplainerApplicationPorts | None = None
     task_bodies: TaskDocumentBodyCache = field(default_factory=TaskDocumentBodyCache)

@@ -13,10 +13,19 @@ from typing import cast
 from unittest.mock import patch
 
 import pytest
-from agents_remember.cli import paseo_warmup, role_registry_recovery
-from agents_remember.cli.paseo_status import HostStartIdentity, LiveAgents
+from agents_remember.cli import (
+    paseo_bridge,
+    paseo_role_registry,
+    paseo_status,
+    paseo_warmup,
+    role_registry_recovery,
+)
 from agents_remember.cli.paseo_warmup_state import WarmupTracker
-from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.kernel.primitives.runtime_config import (
+    McpRuntimeConfig,
+    configured_paseo_runtime,
+)
+from agents_remember.models.host.port import HostStartIdentity, LiveAgents
 from agents_remember.models.role_launcher import RoleSelection
 from agents_remember.observer.task_entries import task_state
 from agents_remember.serving import _app_lifespan as serving
@@ -140,9 +149,12 @@ def test_dashboard_retries_unqualified_registry_recovery(
                 publisher.step(boot="second")
             return _reconciled_publication(publisher, home, (HEALED,), 1)
 
-        monkeypatch.setattr(role_registry_recovery, "bridge_call", bridge)
+        monkeypatch.setattr(paseo_role_registry, "bridge_call", bridge)
         reader = HostActivityInput(
-            role_registry_recovery.RoleRegistryActivityReader(), lambda: True
+            paseo_role_registry.RoleRegistryActivityReader(
+                role_registry_recovery.registration_facts
+            ),
+            lambda: True,
         )
         first = reader.read(config)
         assert not first.known
@@ -188,9 +200,12 @@ def test_incomplete_recovery_retries_only_on_independent_input(
                 publisher.step(event="agent.turn_started", id=HEALED)
             return {"serverId": "host", "complete": False, "agents": []}
 
-        monkeypatch.setattr(role_registry_recovery, "bridge_call", bridge)
+        monkeypatch.setattr(paseo_role_registry, "bridge_call", bridge)
         reader = HostActivityInput(
-            role_registry_recovery.RoleRegistryActivityReader(), lambda: True
+            paseo_role_registry.RoleRegistryActivityReader(
+                role_registry_recovery.registration_facts
+            ),
+            lambda: True,
         )
         assert not reader.read(config).known
         assert HEALED not in read_role_agents(home)
@@ -205,7 +220,10 @@ def test_incomplete_recovery_retries_only_on_independent_input(
             publisher.step(boot="second")
         elif trigger == "dashboard-start":
             reader = HostActivityInput(
-                role_registry_recovery.RoleRegistryActivityReader(), lambda: True
+                paseo_role_registry.RoleRegistryActivityReader(
+                    role_registry_recovery.registration_facts
+                ),
+                lambda: True,
             )
         snapshot = reader.read(config)
         assert snapshot.known
@@ -235,9 +253,12 @@ def test_dashboard_heals_a_missing_seat_before_each_boot_publication(
                 return _host_view(*live)
             return _reconciled_publication(publisher, home, live, sequence)
 
-        monkeypatch.setattr(role_registry_recovery, "bridge_call", bridge)
+        monkeypatch.setattr(paseo_role_registry, "bridge_call", bridge)
         reader = HostActivityInput(
-            role_registry_recovery.RoleRegistryActivityReader(), lambda: True
+            paseo_role_registry.RoleRegistryActivityReader(
+                role_registry_recovery.registration_facts
+            ),
+            lambda: True,
         )
         for boot, restored in (("first", HEALED), ("second", ACTIVE)):
             _receipt(config, restored, "leaf")
@@ -274,8 +295,9 @@ class TestRoleRevivalRegistration(_StatusTestCase):
         request = self.launched("worker", status="idle")
         agent = self.agent_of(request)
         agent_id = agent["id"]
-        assert self.config.paseo_runtime is not None
-        home = self.config.paseo_runtime.home
+        runtime = configured_paseo_runtime(self.config)
+        assert runtime is not None
+        home = runtime.home
         expected = read_role_agents(home)[agent_id]
         publisher = _HostPublisher(self.root, home)
         self.addCleanup(publisher.close)
@@ -368,9 +390,9 @@ class TestRoleRevivalRegistration(_StatusTestCase):
             ),
         )
         with (
-            patch.object(paseo_warmup, "read_live_agents", return_value=live),
+            patch.object(paseo_status, "read_live_agents", return_value=live),
             patch.object(paseo_warmup, "tree_selections", return_value=[selection]),
-            patch.object(paseo_warmup, "bridge_call", side_effect=self.runtime),
+            patch.object(paseo_bridge, "bridge_call", side_effect=self.runtime),
             patch.object(serving, "_warmup_tracker", tracker),
             patch.object(serving, "read_available_memory", return_value=64 * 1024**3),
         ):

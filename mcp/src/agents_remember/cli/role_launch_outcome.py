@@ -8,13 +8,11 @@ from typing import Any
 from fastapi.responses import JSONResponse
 
 from agents_remember.cli import role_launch_receipts as receipts
-from agents_remember.cli.paseo_launch import (
-    NATIVE_ANTIGRAVITY_REPLAY_MISSING,
-    LaunchOutcome,
-    applied_to_agent,
-)
 from agents_remember.cli.role_held_store import held_seat_ref, settle_held_store
 from agents_remember.cli.role_launch_confirmation import BINDING_CONFIRMATION_FAILED_CODE
+from agents_remember.kernel.primitives.control_vocabulary import REPLAY_AGENT_MISSING
+from agents_remember.models.host.port import host_port
+from agents_remember.models.role_launch import LaunchOutcome
 
 
 def _apply_confirmation_fields(receipt: dict[str, Any], outcome: LaunchOutcome) -> None:
@@ -24,7 +22,7 @@ def _apply_confirmation_fields(receipt: dict[str, Any], outcome: LaunchOutcome) 
         agent = outcome.effective_launch_call.get("agent")
         if isinstance(agent, dict) and isinstance(agent.get("agentId"), str):
             receipt["agentId"] = agent["agentId"]
-        receipt.update(applied_to_agent(outcome.effective_launch_call))
+        receipt.update(host_port().applied_launch(outcome.effective_launch_call))
 
 
 def publish_launch_outcome(
@@ -95,7 +93,7 @@ def _record_predecessor_debt(
 def _refused_outcome(path: Path, receipt: dict[str, Any], outcome: LaunchOutcome) -> JSONResponse:
     if outcome.lost_agent_id:
         receipt["pendingArchiveAgentId"] = outcome.lost_agent_id
-    native_replay_missing = outcome.code == NATIVE_ANTIGRAVITY_REPLAY_MISSING
+    native_replay_missing = outcome.code == REPLAY_AGENT_MISSING
     retry_step_up = (
         bool(receipt.get("stepUp"))
         and not outcome.lost_agent_id

@@ -583,6 +583,7 @@ consumers = [
   "mcp/tests/test_paseo_daemon_config_guard.py",
   "mcp/tests/test_paseo_frame.py",
   "mcp/tests/test_paseo_harness_homes.py",
+  "mcp/tests/test_paseo_host.py",
   "mcp/tests/test_paseo_host_environment.py",
   "mcp/tests/test_paseo_install_contract.py",
   "mcp/tests/test_paseo_install_no_stop.py",
@@ -3163,6 +3164,7 @@ consumers = [
   "mcp/tests/test_paseo_daemon_config_guard.py",
   "mcp/tests/test_paseo_frame.py",
   "mcp/tests/test_paseo_harness_homes.py",
+  "mcp/tests/test_paseo_host.py",
   "mcp/tests/test_paseo_host_environment.py",
   "mcp/tests/test_paseo_install_contract.py",
   "mcp/tests/test_paseo_install_no_stop.py",
@@ -5035,6 +5037,28 @@ consumers = [
 ]
 
 [[artifact]]
+path = "mcp/tests/seat_forwarder_support.py"
+kind = "shared-support"
+authority = "internal-canonical"
+owner = "seat-tool-server"
+category = "integration"
+fidelity = "process-race"
+cadence = "affected"
+source_version_or_generator = "the product's forwarder and seat server as real processes, with the user's socket folder replaced by a launcher of the test tree"
+introduced_by = "261112-BUG-L14"
+lifetime = "permanent"
+permanence_rationale = "A test of a seat's forwarders and its one server must never write into the user's real socket folder; one launcher and one world keep every such test in a folder of its own."
+replacement_contract = "node:mcp/tests/test_seat_forwarder_processes.py::test_twenty_threads_that_start_at_once_share_one_server"
+consumer_scope = "exact"
+consumers = [
+  "mcp/tests/test_paseo_tool_server_start.py",
+  "mcp/tests/test_role_tool_scope.py",
+  "mcp/tests/test_seat_forwarder_fallback.py",
+  "mcp/tests/test_seat_forwarder_processes.py",
+  "mcp/tests/test_seat_identity_reader.py",
+]
+
+[[artifact]]
 path = "mcp/tests/task_doc_refusal_test_support.py"
 kind = "shared-support"
 authority = "internal-canonical"
@@ -5059,25 +5083,6 @@ consumers = [
   "mcp/tests/test_sprint_archive_phases.py",
   "mcp/tests/test_standalone_master_retirement.py",
   "mcp/tests/test_untyped_sprint_rows.py",
-path = "mcp/tests/seat_forwarder_support.py"
-kind = "shared-support"
-authority = "internal-canonical"
-owner = "seat-tool-server"
-category = "integration"
-fidelity = "process-race"
-cadence = "affected"
-source_version_or_generator = "the product's forwarder and seat server as real processes, with the user's socket folder replaced by a launcher of the test tree"
-introduced_by = "261112-BUG-L14"
-lifetime = "permanent"
-permanence_rationale = "A test of a seat's forwarders and its one server must never write into the user's real socket folder; one launcher and one world keep every such test in a folder of its own."
-replacement_contract = "node:mcp/tests/test_seat_forwarder_processes.py::test_twenty_threads_that_start_at_once_share_one_server"
-consumer_scope = "exact"
-consumers = [
-  "mcp/tests/test_paseo_tool_server_start.py",
-  "mcp/tests/test_role_tool_scope.py",
-  "mcp/tests/test_seat_forwarder_fallback.py",
-  "mcp/tests/test_seat_forwarder_processes.py",
-  "mcp/tests/test_seat_identity_reader.py",
 ]
 
 [[artifact]]

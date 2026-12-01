@@ -27,14 +27,19 @@ from agents_remember.cli.paseo_launch import (
     RoleLaunch,
     applied_to_agent,
     build_launch_call,
+    seat_launch,
 )
 from agents_remember.cli.role_launch_defaults import extra_args_plan, extra_args_statement
 from agents_remember.cli.role_step_up import select_step_up
 from agents_remember.kernel._agentic_settings_core import (
+    EXTRA_ARGS_HARNESSES,
+    EXTRA_ARGS_PROVIDER_IDS,
     RESERVED_EXTRA_ARG_NAMES,
     RoleKnobs,
+    extra_args_providers,
 )
 from agents_remember.kernel.agentic_settings import AgenticSettingsError, load_agentic_settings
+from agents_remember.kernel.harnesses import HARNESS_IDS
 from agents_remember.kernel.primitives.paseo_runtime_settings import (
     PaseoRuntimeSettingsError,
     parse_paseo_runtime_settings,
@@ -265,6 +270,44 @@ def test_a_harness_without_host_support_is_refused_by_name(root: Path, harness: 
 
     assert f"orchestration.harnesses.{harness}.extraArgs" in str(refused.value)
     assert harness in str(refused.value)
+
+
+HOST_RELEASE_CONTRACT = (
+    REPO_ROOT / "mcp" / "src" / "agents_remember" / "package_data" / "paseo_host" / "contract.json"
+)
+
+
+def test_the_supported_harnesses_are_the_host_release_contracts_and_the_rest_are_refused(
+    root: Path,
+) -> None:
+    contract = json.loads(HOST_RELEASE_CONTRACT.read_text(encoding="utf-8"))
+
+    assert tuple(contract["extraArgsProviders"]) == EXTRA_ARGS_PROVIDER_IDS
+    assert frozenset(contract["extraArgsProviders"]) == EXTRA_ARGS_HARNESSES
+    for harness in HARNESS_IDS:
+        write_user(root, {"harnesses": {harness: {"extraArgs": {"chrome": None}}}})
+        if harness in EXTRA_ARGS_HARNESSES:
+            load(root)
+            continue
+        with pytest.raises(AgenticSettingsError) as refused:
+            load(root)
+        assert f"orchestration.harnesses.{harness}.extraArgs" in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "contract",
+    [
+        {},
+        {"extraArgsProviders": None},
+        {"extraArgsProviders": "claude"},
+        {"extraArgsProviders": [""]},
+        {"extraArgsProviders": [1]},
+        [],
+    ],
+)
+def test_a_missing_or_malformed_supported_harness_list_fails_loudly(contract: object) -> None:
+    with pytest.raises(ValueError, match="extraArgsProviders"):
+        extra_args_providers(contract)
 
 
 @pytest.mark.parametrize("level", [None, "leaf"])
@@ -508,7 +551,9 @@ def plan_with_entries(entries: dict[str, str | None]) -> dict[str, Any]:
 
 
 def test_a_claude_create_carries_the_arguments_beside_the_denied_tools() -> None:
-    call = build_launch_call(launch({"extraArgs": plan_with_entries({"chrome": None})}))
+    call = build_launch_call(
+        seat_launch(launch({"extraArgs": plan_with_entries({"chrome": None})}))
+    )
 
     assert call["agent"]["providerOptions"] == {
         "disallowedTools": ["mcp__other", "mcp__agents-remember"],
@@ -519,8 +564,11 @@ def test_a_claude_create_carries_the_arguments_beside_the_denied_tools() -> None
 
 def test_a_claude_create_without_the_task_server_carries_the_arguments_alone() -> None:
     call = build_launch_call(
-        launch(
-            {"extraArgs": plan_with_entries({"name": "investigator"})}, accepts_tool_servers=False
+        seat_launch(
+            launch(
+                {"extraArgs": plan_with_entries({"name": "investigator"})},
+                accepts_tool_servers=False,
+            )
         )
     )
 
@@ -528,7 +576,7 @@ def test_a_claude_create_without_the_task_server_carries_the_arguments_alone() -
 
 
 def test_a_start_without_extra_arguments_carries_none() -> None:
-    call = build_launch_call(launch({"model": "claude-opus-5-5"}))
+    call = build_launch_call(seat_launch(launch({"model": "claude-opus-5-5"})))
 
     assert "extraArgs" not in call["agent"]["providerOptions"]
     assert "extraArguments" not in call
@@ -537,7 +585,7 @@ def test_a_start_without_extra_arguments_carries_none() -> None:
 
 def test_another_harness_is_never_handed_the_arguments() -> None:
     call = build_launch_call(
-        launch({"extraArgs": plan_with_entries({"chrome": None})}, provider="codex")
+        seat_launch(launch({"extraArgs": plan_with_entries({"chrome": None})}, provider="codex"))
     )
 
     assert "providerOptions" not in call["agent"]
@@ -550,7 +598,7 @@ def test_the_receipt_records_the_arguments_and_the_role_entries_not_taken() -> N
     ]
     plan["notTakenReason"] = "the start uses codex; the role's extra arguments belong to claude"
 
-    receipt = applied_to_agent(build_launch_call(launch({"extraArgs": plan})))
+    receipt = applied_to_agent(build_launch_call(seat_launch(launch({"extraArgs": plan}))))
 
     assert receipt["extraArguments"]["arguments"][0]["name"] == "chrome"
     assert receipt["extraArguments"]["notTaken"][0]["name"] == "name"

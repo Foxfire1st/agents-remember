@@ -43,9 +43,11 @@ import time
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from agents_remember.models.host.port import HostActivityReconcile, HostPort
 from agents_remember.serving.background_accounting import (
     OWNER_PROJECTION,
     BackgroundLedger,
@@ -67,10 +69,6 @@ from agents_remember.serving.delta import (
     StableProjectionState,
     diff_projection,
     stable_projection_state,
-)
-from agents_remember.serving.projections.host_activity import (
-    HostActivityReconcile,
-    activity_directory,
 )
 from agents_remember.serving.projections.host_supervisor import (
     HostSupervisorSubscription,
@@ -146,6 +144,7 @@ class ProjectionRefreshers:
 
     landing: LandingStateRefresh | None = None
     change_watcher: ChangeWatch | None = None
+    host: HostPort | None = None
     host_activity_reconcile: HostActivityReconcile | None = None
 
 
@@ -183,6 +182,7 @@ class Projector:
         # Without one -- sim replay and the injected-now() tests -- it keeps the exact
         # legacy ``sleep(interval)`` pacemaker.
         self._change_watcher = change_watcher
+        self._host = refreshers.host
         self._host_supervisor = HostSupervisorSubscription()
         # The stable form of the tick being published, when that tick computed one.
         self._tick_stable: StableProjectionState | None = None
@@ -196,8 +196,11 @@ class Projector:
         )
         self._input_state = (
             ProjectionInputState(
-                host_activity_reconcile=refreshers.host_activity_reconcile,
-                host_supervisor_armed=lambda: self._host_supervisor.armed,
+                host_activity=refreshers.host.activity_reader(
+                    refreshers.host_activity_reconcile, lambda: self._host_supervisor.armed
+                )
+                if refreshers.host is not None
+                else None,
             )
             if change_watcher is not None
             else None
@@ -398,9 +401,12 @@ class Projector:
                 not self._host_supervisor.started
                 or (refresh is not None and refresh.affects(ProjectionDomain.HOST_ACTIVITY))
             ):
-                directory = activity_directory(self._config)
+                host = self._host
+                directory = host.activity_directory(self._config) if host is not None else None
                 await self._host_supervisor.refresh(
-                    directory.parent if directory is not None else None,
+                    partial(host.open_exit_handle, directory)
+                    if host is not None and directory is not None
+                    else None,
                     self._host_exited,
                     self._ledger,
                 )

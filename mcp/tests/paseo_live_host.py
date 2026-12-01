@@ -47,7 +47,11 @@ import pytest
 from agents_remember.kernel.primitives.paseo_runtime_settings import (
     parse_paseo_runtime_settings,
 )
-from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig, load_config
+from agents_remember.kernel.primitives.runtime_config import (
+    McpRuntimeConfig,
+    configured_paseo_runtime,
+    load_config,
+)
 from agents_remember.serving.paseo.paseo_command import PaseoCli
 from agents_remember.serving.paseo.paseo_plugin_files import publish_role_agent
 
@@ -143,7 +147,7 @@ class LiveWorld:
         return load_config(self.settings_path)
 
     def cli(self) -> PaseoCli:
-        settings = self.config().paseo_runtime
+        settings = configured_paseo_runtime(self.config())
         if settings is None:
             raise LiveWorldError(f"{self.settings_path} holds no paseoRuntime block")
         return PaseoCli(settings)

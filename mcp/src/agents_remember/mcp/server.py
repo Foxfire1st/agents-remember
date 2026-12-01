@@ -49,6 +49,7 @@ from agents_remember.kernel.primitives.runtime_config import (
 from agents_remember.kernel.primitives.version import SERVER_VERSION
 from agents_remember.kernel.request_memo import request_memo_scope
 from agents_remember.memory_quality.style.citations.extents import definition_scope
+from agents_remember.models.host.port import HostPort, bind_host_port, host_port
 from agents_remember.models.task_document_ref import TaskDocumentRef
 from agents_remember.models.tools.role_tool_scope import tools_for_role
 from agents_remember.models.tools.tool_schema_compaction import compact_tool_schema
@@ -289,11 +290,8 @@ class AgentsRememberMCP(MCPServer[Any]):
         if config is None or not isinstance(agent_id, str) or not agent_id:
             return
         with suppress(Exception):
-            from agents_remember.serving.paseo.provider_limits import (  # noqa: PLC0415
-                suppress_provider_limits_for_live_tool_call,
-            )
-
-            await asyncio.to_thread(suppress_provider_limits_for_live_tool_call, config, agent_id)
+            host = host_port()
+            await asyncio.to_thread(host.suppress_limits_for_live_turn, config, agent_id)
 
     async def _dispatch_tool(
         self,
@@ -518,7 +516,21 @@ def _snapshot_bound_agent_id() -> str | None:
     return agent_binding.agent_id if agent_binding is not None else None
 
 
+def _paseo_host() -> HostPort:
+    """This process's agent host, made at its first host operation (PKG RULINGS R14).
+
+    The one bind import of the tool server's composition root: it stays inside this supplier so
+    that starting the server does not load the dashboard-only modules the adapter reaches, and
+    ``host_port`` keeps the one host it makes for the life of the process.
+    """
+
+    from agents_remember.cli.paseo_host import PaseoHost  # noqa: PLC0415
+
+    return PaseoHost()
+
+
 def create_server(config: McpRuntimeConfig) -> AgentsRememberMCP:
+    bind_host_port(_paseo_host)
     # Supply worktree services lazily on the first worktree operation.
     binding = import_module("agents_remember.kernel.worktree_service_binding")
     binding.set_worktree_services_supplier(lambda: _worktree_services(config))

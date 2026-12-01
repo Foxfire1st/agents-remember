@@ -9,14 +9,13 @@ asked and the origin answers, and when it does not answer the answer carries the
 
 from __future__ import annotations
 
-import builtins
-import sys
 import types
 from typing import Any
 
 import pytest
 from agents_remember.cli import dashboard_address as owner
-from agents_remember.cli import paseo_bridge
+from agents_remember.cli import paseo_bridge, paseo_host
+from agents_remember.models.host import port as port_module
 
 PORT = 8765
 
@@ -104,27 +103,29 @@ def test_an_owner_that_failed_is_not_published_over_a_listening_port(
     assert "HTTP 200" in answer["dashboardAddressDetail"]
 
 
-def _paseo_config() -> Any:
-    return types.SimpleNamespace(paseo_runtime=types.SimpleNamespace(embed=[]))
+def _paseo_config(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """A configuration whose host runtime embeds nothing, as the host reads it by name."""
+
+    runtime = types.SimpleNamespace(embed=[])
+    monkeypatch.setattr(paseo_host, "configured_paseo_runtime", lambda _config: runtime)
+    return types.SimpleNamespace()
 
 
-def test_chat_address_for_surfaces_bridge_import_error(
+def test_chat_address_for_surfaces_host_adapter_import_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A failed lazy import of paseo_bridge raises its real ImportError, not UnboundLocalError."""
+    """A host adapter whose bridge cannot be imported raises its real ImportError, not another."""
 
-    real_import = builtins.__import__
+    def failing_adapter() -> Any:
+        raise ModuleNotFoundError(
+            "simulated missing paseo_bridge", name="agents_remember.cli.paseo_bridge"
+        )
 
-    def failing_import(name: str, *args: Any, **kwargs: Any) -> Any:
-        if name == "agents_remember.cli.paseo_bridge":
-            raise ModuleNotFoundError("simulated missing paseo_bridge", name=name)
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.delitem(sys.modules, "agents_remember.cli.paseo_bridge", raising=False)
-    monkeypatch.setattr(builtins, "__import__", failing_import)
+    monkeypatch.setattr(port_module, "_SUPPLIER", [failing_adapter])
+    monkeypatch.setattr(port_module, "_BOUND", [])
 
     with pytest.raises(ModuleNotFoundError, match="simulated missing paseo_bridge"):
-        owner.chat_address_for(_paseo_config(), "agent-1")
+        owner.chat_address_for(_paseo_config(monkeypatch), "agent-1")
 
 
 def test_chat_address_for_reports_bridge_failure_detail(
@@ -137,6 +138,6 @@ def test_chat_address_for_reports_bridge_failure_detail(
 
     monkeypatch.setattr(paseo_bridge, "bridge_call", failing_call)
 
-    answer = owner.chat_address_for(_paseo_config(), "agent-1")
+    answer = owner.chat_address_for(_paseo_config(monkeypatch), "agent-1")
 
     assert answer == {"chatAddress": None, "chatAddressDetail": "daemon offline"}

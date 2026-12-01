@@ -7,12 +7,12 @@ from pathlib import Path
 from typing import Any, Literal
 
 from agents_remember.cli import role_receipt_files
-from agents_remember.cli.paseo_launch import LaunchOutcome
 from agents_remember.cli.role_held_store import HostClosure, held_seat_ref, settle_held_store
 from agents_remember.cli.role_receipt_files import _now_iso, _read_receipt
 from agents_remember.controlplane.held_store_layout import MAX_HELD_RECORD_LINES
 from agents_remember.errors import AuthorityError
 from agents_remember.kernel.file_lock import exclusive_file_lock
+from agents_remember.models.role_launch import LaunchOutcome
 from agents_remember.worktrees.role_reports import (
     RoleReportCollectionError,
     close_execution_role_folders,

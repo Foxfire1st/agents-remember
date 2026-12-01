@@ -9,7 +9,6 @@ from typing import Any, Literal
 from fastapi import HTTPException
 
 from agents_remember.cli.paseo_role_recipients import _line_receipts, is_minted_agent_id
-from agents_remember.cli.paseo_status import read_agent
 from agents_remember.cli.role_held_store import (
     held_seat_ref,
     preview_held_store_reconciliation,
@@ -22,6 +21,7 @@ from agents_remember.errors import AuthorityError
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.kernel.sidecar_pairing import confine_non_symlink_rel
 from agents_remember.models.core import RunningServerPayload
+from agents_remember.models.host.port import host_port
 from agents_remember.serving.build_info import process_serving_build
 
 
@@ -149,7 +149,7 @@ def _reconcile_agent(
 
 
 def _host_closure(config: McpRuntimeConfig, agent_id: str) -> Literal["archived", "gone"]:
-    reading = read_agent(config, agent_id)
+    reading = host_port().read_seat(config, agent_id)
     if not reading.reachable:
         raise AuthorityError(
             reading.unreachable_reason or "The host could not confirm that the seat closed."

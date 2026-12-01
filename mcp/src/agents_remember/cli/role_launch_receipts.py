@@ -32,11 +32,6 @@ from agents_remember.cli.message_binding_files import (
     message_binding_projection_bytes,
     message_binding_projection_matches,
 )
-from agents_remember.cli.paseo_launch import (
-    PASEO_AGENT_KIND,
-    LaunchExecutionPolicy,
-    run_launch_call,
-)
 from agents_remember.cli.role_activity import publish_receipt_role_agent
 from agents_remember.cli.role_deferred_held import (
     apply_leaf_closing as _apply_leaf_closing,
@@ -67,6 +62,7 @@ from agents_remember.cli.role_instruction_details import validate_instruction_de
 from agents_remember.cli.role_launch_choices import (
     observe_launch_choices as _observe_launch_choices,
 )
+from agents_remember.cli.role_launch_confirmation import run_confirmed_launch
 from agents_remember.cli.role_launch_digest import digest
 from agents_remember.cli.role_launch_outcome import publish_launch_outcome
 from agents_remember.cli.role_launch_request_digest import (
@@ -113,7 +109,9 @@ from agents_remember.controlplane.held_store_discovery import (
 )
 from agents_remember.kernel.file_lock import exclusive_file_lock
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import host_port
 from agents_remember.models.role_identity import LEAF_ROLES, TASKLESS_ROLES, canonical_role
+from agents_remember.models.role_launch import LaunchExecutionPolicy
 from agents_remember.models.role_launcher import (
     RoleDispatchRequest,
     RoleResultRequest,
@@ -215,15 +213,16 @@ def _run_prepared_launch(
             config, {**current, "agentId": agent_id}
         )
     )
-    if current.get("role") in LEAF_ROLES:
-        outcome = run_launch_call(
-            config,
-            launch_call,
-            before_create=lambda: _leaf_before_create(path, current),
-            execution=policy,
-        )
-    else:
-        outcome = run_launch_call(config, launch_call, execution=policy)
+    outcome = run_confirmed_launch(
+        config,
+        launch_call,
+        guard=(
+            (lambda: _leaf_before_create(path, current))
+            if current.get("role") in LEAF_ROLES
+            else None
+        ),
+        execution=policy,
+    )
     with exclusive_file_lock(path, "role execution receipt"):
         current = _same_request_receipt(path, current)
         settled = finish_replacing_predecessor(path, current, launch_call, outcome)
@@ -418,7 +417,7 @@ def _replaced_agent_id(receipt: dict[str, Any]) -> str | None:
     """
 
     reference = receipt.get("execution")
-    if isinstance(reference, dict) and reference.get("kind") == PASEO_AGENT_KIND:
+    if isinstance(reference, dict) and host_port().owns_execution(reference):
         agent_id = reference.get("agentId")
         if isinstance(agent_id, str) and agent_id:
             return agent_id

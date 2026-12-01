@@ -27,7 +27,7 @@ from agents_remember.cli import (
     role_launch_receipts,
     role_launch_routes,
 )
-from agents_remember.cli.paseo_catalog import paseo_catalog_scope
+from agents_remember.cli.paseo_bridge import paseo_catalog_scope
 from agents_remember.cli.paseo_catalog_store import catalog_store_path, merge_catalog_parts
 from agents_remember.cli.paseo_launch import PASEO_AGENT_KIND
 from agents_remember.kernel import reviewer_worklist_process as process_owner

@@ -366,7 +366,7 @@ def test_settings_copy_never_opens_config_permissions(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "open", closed)
     with (
         mock.patch(
-            "agents_remember.application.runtime.install.install_host",
+            "agents_remember.serving.paseo.paseo_install.install_host",
             return_value={"ok": True, "configured": False},
         ) as host,
         mock.patch(
@@ -537,7 +537,7 @@ def test_runtime_install_reports_settings_oserror_and_completes(
         _patch_settings_copy_transfer(patcher, (old, target), failure, error_number, observed)
         with (
             mock.patch(
-                "agents_remember.application.runtime.install.install_host",
+                "agents_remember.serving.paseo.paseo_install.install_host",
                 return_value={"ok": True, "configured": False},
             ) as host,
             mock.patch(

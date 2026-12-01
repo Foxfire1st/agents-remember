@@ -18,10 +18,9 @@ from typing import Any
 
 from agents_remember.errors import PaseoRuntimeFailure
 from agents_remember.kernel.primitives.host_environment import host_environment
-from agents_remember.kernel.primitives.paseo_node_paths import product_node
 from agents_remember.kernel.primitives.paseo_runtime_settings import PaseoRuntimeSettings
 from agents_remember.serving.paseo.paseo_process_record import ProcessReader, read_process
-from agents_remember.serving.paseo.paseo_running_node import communication_node
+from agents_remember.serving.paseo.paseo_running_node import communication_node, host_node
 
 COMMAND_NOT_FOUND = 127
 COMMAND_TIMED_OUT = 124
@@ -83,7 +82,7 @@ class PaseoCli:
 
     @property
     def node(self) -> Path:
-        return product_node().node
+        return host_node().node
 
     def installed_version(self) -> str | None:
         """The version this install root's CLI reports; ``None`` when missing or broken."""

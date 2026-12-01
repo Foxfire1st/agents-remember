@@ -19,7 +19,6 @@ from agents_remember.cli import (
     role_launch_routes,
 )
 from agents_remember.cli.paseo_launch import StartingAgent
-from agents_remember.cli.paseo_status import AgentReading
 from agents_remember.cli.role_retire import retire_native_seat
 from agents_remember.cli.role_retirement_receipt import (
     Retirement,
@@ -30,6 +29,7 @@ from agents_remember.controlplane.held_store_layout import HeldMessage, hold_mes
 from agents_remember.kernel import source_digest
 from agents_remember.kernel.harnesses import HARNESS_IDS
 from agents_remember.mcp.seat import place
+from agents_remember.models.host.port import AgentReading
 from agents_remember.models.role_launcher import RoleDispatchRequest
 from agents_remember.models.structural.agent import RetireChildRequest
 from agents_remember.serving.paseo.paseo_harness_homes import HOME_CATALOG
@@ -454,7 +454,7 @@ class RepeatAndConflictTests(PaseoLaunchTestCase):
             request = self.request("architect")
             crash = RuntimeError("the backend process ended here")
             with (
-                patch.object(role_launch_receipts, "run_launch_call", side_effect=crash),
+                patch.object(paseo_launch, "run_launch_call", side_effect=crash),
                 self.assertRaises(RuntimeError),
             ):
                 self.dispatch(request)

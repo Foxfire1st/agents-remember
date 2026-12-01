@@ -22,7 +22,10 @@ from agents_remember.cli.paseo_role_caller import _caller, sender_line, starting
 from agents_remember.cli.paseo_role_tools import send_role_message, start_leaf_set
 from agents_remember.cli.role_launch_confirmation import confirm_seat_binding
 from agents_remember.cli.role_launch_receipts import _read_receipt, _receipt_path, _write_receipt
-from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.kernel.primitives.runtime_config import (
+    McpRuntimeConfig,
+    configured_paseo_runtime,
+)
 from agents_remember.models.role_agents import (
     RoleMessageCall,
     RoleMessageResponse,
@@ -114,6 +117,14 @@ def _seed_harness(proc_root: Path, harness_pid: int, harness_start: str, seat_id
         },
     )
     return live_pid
+
+
+def _host_home(config: McpRuntimeConfig) -> Path:
+    """The configured host's home; the configuration must name a host."""
+
+    runtime = configured_paseo_runtime(config)
+    assert runtime is not None
+    return runtime.home
 
 
 class _LaunchFixture(PaseoLaunchTestCase):
@@ -216,8 +227,7 @@ class TestForeignBindingAndSingleRetry(_LaunchFixture):
         self.assertEqual(confirmation["archivedAgentIds"], [attempt1_id])
         self.assertEqual(confirmation["priorFailureReason"], "foreign-binding")
         self.assertIsInstance(confirmation["waitMs"], int)
-        assert self.config.paseo_runtime is not None
-        self.assertIn(attempt2_id, read_role_agents(self.config.paseo_runtime.home))
+        self.assertIn(attempt2_id, read_role_agents(_host_home(self.config)))
 
     def test_foreign_binding_on_both_attempts_refuses_with_zero_live_seats(self) -> None:
         proc_root = self.root / "fake-proc"
@@ -551,8 +561,7 @@ class TestHeldSeatReconfirmation(RoleToolsTestCase):
         self.assertIsNotNone(self.runtime.agents[old_id]["archivedAt"])
         self.assertIsNone(self.runtime.agents[new_id]["archivedAt"])
         self.assertEqual(receipt["bindingConfirmation"]["archivedAgentIds"], [old_id])
-        assert self.config.paseo_runtime is not None
-        self.assertIn(new_id, read_role_agents(self.config.paseo_runtime.home))
+        self.assertIn(new_id, read_role_agents(_host_home(self.config)))
 
     def test_a_retried_open_of_an_earlier_builds_held_seat_names_the_plan_of_its_command(
         self,

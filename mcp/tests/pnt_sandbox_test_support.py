@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from agents_remember.kernel.primitives.paseo_host_contract import NODE_VERSION
+from agents_remember.kernel.primitives.paseo_node_paths import NODE_VERSION
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = (REPOSITORY_ROOT / "scripts").as_posix()

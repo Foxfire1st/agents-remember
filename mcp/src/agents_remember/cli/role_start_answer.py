@@ -8,7 +8,6 @@ from fastapi import HTTPException
 
 from agents_remember.cli.dashboard_address import chat_address_for, dashboard_address_for
 from agents_remember.cli.paseo_role_caller import _host_unreachable
-from agents_remember.cli.paseo_status import read_agent
 from agents_remember.cli.role_instructions import launch_choice_metadata
 from agents_remember.cli.role_launch_preparation import ROLE_START_TOOL
 from agents_remember.cli.role_launch_receipts import (
@@ -20,6 +19,7 @@ from agents_remember.cli.role_launch_receipts import (
 from agents_remember.cli.role_message_delivery import _Refused
 from agents_remember.cli.role_step_up import step_up_note
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import host_port
 from agents_remember.models.role_identity import TASKLESS_ROLES
 from agents_remember.models.role_launcher import RoleDispatchRequest
 
@@ -162,7 +162,7 @@ def _refuse_agent_that_is_gone(config: McpRuntimeConfig, agent_id: str, executio
     the repeat answers ``running`` for it. Which of the two it is, the host says: one read.
     """
 
-    reading = read_agent(config, agent_id)
+    reading = host_port().read_seat(config, agent_id)
     if not reading.reachable:
         raise _host_unreachable(
             f"{reading.unreachable_reason} Whether agent {agent_id} of this request still "

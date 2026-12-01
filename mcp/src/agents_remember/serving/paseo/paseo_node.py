@@ -14,11 +14,12 @@ from pathlib import Path
 
 from agents_remember.errors import LockCapabilityError, PaseoRuntimeFailure
 from agents_remember.kernel.file_lock import LockAcquisitionTimeout, exclusive_file_lock
-from agents_remember.kernel.primitives.paseo_node_paths import NodeRuntime, product_node
+from agents_remember.kernel.primitives.paseo_node_paths import NodeRuntime
 from agents_remember.serving.paseo.paseo_command import (
     CommandRunner,
     run_command,
 )
+from agents_remember.serving.paseo.paseo_running_node import host_node
 
 MAX_ARCHIVE_BYTES = 128 * 1024 * 1024
 FETCH_SECONDS = 300
@@ -35,7 +36,7 @@ def node_executable_valid(runtime: NodeRuntime, runner: CommandRunner = run_comm
 
 def node_status(executable: str | None) -> dict:
     """Compare an observed host executable with the build's Node without acquiring it."""
-    runtime = product_node()
+    runtime = host_node()
     return {
         "node": runtime.payload(),
         "nodeExecutable": executable,
@@ -65,7 +66,7 @@ def fetch_archive(url: str, target: Path) -> None:
 
 
 def ensure_node(runner: CommandRunner = run_command, fetch: Fetch = fetch_archive) -> dict:
-    runtime = product_node()
+    runtime = host_node()
     try:
         if runtime.root.exists():
             existing = _existing(runtime, runner)

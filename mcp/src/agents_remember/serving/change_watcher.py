@@ -15,7 +15,7 @@ The authoritative input list (R1), derived reader-by-reader from
 watched root                                    readers it feeds
 ==============================================  =================================================
 ``TaskInputPlan`` shallow directories           native task sources, contracts and engine facts
-``activity_directory(config)``                  native host activity publication
+the host's ``activity_location(config)``       native host activity publication
 ``<obs>/workspace``                             attention dismissals
 ``<obs>/drift``                                 read_drift_snapshots
 ``<coord>/temp/worktree-start``                 read_start_progress_entries
@@ -103,7 +103,6 @@ from agents_remember.serving.background_accounting import (
     measured,
     offload,
 )
-from agents_remember.serving.projections.host_activity import activity_directory
 from agents_remember.serving.projections.paths import (
     drift_snapshot_dir,
     observer_logs_root,
@@ -138,6 +137,10 @@ except ImportError:  # pragma: no cover - exercised via the injected-None tests
     watchfiles = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
+
+#: Where the configured host publishes its activity for this configuration, read per use; ``None``
+#: when it publishes none. The composition supplies the host's own reader.
+type ActivityLocation = Callable[[McpRuntimeConfig], Path | None]
 
 
 def _native_kind(change: object) -> str | None:
@@ -271,7 +274,9 @@ def _fixed_shallow_roots(config: McpRuntimeConfig) -> frozenset[Path]:
     return frozenset({attention_controlplane_root(config), attention_held_root(config)})
 
 
-def _fixed_projection_roots(config: McpRuntimeConfig) -> list[Path]:
+def _fixed_projection_roots(
+    config: McpRuntimeConfig, activity_location: ActivityLocation | None = None
+) -> list[Path]:
     """The currently-existing watch roots, derived from what ``project_and_write`` reads.
 
     Only existing input roots are returned (``watchfiles`` refuses missing paths); dirs
@@ -294,7 +299,7 @@ def _fixed_projection_roots(config: McpRuntimeConfig) -> list[Path]:
         # reaches the held reader. The task-bound shape is already under ``tasks``.
         held_receipt_root(config),
     ]
-    activity = activity_directory(config)
+    activity = activity_location(config) if activity_location is not None else None
     if activity is not None:
         candidates.append(activity)
     # Deliberately NOT under coordination_root/worktrees: the checkouts are ~50k dirs
@@ -334,13 +339,19 @@ class ProjectionWatchPlan:
         return path.parent not in self.receipt_chain[:-1]
 
 
-def projection_watch_plan(config: McpRuntimeConfig) -> ProjectionWatchPlan:
+def projection_watch_plan(
+    config: McpRuntimeConfig, activity_location: ActivityLocation | None = None
+) -> ProjectionWatchPlan:
     tasks = task_input_plan(config.coordination_root / "tasks", include_series_refs=True)
     if not tasks.complete:
         raise OSError("task input discovery incomplete: " + "; ".join(tasks.errors))
     chain = receipt_holder_chain(config.coordination_root)
     discovery = tuple(path for path in chain[:-1] if path.is_dir())
-    roots = set(_fixed_projection_roots(config)) | set(tasks.shallow_dirs) | set(discovery)
+    roots = (
+        set(_fixed_projection_roots(config, activity_location))
+        | set(tasks.shallow_dirs)
+        | set(discovery)
+    )
     shallow = _fixed_shallow_roots(config) | frozenset(tasks.shallow_dirs) | frozenset(discovery)
     return ProjectionWatchPlan(tasks, chain, tuple(sorted(roots)), shallow)
 
@@ -408,7 +419,9 @@ def is_projection_input_event(path: str) -> bool:
 
 
 def projection_domains_for_paths(
-    config: McpRuntimeConfig, paths: set[str]
+    config: McpRuntimeConfig,
+    paths: set[str],
+    activity_location: ActivityLocation | None = None,
 ) -> frozenset[ProjectionDomain]:
     """Map accepted watcher paths to the reader domains they invalidate.
 
@@ -440,7 +453,7 @@ def projection_domains_for_paths(
         ),
         (held_receipt_root(config), ProjectionDomain.ATTENTION_HELD),
     ]
-    activity = activity_directory(config)
+    activity = activity_location(config) if activity_location is not None else None
     if activity is not None:
         roots.append((activity.resolve(), ProjectionDomain.HOST_ACTIVITY))
     domains: set[ProjectionDomain] = set()
@@ -925,9 +938,11 @@ class ProjectionInputWatcher:
         refresh_seconds: float = WATCH_REFRESH_SECONDS,
         ledger: BackgroundLedger | None = None,
         series_changed: Callable[[str, str], bool] | None = None,
+        activity_location: ActivityLocation | None = None,
     ) -> None:
         self._series_changed = series_changed
         self._config = config
+        self._activity_location = activity_location
         self._refresh_seconds = refresh_seconds
         self._ledger = ledger
 
@@ -948,7 +963,11 @@ class ProjectionInputWatcher:
                 # must follow the same loud degrade-and-retry path as a watch failure -- not
                 # escape run() and kill the task for good (losing the periodic self-heal).
                 plan = await offload(
-                    OWNER_PROJECTION, self._ledger, projection_watch_plan, self._config
+                    OWNER_PROJECTION,
+                    self._ledger,
+                    projection_watch_plan,
+                    self._config,
+                    self._activity_location,
                 )
                 if not plan.roots:
                     # A fresh/empty coordination tree: nothing to watch yet. Not an error --
@@ -1120,7 +1139,7 @@ class ProjectionInputWatcher:
             if overflow:
                 pacer.notify_change(ALL_PROJECTION_DOMAINS)
             if paths:
-                domains = projection_domains_for_paths(self._config, paths)
+                domains = projection_domains_for_paths(self._config, paths, self._activity_location)
                 pacer.notify_change(domains, frozenset(paths))
         return deferred
 
@@ -1183,7 +1202,11 @@ class ProjectionInputWatcher:
             force_replacement = replace_watch.is_set()
             replace_watch.clear()
             fresh = await offload(
-                OWNER_PROJECTION, self._ledger, projection_watch_plan, self._config
+                OWNER_PROJECTION,
+                self._ledger,
+                projection_watch_plan,
+                self._config,
+                self._activity_location,
             )
             if force_replacement or fresh != current:
                 pacer.set_watcher_healthy(False)

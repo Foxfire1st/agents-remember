@@ -374,8 +374,10 @@ class RolePreparationChildTests(PaseoLaunchTestCase):
                 (
                     "workspace-open",
                     paseo_launch.workspace_call(
-                        self.context(self.config, self.request("worker")),
-                        self.enclosures.group.as_posix(),
+                        paseo_launch.workspace_placement(
+                            self.context(self.config, self.request("worker")),
+                            self.enclosures.group.as_posix(),
+                        )
                     ),
                 ),
             )

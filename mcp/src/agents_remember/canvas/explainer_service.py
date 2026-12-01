@@ -30,7 +30,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol, TypedDict, Unpack
+from typing import Any, TypedDict, Unpack
 
 from agents_remember.canvas.explainer_comparison_inputs import (
     BoundComparison,
@@ -83,6 +83,7 @@ from agents_remember.canvas.explainer_workspace import (
 )
 from agents_remember.kernel.file_lock import LockAcquisitionTimeout, exclusive_file_lock
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import ExplainerHost
 from agents_remember.models.knowledge.review_frame import FrameBinding
 
 #: What an empty Send asks for. The dashboard's `explainer/model.ts` states the same ask in
@@ -108,9 +109,7 @@ __all__ = [
     "PLANNED_REQUEST",
     "BoundComparison",
     "ExplainerDeps",
-    "ExplainerHost",
     "ExplainerState",
-    "HostReply",
     "LeafFacts",
     "LeafScope",
     "PreparedPacket",
@@ -229,50 +228,6 @@ class ExplainerState:
             "receipt": None if self.receipt is None else self.receipt.model_dump(mode="json"),
             "building": self.building,
         }
-
-
-class HostReply(Protocol):
-    """One host answer, read by the field names it states.
-
-    A reply is a mapping of the host's own facts. This service reads one field of one answer --
-    a send's delivery ``status`` -- and takes a create or a resume as done when it returns.
-    """
-
-    def get(self, key: str, /) -> object: ...
-
-
-class ExplainerHost(Protocol):
-    """What this module asks of the host: a seat with no turn, a message, an archive, its state.
-
-    Every method that answers more than an acknowledgement answers a mapping of the host's own
-    named facts. This service never reads past the seat it made (``agentId``) and one send's
-    delivery ``status``: a create and a resume are taken as done when the host returns, and a send
-    is held only when its reply says so.
-    """
-
-    def create_seat(
-        self,
-        *,
-        agent_id: str,
-        workspace: Path,
-        title: str,
-        capsule: str,
-        labels: Mapping[str, str],
-    ) -> HostReply | None: ...
-
-    def send(
-        self, agent_id: str, text: str, *, message_id: str | None = None
-    ) -> HostReply | None: ...
-
-    def resume(self, agent_id: str) -> HostReply | None: ...
-
-    def cancel(self, agent_id: str, *, request_id: str) -> HostReply | None: ...
-
-    def archive(self, agent_id: str) -> None: ...
-
-    def seat_state(self, agent_id: str) -> str: ...
-
-    def in_turn(self, agent_id: str) -> bool: ...
 
 
 @dataclass(frozen=True)

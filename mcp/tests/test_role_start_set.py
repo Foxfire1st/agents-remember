@@ -16,6 +16,7 @@ from agents_remember.application.agent_binding import launch_server_exclusion
 from agents_remember.cli.paseo_role_tools import start_leaf_set
 from agents_remember.cli.role_launch_receipts import _read_receipt, _receipt_path
 from agents_remember.cli.role_launch_routes import seat_request_id
+from agents_remember.kernel.primitives.runtime_config import configured_paseo_runtime
 from agents_remember.models.role_agents import RoleStartSetCall, SeatLaunchOverride
 from agents_remember.models.role_launcher import RoleSelection
 from agents_remember.models.tokens import count_response_tokens
@@ -153,7 +154,7 @@ class SetStartTests(RoleToolsTestCase):
         reviewer_id = result["seats"]["reviewer"]["agentId"]
         curator_id = result["seats"]["curator"]["agentId"]
 
-        runtime = self.config.paseo_runtime
+        runtime = configured_paseo_runtime(self.config)
         assert runtime is not None
         self.assertEqual(
             set(read_role_agents(runtime.home)),

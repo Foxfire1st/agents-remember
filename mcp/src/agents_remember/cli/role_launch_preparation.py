@@ -13,10 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
-from agents_remember.application.agent_binding import (
-    TOOL_SERVER_NAME,
-    launch_server_exclusion,
-)
+from agents_remember.application.agent_binding import TOOL_SERVER_NAME
 from agents_remember.application.context_packet import (
     ContextPacketRequest,
     build_context_packet,
@@ -33,22 +30,14 @@ from agents_remember.application.task_scoped_mcp import (
 )
 from agents_remember.cli import role_launch_enclosure
 from agents_remember.cli.leaf_seat_handover import leaf_seats
-from agents_remember.cli.paseo_bridge import (
-    PaseoBridgeFailure,
-)
 from agents_remember.cli.paseo_catalog import (
     LauncherCatalog,
     launcher_catalog,
     launcher_options,
     provider_accepts_tool_servers,
-    read_host_role,
     resolve_agent_selection,
 )
-from agents_remember.cli.paseo_launch import (
-    NATIVE_ANTIGRAVITY,
-    StartingAgent,
-    native_antigravity_role_start_refusal,
-)
+from agents_remember.cli.paseo_launch import StartingAgent
 from agents_remember.cli.role_brief_message import BriefParts, brief_prompt
 from agents_remember.cli.role_instruction_details import (
     compose_launch_instructions,
@@ -64,7 +53,7 @@ from agents_remember.cli.role_launch_assignments import (
     bootstrap_assignment,
     investigator_assignment,
 )
-from agents_remember.cli.role_launch_defaults import role_defaults
+from agents_remember.cli.role_launch_defaults import read_host_role, role_defaults
 from agents_remember.cli.role_launch_enclosure import prepare_role_folders as _prepare_role_folders
 from agents_remember.cli.role_launch_receipts import (
     _message_binding_projection_reference,
@@ -79,7 +68,9 @@ from agents_remember.cli.role_launch_workspace import (
 )
 from agents_remember.cli.role_report_preparation import role_report_path as _role_report_path
 from agents_remember.cli.role_step_up_runtime import selected_defaults
+from agents_remember.errors import HostCallFailure
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import host_port
 from agents_remember.models.role_capsules.vocabulary import CapsuleOperation
 from agents_remember.models.role_identity import LEAF_ROLES, canonical_role
 from agents_remember.models.role_launcher import (
@@ -154,7 +145,7 @@ def _ar_tool_server_usage(harness_id: str | None, *, servers: tuple[str, ...] | 
     cannot say different things. servers=None means the launch's tool-server acceptance is
     unknown: the sentence stays, so the brief claims no exclusion it cannot know.
     """
-    if servers is not None and launch_server_exclusion(harness_id, servers=servers) is not None:
+    if servers is not None and host_port().excludes_tool_copy(harness_id, servers):
         return f"{_AR_TOOL_SERVER_USAGE_HEAD}{_AR_TOOL_SERVER_USAGE_TAIL}"
     return _AR_TOOL_SERVER_USAGE
 
@@ -225,11 +216,11 @@ def prepare_role_handover(  # noqa: PLR0913 -- the launch record's caller fields
     agent_id, session_options = resolve_agent_selection(
         config, defaults, harness_order, agent_override, catalog=catalog
     )
-    if agent_id == NATIVE_ANTIGRAVITY:
-        raise native_antigravity_role_start_refusal()
+    if agent_id in host_port().unoffered_role_providers():
+        raise host_port().role_start_refusal()
     try:
         handover_accepts = provider_accepts_tool_servers(config, agent_id)
-    except PaseoBridgeFailure:
+    except HostCallFailure:
         # The cached catalog cannot say without a live call that is not made
         # here: the brief keeps the server-choice sentence (no claim).
         handover_accepts = None
@@ -410,7 +401,7 @@ def _catalog_and_role_defaults(
     # raises, a defaults error still takes precedence as it did before prefetching.
     try:
         catalog = launcher_catalog(config, refresh=refresh)
-    except (PaseoBridgeFailure, OSError, ValueError):
+    except (HostCallFailure, OSError, ValueError):
         _role_defaults(config, context)
         raise
     defaults, harness_order = _role_defaults(config, context)

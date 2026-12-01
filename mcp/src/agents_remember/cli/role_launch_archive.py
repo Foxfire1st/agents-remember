@@ -16,8 +16,6 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from agents_remember.cli.paseo_bridge import PaseoBridgeFailure, bridge_call
-from agents_remember.cli.paseo_status import AgentReading, _reading
 from agents_remember.cli.role_held_store import (
     held_seat_ref,
     preview_held_store_settlement,
@@ -35,10 +33,11 @@ from agents_remember.cli.role_launch_receipts import (
 from agents_remember.cli.role_retirement_receipt import Retirement, settle_retirement
 from agents_remember.controlplane.held_store_discovery import EXECUTIONS_DIRECTORY
 from agents_remember.controlplane.held_store_layout import _read_store_file, product_held_dir
-from agents_remember.errors import AuthorityError
+from agents_remember.errors import AuthorityError, HostCallFailure
 from agents_remember.kernel.authority import require_within_coordination
 from agents_remember.kernel.file_lock import exclusive_file_lock
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import AgentReading, host_port
 from agents_remember.models.role_identity import LEAF_ROLES
 from agents_remember.tasks.leaf_doc import resolve_terminal_leaf_doc
 from agents_remember.worktrees.worktree_contract import WorktreeContract
@@ -106,18 +105,15 @@ def _archive_agent(config: McpRuntimeConfig, agent_id: str, deadline: float) -> 
     if remaining <= 0:
         return {"state": "owed", "reason": "The bounded archive budget was exhausted."}
     try:
-        reply = bridge_call(
-            config,
-            "agent-archive",
-            {"agentId": agent_id},
-            timeout_seconds=min(remaining, ARCHIVE_CALL_SECONDS),
+        reply = host_port().archive_seat(
+            config, agent_id, timeout_seconds=min(remaining, ARCHIVE_CALL_SECONDS)
         )
-    except PaseoBridgeFailure as error:
+    except HostCallFailure as error:
         return {"state": "owed", "reason": str(error), "code": error.code}
-    if reply.get("found") is False:
+    if reply.found is False:
         return {"state": "gone", "reason": "The host no longer knows this agent."}
-    if reply.get("archived") is True:
-        return {"state": "archived", "alreadyArchived": reply.get("alreadyArchived") is True}
+    if reply.archived is True:
+        return {"state": "archived", "alreadyArchived": reply.already_archived is True}
     return {"state": "owed", "reason": "The host did not confirm the archive."}
 
 
@@ -442,15 +438,11 @@ class ArchiveAttempt:
                 reachable=False, unreachable_reason="The bounded archive budget was exhausted."
             )
         try:
-            reply = bridge_call(
-                self.config,
-                "agent-state",
-                {"agentId": agent_id},
-                timeout_seconds=min(remaining, ARCHIVE_CALL_SECONDS),
+            return host_port().probe_seat(
+                self.config, agent_id, min(remaining, ARCHIVE_CALL_SECONDS)
             )
-        except PaseoBridgeFailure as error:
+        except HostCallFailure as error:
             return AgentReading(reachable=False, unreachable_reason=str(error))
-        return _reading(reply, agent_id)
 
     def _record_retired_target(self, path: Path, receipt: dict[str, Any], agent_id: str) -> None:
         try:

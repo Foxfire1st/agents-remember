@@ -50,13 +50,6 @@ from agents_remember.cli.held_reset_delivery import hold_at_receipt
 from agents_remember.cli.investigator_receipts import (
     investigator_message_capacity,
 )
-from agents_remember.cli.paseo_bridge import (
-    BRIDGE_REFUSED,
-    BRIDGE_TIMEOUT,
-    SEND_OUTCOME_UNKNOWN,
-    PaseoBridgeFailure,
-    bridge_call,
-)
 from agents_remember.cli.paseo_catalog import runnable_harnesses
 from agents_remember.cli.paseo_launch import StartingAgent
 from agents_remember.cli.paseo_role_caller import (
@@ -83,7 +76,7 @@ from agents_remember.cli.paseo_role_start import (
     start_rule_violation,
 )
 from agents_remember.cli.paseo_role_wait import SentMessage, wait_for_turn
-from agents_remember.cli.provider_limit_hold import PROVIDER_LIMIT_REASON, provider_limit_hold
+from agents_remember.cli.provider_limit_drain import provider_limit_hold
 from agents_remember.cli.role_activity import resume_role_agent
 from agents_remember.cli.role_deferred_held import (
     is_deferred_held_receipt,
@@ -96,7 +89,9 @@ from agents_remember.cli.role_held_messages import (
     HeldStoreFull,
     _read_store_counts,
     apply_drain_to_receipt,
+    delivery_record,
     drain_held,
+    message_send,
     sender_terminal_lines,
     waiting_total,
     withdraw_message,
@@ -130,7 +125,9 @@ from agents_remember.cli.role_message_delivery import (
 )
 from agents_remember.cli.role_message_files import file_line
 from agents_remember.cli.role_start_answer import second_copy_loaded
+from agents_remember.kernel.primitives.control_vocabulary import PROVIDER_LIMIT_REASON
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import host_port
 from agents_remember.models.role_agents import (
     MAX_WAIT_SECONDS,
     RoleMessageCall,
@@ -142,7 +139,6 @@ from agents_remember.models.role_identity import (
 )
 from agents_remember.models.role_launcher import RoleSelection
 from agents_remember.observer.tool_events import call_target_role
-from agents_remember.serving.projections.host_activity import agent_in_turn
 from agents_remember.tasks.document_refs import TaskDocumentRefError
 from agents_remember.worktrees.role_reports import (
     RoleReportCollectionError,
@@ -474,7 +470,7 @@ def _name_replacement(result: dict[str, Any], taken: str | None) -> None:
 def _host_reports_a_turn(config: McpRuntimeConfig, agent_id: str) -> bool:
     """Whether the host's activity publication says this agent is in a turn (rule 2)."""
 
-    return agent_in_turn(config, agent_id)
+    return host_port().seat_in_turn(config, agent_id)
 
 
 def _filed_message_id(send: _MessageSend) -> str | None:
@@ -994,30 +990,19 @@ def _deliver(
 
 
 def _send(config: McpRuntimeConfig, payload: dict[str, Any]) -> dict[str, Any]:
-    """One delivery attempt; a turn that changed under the send is tried once more."""
+    """One delivery; the host retries it once when a turn changed under the send.
 
-    for attempt in (1, 2):
-        try:
-            reply = bridge_call(config, "agent-send", payload)
-        except PaseoBridgeFailure as error:
-            if error.code == BRIDGE_REFUSED:
-                if attempt == 1:
-                    continue
-                return {"delivered": False, "refused": "busy", "detail": str(error)}
-            # A call that ran out of time, or lost its connection while the message was being
-            # sent, may have delivered it.
-            uncertain = (
-                " It is not known whether the message was delivered."
-                if error.code in {BRIDGE_TIMEOUT, SEND_OUTCOME_UNKNOWN}
-                and "not known whether" not in str(error)
-                else ""
-            )
-            raise _host_unreachable(f"{error.code}: {error}{uncertain}") from error
-        delivery = reply.get("delivery")
-        if not isinstance(delivery, dict):
-            raise _host_unreachable("The Paseo bridge returned an unreadable delivery answer.")
-        return delivery
-    raise AssertionError("unreachable")
+    A call the host could not finish, or an answer it could not read, refuses the send as
+    host-unreachable; its detail says when the message may have been delivered all the same.
+    """
+
+    delivery = host_port().send_message(config, message_send(payload))
+    if delivery.readable:
+        return delivery_record(delivery)
+    unreachable = _host_unreachable(str(delivery.detail))
+    if delivery.failure is None:
+        raise unreachable
+    raise unreachable from delivery.failure
 
 
 def _resume(config: McpRuntimeConfig, recipient: _Recipient) -> None:

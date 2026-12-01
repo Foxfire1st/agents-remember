@@ -14,14 +14,10 @@ read; only then, and only for a stamped ``ended`` recipient, is one reading take
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
-from agents_remember.cli.paseo_status import read_agent
-from agents_remember.cli.provider_limit_hold import (
-    PROVIDER_LIMIT_REASON,
-    provider_limit_hold,
-)
 from agents_remember.cli.role_held_messages import (
     _END_NOT_DELIVERED,
     _DrainBatch,
@@ -35,15 +31,44 @@ from agents_remember.cli.role_held_messages import (
 from agents_remember.cli.role_held_store import open_held_store
 from agents_remember.cli.role_launch_receipts import is_deferred_held_receipt
 from agents_remember.controlplane.held_reset_index import HeldResetIndex, ResetTarget
+from agents_remember.kernel.primitives.control_vocabulary import PROVIDER_LIMIT_REASON
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import host_port
 from agents_remember.observer.host_activity import (
     HOST_ACTIVITY_FILE,
     read_host_activity_publication,
 )
-from agents_remember.serving.projections.host_activity import activity_directory
+from agents_remember.observer.provider_limits import limited_until, read_provider_limits
 
 # MIK-R190 rule 10: the `ended` stamp this store already paid one host read for.
 PROVIDER_LIMIT_STAMP_KEY = "providerLimitEndedStamp"
+
+
+def provider_limit_hold(
+    config: McpRuntimeConfig, agent_id: str, now: datetime | None = None
+) -> dict[str, Any] | None:
+    """Rule 9's hold for one recipient, or ``None`` when nothing is limited.
+
+    Every send path reaches this one check: ``role_message``, the developer's tray send and the
+    drain. It reads the saved usage record, never the host, so a hold costs no host read. The
+    answer names the reason and `limitedUntil` as an ISO time with offset, so the sender learns
+    when the recipient can take a message instead of sending again into a limit.
+    """
+
+    path = host_port().usage_record_path(config)
+    if path is None:
+        return None
+    until = limited_until(read_provider_limits(path), agent_id, now or datetime.now(UTC))
+    if until is None:
+        return None
+    return {
+        "heldReason": PROVIDER_LIMIT_REASON,
+        "limitedUntil": until.isoformat(),
+        "detail": (
+            f"The recipient's provider usage limit is recorded until {until.isoformat()}. "
+            "The message is held until the limit clears and delivered in the order it was taken."
+        ),
+    }
 
 
 def pause_for_provider_limit(batch: _DrainBatch) -> None:
@@ -73,7 +98,7 @@ def pause_for_provider_limit(batch: _DrainBatch) -> None:
         raise
     stamp = ended_stamp(batch.config, batch.agent_id)
     if stamp is not None and claim_ended_stamp(batch, stamp):
-        reading = read_agent(batch.config, batch.agent_id)
+        reading = host_port().read_seat(batch.config, batch.agent_id)
         if not reading.reachable:
             _release_claim(batch.ref, batch.claim)
             raise _DrainPause(
@@ -109,7 +134,7 @@ def ended_stamp(config: McpRuntimeConfig, agent_id: str) -> str | None:
     carries no event time, the boot ID bounds confirmation to one read in that boot.
     """
 
-    directory = activity_directory(config)
+    directory = host_port().activity_directory(config)
     if directory is None:
         return None
     publication = read_host_activity_publication(directory / HOST_ACTIVITY_FILE)

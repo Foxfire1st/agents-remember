@@ -17,11 +17,13 @@ from agents_remember.application.role_launch_context import (
 )
 from agents_remember.application.skill_resources.provider import shipped_composition_corpus
 from agents_remember.cli import (
+    role_launch_admission,
     role_launch_liveness,
     role_launch_preparation,
     role_launch_receipts,
     role_launch_routes,
     role_launch_workspace,
+    role_start_execution,
 )
 from agents_remember.cli.paseo_bridge import (
     BRIDGE_REFUSED,
@@ -222,9 +224,13 @@ class MessageBindingProjectionTests(unittest.TestCase):
                         role_launch_routes, "resolve_role_launch_context", return_value=context
                     ),
                     patch.object(
-                        role_launch_routes, "_request_digest", return_value="request-digest"
+                        role_start_execution, "resolve_role_launch_context", return_value=context
+                    ),
+                    patch.object(
+                        role_start_execution, "_request_digest", return_value="request-digest"
                     ),
                     patch.object(role_launch_routes, "_migrate_taskless_legacy_receipt"),
+                    patch.object(role_start_execution, "_migrate_taskless_legacy_receipt"),
                     patch.object(
                         role_launch_preparation, "_resolve_workspace", return_value=workspace
                     ),
@@ -248,6 +254,8 @@ class MessageBindingProjectionTests(unittest.TestCase):
                         role_launch_routes, "provider_accepts_tool_servers", return_value=True
                     ),
                     patch.object(role_launch_routes, "_receipt_path", return_value=receipt_path),
+                    patch.object(role_launch_admission, "_receipt_path", return_value=receipt_path),
+                    patch.object(role_start_execution, "_receipt_path", return_value=receipt_path),
                     patch.object(
                         role_launch_routes, "_execute_prepared_launch", side_effect=execute
                     ),

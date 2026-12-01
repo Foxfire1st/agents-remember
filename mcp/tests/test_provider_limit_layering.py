@@ -15,11 +15,15 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+import pytest
 from agents_remember.cli import role_held_messages as held
 from agents_remember.cli.dashboard import serving_collaborators
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import host_port
 from agents_remember.serving import _app_lifespan as life
 from agents_remember.serving._app_common import ServingCollaborators
+from agents_remember.serving.paseo import provider_limits
+from agents_remember.serving.projections import host_activity
 from agents_remember_test_support.code_quality import layering
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
@@ -66,7 +70,9 @@ def test_the_usage_read_is_a_port_the_composition_root_binds(tmp_path: Path) -> 
     bound = serving_collaborators(_config(tmp_path))
 
     assert bound.usage_read is not None
-    assert getattr(bound.usage_read, "__name__", "") == "read_usage_for_agents"
+    # The real read is the configured host's own, from the host the composition bound.
+    assert bound.host is host_port()
+    assert bound.usage_read == host_port().read_usage
 
 
 def test_the_tick_calls_the_port_with_the_agents_it_named(tmp_path: Path, monkeypatch) -> None:
@@ -78,12 +84,13 @@ def test_the_tick_calls_the_port_with_the_agents_it_named(tmp_path: Path, monkey
     seen: list[list[str]] = []
 
     life._held_delivery_tick(
-        _runtime(tmp_path),
+        _runtime(tmp_path, monkeypatch),
         {},
         {},
         sweep=False,
         collaborators=life._DeliveryCollaborators(
-            usage_read=lambda _config, batch: seen.append(batch.stamped_agents)
+            host=host_port(),
+            usage_read=lambda _config, batch: seen.append(batch.stamped_agents),
         ),
     )
 
@@ -98,7 +105,13 @@ def test_the_tick_without_a_port_makes_no_usage_read(tmp_path: Path, monkeypatch
     monkeypatch.setattr(held, "deliver_ended_turns", lambda _config, ids: drained.append(list(ids)))
     monkeypatch.setattr(held, "sweep_held_messages", lambda *args: None)
 
-    life._held_delivery_tick(_runtime(tmp_path), {}, {}, sweep=False)
+    life._held_delivery_tick(
+        _runtime(tmp_path, monkeypatch),
+        {},
+        {},
+        sweep=False,
+        collaborators=life._DeliveryCollaborators(host=host_port()),
+    )
 
     # The ended turn is still drained; a missing port costs only the usage read.
     assert drained == [[AGENT]]
@@ -139,12 +152,14 @@ def _inputs(tmp_path: Path, agents: dict[str, dict[str, Any]]) -> Path:
     return home
 
 
-def _runtime(tmp_path: Path) -> McpRuntimeConfig:
+def _runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> McpRuntimeConfig:
     """A stand-in config: these cases read only the Paseo runtime's home."""
 
-    return cast(
-        McpRuntimeConfig, SimpleNamespace(paseo_runtime=SimpleNamespace(home=tmp_path / "home"))
-    )
+    runtime = SimpleNamespace(home=tmp_path / "home")
+    # The host reads its configured runtime by name where it needs the home.
+    for module in (host_activity, provider_limits):
+        monkeypatch.setattr(module, "configured_paseo_runtime", lambda _config: runtime)
+    return cast(McpRuntimeConfig, SimpleNamespace())
 
 
 def _config(tmp_path: Path) -> McpRuntimeConfig:

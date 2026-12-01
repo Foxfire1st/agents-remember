@@ -8,12 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from agents_remember.cli import role_launch_enclosure
-from agents_remember.cli.paseo_launch import (
-    RoleLaunch,
-    applied_to_agent,
-    build_launch_call,
-    mint_agent_id,
-)
+from agents_remember.cli.paseo_launch import RoleLaunch, mint_agent_id, seat_launch
 from agents_remember.cli.role_handover_artifacts import first_message
 from agents_remember.cli.role_handover_publication import publish_handover_files
 from agents_remember.cli.role_held_store import GENERATION
@@ -29,6 +24,7 @@ from agents_remember.cli.role_opening_offload import (
     write_opening_message_artifact,
 )
 from agents_remember.cli.role_step_up_runtime import successor_prompt
+from agents_remember.models.host.port import host_port
 
 if TYPE_CHECKING:
     from agents_remember.cli.role_launch_routes import _PreparedRoleStart
@@ -112,23 +108,25 @@ def _prepared_launch_call(
 ) -> dict[str, Any]:
     request = start.request
     prepared = start.role_handover.handover
-    return build_launch_call(
-        RoleLaunch(
-            agent_id=mint_agent_id(),
-            request_id=request.request_id,
-            context=start.context,
-            folder=start.role_handover.workspace["path"],
-            provider=start.role_handover.agent_id,
-            session_options=session_options,
-            prompt=files.prompt,
-            report_path=prepared["taskReportPath"],
-            handover_artifact=files.artifact,
-            settings_file=start.config.config_path,
-            accepts_tool_servers=prepared_launch.accepts_tool_servers,
-            host_denied_tools=prepared_launch.host_denied_tools,
-            replaces_agent_id=start.replaces_agent_id,
-            parent_agent_id=start.started_by.agent_id if start.started_by else None,
-            held=start.held,
+    return host_port().build_launch(
+        seat_launch(
+            RoleLaunch(
+                agent_id=mint_agent_id(),
+                request_id=request.request_id,
+                context=start.context,
+                folder=start.role_handover.workspace["path"],
+                provider=start.role_handover.agent_id,
+                session_options=session_options,
+                prompt=files.prompt,
+                report_path=prepared["taskReportPath"],
+                handover_artifact=files.artifact,
+                settings_file=start.config.config_path,
+                accepts_tool_servers=prepared_launch.accepts_tool_servers,
+                host_denied_tools=prepared_launch.host_denied_tools,
+                replaces_agent_id=start.replaces_agent_id,
+                parent_agent_id=start.started_by.agent_id if start.started_by else None,
+                held=start.held,
+            )
         )
     )
 
@@ -228,7 +226,7 @@ def _launch_receipt(
             else {}
         ),
         # What the launch call gives the agent: its tool server, or why none, and the note.
-        **applied_to_agent(launch_call),
+        **host_port().applied_launch(launch_call),
         "replayRequest": launch_call,
         "detail": "The Paseo runtime is creating the AR role agent.",
     }

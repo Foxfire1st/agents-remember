@@ -23,12 +23,13 @@ from typing import Any
 from unittest.mock import patch
 
 from agents_remember.cli.paseo_bridge import bridge_call
-from agents_remember.cli.provider_limit_hold import provider_limit_hold, read_usage_for_agents
+from agents_remember.cli.provider_limit_drain import provider_limit_hold
+from agents_remember.cli.provider_limit_hold import read_usage_for_agents
 from agents_remember.kernel.primitives.paseo_host_contract import PASEO_VERSION
 from agents_remember.kernel.primitives.paseo_runtime_settings import parse_paseo_runtime_settings
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import UsageReadBatch
 from agents_remember.serving.paseo.paseo_plugin_files import publish_role_agent
-from agents_remember.serving.projections.host_activity import UsageReadBatch
 from paseo_runtime_test_support import write_runtime_block
 
 SERVER_ID = "srv_configured"

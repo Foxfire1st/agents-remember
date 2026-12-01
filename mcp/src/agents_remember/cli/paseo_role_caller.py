@@ -14,12 +14,13 @@ from agents_remember.canvas.explainer_binding import (
     validate_explainer_binding,
 )
 from agents_remember.canvas.explainer_state import AGENT_MARKER
-from agents_remember.cli.paseo_bridge import PaseoBridgeFailure, require_bridge_runtime
 from agents_remember.cli.paseo_launch import StartingAgent
 from agents_remember.cli.role_launch_preparation import ROLE_MESSAGE_TOOL, ROLE_START_TOOL
 from agents_remember.cli.role_message_delivery import _Refused
+from agents_remember.errors import HostCallFailure
 from agents_remember.kernel.agentic_settings import AgenticSettingsError, load_agentic_settings
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import host_port
 from agents_remember.tasks import document_refs
 from agents_remember.tasks.document_refs import TaskDocumentRefError, TaskDocumentTopology
 
@@ -105,8 +106,8 @@ def _explainer_sender(config: McpRuntimeConfig, source: Mapping[str, str]) -> Ag
 
 def _require_runtime(config: McpRuntimeConfig) -> None:
     try:
-        require_bridge_runtime(config)
-    except PaseoBridgeFailure as error:
+        host_port().require_host(config)
+    except HostCallFailure as error:
         raise _Refused(
             "no-paseo-runtime-configured",
             str(error),

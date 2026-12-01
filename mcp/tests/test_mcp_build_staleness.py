@@ -231,7 +231,7 @@ class MCPBuildStalenessTests(unittest.IsolatedAsyncioTestCase):
                     side_effect=lambda *_: {"ok": True},
                 ),
                 patch(
-                    "agents_remember.application.runtime.install.install_host",
+                    "agents_remember.serving.paseo.paseo_install.install_host",
                     return_value={"ok": True},
                 ),
                 patch(

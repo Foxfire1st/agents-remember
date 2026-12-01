@@ -17,6 +17,13 @@ from typing import Any, Literal
 
 from agents_remember.cli.paseo_bridge import PaseoBridgeFailure, bridge_call
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import (
+    AgentReading,
+    HostStartIdentity,
+    LiveAgents,
+    ResumeOutcome,
+    StatusRow,
+)
 
 # The result summary of an execution is the final text of the agent's last finished turn.
 SUMMARY_LIMIT = 3000
@@ -31,112 +38,6 @@ _TURN_STATES: dict[str, Literal["none", "replied", "unreplied"]] = {
 }
 # The receipt statuses of a launch whose turn was still open when the session closed.
 _TURN_OPEN_STATUSES = frozenset({"running", "starting"})
-
-
-@dataclass(frozen=True, slots=True)
-class AgentReading:
-    """One answer of the runtime about one agent.
-
-    ``reachable`` is false when there is no usable answer; ``unreachable_reason`` then says why.
-    ``lifecycle`` is the runtime's own status word; ``attention`` its own mark on the agent
-    (``finished``, ``error``, ``permission``). ``last_turn`` is known only for an idle agent
-    with an open session: ``none`` (no turn yet), ``replied`` (the turn ended with the agent's
-    reply, ``final_text``) or ``unreplied`` (it ended without one, as a cancelled turn does).
-    """
-
-    reachable: bool = True
-    unreachable_reason: str | None = None
-    found: bool = True
-    archived: bool = False
-    lifecycle: str | None = None
-    pending_permission: str | None = None
-    turn_active: bool = False
-    error: str | None = None
-    attention: str | None = None
-    last_turn: Literal["none", "replied", "unreplied"] | None = None
-    final_text: str | None = None
-
-    @property
-    def session_closed(self) -> bool:
-        return self.lifecycle == _CLOSED
-
-    @property
-    def last_turn_failed(self) -> bool:
-        """An agent that is not in the error state but whose last turn failed.
-
-        The runtime says so with its error text, or, when that text is gone (it does not outlive
-        a closed session), with its error mark on an agent whose last turn left no reply.
-        """
-
-        return self.error is not None or (
-            self.lifecycle == "idle" and self.attention == "error" and self.last_turn == "unreplied"
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class HostStartIdentity:
-    """The host process's OS birth tick, scoped to one operating-system boot."""
-
-    pid: int
-    process_start: str
-    boot_id: str
-
-    def record(self) -> dict[str, object]:
-        return {"pid": self.pid, "processStart": self.process_start, "bootId": self.boot_id}
-
-    @classmethod
-    def from_record(cls, value: object) -> HostStartIdentity | None:
-        if not isinstance(value, dict):
-            return None
-        pid, start, boot = value.get("pid"), value.get("processStart"), value.get("bootId")
-        if (
-            type(pid) is not int
-            or pid <= 0
-            or not isinstance(start, str)
-            or not start.isdecimal()
-            or int(start) <= 0
-            or not isinstance(boot, str)
-            or not boot.strip()
-        ):
-            return None
-        return cls(pid, start, boot)
-
-
-@dataclass(frozen=True, slots=True)
-class LiveAgents:
-    """The agents the runtime holds that are not archived, from one listing.
-
-    ``reachable`` is false when there is no usable answer; ``unreachable_reason`` then says why.
-    ``complete`` is true only when the runtime said that the listing ended. Otherwise (the
-    bridge's bound was reached, or a page announced more agents without naming where) an agent
-    that is absent from ``agent_ids`` is unknown, not gone. ``server_id`` names the daemon
-    that answered, so the dashboard's server notices a start of the host (MIK-R145 rule 1).
-    """
-
-    reachable: bool = True
-    unreachable_reason: str | None = None
-    agent_ids: frozenset[str] = frozenset()
-    complete: bool = True
-    server_id: str = ""
-    start_identity: HostStartIdentity | None = None
-    start_detail: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class StatusRow:
-    """What one row of the table says about the execution.
-
-    ``None`` keeps what the receipt holds: its status, its detail, its ``canRevive`` flag. Only
-    row 10 carries a result summary, and only row 1 marks the host unreachable. Rows 12 and 13
-    are not in the packet's table: they keep the status and say what the runtime reports.
-    """
-
-    number: int
-    status: str | None = None
-    detail: str | None = None
-    can_revive: bool | None = None
-    summary: str | None = None
-    host_unreachable: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -292,15 +193,6 @@ def read_live_agents(config: McpRuntimeConfig) -> LiveAgents:
         if isinstance(reply.get("startDetail"), str)
         else None,
     )
-
-
-@dataclass(frozen=True, slots=True)
-class ResumeOutcome:
-    """What the runtime answered to a resume: the agent afterwards, and why it stayed closed."""
-
-    reading: AgentReading
-    resumed: bool
-    refusal: str | None = None
 
 
 def resume_agent(config: McpRuntimeConfig, agent_id: str) -> ResumeOutcome:

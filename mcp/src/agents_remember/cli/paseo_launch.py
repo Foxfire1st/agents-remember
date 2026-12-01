@@ -25,7 +25,7 @@ from __future__ import annotations
 import os
 import sys
 import uuid
-from collections.abc import Callable
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -40,24 +40,34 @@ from agents_remember.application.agent_binding import (
     launch_server_exclusion,
 )
 from agents_remember.application.role_launch_context import RoleLaunchContext
-from agents_remember.cli import role_launch_progress
-from agents_remember.cli.paseo_bridge import (
-    AGENT_WITHOUT_MESSAGE_LOST,
-    BRIDGE_INVALID_REPLY,
-    BRIDGE_REFUSED,
-    PaseoBridgeFailure,
-    bridge_call,
-)
+from agents_remember.cli.paseo_bridge import PaseoBridgeFailure, bridge_call
 from agents_remember.cli.paseo_seat_policy import preapproval_detail, preapproval_policy
 from agents_remember.errors import RolePreparationError
 from agents_remember.kernel._agentic_settings_core import EXTRA_ARGS_HARNESSES
+from agents_remember.kernel.primitives.control_vocabulary import (
+    AGENT_WITHOUT_MESSAGE_LOST,
+    BRIDGE_INVALID_REPLY,
+    BRIDGE_REFUSED,
+    REPLAY_AGENT_MISSING,
+)
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import (
+    BeforeSeatCreate,
+    LaunchContinuation,
+    ProjectPlacement,
+    SeatChoices,
+    SeatCreationContext,
+    SeatLaunch,
+    TaskPlacement,
+    WorkspacePlacement,
+)
+from agents_remember.models.role_launch import LaunchExecutionPolicy, LaunchOutcome
 from agents_remember.models.task_document_ref import TaskDocumentRef
 from agents_remember.worktrees.modules.quality.dagger_authority import HOST_REGISTRY_ROOT_ENV
 
 PASEO_AGENT_KIND = "paseo-agent"
 NATIVE_ANTIGRAVITY = "antigravity"
-NATIVE_ANTIGRAVITY_REPLAY_MISSING = "paseo_agent_missing_for_replay"
+NATIVE_ANTIGRAVITY_REPLAY_MISSING = REPLAY_AGENT_MISSING
 # The labels every role agent carries; a task reference is `<repository>/<document path>`.
 ROLE_LABEL = "ar.role"
 REQUEST_LABEL = "ar.request-id"
@@ -106,39 +116,6 @@ UNKNOWN_COMMAND_REASON = (
     "the applied command is neither this product's forwarder nor its plain server"
 )
 TOOL_SERVER_NOT_SUPPORTED = "tool server not applied: not supported by provider"
-
-
-@dataclass(frozen=True, slots=True)
-class LaunchOutcome:
-    """What one run of a stored launch call established.
-
-    ``created``: the agent exists in the runtime; ``execution`` and ``applied`` say where and with
-    what. ``refused``: the runtime answered and no agent exists under the minted id, or the one
-    that exists never got its first message and cannot be opened again (``lost_agent_id``).
-    ``no-answer``: nothing usable came back, so the agent may or may not exist.
-    """
-
-    kind: Literal["created", "refused", "no-answer"]
-    code: str | None = None
-    message: str | None = None
-    execution: dict[str, str] | None = None
-    applied: dict[str, Any] | None = None
-    warning: str | None = None
-    # False while the agent this launch replaces has not been archived in the runtime.
-    predecessor_settled: bool = True
-    # The agent of a refused launch that exists in the runtime and is still to be archived.
-    lost_agent_id: str | None = None
-    workspace_preparation: str | None = None
-    binding_confirmation: dict[str, Any] | None = None
-    effective_launch_call: dict[str, Any] | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class LaunchExecutionPolicy:
-    """How ``run_launch_call`` runs creation or held-seat opening with L51-R2 confirmation."""
-
-    mode: Literal["create", "open-held"] = "create"
-    on_retry_agent: Callable[[str], Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -474,82 +451,72 @@ def _leading_id(part: str) -> str:
     return head[:_LONGEST_LEADING_ID]
 
 
-def build_launch_call(launch: RoleLaunch) -> dict[str, Any]:
-    """Everything needed to make, and to repeat, the runtime calls of one launch.
+def seat_launch(launch: RoleLaunch) -> SeatLaunch:
+    """The admitted values of one role launch, computed in the order its call reads them.
 
-    Model, effort, mode and features go to the runtime at creation. A launch without a model leaves the choice to the
-    provider. The first message, the recovery note and the tool-server definition are plain data
-    in the call, so a repeat sends exactly what the first run sent. A held launch carries no
-    first message: the runtime creates the agent and leaves it idle, and the stored prompt
-    opens it later (MIK-R100 rules 2 and 4).
+    The recovery note is checked before the tool server is defined, so a launch that cannot name
+    its handover refuses first, as it always has.
     """
 
-    agent: dict[str, Any] = {
-        "agentId": launch.agent_id,
-        "idempotencyKey": f"ar-role-launch:{launch.request_id}",
-        "title": agent_title(launch.context),
-        "labels": agent_labels(launch.context, launch.request_id),
-        "provider": launch.provider,
-        "systemPrompt": recovery_note(launch.context, launch.handover_artifact),
-    }
-    if not launch.held:
-        agent["prompt"] = launch.prompt
-    if launch.accepts_tool_servers:
-        agent["mcpServers"] = {
-            TOOL_SERVER_NAME: tool_server_definition(launch.settings_file, agent_binding(launch))
-        }
-        policy = preapproval_policy(launch.provider, TOOL_SERVER_NAME, role=launch.context.role)
-        if policy is not None:
-            agent["toolPolicy"] = policy
-    if launch.parent_agent_id:
-        agent["parentAgentId"] = launch.parent_agent_id
-    if launch.session_options.get("model"):
-        agent["model"] = launch.session_options["model"]
-    if launch.session_options.get("effort"):
-        agent["thinkingOptionId"] = launch.session_options["effort"]
-    if launch.session_options.get("mode"):
-        agent["modeId"] = launch.session_options["mode"]
-    if launch.session_options.get("featureValues"):
-        agent["featureValues"] = dict(launch.session_options["featureValues"])
-    if launch.session_options.get("serviceTier"):
-        # Merge, never replace: L71's accepted featureValues reach the create, and the
-        # legacy tier knob only sets its own key (it wins that key as the explicit choice).
-        agent["featureValues"] = {
-            **(agent.get("featureValues") or {}),
-            "service_tier": launch.session_options["serviceTier"],
-        }
-    # What keeps the product's other server out of this one agent (MIK-R132). The host reads
-    # the provider options of the create request; the record beside the agent definition
-    # stays with the product: the receipt keeps it and the role-start answer derives from it.
-    # The extra harness arguments the settings state travel in the same provider options
-    # (MIK-R192); the bridge admits them beside the rules, each in its own shape.
-    servers = [TOOL_SERVER_NAME] if launch.accepts_tool_servers else []
-    server_exclusion = launch_server_exclusion(launch.provider, servers=tuple(servers))
-    agent.update(
-        _provider_options(
-            exclusion_agent_options(server_exclusion, host_denied=launch.host_denied_tools),
-            launch,
-        )
+    context = launch.context
+    title = agent_title(context)
+    labels = agent_labels(context, launch.request_id)
+    note = recovery_note(context, launch.handover_artifact)
+    tool_server = (
+        tool_server_definition(launch.settings_file, agent_binding(launch))
+        if launch.accepts_tool_servers
+        else None
     )
-    extra_arguments = extra_arguments_record(launch)
-    return {
-        **({"archiveAgentId": launch.replaces_agent_id} if launch.replaces_agent_id else {}),
-        "workspace": workspace_call(launch.context, launch.folder),
-        "agent": agent,
-        **({"extraArguments": extra_arguments} if extra_arguments else {}),
-        **({"serverExclusion": server_exclusion} if server_exclusion is not None else {}),
-    }
+    return SeatLaunch(
+        agent_id=launch.agent_id,
+        request_id=str(launch.request_id),
+        role=context.role,
+        provider=launch.provider,
+        title=title,
+        labels=labels,
+        recovery_note=note,
+        prompt=None if launch.held else launch.prompt,
+        tool_server=tool_server,
+        placement=workspace_placement(context, launch.folder),
+        choices=seat_choices(launch.session_options),
+        extra_arguments=extra_arguments_record(launch) or None,
+        host_denied_tools=launch.host_denied_tools,
+        parent_agent_id=launch.parent_agent_id,
+        replaces_agent_id=launch.replaces_agent_id,
+    )
 
 
-def _provider_options(options: dict[str, Any], launch: RoleLaunch) -> dict[str, Any]:
-    """The create request's provider options, with the settings' extra arguments beside its rules."""
-    extra = launch.session_options.get("extraArgs")
+def seat_choices(options: dict[str, Any]) -> SeatChoices:
+    """The session options as the create carries them: an empty option is no choice."""
+
+    extra = options.get("extraArgs")
     entries = extra.get("entries") if isinstance(extra, dict) else None
-    if not entries or launch.provider not in EXTRA_ARGS_HARNESSES:
-        return options
-    provider_options = dict(options.get("providerOptions") or {})
-    provider_options["extraArgs"] = dict(entries)
-    return {**options, "providerOptions": provider_options}
+    return SeatChoices(
+        model=options.get("model") or None,
+        effort=options.get("effort") or None,
+        mode=options.get("mode") or None,
+        feature_values=options.get("featureValues") or None,
+        service_tier=options.get("serviceTier") or None,
+        extra_arg_entries=entries or None,
+    )
+
+
+def workspace_placement(context: RoleLaunchContext, folder: str) -> WorkspacePlacement:
+    """The seat's folder; a task seat is also placed in its master project under its task."""
+
+    if context.master is None:
+        return WorkspacePlacement(folder)
+    task = context.effective_task
+    assert task is not None
+    return WorkspacePlacement(
+        folder,
+        ProjectPlacement(
+            context.master.path.parent.resolve().as_posix(),
+            context.master.ref.key,
+            f"{context.master.document.id} · {context.master.document.title}",
+        ),
+        TaskPlacement(task.ref.key, f"{task.document.id} · {task.document.title}"),
+    )
 
 
 def extra_arguments_record(launch: RoleLaunch) -> dict[str, Any]:
@@ -569,20 +536,95 @@ def extra_arguments_record(launch: RoleLaunch) -> dict[str, Any]:
     }
 
 
-def workspace_call(context: RoleLaunchContext, folder: str) -> dict[str, Any]:
+def build_launch_call(launch: SeatLaunch) -> dict[str, Any]:
+    """Everything needed to make, and to repeat, the runtime calls of one launch.
+
+    Model, effort, mode and features go to the runtime at creation. A launch without a model leaves the choice to the
+    provider. The first message, the recovery note and the tool-server definition are plain data
+    in the call, so a repeat sends exactly what the first run sent. A held launch carries no
+    first message: the runtime creates the agent and leaves it idle, and the stored prompt
+    opens it later (MIK-R100 rules 2 and 4).
+    """
+
+    agent: dict[str, Any] = {
+        "agentId": launch.agent_id,
+        "idempotencyKey": f"ar-role-launch:{launch.request_id}",
+        "title": launch.title[:_TITLE_LIMIT],
+        "labels": dict(launch.labels),
+        "provider": launch.provider,
+        "systemPrompt": launch.recovery_note,
+    }
+    if launch.prompt is not None:
+        agent["prompt"] = launch.prompt
+    if launch.tool_server is not None:
+        agent["mcpServers"] = {TOOL_SERVER_NAME: dict(launch.tool_server)}
+        policy = preapproval_policy(launch.provider, TOOL_SERVER_NAME, role=launch.role)
+        if policy is not None:
+            agent["toolPolicy"] = policy
+    if launch.parent_agent_id:
+        agent["parentAgentId"] = launch.parent_agent_id
+    choices = launch.choices
+    if choices.model:
+        agent["model"] = choices.model
+    if choices.effort:
+        agent["thinkingOptionId"] = choices.effort
+    if choices.mode:
+        agent["modeId"] = choices.mode
+    if choices.feature_values:
+        agent["featureValues"] = dict(choices.feature_values)
+    if choices.service_tier:
+        # Merge, never replace: L71's accepted featureValues reach the create, and the
+        # legacy tier knob only sets its own key (it wins that key as the explicit choice).
+        agent["featureValues"] = {
+            **(agent.get("featureValues") or {}),
+            "service_tier": choices.service_tier,
+        }
+    # What keeps the product's other server out of this one agent (MIK-R132). The host reads
+    # the provider options of the create request; the record beside the agent definition
+    # stays with the product: the receipt keeps it and the role-start answer derives from it.
+    # The extra harness arguments the settings state travel in the same provider options
+    # (MIK-R192); the bridge admits them beside the rules, each in its own shape.
+    servers = (TOOL_SERVER_NAME,) if launch.tool_server is not None else ()
+    server_exclusion = launch_server_exclusion(launch.provider, servers=servers)
+    agent.update(
+        _provider_options(
+            exclusion_agent_options(server_exclusion, host_denied=launch.host_denied_tools),
+            launch,
+        )
+    )
+    return {
+        **({"archiveAgentId": launch.replaces_agent_id} if launch.replaces_agent_id else {}),
+        "workspace": workspace_call(launch.placement),
+        "agent": agent,
+        **({"extraArguments": dict(launch.extra_arguments)} if launch.extra_arguments else {}),
+        **({"serverExclusion": server_exclusion} if server_exclusion is not None else {}),
+    }
+
+
+def _provider_options(options: dict[str, Any], launch: SeatLaunch) -> dict[str, Any]:
+    """The create request's provider options, with the settings' extra arguments beside its rules."""
+    entries = launch.choices.extra_arg_entries
+    if not entries or launch.provider not in EXTRA_ARGS_HARNESSES:
+        return options
+    provider_options = dict(options.get("providerOptions") or {})
+    provider_options["extraArgs"] = dict(entries)
+    return {**options, "providerOptions": provider_options}
+
+
+def workspace_call(placement: WorkspacePlacement) -> dict[str, Any]:
     """Stored native placement; controller roles retain their Projects workspace."""
 
-    workspace: dict[str, Any] = {"cwd": folder}
-    if context.master is not None:
-        task = context.effective_task
+    workspace: dict[str, Any] = {"cwd": placement.folder}
+    if placement.project is not None:
+        task = placement.task
         assert task is not None
         workspace.update(
             masterProject={
-                "directory": context.master.path.parent.resolve().as_posix(),
-                "key": context.master.ref.key,
-                "name": f"{context.master.document.id} · {context.master.document.title}",
+                "directory": placement.project.directory,
+                "key": placement.project.key,
+                "name": placement.project.name,
             },
-            task={"key": task.ref.key, "title": f"{task.document.id} · {task.document.title}"},
+            task={"key": task.key, "title": task.title},
         )
     return workspace
 
@@ -698,10 +740,16 @@ def run_launch_call(
     config: McpRuntimeConfig,
     call: dict[str, Any],
     *,
-    before_create: Callable[[], bool] | None = None,
+    before_create: BeforeSeatCreate,
+    confirm: LaunchContinuation,
     execution: LaunchExecutionPolicy | None = None,
 ) -> LaunchOutcome:
-    """Run a stored launch call and classify what the runtime answered."""
+    """Run a stored launch call and classify what the runtime answered.
+
+    ``before_create`` is the caller's admission, asked once the workspace is confirmed and right
+    before creation; ``confirm`` is the caller's continuation that creates, confirms and opens the
+    seat through the seat writes this module hands it.
+    """
 
     workspace = call.get("workspace")
     agent = call.get("agent")
@@ -724,25 +772,18 @@ def run_launch_call(
         # Persisted v1 calls contain only cwd; their original replay semantics stay exact.
         opened = bridge_call(config, "workspace-open", workspace)
         workspace_id = opened_workspace_id(opened, folder)
-        if before_create is not None and not before_create():
+        if not before_create():
             return LaunchOutcome(
                 kind="refused",
                 code="leaf_closing",
                 message="The leaf is closing; its prepared start cannot create an agent.",
                 predecessor_settled=predecessor_settled,
             )
-        role_launch_progress.starting()
-        from agents_remember.cli.role_launch_confirmation import (  # noqa: PLC0415
-            ConfirmedLaunchRequest,
-            execute_confirmed_launch,
-        )
-
-        return execute_confirmed_launch(
+        return confirm(
             config,
             call,
-            ConfirmedLaunchRequest(
-                workspace_id=workspace_id,
-                bridge=bridge_call,
+            SeatCreationContext(
+                seats=_BridgeSeats(config, workspace_id),
                 predecessor_settled=predecessor_settled,
                 workspace_preparation=opened.get("preparation"),
                 execution=policy,
@@ -846,6 +887,38 @@ def _created_outcome(reply: dict[str, Any], agent_id: str, workspace_id: str) ->
             else None
         ),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _BridgeSeats:
+    """The seat writes of one launch in the workspace the bridge opened for it.
+
+    Each write is one ``agent-create`` or ``agent-archive`` command of this module's bridge
+    binding; an unreadable created agent raises the bridge failure the launch classifies.
+    """
+
+    config: McpRuntimeConfig
+    workspace_id: str
+
+    def create(self, call: Mapping[str, Any]) -> LaunchOutcome:
+        return self._created(call, agent_create_input(dict(call), self.workspace_id))
+
+    def create_unopened(self, call: Mapping[str, Any]) -> LaunchOutcome:
+        payload = agent_create_input(dict(call), self.workspace_id)
+        payload.pop("prompt", None)
+        return self._created(call, payload)
+
+    def open_confirmed(self, call: Mapping[str, Any]) -> LaunchOutcome:
+        payload = {**agent_create_input(dict(call), self.workspace_id), "skipToolServerWait": True}
+        return self._created(call, payload)
+
+    def archive(self, agent_id: str) -> None:
+        bridge_call(self.config, "agent-archive", {"agentId": agent_id})
+
+    def _created(self, call: Mapping[str, Any], payload: dict[str, Any]) -> LaunchOutcome:
+        agent_id = str(call["agent"]["agentId"])
+        reply = bridge_call(self.config, "agent-create", payload)
+        return _created_outcome(reply, agent_id, self.workspace_id)
 
 
 def _is_text(value: Any) -> bool:

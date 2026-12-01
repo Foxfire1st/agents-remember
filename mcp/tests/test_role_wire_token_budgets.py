@@ -55,6 +55,7 @@ from agents_remember.application.role_capsules.wire_budget import (
     measure_wire_tokens,
 )
 from agents_remember.cli.paseo_role_tools import start_leaf_set
+from agents_remember.kernel.primitives.runtime_config import configured_paseo_runtime
 from agents_remember.models.role_agents import RoleStartSetCall, SeatLaunchOverride
 from agents_remember.models.role_capsules.compiler import compile_role_capsule
 from agents_remember.models.role_launcher import RoleDispatchRequest
@@ -749,8 +750,9 @@ class WireTokenBudgetMatrixTests(fms.FirstMessageMatrixBase):
                 receipt_file.unlink()
 
     def _enable_acp_provider(self, harness: str) -> None:
-        assert self.config.paseo_runtime is not None
-        acp_p = acp_mod.acp_providers_path(self.config.paseo_runtime.home)
+        runtime = configured_paseo_runtime(self.config)
+        assert runtime is not None
+        acp_p = acp_mod.acp_providers_path(runtime.home)
         acp_p.parent.mkdir(parents=True, exist_ok=True)
         prov = {"class": "GenericACPAgentClient", "acp": True, "reason": "acp"}
         acp_p.write_text(

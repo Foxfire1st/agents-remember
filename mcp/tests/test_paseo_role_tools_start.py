@@ -26,24 +26,27 @@ from agents_remember.application.role_launch_context import (
 )
 from agents_remember.cli import (
     paseo_catalog,
+    paseo_catalog_reader,
+    paseo_launch,
     paseo_role_start,
+    paseo_status,
+    role_launch_defaults,
     role_launch_preparation,
-    role_launch_receipts,
     role_launch_routes,
     role_launch_workspace,
-    role_start_answer,
 )
 from agents_remember.cli.paseo_launch import StartingAgent
 from agents_remember.cli.paseo_role_tools import (
     start_role,
 )
-from agents_remember.cli.paseo_status import AgentReading
 from agents_remember.cli.role_launch_preparation import (
     _entry_mode,
     _owner_relation,
 )
 from agents_remember.cli.role_launch_receipts import SECOND_COPY_WARNING
+from agents_remember.kernel.primitives.runtime_config import configured_paseo_runtime
 from agents_remember.mcp.registration.role_agents import register_role_agent_tools
+from agents_remember.models.host.port import AgentReading
 from agents_remember.models.role_agents import (
     RoleStartCall,
 )
@@ -240,7 +243,7 @@ class RoleStartTests(RoleToolsTestCase):
         }
         self.replace(self.runtime, "_catalog", return_value=catalog)
         self.replace(
-            paseo_catalog,
+            paseo_catalog_reader,
             "bridge_call",
             side_effect=lambda config, command, payload: (
                 {"profiles": [dict(profile)]}
@@ -257,7 +260,7 @@ class RoleStartTests(RoleToolsTestCase):
                     "model": "gpt-a",
                     "effort": "low",
                     "role": context.role,
-                    "hostRole": paseo_catalog.read_host_role(config, context.role),
+                    "hostRole": role_launch_defaults.read_host_role(config, context.role),
                 },
                 ("codex",),
             ),
@@ -325,7 +328,7 @@ class RoleStartTests(RoleToolsTestCase):
         def observe(command, payload):
             locked.append(role_launch_routes._DISPATCH_LOCK.locked())
             if command == "agent-create":
-                runtime = self.config.paseo_runtime
+                runtime = configured_paseo_runtime(self.config)
                 assert runtime is not None
                 facts = read_role_agents(runtime.home)[payload["agentId"]]
                 self.assertEqual(facts["role"], "worker")
@@ -556,7 +559,7 @@ class RoleStartTests(RoleToolsTestCase):
             request = self.request("manager")
             crash = RuntimeError("the process ended here")
             with (
-                patch.object(role_launch_receipts, "run_launch_call", side_effect=crash),
+                patch.object(paseo_launch, "run_launch_call", side_effect=crash),
                 self.assertRaises(RuntimeError),
             ):
                 role_launch_routes._role_launch_dispatch_endpoint(
@@ -785,7 +788,7 @@ class RoleStartTests(RoleToolsTestCase):
             )
             with self.subTest("the host cannot say whether the agent is still there"):
                 unread = AgentReading(reachable=False, unreachable_reason="connection refused")
-                self.replace(role_start_answer, "read_agent", return_value=unread)
+                self.replace(paseo_status, "read_agent", return_value=unread)
                 result = self.refusal(
                     self.start(self.architect, "investigator", request_id=request_id),
                     "host-unreachable",

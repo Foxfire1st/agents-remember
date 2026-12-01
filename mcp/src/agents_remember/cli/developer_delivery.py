@@ -45,7 +45,7 @@ from agents_remember.cli.paseo_role_tools import (
     _send,
     _undelivered,
 )
-from agents_remember.cli.provider_limit_hold import PROVIDER_LIMIT_REASON, provider_limit_hold
+from agents_remember.cli.provider_limit_drain import provider_limit_hold
 from agents_remember.cli.role_held_messages import (
     MAX_HELD_PER_RECIPIENT,
     HeldMessage,
@@ -56,8 +56,9 @@ from agents_remember.cli.role_held_messages import (
 )
 from agents_remember.cli.role_held_store import HeldSeatClosed, held_seat_ref, open_held_store
 from agents_remember.cli.role_message_delivery import _Recipient, _Refused
+from agents_remember.kernel.primitives.control_vocabulary import PROVIDER_LIMIT_REASON
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
-from agents_remember.serving.projections.host_activity import agent_in_turn
+from agents_remember.models.host.port import host_port
 
 # The sender key of every held developer message; the message file's head names the same.
 DEVELOPER_SENDER = "developer"
@@ -162,7 +163,7 @@ def _busy(delivery: DeveloperDelivery, why: str, reason: str) -> _Refused:
 
 def _deliver(delivery: DeveloperDelivery) -> dict[str, Any]:
     config = delivery.config
-    if agent_in_turn(config, delivery.agent_id):
+    if host_port().seat_in_turn(config, delivery.agent_id):
         raise _busy(delivery, "the host's own activity record reports a turn", "recipient-in-turn")
     resumed = False
     try:

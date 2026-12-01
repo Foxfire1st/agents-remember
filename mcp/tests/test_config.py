@@ -18,6 +18,7 @@ from agents_remember.kernel.primitives.paseo_runtime_settings import (
 from agents_remember.kernel.primitives.runtime_config import (
     ConfigError,
     McpRuntimeConfig,
+    configured_paseo_runtime,
     load_config,
     load_paseo_runtime_settings,
 )
@@ -52,7 +53,7 @@ class McpConfigTests(unittest.TestCase):
             payload = settings_payload(root)
 
             write_json(path, payload)
-            self.assertIsNone(load_config(path).paseo_runtime)
+            self.assertIsNone(configured_paseo_runtime(load_config(path)))
             self.assertIsNone(load_paseo_runtime_settings(path))
             with self.assertRaisesRegex(PaseoRuntimeNotConfigured, "^no Paseo runtime configured"):
                 require_paseo_runtime(None, source=path)
@@ -78,7 +79,7 @@ class McpConfigTests(unittest.TestCase):
             # authority settings file this call names, never in the user's own settings file
             # (MIK-R137).
             write_json(path, {**payload, "paseoRuntime": block})
-            configured = load_config(path).paseo_runtime
+            configured = configured_paseo_runtime(load_config(path))
             assert configured is not None
             self.assertEqual(configured, load_paseo_runtime_settings(path))
             self.assertEqual(configured.install_prefix, root / "paseo")
@@ -102,13 +103,18 @@ class McpConfigTests(unittest.TestCase):
                 )
             ]
             write_json(path, {**payload, "paseoRuntime": {**block, "embed": canonical}})
-            kept = require_paseo_runtime(load_config(path).paseo_runtime, source=path)
+            kept = require_paseo_runtime(configured_paseo_runtime(load_config(path)), source=path)
             self.assertEqual(kept.embed_payload(), canonical)
 
             write_json(path, {**payload, "paseoRuntime": {**block, "providers": {}, "embed": []}})
-            self.assertEqual(load_paseo_runtime_settings(path), load_config(path).paseo_runtime)
             self.assertEqual(
-                require_paseo_runtime(load_config(path).paseo_runtime, source=path).embed, ()
+                load_paseo_runtime_settings(path), configured_paseo_runtime(load_config(path))
+            )
+            self.assertEqual(
+                require_paseo_runtime(
+                    configured_paseo_runtime(load_config(path)), source=path
+                ).embed,
+                (),
             )
 
             origin = {"dashboardOrigin": "http://127.0.0.1:9797"}
@@ -170,7 +176,7 @@ class McpConfigTests(unittest.TestCase):
             for candidate, message in invalid:
                 write_json(path, {**payload, "paseoRuntime": candidate})
                 with self.subTest(message=message), self.assertRaisesRegex(ConfigError, message):
-                    _ = load_config(path).paseo_runtime
+                    _ = configured_paseo_runtime(load_config(path))
 
     def test_two_repository_ids_cannot_share_one_git_common_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

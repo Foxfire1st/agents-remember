@@ -39,6 +39,7 @@ from typing import Any
 from agents_remember.application.review_frame_paths import FRAMES_DIRECTORY, SEAT_COUNTER_NAME
 from agents_remember.canvas.explainer_worktrees import remove_checkout
 from agents_remember.canvas.paths import PathRefused, guard_path, path_segment
+from agents_remember.kernel.atomic_write import atomic_write_text
 from agents_remember.kernel.authority import require_repo
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.memory.knowledge.durable_evidence import durable_reports_root
@@ -66,6 +67,7 @@ __all__ = [
     "REVISIONS_DIRECTORY",
     "SCRATCH_DIRECTORY",
     "SEAT_COUNTER_NAME",
+    "SEAT_PROVENANCE_FILE",
     "STAGES_DIRECTORY",
     "STARTERS_DIRECTORY",
     "STATE_DIRECTORY",
@@ -89,6 +91,8 @@ __all__ = [
     "leaf_lock_resource",
     "leaf_workspace",
     "lock_path",
+    "publish_seat_provenance",
+    "read_seat_provenance",
     "read_workspace_id",
     "receipt_id_segment",
     "receipt_path",
@@ -110,6 +114,8 @@ LOCK_SUFFIX = ".lock"
 LOCK_RESOURCE = "explainer leaf"
 BINDING_NAME = "binding.json"
 INSTRUCTIONS_DIRECTORY = "instructions"
+#: The seat's launch provenance, written when its seat is created or adopted.
+SEAT_PROVENANCE_FILE = "seat-provenance.json"
 SCRATCH_DIRECTORY = "scratch"
 DRAFTS_DIRECTORY = "drafts"
 #: The explainer's staged work: reading, chosen changes, chosen parts, explanations, essay, visuals.
@@ -589,10 +595,46 @@ def remove_workspace(workspace: Path, *, root: Path) -> list[str]:
 def read_workspace_id(workspace: Path) -> str:
     """Read the host workspace ID from ``seat-provenance.json``, or fallback to ``workspace``."""
 
-    provenance = workspace / INSTRUCTIONS_DIRECTORY / "seat-provenance.json"
+    provenance = workspace / INSTRUCTIONS_DIRECTORY / SEAT_PROVENANCE_FILE
     if provenance.is_file() and not provenance.is_symlink():
         with suppress(OSError, ValueError):
             payload = json.loads(provenance.read_text(encoding="utf-8"))
             if isinstance(payload, dict) and isinstance(payload.get("workspaceId"), str):
                 return payload["workspaceId"]
     return str(workspace) if workspace.is_dir() else ""
+
+
+def read_seat_provenance(workspace: Path, agent_id: str) -> Mapping[str, object] | None:
+    """The provenance a seat's creation wrote in its workspace, when it names this seat.
+
+    A record that cannot be reached inside the explainer root, read or parsed, or that names
+    another seat, is no record.
+    """
+
+    target = workspace / INSTRUCTIONS_DIRECTORY / SEAT_PROVENANCE_FILE
+    try:
+        guard_explainer_path(target, root=workspace.parent, label="explainer seat provenance")
+        recorded = json.loads(target.read_text(encoding="utf-8"))
+    except (PathRefused, OSError, ValueError):
+        return None
+    if not isinstance(recorded, dict) or recorded.get("agentId") != agent_id:
+        return None
+    return recorded
+
+
+def publish_seat_provenance(workspace: Path, provenance: Mapping[str, object]) -> None:
+    """Write the seat's provenance into its instructions, best effort and inside the explainer root.
+
+    A workspace that is gone or is a symlink gets nothing, and a refused or failed write is
+    dropped: the seat already runs, and the record only names what it runs on.
+    """
+
+    if not workspace.is_dir() or workspace.is_symlink():
+        return
+    with suppress(PathRefused, OSError):
+        folder = workspace / INSTRUCTIONS_DIRECTORY
+        guard_explainer_path(folder, root=workspace.parent, label="explainer instructions")
+        folder.mkdir(exist_ok=True)
+        target = folder / SEAT_PROVENANCE_FILE
+        guard_explainer_path(target, root=workspace.parent, label="explainer seat provenance")
+        atomic_write_text(target, json.dumps(dict(provenance), indent=2, sort_keys=True) + "\n")

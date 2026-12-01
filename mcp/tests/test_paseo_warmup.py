@@ -17,6 +17,7 @@ from typing import Any
 from unittest.mock import patch
 
 import agents_remember.cli.paseo_warmup as warmup
+from agents_remember.cli import paseo_bridge, paseo_status
 from agents_remember.cli.paseo_bridge import PaseoBridgeFailure
 from agents_remember.cli.paseo_warmup import check_host_once
 from agents_remember.cli.paseo_warmup_state import (
@@ -54,9 +55,9 @@ class StartIdentityTests(unittest.TestCase):
                 return ["a1"]
 
             with (
-                patch.object(warmup, "read_live_agents", return_value=_live("srv-1", ["a1"])),
+                patch.object(paseo_status, "read_live_agents", return_value=_live("srv-1", ["a1"])),
                 patch.object(
-                    warmup, "require_bridge_runtime", return_value=_runtime_home(env.home)
+                    paseo_bridge, "require_bridge_runtime", return_value=_runtime_home(env.home)
                 ),
                 patch.object(warmup, "tree_agent_ids", side_effect=intake),
             ):
@@ -69,9 +70,9 @@ class StartIdentityTests(unittest.TestCase):
             # The next poll retries the same start and takes it.
             flaky["fail"] = False
             with (
-                patch.object(warmup, "read_live_agents", return_value=_live("srv-1", ["a1"])),
+                patch.object(paseo_status, "read_live_agents", return_value=_live("srv-1", ["a1"])),
                 patch.object(
-                    warmup, "require_bridge_runtime", return_value=_runtime_home(env.home)
+                    paseo_bridge, "require_bridge_runtime", return_value=_runtime_home(env.home)
                 ),
                 patch.object(warmup, "tree_agent_ids", side_effect=intake),
             ):
@@ -92,9 +93,9 @@ class StartIdentityTests(unittest.TestCase):
                 return listings[0]
 
             with (
-                patch.object(warmup, "read_live_agents", side_effect=listing),
+                patch.object(paseo_status, "read_live_agents", side_effect=listing),
                 patch.object(
-                    warmup, "require_bridge_runtime", return_value=_runtime_home(env.home)
+                    paseo_bridge, "require_bridge_runtime", return_value=_runtime_home(env.home)
                 ),
                 patch.object(warmup, "tree_agent_ids", return_value=[]),
             ):
@@ -126,9 +127,9 @@ class StartIdentityTests(unittest.TestCase):
                 return listings[0]
 
             with (
-                patch.object(warmup, "read_live_agents", side_effect=listing),
+                patch.object(paseo_status, "read_live_agents", side_effect=listing),
                 patch.object(
-                    warmup, "require_bridge_runtime", return_value=_runtime_home(env.home)
+                    paseo_bridge, "require_bridge_runtime", return_value=_runtime_home(env.home)
                 ),
                 patch.object(warmup, "tree_agent_ids", return_value=[]),
             ):
@@ -161,9 +162,9 @@ class StartIdentityTests(unittest.TestCase):
                 return listings[0]
 
             with (
-                patch.object(warmup, "read_live_agents", side_effect=listing),
+                patch.object(paseo_status, "read_live_agents", side_effect=listing),
                 patch.object(
-                    warmup, "require_bridge_runtime", return_value=_runtime_home(env.home)
+                    paseo_bridge, "require_bridge_runtime", return_value=_runtime_home(env.home)
                 ),
                 patch.object(warmup, "tree_agent_ids", return_value=[]),
             ):
@@ -210,9 +211,9 @@ class StartIdentityTests(unittest.TestCase):
             tracker = WarmupTracker()
             listing = [_live("srv-1", [])]
             with (
-                patch.object(warmup, "read_live_agents", side_effect=lambda _: listing[0]),
+                patch.object(paseo_status, "read_live_agents", side_effect=lambda _: listing[0]),
                 patch.object(
-                    warmup, "require_bridge_runtime", return_value=_runtime_home(env.home)
+                    paseo_bridge, "require_bridge_runtime", return_value=_runtime_home(env.home)
                 ),
                 patch.object(warmup, "tree_agent_ids", return_value=[]),
             ):
@@ -242,9 +243,9 @@ class StartIdentityTests(unittest.TestCase):
             tracker = WarmupTracker()
             listing = [_live("srv-1", [])]
             with (
-                patch.object(warmup, "read_live_agents", side_effect=lambda _: listing[0]),
+                patch.object(paseo_status, "read_live_agents", side_effect=lambda _: listing[0]),
                 patch.object(
-                    warmup, "require_bridge_runtime", return_value=_runtime_home(env.home)
+                    paseo_bridge, "require_bridge_runtime", return_value=_runtime_home(env.home)
                 ),
                 patch.object(warmup, "tree_agent_ids", return_value=[]),
             ):
@@ -269,9 +270,9 @@ class StartIdentityTests(unittest.TestCase):
                 return listings[0]
 
             with (
-                patch.object(warmup, "read_live_agents", side_effect=listing),
+                patch.object(paseo_status, "read_live_agents", side_effect=listing),
                 patch.object(
-                    warmup, "require_bridge_runtime", return_value=_runtime_home(env.home)
+                    paseo_bridge, "require_bridge_runtime", return_value=_runtime_home(env.home)
                 ),
                 patch.object(warmup, "tree_agent_ids", return_value=[]),
             ):
@@ -317,8 +318,10 @@ class IntakeTests(unittest.TestCase):
             config = SimpleNamespace(coordination_root=coordination)
             tracker = WarmupTracker()
             with (
-                patch.object(warmup, "read_live_agents", return_value=_live("srv-1", [])),
-                patch.object(warmup, "require_bridge_runtime", return_value=_runtime_home(home)),
+                patch.object(paseo_status, "read_live_agents", return_value=_live("srv-1", [])),
+                patch.object(
+                    paseo_bridge, "require_bridge_runtime", return_value=_runtime_home(home)
+                ),
             ):
                 self.assertIsNone(self._check(config, tracker=tracker))
             self.assertIsNone(tracker.last_server_id)
@@ -342,8 +345,10 @@ class IntakeTests(unittest.TestCase):
             config = SimpleNamespace(coordination_root=coordination)
             tracker = WarmupTracker()
             with (
-                patch.object(warmup, "read_live_agents", return_value=_live("srv-1", [])),
-                patch.object(warmup, "require_bridge_runtime", return_value=_runtime_home(home)),
+                patch.object(paseo_status, "read_live_agents", return_value=_live("srv-1", [])),
+                patch.object(
+                    paseo_bridge, "require_bridge_runtime", return_value=_runtime_home(home)
+                ),
             ):
                 self.assertIsNone(self._check(config, tracker=tracker))
                 self.assertIsNone(tracker.last_server_id)

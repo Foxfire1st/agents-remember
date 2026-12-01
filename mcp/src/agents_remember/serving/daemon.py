@@ -38,6 +38,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -49,6 +50,7 @@ from agents_remember.kernel.primitives.runtime_config import (
 )
 from agents_remember.kernel.primitives.version import _resolve_server_version
 from agents_remember.models.build_currentness import BuildCurrentnessPayload
+from agents_remember.models.host.port import HostObservation
 from agents_remember.serving.build_currentness import inspect_build
 from agents_remember.serving.build_info import process_serving_build
 from agents_remember.serving.cadence import DEFAULT_PROJECTION_CADENCE, ProjectionCadence
@@ -58,7 +60,6 @@ from agents_remember.serving.daemon_identity import (
     require_dashboard_root,
 )
 from agents_remember.serving.daemon_processes import pid_is_dashboard as _pid_is_dashboard
-from agents_remember.serving.paseo.paseo_start import ensure_host
 
 STATE_FILE_NAME = "daemon.json"
 LOG_FILE_NAME = "dashboard.log"
@@ -70,6 +71,9 @@ _STOP_TIMEOUT_SECONDS = 10.0
 # Spawned Popen handles, kept so a long-lived supervisor (the MCP server) reaps
 # a daemon child that exits instead of leaving a zombie holding its pid.
 _spawned: list[subprocess.Popen[bytes]] = []
+
+#: Start the configured agent host once the dashboard is ensured; the composition supplies it.
+type HostStart = Callable[[McpRuntimeConfig], HostObservation]
 
 
 @dataclass(frozen=True)
@@ -472,7 +476,9 @@ def _spawn_ready(
     )
 
 
-def maybe_autostart_dashboard(config: McpRuntimeConfig) -> threading.Thread | None:
+def maybe_autostart_dashboard(
+    config: McpRuntimeConfig, start_host: HostStart
+) -> threading.Thread | None:
     """The MCP boot hook: total (never raises) and non-blocking (daemon thread).
 
     A no-op unless the trusted settings set ``dashboard.autoStart``. All
@@ -484,7 +490,7 @@ def maybe_autostart_dashboard(config: McpRuntimeConfig) -> threading.Thread | No
             return None
         worker = threading.Thread(
             target=_autostart,
-            args=(config,),
+            args=(config, start_host),
             name="ar-dashboard-autostart",
             daemon=True,
         )
@@ -495,11 +501,11 @@ def maybe_autostart_dashboard(config: McpRuntimeConfig) -> threading.Thread | No
         return None
 
 
-def _autostart(config: McpRuntimeConfig) -> None:
+def _autostart(config: McpRuntimeConfig, start_host: HostStart) -> None:
     try:
         result = ensure(config, DaemonEndpoint(host="127.0.0.1", port=config.dashboard.port))
         print(f"dashboard autostart: {result.action}: {result.detail}", file=sys.stderr)
-        host = ensure_host(config)
+        host = start_host(config)
         print(host.line, file=sys.stderr)
         if result.action in ("adopted", "unknown"):
             record_host_outcome(config, host.line)

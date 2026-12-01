@@ -25,7 +25,6 @@ from pathlib import Path
 from typing import Any
 
 from agents_remember.kernel.primitives.paseo_host_contract import HOST_DATA, PASEO_PACKAGE
-from agents_remember.kernel.primitives.paseo_node_paths import product_node
 from agents_remember.kernel.primitives.paseo_runtime_settings import PaseoRuntimeSettings
 from agents_remember.serving.paseo.paseo_command import (
     CommandResult,
@@ -83,6 +82,7 @@ from agents_remember.serving.paseo.paseo_run import (
     _Run,
     preserve_live_install,
 )
+from agents_remember.serving.paseo.paseo_running_node import host_node
 from agents_remember.serving.paseo.paseo_settings import (
     DaemonSetting,
     pending_settings,
@@ -186,7 +186,7 @@ def _provision(run: _Run) -> dict[str, Any]:
             if record.kind == "own"
             else {"inheritedHarnessHomes": [], "harnessHomeRemedy": None}
         )
-        node = {**product_node().payload(), "changed": False}
+        node = {**host_node().payload(), "changed": False}
         if intent is ProvisionIntent.INSTALL:
             _check_install_restart(run)
         if not run.restart_reasons:
@@ -315,7 +315,7 @@ def _stage_install(run: _Run, staging: Path) -> PaseoCli:
     spec = f"{PASEO_PACKAGE}@{run.settings.version}"
     for name in ("package.json", "package-lock.json"):
         shutil.copyfile(HOST_DATA / name, staging / name)
-    node = product_node()
+    node = host_node()
     argv = [node.node.as_posix(), node.npm.as_posix(), "ci", "--prefix", staging.as_posix()]
     result = run.cli.runner([*argv, "--no-audit", "--no-fund"], INSTALL_TIMEOUT_SECONDS)
     staged = replace(run.cli, root=staging)
@@ -389,7 +389,7 @@ def _converge_daemon(run: _Run) -> None:
         if (
             facts is not None
             and facts.node_executable is not None
-            and facts.node_executable != product_node().node.as_posix()
+            and facts.node_executable != host_node().node.as_posix()
         ):
             reasons.append("node")
             previous_node = Path(facts.node_executable).parent.parent
@@ -416,7 +416,7 @@ def _converge_daemon(run: _Run) -> None:
 
 def _report_unused_node(run: _Run, previous: Path | None) -> None:
     """Name the earlier product Node folder after a successful host start; keep its files."""
-    if previous is not None and previous.parent == product_node().root.parent:
+    if previous is not None and previous.parent == host_node().root.parent:
         run.change("node", "no-longer-used", path=previous.as_posix())
 
 

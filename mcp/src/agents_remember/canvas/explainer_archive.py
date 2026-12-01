@@ -69,7 +69,6 @@ __all__ = [
     "LeafEnvironment",
     "environments",
     "guard_problem",
-    "host_seat_archive",
     "reclaimable_environments",
     "remove_environment",
     "retire_environments",
@@ -498,29 +497,3 @@ def guard_problem(root: Path, target: Path, *, label: str = "explainer path") ->
     except PathRefused as refused:
         return str(refused)
     return None
-
-
-def host_seat_archive(config: Any) -> Callable[[str], None] | None:
-    """The seat-archive callable an archive uses, or ``None`` when no host is configured.
-
-    The archive is already committed when it runs, so a host that is missing or unreachable must
-    leave the retire ``pending`` with its receipt (rule 8) rather than stop the retirement. A host
-    that answers for no such agent archives nothing and reports no fault: the seat is gone already.
-    """
-
-    if config is None or getattr(config, "paseo_runtime", None) is None:
-        return None
-
-    def archive(seat: str) -> None:
-        # Imported here: the archive reads the host only when a configured host exists, and every
-        # other path through this module (the warmup's list, a cleanup) must not load the bridge.
-        from agents_remember.cli.paseo_bridge import bridge_call  # noqa: PLC0415
-
-        reply = bridge_call(
-            config, "agent-archive", {"agentId": seat}, timeout_seconds=ARCHIVE_CALL_SECONDS
-        )
-        if reply.get("found") is False or reply.get("archived") is True:
-            return
-        raise RuntimeError(f"the host did not archive agent {seat}: {reply.get('reason') or reply}")
-
-    return archive

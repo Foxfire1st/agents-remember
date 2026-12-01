@@ -17,7 +17,7 @@ import copy
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
 from agents_remember.application.agent_binding import (
     AGENT_ID_VARIABLE,
@@ -25,13 +25,20 @@ from agents_remember.application.agent_binding import (
     TOOL_SERVER_NAME,
 )
 from agents_remember.cli import role_launch_progress
-from agents_remember.cli.paseo_bridge import (
+from agents_remember.errors import HostCallFailure
+from agents_remember.kernel.primitives.control_vocabulary import (
     AGENT_WITHOUT_MESSAGE_LOST,
     BRIDGE_REFUSED,
-    PaseoBridgeFailure,
+    REPLAY_AGENT_MISSING,
 )
-from agents_remember.cli.paseo_seat_policy import provider_starts_tool_server_at_create
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import (
+    BeforeSeatCreate,
+    SeatCreation,
+    SeatCreationContext,
+    host_port,
+)
+from agents_remember.models.role_launch import LaunchExecutionPolicy, LaunchOutcome
 from agents_remember.serving.server_bindings import (
     ProcessAncestor,
     ServerBindingRecord,
@@ -39,15 +46,11 @@ from agents_remember.serving.server_bindings import (
     live_server_bindings,
 )
 
-if TYPE_CHECKING:
-    from agents_remember.cli.paseo_launch import LaunchExecutionPolicy, LaunchOutcome
-
 BINDING_CONFIRM_WAIT_S: float = 5.0
 BINDING_CONFIRM_POLL_S: float = 0.1
 BINDING_CONFIRMATION_FAILED_CODE = "binding_confirmation_failed"
 _TEXT_LIMIT = 800
 
-BridgeCall = Callable[[McpRuntimeConfig, str, dict[str, Any]], dict[str, Any]]
 _SnapshotStatus = Literal["confirmed", "failed", "pending"]
 
 
@@ -66,17 +69,6 @@ class BindingConfirmationResult:
     foreign_agent_ids: tuple[str, ...] = ()
 
 
-@dataclass(frozen=True, slots=True)
-class ConfirmedLaunchRequest:
-    """Prepared workspace and bridge inputs for one confirmed launch execution."""
-
-    workspace_id: str
-    bridge: BridgeCall
-    predecessor_settled: bool
-    workspace_preparation: str | None
-    execution: LaunchExecutionPolicy
-
-
 @dataclass(slots=True)
 class _RetryState:
     archived_agent_ids: list[str]
@@ -87,8 +79,7 @@ class _RetryState:
 @dataclass(frozen=True, slots=True)
 class _AttemptContext:
     config: McpRuntimeConfig
-    workspace_id: str
-    bridge: BridgeCall
+    seats: SeatCreation
     request_id: str
     has_prompt: bool
     predecessor_settled: bool
@@ -107,7 +98,7 @@ def confirmation_skip_reason(call: dict[str, Any]) -> str | None:
     if not isinstance(servers, dict) or TOOL_SERVER_NAME not in servers:
         return "no-task-tool-server"
     provider = agent.get("provider")
-    if not isinstance(provider, str) or not provider_starts_tool_server_at_create(provider):
+    if not isinstance(provider, str) or not host_port().starts_tool_server_at_create(provider):
         return "provider-starts-server-after-create"
     return None
 
@@ -464,11 +455,9 @@ def _archive_attempt(
     state: _RetryState,
 ) -> LaunchOutcome | None:
     """Archive ``agent_id``; return a refusal ``LaunchOutcome`` only if archiving itself fails."""
-    from agents_remember.cli.paseo_launch import LaunchOutcome  # noqa: PLC0415
-
     try:
-        ctx.bridge(ctx.config, "agent-archive", {"agentId": agent_id})
-    except PaseoBridgeFailure as error:
+        ctx.seats.archive(agent_id)
+    except HostCallFailure as error:
         return LaunchOutcome(
             kind="refused",
             code=BINDING_CONFIRMATION_FAILED_CODE,
@@ -487,24 +476,18 @@ def _archive_attempt(
 
 
 def _bridge_failure_outcome(
-    error: PaseoBridgeFailure,
+    error: HostCallFailure,
     *,
     agent_id: str,
     predecessor_settled: bool,
     binding_confirmation: dict[str, Any] | None = None,
     effective_launch_call: dict[str, Any] | None = None,
 ) -> LaunchOutcome:
-    from agents_remember.cli.paseo_launch import (  # noqa: PLC0415
-        NATIVE_ANTIGRAVITY_REPLAY_MISSING,
-        LaunchOutcome,
-        native_antigravity_role_start_refusal,
-    )
-
-    if error.code == NATIVE_ANTIGRAVITY_REPLAY_MISSING:
+    if error.code == REPLAY_AGENT_MISSING:
         return LaunchOutcome(
             kind="refused",
             code=error.code,
-            message=str(native_antigravity_role_start_refusal()),
+            message=str(host_port().role_start_refusal()),
             predecessor_settled=predecessor_settled,
         )
     lost = error.code == AGENT_WITHOUT_MESSAGE_LOST
@@ -524,19 +507,10 @@ def _create_confirm_and_send(
     attempt_call: dict[str, Any],
     state: _RetryState,
 ) -> tuple[LaunchOutcome | None, BindingConfirmationResult | None]:
-    from agents_remember.cli.paseo_launch import (  # noqa: PLC0415
-        _created_outcome,
-        agent_create_input,
-    )
-
     current_agent_id = str(attempt_call["agent"]["agentId"])
-    create_only = agent_create_input(attempt_call, ctx.workspace_id)
-    create_only.pop("prompt", None)
     try:
-        base_outcome = _created_outcome(
-            ctx.bridge(ctx.config, "agent-create", create_only), current_agent_id, ctx.workspace_id
-        )
-    except PaseoBridgeFailure as error:
+        base_outcome = ctx.seats.create_unopened(attempt_call)
+    except HostCallFailure as error:
         return (
             _bridge_failure_outcome(
                 error,
@@ -556,17 +530,9 @@ def _create_confirm_and_send(
         prior_failure=state.prior_failure,
     )
     if ctx.has_prompt:
-        send_input = {
-            **agent_create_input(attempt_call, ctx.workspace_id),
-            "skipToolServerWait": True,
-        }
         try:
-            base_outcome = _created_outcome(
-                ctx.bridge(ctx.config, "agent-create", send_input),
-                current_agent_id,
-                ctx.workspace_id,
-            )
-        except PaseoBridgeFailure as error:
+            base_outcome = ctx.seats.open_confirmed(attempt_call)
+        except HostCallFailure as error:
             return (
                 _bridge_failure_outcome(
                     error,
@@ -596,7 +562,7 @@ def _retry_after_failure(
     first_result: BindingConfirmationResult,
 ) -> LaunchOutcome:
     """Archive attempt 1, retry once under the same requestId, and archive attempt 2 on refusal."""
-    from agents_remember.cli.paseo_launch import LaunchOutcome, mint_agent_id  # noqa: PLC0415
+    from agents_remember.cli.paseo_launch import mint_agent_id  # noqa: PLC0415
 
     state = _RetryState(archived_agent_ids=[])
     if refusal := _archive_attempt(ctx, failed_agent_id, first_result, state):
@@ -631,24 +597,16 @@ def _retry_after_failure(
 def execute_confirmed_launch(
     config: McpRuntimeConfig,
     call: dict[str, Any],
-    request: ConfirmedLaunchRequest,
+    request: SeatCreationContext,
 ) -> LaunchOutcome:
     """Run agent creation or held-seat opening with L51-R2 binding confirmation and single retry."""
-    from agents_remember.cli.paseo_launch import (  # noqa: PLC0415
-        _created_outcome,
-        agent_create_input,
-    )
-
     agent = call["agent"]
     agent_id = str(agent["agentId"])
     provider = str(agent.get("provider") or "")
     skip_reason = confirmation_skip_reason(call)
     if skip_reason is not None:
-        created = request.bridge(
-            config, "agent-create", agent_create_input(call, request.workspace_id)
-        )
         return replace(
-            _created_outcome(created, agent_id, request.workspace_id),
+            request.seats.create(call),
             predecessor_settled=request.predecessor_settled,
             workspace_preparation=request.workspace_preparation,
             binding_confirmation={"status": "skipped", "reason": skip_reason, "provider": provider},
@@ -657,8 +615,7 @@ def execute_confirmed_launch(
     has_prompt = isinstance(agent.get("prompt"), str) and bool(agent.get("prompt"))
     ctx = _AttemptContext(
         config=config,
-        workspace_id=request.workspace_id,
-        bridge=request.bridge,
+        seats=request.seats,
         request_id=_call_request_id(call),
         has_prompt=True if request.execution.mode == "open-held" else has_prompt,
         predecessor_settled=request.predecessor_settled,
@@ -668,13 +625,8 @@ def execute_confirmed_launch(
     if request.execution.mode == "open-held":
         first_result = confirm_seat_binding(config, agent_id, ctx.request_id)
         if first_result.confirmed:
-            send_input = {
-                **agent_create_input(call, request.workspace_id),
-                "skipToolServerWait": True,
-            }
-            sent = request.bridge(config, "agent-create", send_input)
             return replace(
-                _created_outcome(sent, agent_id, request.workspace_id),
+                request.seats.open_confirmed(call),
                 predecessor_settled=request.predecessor_settled,
                 workspace_preparation=request.workspace_preparation,
                 binding_confirmation=_confirmation_record(
@@ -689,6 +641,34 @@ def execute_confirmed_launch(
         return outcome
     assert first_result is not None
     return _retry_after_failure(ctx, call, agent_id, first_result)
+
+
+def run_confirmed_launch(
+    config: McpRuntimeConfig,
+    call: dict[str, Any],
+    *,
+    guard: BeforeSeatCreate | None,
+    execution: LaunchExecutionPolicy,
+) -> LaunchOutcome:
+    """Run a stored launch call on the host: the caller's admission, the start notice, L51-R2.
+
+    The host asks ``guard`` once the seat's workspace is confirmed and right before creation; a
+    refusal creates nothing. An admitted creation announces the start before it begins.
+    """
+
+    def before_create() -> bool:
+        if guard is not None and not guard():
+            return False
+        role_launch_progress.starting()
+        return True
+
+    return host_port().run_launch(
+        config,
+        call,
+        before_create=before_create,
+        confirm=execute_confirmed_launch,
+        execution=execution,
+    )
 
 
 def held_open_outcome_extras(outcome: LaunchOutcome) -> dict[str, Any]:
@@ -738,14 +718,12 @@ def held_seat_lost_settlement(
 
 def apply_held_open_confirmation(current: dict[str, Any], result: dict[str, Any]) -> None:
     """Apply confirmation and retried-seat fields from a held-seat drain onto ``current``."""
-    from agents_remember.cli.paseo_launch import applied_to_agent  # noqa: PLC0415
-
     outcome = result.get("outcome")
     if outcome == "opened" and isinstance(effective := result.get("effectiveLaunchCall"), dict):
         agent = effective.get("agent")
         if isinstance(agent, dict) and isinstance(agent.get("agentId"), str):
             current["agentId"] = agent["agentId"]
-        current.update(applied_to_agent(effective))
+        current.update(host_port().applied_launch(effective))
         current["replayRequest"] = {
             **effective,
             "agent": {k: v for k, v in (effective.get("agent") or {}).items() if k != "prompt"},

@@ -1,7 +1,8 @@
 """Session identity a host must never hand to the next agent it starts.
 
 Harness logins remain inherited. Only named session variables are removed; dropping
-all CLAUDE_ or CODEX_ variables would also discard credentials and user configuration.
+every variable under a harness's own prefix would also discard credentials and user
+configuration.
 """
 
 from __future__ import annotations

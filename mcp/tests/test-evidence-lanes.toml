@@ -426,6 +426,7 @@ unit-regression = [
   "mcp/tests/test_paseo_daemon_config_guard.py",
   "mcp/tests/test_paseo_frame.py",
   "mcp/tests/test_paseo_harness_homes.py",
+  "mcp/tests/test_paseo_host.py",
   "mcp/tests/test_paseo_host_environment.py",
   "mcp/tests/test_paseo_install_no_stop.py",
   "mcp/tests/test_paseo_launch.py",

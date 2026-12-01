@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agents_remember.kernel.primitives.paseo_node_paths import product_node
 from agents_remember.kernel.primitives.paseo_runtime_settings import PaseoRuntimeSettings
 from agents_remember.serving.paseo.paseo_daemon import plugin_entry
 from agents_remember.serving.paseo.paseo_daemon_config import (
@@ -32,6 +31,7 @@ from agents_remember.serving.paseo.paseo_plugin_files import (
 )
 from agents_remember.serving.paseo.paseo_process_record import inspect_record
 from agents_remember.serving.paseo.paseo_run import _Run
+from agents_remember.serving.paseo.paseo_running_node import host_node
 from agents_remember.serving.paseo.paseo_settings import (
     DaemonSetting,
     pending_settings,
@@ -164,7 +164,7 @@ def planned_changes(run: _Run, observed: InstallObservation) -> list[dict[str, A
 
 
 def _node_changes(observed: InstallObservation) -> list[dict[str, Any]]:
-    node = product_node()
+    node = host_node()
     if not observed.node_present:
         return [
             {

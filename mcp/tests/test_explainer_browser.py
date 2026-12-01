@@ -41,7 +41,7 @@ from agents_remember.canvas.explainer_browser import (
 )
 from agents_remember.canvas.explainer_errors import ExplainerRefused
 from agents_remember.cli import explainer_browser as cli
-from agents_remember.errors import PaseoRuntimeFailure
+from agents_remember.errors import NodeRuntimeFailure
 from agents_remember.kernel.primitives.paseo_node_paths import NodeRuntime
 
 STAGING = ".explainer-browser.staging"
@@ -60,7 +60,7 @@ def _product_node(tmp_path: Path) -> NodeRuntime:
 
 
 def _no_product_node() -> NodeRuntime:
-    raise PaseoRuntimeFailure(
+    raise NodeRuntimeFailure(
         "node_platform_unsupported", "node", "Node 26.13.1 for the host supports Linux x86_64"
     )
 

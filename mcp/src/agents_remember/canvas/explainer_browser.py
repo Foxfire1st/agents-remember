@@ -34,10 +34,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from agents_remember.canvas.explainer_errors import ExplainerRefused
-from agents_remember.errors import AgentsRememberError, PaseoRuntimeFailure
+from agents_remember.errors import AgentsRememberError, NodeRuntimeFailure
 from agents_remember.kernel.file_lock import LockCapabilityError, exclusive_file_lock
-from agents_remember.kernel.primitives.host_environment import host_environment
 from agents_remember.kernel.primitives.paseo_node_paths import NodeRuntime, product_node, xdg_home
+from agents_remember.models.host.port import host_port
 
 __all__ = [
     "BROWSERS_PATH_ENV",
@@ -136,12 +136,12 @@ def run_bounded(
 ) -> CommandResult:
     """Run one bounded child here, in the canvas tier, and capture its output.
 
-    The environment is the host's with a session identity stripped (the kernel's rule), plus the
-    names this fetch adds for its own child alone. A missing executable and a child that runs out of
+    The environment is this process's with the agent host's session identity stripped (the host
+    names it), plus the names this fetch adds for its own child alone, added after the strip. A missing executable and a child that runs out of
     time are answers, not exceptions: the caller turns them into the two named failures.
     """
 
-    env = host_environment(os.environ)
+    env = host_port().child_environment(os.environ)
     if environment is not None:
         env.update(environment)
     if len(argv) > 1 and str(argv[1]).endswith("/npm/bin/npm-cli.js"):
@@ -271,7 +271,7 @@ def node_executable() -> str:
 
     try:
         runtime = product_node()
-    except PaseoRuntimeFailure:
+    except NodeRuntimeFailure:
         return "node"
     return runtime.node.as_posix() if runtime.node.is_file() else "node"
 
@@ -387,7 +387,7 @@ def _product_runtime() -> NodeRuntime:
 
     try:
         runtime = product_node()
-    except PaseoRuntimeFailure as error:
+    except NodeRuntimeFailure as error:
         raise ExplainerRefused(
             "browser-fetch-refused",
             f"Playwright {PLAYWRIGHT_VERSION} and its Chromium are missing, and this installation "

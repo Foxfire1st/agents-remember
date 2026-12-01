@@ -20,7 +20,6 @@ from agents_remember.kernel.primitives.gate_policy import (
     DEFAULT_GATE_POLICY,
     GatePolicy,
 )
-from agents_remember.kernel.primitives.paseo_host_contract import EXTRA_ARGS_PROVIDER_IDS
 from agents_remember.kernel.primitives.user_settings_location import (
     UserSettingsLocationError,
     require_user_settings_path,
@@ -137,9 +136,33 @@ KNOWN_ROLE_LAUNCH_FIELDS = frozenset(
         "extraArgs",
     }
 )
-# MIK-R192: the harnesses whose host provider takes extra command-line arguments in this build,
-# taken from the host contract; a harness entry, a role row or a per-level row that names any
-# other harness is refused when the settings load.
+# MIK-R192: the harnesses whose host provider takes extra command-line arguments in this build
+# (the pinned host spreads ``providerOptions.extraArgs`` into that provider's spawn). It is a
+# release fact like the host version and the Node pin, shipped in the host's release contract file;
+# the host's runtime settings read it from here, and a harness entry, a role row or a per-level row
+# that names any other harness is refused when the settings load.
+_HOST_RELEASE_CONTRACT = (
+    Path(__file__).resolve().parents[1] / "package_data" / "paseo_host" / "contract.json"
+)
+
+
+def extra_args_providers(contract: object) -> tuple[str, ...]:
+    """The release contract's ``extraArgsProviders``: a list of harness ids, else a loud refusal."""
+
+    providers = contract.get("extraArgsProviders") if isinstance(contract, dict) else None
+    if not isinstance(providers, list) or not all(
+        isinstance(provider, str) and provider for provider in providers
+    ):
+        raise ValueError(
+            f"{_HOST_RELEASE_CONTRACT} must name extraArgsProviders as a list of harness ids; "
+            f"it holds {providers!r}"
+        )
+    return tuple(providers)
+
+
+EXTRA_ARGS_PROVIDER_IDS: tuple[str, ...] = extra_args_providers(
+    json.loads(_HOST_RELEASE_CONTRACT.read_text(encoding="utf-8"))
+)
 EXTRA_ARGS_HARNESSES = frozenset(EXTRA_ARGS_PROVIDER_IDS)
 # MIK-R192 rule 2: names that AR, the host or the harness already sets, or that would change the
 # harness's authority or its session as a whole. Kept in step with the reference page by a test

@@ -13,7 +13,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from agents_remember.cli.paseo_status import HostStartIdentity
 from agents_remember.cli.paseo_warmup_run import (
     WarmupRun,
 )
@@ -24,6 +23,7 @@ from agents_remember.cli.paseo_warmup_state import (
     read_warmup_priority,
     read_warmup_record,
 )
+from agents_remember.models.host.port import HostStartIdentity
 from agents_remember_test_support.testing.paseo_warmup import (
     _mem_plenty,
     _staged_resume,

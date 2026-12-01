@@ -31,6 +31,7 @@ from agents_remember.cli.role_handover_artifacts import (
     checked_handover_artifact_target,
     resolve_handover_envelope,
 )
+from agents_remember.kernel.primitives.runtime_config import configured_paseo_runtime
 from agents_remember.models.role_launcher import RoleDispatchRequest
 from agents_remember.models.task_document_ref import TaskDocumentRef
 from agents_remember.observer.acp_providers import (
@@ -62,7 +63,7 @@ class AcpInstructionLaunchTests(launch.PaseoLaunchTestCase):
     """The launch fixture, with the plugin's own provider file in the host's home."""
 
     def paseo_home(self) -> Path:
-        runtime = self.config.paseo_runtime
+        runtime = configured_paseo_runtime(self.config)
         assert runtime is not None, "the fixture configures a Paseo runtime"
         return runtime.home
 
@@ -205,7 +206,7 @@ class AcpInstructionLaunchTests(launch.PaseoLaunchTestCase):
 
         unconfigured = launch.runtime_config(self.root / "no-runtime", configured=False)
 
-        self.assertIsNone(unconfigured.paseo_runtime)
+        self.assertIsNone(configured_paseo_runtime(unconfigured))
         self.assertEqual(
             launch.role_launch_routes._acp_launch_instruction(unconfigured, "codex"),
             (

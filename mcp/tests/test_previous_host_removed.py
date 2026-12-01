@@ -30,7 +30,11 @@ from typing import Any
 from agents_remember.cli import role_launch_receipts, role_launch_routes
 from agents_remember.cli.dashboard import serving_collaborators
 from agents_remember.controlplane.held_store_discovery import EXECUTIONS_DIRECTORY
-from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig, load_config
+from agents_remember.kernel.primitives.runtime_config import (
+    McpRuntimeConfig,
+    configured_paseo_runtime,
+    load_config,
+)
 from agents_remember.models.role_launcher import RoleLauncherOptionsRequest
 from agents_remember.serving.app import create_app
 from agents_remember.serving.projector import ProjectionCadence
@@ -395,7 +399,7 @@ class LeftoverSettingsBlockTests(unittest.TestCase):
             document = settings_document(root)
             path.write_text(json.dumps(document), encoding="utf-8")
             without = load_config(path)
-            self.assertIsNotNone(without.paseo_runtime)
+            self.assertIsNotNone(configured_paseo_runtime(without))
             leftovers: dict[str, Any] = {
                 "the block as the previous line documented it": {
                     "runtimeRoot": "/opt/previous-host/source",

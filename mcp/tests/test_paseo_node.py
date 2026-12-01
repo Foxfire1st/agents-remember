@@ -10,10 +10,9 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from agents_remember.errors import PaseoRuntimeFailure
+from agents_remember.errors import NodeRuntimeFailure, PaseoRuntimeFailure
 from agents_remember.kernel.file_lock import exclusive_file_lock, lock_path_for
-from agents_remember.kernel.primitives.paseo_host_contract import NODE_VERSION
-from agents_remember.kernel.primitives.paseo_node_paths import product_node
+from agents_remember.kernel.primitives.paseo_node_paths import NODE_VERSION, product_node
 from agents_remember.serving.paseo import paseo_node
 from agents_remember.serving.paseo.paseo_command import CommandResult
 from agents_remember_test_support.testing.waits import HANG_GUARD_SECONDS
@@ -79,7 +78,7 @@ def test_verified_archive_is_placed_as_a_whole(monkeypatch, tmp_path, payload_si
         path.write_bytes(payload)
 
     runtime = replace(runtime, sha256=hashlib.sha256(payload).hexdigest())
-    monkeypatch.setattr(paseo_node, "product_node", lambda: runtime)
+    monkeypatch.setattr(paseo_node, "host_node", lambda: runtime)
     assert paseo_node.ensure_node(answers, fetch)["changed"]
     assert runtime.node.read_bytes() == b"n" * payload_size
     assert list(runtime.cache.iterdir()) == []
@@ -192,5 +191,5 @@ def test_empty_xdg_values_use_home_defaults_in_every_working_directory(monkeypat
             monkeypatch.setenv(name, "")
         assert product_node() == expected
     monkeypatch.setenv("XDG_DATA_HOME", "relative")
-    with pytest.raises(PaseoRuntimeFailure, match="absolute"):
+    with pytest.raises(NodeRuntimeFailure, match="absolute"):
         product_node()

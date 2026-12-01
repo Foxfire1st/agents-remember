@@ -28,7 +28,6 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from agents_remember.cli.investigator_receipts import matches_selection
-from agents_remember.cli.paseo_status import LiveAgents, read_live_agents
 from agents_remember.cli.role_document_chats import (
     _chat_record,
     _document_agent,
@@ -37,6 +36,7 @@ from agents_remember.cli.role_document_chats import (
 )
 from agents_remember.cli.role_launch_receipts import RECEIPT_SCHEMA, _receipt_path
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.host.port import LiveAgents, host_port
 from agents_remember.models.role_launcher import RoleResultRequest, RoleSelection
 from agents_remember.tasks.document_refs import TaskDocumentRefError
 
@@ -74,7 +74,7 @@ def document_chat_tree(config: McpRuntimeConfig, selections: list[RoleSelection]
 
     reads = _RequestReads()
     records = [_selection_records(config, selection, reads) for selection in selections]
-    live = read_live_agents(config)
+    live = host_port().read_live_seats(config)
     if not live.reachable:
         return {"chats": [], "unavailable": True, "detail": live.unreachable_reason}
     return {"chats": [{"agents": _live_agents(found, live)} for found in records]}

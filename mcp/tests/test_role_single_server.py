@@ -39,6 +39,7 @@ from agents_remember.cli.paseo_launch import (
     agent_create_input,
     applied_to_agent,
     build_launch_call,
+    seat_launch,
 )
 from agents_remember.cli.paseo_role_tools import second_copy_loaded
 from agents_remember.cli.role_launch_preparation import (
@@ -108,19 +109,21 @@ def _launch_call(
         role="architect", sprint=None, master=None, task=None, effective_task=None
     )
     return build_launch_call(
-        RoleLaunch(
-            agent_id="agent-1",
-            request_id=uuid.uuid4(),
-            context=context,
-            folder="/tmp",
-            provider=provider,
-            session_options={},
-            prompt="hello",
-            report_path="/tmp/report.md",
-            handover_artifact={"path": "/tmp/artifact.md", "sha256": "0" * 64},
-            settings_file=Path("/tmp/settings.json"),
-            accepts_tool_servers=accepts_tool_servers,
-            host_denied_tools=host_denied_tools,
+        seat_launch(
+            RoleLaunch(
+                agent_id="agent-1",
+                request_id=uuid.uuid4(),
+                context=context,
+                folder="/tmp",
+                provider=provider,
+                session_options={},
+                prompt="hello",
+                report_path="/tmp/report.md",
+                handover_artifact={"path": "/tmp/artifact.md", "sha256": "0" * 64},
+                settings_file=Path("/tmp/settings.json"),
+                accepts_tool_servers=accepts_tool_servers,
+                host_denied_tools=host_denied_tools,
+            )
         )
     )
 
