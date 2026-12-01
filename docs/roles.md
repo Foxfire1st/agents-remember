@@ -408,19 +408,36 @@ waiting role agent by role, task and agent id.
 
 ## When a turn ends
 
-The host's plug-in tells a parent that a turn of one of its role agents has ended. The parent
-receives one line for each ended turn. The line names the role agent, its task, the last line of
-the role agent's own text shortened to 300 characters, and the place of its newest report:
+The host's plug-in tells a parent that a turn of one of its role agents has ended only when the
+end concerns the parent. The parent receives one line when:
+
+- a Worker, a Consolidator, a Reviewer or a Curator ends a third or later turn in a row without
+  a hand-off, as [A turn that ends without a hand-off](#a-turn-that-ends-without-a-hand-off)
+  describes;
+- any other role agent, which the plug-in never sends back to its work, completes a turn
+  without a hand-off;
+- the turn did not complete (it failed or was cancelled), or its last line starts
+  `IDENTITY MISMATCH:`;
+- the plug-in stops checking a [declared wait](#declared-waits), or the role agent declares a
+  wait on an agent it has sent nothing;
+- the plug-in cannot read the host's state of the role agent, and the turn holds no hand-off.
+
+The line names the role agent, its task, the last line of the role agent's own text shortened to
+300 characters, and the place of its newest report:
 
 ```text
 turn ended: <role> <agent id> · <task>; last line: <text>; newest report: <path>
 ```
 
-The parent receives no line when the turn delivered a `role_message` to the parent, and none
-while the role agent waits at a permission prompt. A role agent that has one of its own role
-agents in a turn gives its line when that turn has ended. A parent that is in a turn receives the
-line when it is free. When the parent of a Worker, a Consolidator, a Reviewer or a Curator is
-archived, the line goes to the current Manager of the task's master.
+Every other end gives the parent no line: a hand-off to anyone, a reply to a sender that waits for
+it, an end while a helper of the role agent runs or one of its own role agents is in a turn, a
+closed or archived role agent, and a permission prompt. A turn that delivered a `role_message` to the parent gives no line either. A role agent
+that has finished its work or meets a problem tells its parent with `role_message`. The plug-in
+keeps a row for every turn end in its own log, `turn-ends.jsonl`
+([runtime layout](reference/runtime-layout.md)); the row of an end that gave the parent no line
+says `"parentLine": "none"`. A parent that is in a turn receives the line when it is free. When
+the parent of a Worker, a Consolidator, a Reviewer or a Curator is archived, the line goes to the
+current Manager of the task's master.
 
 ### A turn that ends without a hand-off
 

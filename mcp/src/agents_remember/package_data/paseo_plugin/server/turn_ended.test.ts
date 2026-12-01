@@ -1218,7 +1218,23 @@ function seatMessages(sent: SentMessage[]): SentMessage[] {
   return sent.filter((message) => message.agentId === "seat" && message.text.includes(SEAT_WAKE_FIRST_LINE));
 }
 
-type LogRow = { at: string; agent: string; role: string; task: string; kind: string; count: number; reason: string };
+type LogRow = {
+  at: string;
+  agent: string;
+  role: string;
+  task: string;
+  kind: string;
+  count: number;
+  reason: string;
+  parentLine?: "none";
+};
+
+/** L77-R3: the left-alone rows that say the parent was sent no line. */
+function noLineRows(rows: readonly LogRow[], reason?: string): LogRow[] {
+  return rows.filter(
+    (row) => row.kind === "left-alone" && row.parentLine === "none" && (reason === undefined || row.reason === reason),
+  );
+}
 
 function recordingTracker(rows: LogRow[]): TurnEndedTracker {
   return createTurnEndedTracker(undefined, (row) => rows.push(row as LogRow));
@@ -1337,27 +1353,36 @@ test("each end of rule 3 sends nothing to the seat", async (t) => {
     assert.equal(sender.sent.length, 0);
     assert.equal(tracker.silentEnds.size, 0);
   });
+  // L77-R2 (revised from the per-end parent line): a child in a turn, an archived
+  // seat and a reply to a waiting sender are no news for the parent, so the end
+  // gives it nothing and its row says so.
   await t.test("a child agent in a turn", async () => {
-    const tracker = recordingTracker([]);
+    const rows: LogRow[] = [];
+    const tracker = recordingTracker(rows);
     const sender = makeSender();
     const clock = fakeClock();
     noteTurnStarted({ id: "grandchild", parentAgentId: "seat" }, tracker);
     const outcome = await runSeat(tracker, sender, clock);
-    assert.equal(outcome.kind, "held", "MIK-R172 keeps the parent's line for later");
-    assert.equal(seatMessages(sender.sent).length, 0);
+    assert.equal(outcome.kind, "none", "the parent is sent nothing");
+    assert.deepEqual(sender.sent, []);
+    assert.equal(tracker.held.length, 0, "and nothing is held for it");
     assert.equal(tracker.silentEnds.size, 0);
+    assert.equal(noLineRows(rows, "child-in-turn").length, 1);
   });
   await t.test("an archived seat", async () => {
-    const tracker = recordingTracker([]);
+    const rows: LogRow[] = [];
+    const tracker = recordingTracker(rows);
     const sender = makeSender();
     const clock = fakeClock();
     noteAgentArchived("seat", tracker);
     const outcome = await runSeat(tracker, sender, clock);
-    assert.equal(outcome.kind, "sent", "the parent keeps the line");
-    assert.equal(sender.sent.filter((sent) => sent.agentId === "seat").length, 0);
+    assert.equal(outcome.kind, "none", "the parent is sent nothing");
+    assert.deepEqual(sender.sent, []);
+    assert.equal(noLineRows(rows, "archived").length, 1);
   });
   await t.test("a reply to a sender that is in a turn", async () => {
-    const tracker = recordingTracker([]);
+    const rows: LogRow[] = [];
+    const tracker = recordingTracker(rows);
     const sender = makeSender();
     const clock = fakeClock();
     noteTurnStarted({ id: "parent", parentAgentId: null }, tracker);
@@ -1365,9 +1390,176 @@ test("each end of rule 3 sends nothing to the seat", async (t) => {
       { type: "user_message", text: "From manager · 260928-MIK · agent parent\n\nL181: go on with S1" },
       { type: "assistant_message", text: "Understood, continuing." },
     ]);
-    assert.equal(outcome.kind, "held", "the parent is busy, so its line waits");
-    assert.equal(seatMessages(sender.sent).length, 0, "the seat is not sent back");
+    assert.equal(outcome.kind, "none", "the reply gives the parent nothing");
+    assert.deepEqual(sender.sent, [], "nor is the seat sent back");
+    assert.equal(tracker.held.length, 0);
     assert.equal(tracker.silentEnds.size, 0);
+    assert.equal(noLineRows(rows, "reply-to-waiting-sender").length, 1);
+  });
+});
+
+// L77-R2: the parent hears of a child's turn end only when it concerns it. Each
+// kind of end is one subtest here; each end that gives no line still writes its
+// row, and the row says so (L77-R3).
+test("L77-R2: a parent hears of a turn end only when the child went silent, cannot report, or cannot be judged", async (t) => {
+  const handOffs: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
+    ["a sibling hand-off", codexRow("role_message", { role: "reviewer" }, ACCEPTED_TO_SIBLING)],
+    ["a developer answer", codexRow("role_message", { agent_id: "developer-chat" }, { ...ACCEPTED, recipientAgentId: "developer-chat" })],
+    ["a task_doc write", codexRow("task_doc", { operation: "set_step", step: { id: "S1" } }, { ok: true, updated: "written" })],
+  ];
+  for (const [name, row] of handOffs) {
+    await t.test(`${name} gives the parent nothing`, async () => {
+      const rows: LogRow[] = [];
+      const tracker = recordingTracker(rows);
+      const sender = makeSender();
+      const clock = fakeClock();
+      const outcome = await runSeat(tracker, sender, clock, [row, { type: "assistant_message", text: "handed over" }], {
+        readHost: async () => [hostState({ id: "seat" })],
+      });
+      assert.equal(outcome.kind, "none");
+      assert.deepEqual(sender.sent, []);
+      assert.equal(tracker.held.length, 0, "no line is held for later either");
+      assert.equal(pendingSeatWake(tracker, "seat"), undefined, "nor is the seat sent back");
+      assert.equal(noLineRows(rows, "hand-off").length, 1, "the row says no parent line was sent");
+    });
+  }
+  await t.test("a reply to a waiting sender gives the parent nothing", async () => {
+    const rows: LogRow[] = [];
+    const tracker = recordingTracker(rows);
+    const sender = makeSender();
+    const clock = fakeClock();
+    const outcome = await runSeat(tracker, sender, clock, [
+      { type: "user_message", text: "From reviewer · 260928-MIK · agent reviewer\n\nwhich tree?" },
+      { type: "assistant_message", text: "Tree 4f2a." },
+    ], { readHost: async () => [hostState({ id: "seat" }), hostState({ id: "reviewer", inTurn: true })] });
+    assert.equal(outcome.kind, "none");
+    assert.deepEqual(sender.sent, []);
+    assert.equal(noLineRows(rows, "reply-to-waiting-sender").length, 1);
+  });
+  await t.test("a return to the parent gives no line, as before", async () => {
+    const tracker = recordingTracker([]);
+    const sender = makeSender();
+    const clock = fakeClock();
+    const outcome = await runSeat(tracker, sender, clock, [codexRow("role_message", { role: "manager" }, ACCEPTED)]);
+    assert.equal(outcome.kind, "none");
+    assert.deepEqual(sender.sent, []);
+  });
+  await t.test("the third silent end in a row gives the counted line", async () => {
+    const tracker = recordingTracker([]);
+    const sender = makeSender();
+    const clock = fakeClock();
+    for (const text of ["one", "two", "three"]) {
+      await runSeat(tracker, sender, clock, [{ type: "assistant_message", text }]);
+      await clock.fire();
+    }
+    const toParent = sender.sent.filter((sent) => sent.agentId === "parent");
+    assert.equal(seatMessages(sender.sent).length, 2, "two tries first");
+    assert.equal(toParent.length, 1);
+    assert.match(toParent[0].text, /marked: silent end 3 in a row/);
+  });
+  await t.test("a role that is never sent back gives the line at its silent end", async () => {
+    const rows: LogRow[] = [];
+    const tracker = recordingTracker(rows);
+    const sender = makeSender();
+    const outcome = await noteTurnEnded(CHILD_AGENT, [{ type: "assistant_message", text: "stopped here" }], RECORDS, tracker, sender, {
+      outcome: "completed",
+      readHost: async () => [hostState({ id: "child" })],
+    });
+    assert.equal(outcome.kind, "sent");
+    assert.deepEqual(sender.sent.map(({ agentId }) => agentId), ["parent"]);
+    assert.ok(sender.sent[0].text.includes("last line: stopped here"));
+    assert.deepEqual(rows, [], "a silent end is no left-alone end");
+  });
+  await t.test("a role that is never sent back gives no line for a hand-off", async () => {
+    const rows: LogRow[] = [];
+    const tracker = recordingTracker(rows);
+    const sender = makeSender();
+    const outcome = await noteTurnEnded(
+      CHILD_AGENT,
+      [codexRow("role_message", { role: "reviewer" }, ACCEPTED_TO_SIBLING)],
+      RECORDS,
+      tracker,
+      sender,
+      { outcome: "completed", readHost: async () => [hostState({ id: "child" })] },
+    );
+    assert.equal(outcome.kind, "none");
+    assert.deepEqual(sender.sent, []);
+    assert.equal(noLineRows(rows, "hand-off").length, 1);
+  });
+  for (const ended of ["failed", "canceled"]) {
+    await t.test(`a ${ended} turn gives the line, a hand-off in it too`, async () => {
+      const rows: LogRow[] = [];
+      const tracker = recordingTracker(rows);
+      const sender = makeSender();
+      const clock = fakeClock();
+      const outcome = await runSeat(tracker, sender, clock, [handOffs[0][1]], { outcome: ended });
+      assert.equal(outcome.kind, "sent");
+      assert.deepEqual(sender.sent.map(({ agentId }) => agentId), ["parent"]);
+      assert.equal(noLineRows(rows).length, 0, "its row does not say no line was sent");
+    });
+  }
+  await t.test("an IDENTITY MISMATCH: line gives the line", async () => {
+    const tracker = recordingTracker([]);
+    const sender = makeSender();
+    const clock = fakeClock();
+    const outcome = await runSeat(tracker, sender, clock, [
+      { type: "assistant_message", text: "IDENTITY MISMATCH: expected requestId=a role=worker; got none" },
+    ]);
+    assert.equal(outcome.kind, "sent");
+    assert.match(sender.sent[0].text, /IDENTITY MISMATCH: expected requestId=a/);
+  });
+  await t.test("a declared wait with a hand-off gives the parent nothing", async () => {
+    const rows: LogRow[] = [];
+    const tracker = recordingTracker(rows);
+    const sender = makeSender();
+    const clock = fakeClock();
+    const outcome = await runSeat(tracker, sender, clock, [
+      handOffs[2][1],
+      { type: "assistant_message", text: "WAITING FOR BACKGROUND: test lanes, pid 4242, ends about 09:20" },
+    ], { readHost: async () => [hostState({ id: "seat" })] });
+    assert.equal(outcome.kind, "declared");
+    assert.deepEqual(sender.sent, []);
+    assert.equal(noLineRows(rows, "hand-off").length, 1);
+  });
+  for (const ended of ["failed", "canceled"]) {
+    for (const withHandOff of [true, false]) {
+      await t.test(`a ${ended} declaring turn ${withHandOff ? "with" : "without"} a hand-off gives the line`, async () => {
+        const rows: LogRow[] = [];
+        const tracker = recordingTracker(rows);
+        const sender = makeSender();
+        const clock = fakeClock();
+        const outcome = await runSeat(tracker, sender, clock, [
+          ...(withHandOff ? [handOffs[0][1]] : []),
+          { type: "assistant_message", text: "WAITING FOR BACKGROUND: lanes, pid 4242, ends about 09:20" },
+        ], { outcome: ended, readHost: async () => [hostState({ id: "seat" })] });
+        assert.equal(outcome.kind, "declared", "the wait is still declared");
+        assert.deepEqual(sender.sent.map(({ agentId }) => agentId), ["parent"], "the turn could not report itself");
+        assert.equal(noLineRows(rows).length, 0, "no row says the parent was sent nothing");
+      });
+    }
+  }
+  await t.test("unavailable host facts with no hand-off give the line", async () => {
+    const rows: LogRow[] = [];
+    const tracker = recordingTracker(rows);
+    const sender = makeSender();
+    const clock = fakeClock();
+    const outcome = await runSeat(tracker, sender, clock, [{ type: "assistant_message", text: "next" }], {
+      readHost: async () => null,
+    });
+    assert.equal(outcome.kind, "sent");
+    assert.deepEqual(sender.sent.map(({ agentId }) => agentId), ["parent"]);
+    assert.equal(rows.filter((row) => row.kind === "left-alone" && row.reason === "host-state-unavailable").length, 1);
+    assert.equal(noLineRows(rows).length, 0);
+  });
+  await t.test("unavailable host facts with a hand-off give the parent nothing", async () => {
+    const rows: LogRow[] = [];
+    const tracker = recordingTracker(rows);
+    const sender = makeSender();
+    const clock = fakeClock();
+    const outcome = await runSeat(tracker, sender, clock, [handOffs[0][1]], { readHost: async () => null });
+    assert.equal(outcome.kind, "none");
+    assert.deepEqual(sender.sent, []);
+    assert.equal(noLineRows(rows, "hand-off").length, 1);
   });
 });
 
@@ -1389,6 +1581,8 @@ test("closing a seat cancels its wake without restarting it", async () => {
   assert.equal(rows.filter((row) => row.kind === "wait-cancelled" && row.reason === "the seat was closed").length, 1);
 });
 
+// A closed seat's ordinary end gives no line (L77-R2), so the case takes an end
+// that still owes one, a failed turn, to keep the close from dropping it.
 test("a close during a turn-end read keeps its parent notification", async () => {
   const tracker = recordingTracker([]);
   const sender = makeSender();
@@ -1396,7 +1590,7 @@ test("a close during a turn-end read keeps its parent notification", async () =>
   let finishRead!: (states: readonly HostAgentState[]) => void;
   const read = new Promise<readonly HostAgentState[]>((resolve) => { finishRead = resolve; });
   noteTurnStarted(SEAT_AGENT, tracker, clock.now);
-  const ended = runSeat(tracker, sender, clock, [], { readHost: () => read });
+  const ended = runSeat(tracker, sender, clock, [], { readHost: () => read, outcome: "failed" });
 
   noteAgentClosed("seat", tracker, clock.now);
   finishRead([hostState({ id: "seat", closed: true })]);
@@ -1419,13 +1613,14 @@ test("a declaration cannot arm its check after seat work stops during parent del
           if (id === "parent") await pending;
         },
       };
-      const handoff = hermesRow("task_doc", { ok: true }, {
-        exactTitle: true, title: "mcp__agents_remember_task__task_doc",
-      });
+      // L77-R2: a declaring end with a hand-off gives the parent nothing, so the
+      // parent delivery here comes from an agent wait the seat asked nothing of.
       noteTurnStarted(SEAT_AGENT, tracker, clock.now);
       const ended = runSeat(tracker, sender, clock, [
-        handoff,
-        { type: "assistant_message", text: "WAITING FOR BACKGROUND: test lanes, pid 4242, ends about 09:20" },
+        {
+          type: "assistant_message",
+          text: "WAITING FOR BACKGROUND: test lanes, pid 4242, ends about 09:20\nWAITING FOR reviewer: the verdict",
+        },
       ], { readHost: async () => null });
 
       await new Promise<void>((resolve) => setImmediate(resolve));
@@ -1536,7 +1731,9 @@ test("a hand-off, and a turn begun by another agent's message, each reset the ru
     }
     assert.equal(seatMessages(sender.sent).length, 2);
     const handedOff = await runSeat(tracker, sender, clock, [codexRow("role_message", { role: "reviewer" }, ACCEPTED_TO_SIBLING)]);
-    assert.equal(handedOff.kind, "sent", "the sibling hand-off keeps the parent's line");
+    // L77-R2 (revised from the per-end parent line): a sibling hand-off is the
+    // leaf's normal flow, so the parent is sent nothing.
+    assert.equal(handedOff.kind, "none", "the sibling hand-off gives the parent nothing");
     const again = await runSeat(tracker, sender, clock, [{ type: "assistant_message", text: "three" }]);
     assert.equal(again.kind, "waiting", "the run starts over");
     await clock.fire();
@@ -1787,7 +1984,9 @@ test("a shell row whose command names role_message is not a hand-off", async () 
   assert.equal(seatMessages(sender.sent).length, 0, "after its wait, not at once");
 });
 
-test("a Hermes row that shows no recipient is a hand-off but keeps the parent's line", async () => {
+// L77-R2 (revised): this row used to keep the parent's line because it shows
+// no return to the parent; a hand-off to anyone now gives the parent nothing.
+test("a Hermes row that shows no recipient is a hand-off and gives the parent nothing", async () => {
   const parent = { role: "manager", task: "agents-remember/master/01_leaf.json", reportPath: "/p.md" };
   const noRecipient = hermesRow(
     "role_message",
@@ -1796,13 +1995,14 @@ test("a Hermes row that shows no recipient is a hand-off but keeps the parent's 
   );
   assert.equal(turnHasHandoff([noRecipient]), true, "rule 2: it is a hand-off");
   assert.equal(turnHasReturnToParent([noRecipient], "parent", parent), false, "rule 1: no recipient, no return");
-  const tracker = recordingTracker([]);
+  const rows: LogRow[] = [];
+  const tracker = recordingTracker(rows);
   const sender = makeSender();
   const clock = fakeClock();
   const outcome = await runSeat(tracker, sender, clock, [noRecipient]);
-  assert.equal(outcome.kind, "sent", "the parent keeps the line");
-  assert.equal(sender.sent.filter((sent) => sent.agentId === "parent").length, 1);
-  assert.equal(seatMessages(sender.sent).length, 0, "the seat is not sent back");
+  assert.equal(outcome.kind, "none", "the parent is sent nothing");
+  assert.deepEqual(sender.sent, [], "nor is the seat sent back");
+  assert.equal(noLineRows(rows, "hand-off").length, 1, "the row says no parent line was sent");
 });
 
 test("a hand-off before a message steered into the same turn still counts", async () => {
@@ -1821,7 +2021,9 @@ test("a hand-off before a message steered into the same turn still counts", asyn
   assert.equal(sliced.rows?.length, 3, "the steered message does not split the turn");
   assert.equal(turnHasHandoff(sliced.rows), true, "the hand-off before the steer counts");
   const outcome = await runSeat(tracker, sender, clock, timeline);
-  assert.equal(outcome.kind, "sent", "the parent keeps the line for the sibling hand-off");
+  // L77-R2 (revised): the hand-off is judged as one, so the parent is sent
+  // nothing rather than the per-end line.
+  assert.equal(outcome.kind, "none", "the sibling hand-off gives the parent nothing");
   assert.equal(seatMessages(sender.sent).length, 0, "the seat is not sent back");
 });
 
@@ -1854,15 +2056,20 @@ test("a seat archived or waiting on a permission when the wait ends gets nothing
   }
 });
 
-test("rule 3 reads the host's state at the end: an archived seat keeps the parent's line", async () => {
-  const tracker = recordingTracker([]);
+// L77-R2 (revised from "keeps the parent's line"): an archived seat is no
+// news for the parent.
+test("rule 3 reads the host's state at the end: an archived seat gives the parent nothing", async () => {
+  const rows: LogRow[] = [];
+  const tracker = recordingTracker(rows);
   const sender = makeSender();
   const clock = fakeClock();
   const outcome = await runSeat(tracker, sender, clock, [], {
     readHost: async () => [hostState({ id: "seat", archived: true })],
   });
-  assert.equal(outcome.kind, "sent", "the parent keeps the line");
+  assert.equal(outcome.kind, "none", "the parent is sent nothing");
+  assert.deepEqual(sender.sent, []);
   assert.equal(pendingSeatWake(tracker, "seat"), undefined, "no wait is owed");
+  assert.equal(noLineRows(rows, "archived").length, 1);
 });
 
 test("after the plugin's cleanup no wait fires and the run starts at zero", async () => {
@@ -1982,7 +2189,10 @@ test("a timeline replaced between two ends falls back to the last user_message",
   assert.equal(sliced.rows?.length, 3, "the whole new turn, from its last user_message");
   assert.equal(turnHasHandoff(sliced.rows), true, "the hand-off after the rewind counts");
   const outcome = await runSeat(tracker, sender, clock, replaced);
-  assert.equal(outcome.kind, "sent", "the parent keeps its line for the sibling hand-off");
+  // L77-R2 (revised): the hand-off is read from the new turn, so the
+  // parent is sent nothing rather than the per-end line.
+  assert.equal(outcome.kind, "none", "the sibling hand-off gives the parent nothing");
+  assert.equal(pendingSeatWake(tracker, "seat"), undefined, "no wait is owed");
   assert.equal(seatMessages(sender.sent).length, 1, "the only seat message is the first end's");
 });
 
@@ -1998,7 +2208,10 @@ test("a child found by its paseo.parent-agent-id label holds the seat, also when
       hostState({ id: "unrelated", parentAgentId: "someone-else", inTurn: true }),
     ],
   });
-  assert.equal(outcome.kind, "sent", "the parent keeps the line");
+  // L77-R2 (revised from "the parent keeps the line"): a child in a turn
+  // holds the seat and gives the parent nothing.
+  assert.equal(outcome.kind, "none", "the parent is sent nothing");
+  assert.deepEqual(sender.sent, []);
   assert.equal(pendingSeatWake(tracker, "seat"), undefined, "the seat is not sent back");
   assert.equal(tracker.silentEnds.size, 0);
 });
@@ -2278,7 +2491,8 @@ test("L181-C1-F09: an intact boundary with nothing appended scopes to the empty 
   const clock = fakeClock();
   const handed = [codexRow("role_message", { role: "reviewer" }, ACCEPTED_TO_SIBLING)];
   const first = await runSeat(tracker, sender, clock, handed);
-  assert.equal(first.kind, "sent", "the sibling hand-off keeps the parent's line");
+  // L77-R2 (revised): the sibling hand-off gives the parent nothing.
+  assert.equal(first.kind, "none", "the sibling hand-off gives the parent nothing");
   const mark = tracker.turnMarks.get("seat");
   assert.ok(mark !== undefined);
   assert.equal(mark!.length, 1);
@@ -2343,7 +2557,9 @@ test("L181-C1-F07: the exact captured rows drive the required cases", async (t) 
       assert.match(wait!.message, /helper's result does not come back as a message/);
     })();
   });
-  await t.test("the captures drive the decisions: the L104 end keeps the parent's line, the Codex end suppresses it", async () => {
+  // L77-R2 (revised from "the L104 end keeps the parent's line"): a hand-off
+  // with no recipient is still a hand-off, and gives the parent nothing.
+  await t.test("the captures drive the decisions: the L104 end gives the parent nothing, the Codex end suppresses the line", async () => {
     const parent = { ...parentFacts, task: "agents-remember/master/01_leaf.json" };
     const l104 = rows["l104-curator-role-message"] as Record<string, unknown>;
     const tracker = recordingTracker([]);
@@ -2357,7 +2573,8 @@ test("L181-C1-F07: the exact captured rows drive the required cases", async (t) 
       sender,
       { outcome: "completed", now: clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, readHost: async () => [hostState({ id: "seat" })] },
     );
-    assert.equal(sent.kind, "sent", "no recipient, so the parent keeps its line");
+    assert.equal(sent.kind, "none", "a hand-off, so the parent is sent nothing");
+    assert.deepEqual(sender.sent, []);
     const codex = rows["codex-role-message"] as Record<string, unknown>;
     const other = recordingTracker([]);
     const otherSender = makeSender();
@@ -2705,10 +2922,10 @@ async function runEnd(
   agent: TurnEndedAgent,
   records: Readonly<Record<string, TurnEndedFacts>>,
   timeline: readonly unknown[] = [],
-  extra: { readonly readHost?: () => Promise<readonly HostAgentState[] | null> } = {},
+  extra: { readonly readHost?: () => Promise<readonly HostAgentState[] | null>; readonly outcome?: string } = {},
 ): Promise<{ readonly kind: string }> {
   return noteTurnEnded(agent, timeline, records, tracker, sender, {
-    outcome: "completed",
+    outcome: extra.outcome ?? "completed",
     turnId: null,
     now: clock.now,
     setTimeout: clock.setTimeout,
@@ -2968,7 +3185,9 @@ test("a provider clear during parent-flush registration releases the line", asyn
       const tracker = createTurnEndedTracker(undefined, undefined, limits);
       const sender = makeSender();
       if (runningChild) noteTurnStarted({ id: "helper", parentAgentId: "child" }, tracker, clock.now);
-      await runEnd(tracker, sender, clock, CHILD_AGENT, RECORDS);
+      // L77-R2: a completed end with a child in a turn owes the parent nothing, so
+      // the held-behind-a-child case takes a failed turn, which still owes the line.
+      await runEnd(tracker, sender, clock, CHILD_AGENT, RECORDS, [], runningChild ? { outcome: "failed" } : {});
       assert.equal(tracker.held.length, 1, "the positive observation initially holds the line");
       assert.equal(sender.sent.length, 0);
       if (runningChild) noteAgentClosed("helper", tracker, clock.now);
