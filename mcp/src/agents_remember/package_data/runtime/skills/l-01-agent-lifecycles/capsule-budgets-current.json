@@ -6206,12 +6206,12 @@
         "worker/orientation": 533,
         "worker/implementation": 258,
         "worker/recovery": 281,
-        "curator/orientation": 647,
-        "curator/curation": 411,
-        "curator/recovery": 367,
-        "reviewer/orientation": 628,
-        "reviewer/review": 467,
-        "reviewer/recovery": 376,
+        "curator/orientation": 659,
+        "curator/curation": 423,
+        "curator/recovery": 379,
+        "reviewer/orientation": 647,
+        "reviewer/review": 486,
+        "reviewer/recovery": 395,
         "consolidator/orientation": 682,
         "consolidator/recovery": 430,
         "consolidator/consolidation": 458,
@@ -6256,7 +6256,7 @@
         "reference/instruction-shortfall-review.md": 514,
         "reference/knowledge/commands.md": 2741,
         "reference/knowledge/serving-build.md": 355,
-        "reference/knowledge/use.md": 1181,
+        "reference/knowledge/use.md": 1257,
         "reference/message-handover.md": 314,
         "reference/refused-write.md": 564,
         "reference/review-baseline.md": 276,
@@ -6579,8 +6579,8 @@
         "sha256": "79a1761a40073452f21a7fb4927a350ea1b9988b4fe3899cc47b2995b9028ea1"
       },
       "skills/l-01-agent-lifecycles/reference/knowledge/use.md": {
-        "size_words": 1181,
-        "sha256": "feb043b8a547edd5349bab15c7076b38ea26c959571946b9cb3f3e739768b453"
+        "size_words": 1257,
+        "sha256": "f2927968374e7e03285a2aec85d63c03de5e23785a26c9a24c1649be4e40860c"
       },
       "skills/l-01-agent-lifecycles/reference/message-handover.md": {
         "size_words": 314,
@@ -6647,8 +6647,8 @@
         "sha256": "55089946596c80e4a8c8de417adac29f9a29f725ece80996414d01ea8b8a0bb8"
       },
       "skills/l-01-agent-lifecycles/roles/curator.md": {
-        "size_words": 262,
-        "sha256": "ed43e6c329a45b41e309c91e8bc0fba6bf1dd52be51d82385f33223627e087bc"
+        "size_words": 274,
+        "sha256": "bde3efa92fffa459985bb257fa260bbf83f0e52b00217dd77211b9e8188c7227"
       },
       "skills/l-01-agent-lifecycles/roles/investigator.md": {
         "size_words": 228,
@@ -6663,8 +6663,8 @@
         "sha256": "35061894452db0bee7830d570ee580a92a91cbd7e7c770bee4280c220fd323c9"
       },
       "skills/l-01-agent-lifecycles/roles/reviewer.md": {
-        "size_words": 298,
-        "sha256": "25383de5856874f0bc7e95989899281214d9f000a249f7e8b56e1df7df71e02e"
+        "size_words": 317,
+        "sha256": "0408094e521fc337742a73527f1be200aedd8f0c3a765c55de7c572bd0426b7f"
       },
       "skills/l-01-agent-lifecycles/roles/worker.md": {
         "size_words": 173,
@@ -6675,8 +6675,8 @@
         "sha256": "85730d9ff4f4782017f1d5e58eff05642895a541caa30c28b5f68fb73242f8cb"
       },
       "skills/l-01-agent-lifecycles/templates/curator-brief.md": {
-        "size_words": 1032,
-        "sha256": "6f57d0bb29a9d5bcd6375f559116db738711ef45279e32763faad0f2357837fa"
+        "size_words": 1045,
+        "sha256": "f52f9600966474ab1e37e4f56d4c29b6f2f3cfb19731dca2f416afd46e42ce1c"
       },
       "skills/l-01-agent-lifecycles/templates/curator-handoff-ingestion.md": {
         "size_words": 6889,
@@ -6691,16 +6691,16 @@
         "sha256": "69612c47f3e0211e7832e32cb7ff4152714b4a5e39bfa286493861e127179099"
       },
       "skills/l-01-agent-lifecycles/templates/impact-analysis.md": {
-        "size_words": 390,
-        "sha256": "d396ab81d770a442c4cb9628989856a2ceb32c36d177810388c9dce1eadec71d"
+        "size_words": 400,
+        "sha256": "0d1578fb2e7ecd270a72eb8e0ac9b488ca0269854439fbd8ad054b671da7d426"
       },
       "skills/l-01-agent-lifecycles/templates/leaf-task.md": {
         "size_words": 324,
         "sha256": "78fedcd5acfb265b0ea28f7ace834df5bcdc9a759150b7b0d3eb68e4a7bcb1eb"
       },
       "skills/l-01-agent-lifecycles/templates/manager-brief.md": {
-        "size_words": 1542,
-        "sha256": "2ccb23fb03ed924cb39c722e074382befd901678f30a7ded4eca61e3a75c2913"
+        "size_words": 1560,
+        "sha256": "8bfa89c06dc67302ac3a1c58cc517ce80069f17848a03c718a8d6d32a897412e"
       },
       "skills/l-01-agent-lifecycles/templates/master-handover-packet.md": {
         "size_words": 742,
@@ -6791,7 +6791,7 @@
       "reference/instruction-shortfall-review.md": "sha256:445d398f29d81662c2c82584b04d96cdf7ff23a3b758880f092a9cf0e286a703",
       "reference/knowledge/commands.md": "sha256:7861b2a75576a5ad96a9e01f8236cc5578f5bc106d85d56a6989e83b7ce806e3",
       "reference/knowledge/serving-build.md": "sha256:79a1761a40073452f21a7fb4927a350ea1b9988b4fe3899cc47b2995b9028ea1",
-      "reference/knowledge/use.md": "sha256:feb043b8a547edd5349bab15c7076b38ea26c959571946b9cb3f3e739768b453",
+      "reference/knowledge/use.md": "sha256:f2927968374e7e03285a2aec85d63c03de5e23785a26c9a24c1649be4e40860c",
       "reference/message-handover.md": "sha256:12f9b61c2bf425072d2de5cae97279cefbf5b8d10a12751964c00489d51d22dc",
       "reference/refused-write.md": "sha256:83d69507881a091ffbaaa473a3deb5e9b87c86593df19ce16067dbd0bc9e7fb0",
       "reference/review-baseline.md": "sha256:871634134f16b312ed314a8acfeccecfb424e2bb10a856a1e66ebbf5c16acbb6",
@@ -6806,11 +6806,11 @@
       "roles/architect.md": "sha256:bd0005d8fd93fc642f8fb01d0125f64c5fb886eb54213c139fbf3710fdd5953c",
       "roles/bootstrap.md": "sha256:292b937834bdb9186cc4f70c74a2530c61145ba90ec03909a86395ca3c3a762c",
       "roles/consolidator.md": "sha256:55089946596c80e4a8c8de417adac29f9a29f725ece80996414d01ea8b8a0bb8",
-      "roles/curator.md": "sha256:ed43e6c329a45b41e309c91e8bc0fba6bf1dd52be51d82385f33223627e087bc",
+      "roles/curator.md": "sha256:bde3efa92fffa459985bb257fa260bbf83f0e52b00217dd77211b9e8188c7227",
       "roles/investigator.md": "sha256:57513bfaba4538a0f891156b7348891b59e82c86176237f114471cb5148220c8",
       "roles/manager.md": "sha256:07ad8dd7b7321f81fc37f3cf1eb559a6d3ebb5f7e63c8d960f83cc02da3b216a",
       "roles/orchestrator.md": "sha256:35061894452db0bee7830d570ee580a92a91cbd7e7c770bee4280c220fd323c9",
-      "roles/reviewer.md": "sha256:25383de5856874f0bc7e95989899281214d9f000a249f7e8b56e1df7df71e02e",
+      "roles/reviewer.md": "sha256:0408094e521fc337742a73527f1be200aedd8f0c3a765c55de7c572bd0426b7f",
       "roles/worker.md": "sha256:1c7ddee0218a8b19e29ec2c199708d9b0e7b3175c86cb27b69cd4c89d18f0d39",
       "templates/turn-report.md": "sha256:d410272dce68cea910aa06ac9c9f6788f8dc4c63231306ee1c4211ef68a40b86"
     }

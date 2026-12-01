@@ -85,7 +85,7 @@ def _record_view(
             "snapshot_unavailable",
             "the selection names no converted memory tree, so no record can be read",
         )
-    memory_root = Path(request.memory_root)
+    memory_root = Path(request.selected_memory_root())
     source = _observed_source_or_none(request, workspace_root)
     code_tree = _code_tree_of(source)
     try:
@@ -209,7 +209,7 @@ def _marks_view(
     start = _marks_offset(request)
     if isinstance(start, str):
         return _refused_read(request.view, repository_id, "bad_continuation", start)
-    memory_root = Path(request.memory_root)
+    memory_root = Path(request.selected_memory_root())
     source = _observed_source_or_none(request, workspace_root)
     code_tree = _code_tree_of(source)
     try:
@@ -367,7 +367,7 @@ def _writers_view(
         return writers_view(
             selected,
             WritersRequest(
-                memory_root=request.memory_root,
+                memory_root=request.selected_memory_root(),
                 repository_id=request.repository_id,
                 limit=request.limit,
                 coordination_root=coordination_root,
@@ -386,7 +386,7 @@ def _proposal_view(
         return proposal_view(
             selected,
             ProposalRequest(
-                memory_root=request.memory_root,
+                memory_root=request.selected_memory_root(),
                 repository_id=request.repository_id,
                 limit=request.limit,
                 coordination_root=coordination_root,

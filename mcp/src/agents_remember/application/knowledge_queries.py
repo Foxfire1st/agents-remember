@@ -13,6 +13,7 @@ from agents_remember.application.knowledge_code_pairing import (
     observe_code_source,
 )
 from agents_remember.application.knowledge_impact import ImpactQuery, impact_view
+from agents_remember.application.knowledge_read_defaults import effective_compact
 from agents_remember.application.knowledge_reader.records_batch import records_view
 from agents_remember.application.knowledge_reader.selection import (
     READ_FAILURES,
@@ -130,13 +131,14 @@ def run_query_view(
 
 def _dispatch(request: Any, selection: Any) -> dict[str, Any]:
     view = request.view
+    compact = effective_compact(view, request.compact)
     if view == "impact":
         return impact_view(
             selection,
             ImpactQuery(
                 files=tuple(request.files or ()),
                 folder=request.folder or request.source_path,
-                compact=bool(request.compact),
+                compact=compact,
                 continuation=request.continuation,
             ),
         )
@@ -148,7 +150,7 @@ def _dispatch(request: Any, selection: Any) -> dict[str, Any]:
                 kinds=None if request.kinds is None else tuple(request.kinds),
                 files=tuple(request.files or ()),
                 folder=request.folder or request.source_path,
-                compact=bool(request.compact),
+                compact=compact,
                 continuation=request.continuation,
             ),
         )

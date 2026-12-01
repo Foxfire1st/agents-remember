@@ -8,9 +8,10 @@ The Reviewer writes the report or checks and owns its helper’s contribution. W
 
 1. Cover **two axes**: planned-vs-planned (does this change collide with another master/leaf, present or
    future?) and planned-vs-past (does it regress something already landed?).
-2. Evidence-first: cite the route indexes, `knowledge_read` (`view="impact"` with `files`/`folder`,
-   plus `view="records"` for full rule text), and the brief/card pointers and files opened from
-   `read_ar_files` results that support each finding.
+2. Evidence-first: cite the route indexes, one `knowledge_read` (`view="impact"` with `files`/`folder`,
+   compact by default; pass `compact=false` for full family guarantees), plus `view="records"` for full
+   rule text, and the brief/card pointers and files opened from `read_ar_files` results that support
+   each finding.
 3. State limits per finding — what the evidence does **not** prove.
 4. This is a report, not a decision: it feeds the Orchestrator's
    [spirit test and proposals to reshape the plan](../roles/orchestrator.md#changes-to-the-plan)

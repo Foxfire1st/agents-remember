@@ -24,7 +24,6 @@ assessments as attributed records; ``knowledge_diff`` returns the files' own Git
 label; ``knowledge_integrity_check`` returns the validator's report and a leaf's worklist.
 """
 
-from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
@@ -32,37 +31,6 @@ from mcp.server.mcpserver import MCPServer
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 
 from .lazy import tools
-
-
-def _worktree_relative_locations(config: McpRuntimeConfig, memory_root: str) -> bool:
-    """Whether one read names worktree-relative locations (MIK-R109 rule 2).
-
-    A caller reading its own memory worktree joins the answered absolute
-    ``memoryRoot`` with relative row files, so large answers stay within
-    their bound on any root length. A caller with no memory worktree names
-    the server's configured memory checkout itself and keeps absolute
-    files with the commit beside the answer.
-    """
-
-    try:
-        root = Path(memory_root).resolve()
-    except OSError:
-        return False
-    repositories = getattr(config, "repositories", None)
-    if not repositories:
-        # No configured checkout to compare against: keep the absolute
-        # no-worktree form rather than guessing a worktree.
-        return False
-    try:
-        configured = set()
-        for scope in repositories.values():
-            configured_root = scope.memory_root
-            if configured_root is None:
-                continue
-            configured.add(Path(configured_root).resolve())
-    except OSError:
-        return True
-    return root not in configured
 
 
 def register_knowledge_tools(server: MCPServer[Any], config: McpRuntimeConfig) -> None:
@@ -86,8 +54,8 @@ def _register_knowledge_read(server: MCPServer[Any], config: McpRuntimeConfig) -
 
     @server.tool()
     def knowledge_read(
-        memoryRoot: str,
         view: str,
+        memoryRoot: str | None = None,
         *,
         orderingInput: str | None = None,
         limit: int = 32,
@@ -109,10 +77,10 @@ def _register_knowledge_read(server: MCPServer[Any], config: McpRuntimeConfig) -
         query: str | None = None,
         kinds: list[str] | None = None,
         recordIds: list[str] | None = None,
-        compact: bool = False,
+        compact: bool | None = None,
         masterId: str | None = None,
     ) -> dict[str, Any]:
-        """Read memory. Views: source_context, invariant, family, record, records (batch text), impact (files/folder), search (FTS5), weakness, dependent (compact), writers (counts+report), consolidation_proposal (masterId). Auto-pairs code tree (repo_id/contractPath/memoryRoot; repositoryRoot/codeTreeId override). recordId/recordIds take text IDs (INV-/WKN-/DPD-). Writes: `agents-remember knowledge-ingest` or `agents-remember knowledge-bootstrap`. Docs: docs/reference/mcp-tools.md."""
+        """Read memory. Views: source_context, invariant, family, record (compact for large), records (batch), impact (files/folder), search (FTS5), weakness, dependent, writers (counts+report), consolidation_proposal (masterId). impact/dependent default compact. Auto-pairs code tree; memoryRoot optional via repo_id/contractPath. recordId/recordIds take text IDs (INV-/WKN-/DPD-). Writes: `agents-remember knowledge-ingest` or `agents-remember knowledge-bootstrap`. Docs: docs/reference/mcp-tools.md."""
 
         return tools.knowledge_read_payload(
             tools.ReadToolRequest(
@@ -143,7 +111,6 @@ def _register_knowledge_read(server: MCPServer[Any], config: McpRuntimeConfig) -
             ),
             workspace_root=str(config.workspace_root),
             coordination_root=str(config.coordination_root),
-            relative_locations=_worktree_relative_locations(config, memoryRoot),
             repositories=getattr(config, "repositories", None),
         )
 

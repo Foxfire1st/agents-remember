@@ -35,17 +35,22 @@ class ReadToolRequest:
 
     ``memory_root`` is the *selection*, and the caller owns it: the root directory of a converted
     memory tree (``memoryTree.memoryRoot`` of a published-intent block, a leaf's memory worktree, or
-    the repository's memory root). ``repository_id`` is not a wire argument: a memory tree's index
-    has one constant namespace (:data:`INDEX_REPOSITORY_ID`), which the server supplies and every
-    response states.
+    the repository's memory root). It may be omitted when ``contract_path`` (a leaf's contract) or
+    ``repo_id`` (a configured repository) already names that root: the payload resolves the one those
+    name before any view runs, and a read that names none refuses as ``invalid-input``.
+    ``repository_id`` is not a wire argument: a memory tree's index has one constant namespace
+    (:data:`INDEX_REPOSITORY_ID`), which the server supplies and every response states.
 
     ``record_id`` is a record's text ID (``INV-…``, ``FAM-…``), accepted by the ``invariant`` and
     ``family`` views beside the revision UUIDs (MIK-R73 rule 3): the UUIDs are derived from the
     text IDs and are stored nowhere, so a caller may name either.
+
+    ``compact`` is ``None`` when the caller named none: the view then decides (compact for
+    ``impact`` and ``dependent``, full for every other view), and an explicit value always wins.
     """
 
-    memory_root: str
     view: str
+    memory_root: str | None = None
     ordering_input: str | None = None
     limit: int = 32
     continuation: str | None = None
@@ -67,8 +72,22 @@ class ReadToolRequest:
     query: str | None = None
     kinds: tuple[str, ...] | None = None
     record_ids: tuple[str, ...] | None = None
-    compact: bool = False
+    compact: bool | None = None
     master_id: str | None = None
+
+    def selected_memory_root(self) -> str:
+        """The memory root this read selected, resolved before any view ran.
+
+        The payload resolves an omitted root from ``contract_path`` or ``repo_id``
+        before the refusal checks and the checkout epoch, so a view that reaches
+        this method with no root is a programming error rather than a caller's
+        refusal.
+        """
+
+        root = self.memory_root
+        if root is None or not root.strip():
+            raise RuntimeError("a knowledge_read view ran before its memory root was resolved")
+        return root
 
 
 def _refused_read(view: str, repository_id: str, code: str, detail: str) -> dict[str, Any]:

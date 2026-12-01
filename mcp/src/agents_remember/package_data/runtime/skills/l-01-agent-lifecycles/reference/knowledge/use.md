@@ -10,15 +10,15 @@ Use both knowledge and code reads. Retrieved knowledge claims inform and direct 
 
 ## Bind and complete the knowledge read
 
-Call `knowledge_read` on `agents-remember-task` with `memoryRoot` set to the assigned memory tree. Auto-pairing resolves the paired code tree from `contractPath` (leaf enclosure), `repo_id`, or `memoryRoot`. Pass `repositoryRoot` and/or `codeTreeId` (`"working-tree"` or a commit/tree hash) to override or pin an exact code tree. Use the handover's binding; for a taskless investigation, use the selected repository's resolved pair.
+Call `knowledge_read` on `agents-remember-task` with `memoryRoot` set to the assigned memory tree, or omit it when `contractPath` (leaf seats) or `repo_id` (official trees) names the selection; a bare `repo_id` inside a leaf enclosure refuses, so pass `contractPath` there. Auto-pairing resolves the paired code tree from `contractPath` (leaf enclosure), `repo_id`, or `memoryRoot`. Pass `repositoryRoot` and/or `codeTreeId` (`"working-tree"` or a commit/tree hash) to override or pin an exact code tree. Use the handover's binding; for a taskless investigation, use the selected repository's resolved pair.
 
 Choose the view that fits the question. Read every page through `continuation` until enumeration is complete:
 
-- **Blast radius across files or folders:** `view="impact"` with `files=[...]` and/or `folder="..."` returns deduplicated, family-grouped text-bearing rules, family guarantees, out-of-scope siblings, open weaknesses, and standing dependents (`compact=true` gives one line per rule).
+- **Blast radius across files or folders:** `view="impact"` with `files=[...]` and/or `folder="..."` returns deduplicated, family-grouped text-bearing rules, family guarantees, out-of-scope siblings, open weaknesses, and standing dependents. `compact` defaults to `true` (one line per rule): prefer one `impact(files=[...])` sweep over looping `source_context` per file, and pass `compact=false` when full family guarantees or out-of-scope `familySiblings` are required.
 - **Keyword or concept lookup:** `view="search"` with `query="..."` searches live records via FTS5 (defaults to `kinds=["invariant","family","weakness"]`; pass `kinds` to include other live non-history kinds, or narrow with `files`/`folder` and `compact=true`).
 - **Batch verbatim full text:** `view="records"` with `recordIds=[...]` (up to 25 text IDs such as `INV-…`, `FAM-…`, `WKN-…`, `DPD-…`, paginated up to 20 per page inside the answer bound) returns full untrimmed statements, conditions, exclusions, standing, realizations, proofs, and families, naming stale anchors inline.
-- **Dependent triage and receipts:** `view="dependent"` with `staleOnly=true, compact=true` gives compact closeout triage; omit `compact` when an evidence receipt requires full moved-link rows.
-- **Single-file or single-record structural reads:** `view="source_context"` (`sourcePath` or `familyRevisionId` for `role="chain"` family expansion), `view="invariant"` (`recordId="INV-…"`), `view="family"` (`recordId="FAM-…"`), `view="record"` (`recordId`), and `view="weakness"`.
+- **Dependent triage and receipts:** `view="dependent"` with `staleOnly=true` returns compact rows by default (closeout triage); pass `compact=false` when an evidence receipt requires full moved-link and unverifiable rows.
+- **Single-file or single-record structural reads:** `view="source_context"` (`sourcePath` or `familyRevisionId` for `role="chain"` family expansion), `view="invariant"` (`recordId="INV-…"`), `view="family"` (`recordId="FAM-…"`), `view="record"` (`recordId`; `compact=true` bounds a large record's timeline and entry documents inside the answer bound), and `view="weakness"`.
 - **Specialist consolidation views:** `view="writers"` and `view="consolidation_proposal"` remain specialist/consolidation surfaces (see [commands](commands.md#choose-a-knowledge-tool)).
 
 Reserve native file opens for source code, tests, saved briefs (`briefs/<path>.md`), onboarding cards, and any record detail not carried by `records` or `impact`.
@@ -41,7 +41,7 @@ Use `knowledge_read` (`impact` for sprint/master overlap and leaf collisions, `s
 
 ## Manager: inspect leaf scope and triage closeout
 
-Use `knowledge_read` (`impact` for leaf scope and overlap, `search` for prior rulings, `records` for requirement and decision text). Use `dependent(staleOnly=true, compact=true)` for closeout triage only (full rows when an evidence receipt requires them); triage never replaces Curator/Consolidator authoring, repairs, or full receipts, and `view="writers"`/`view="consolidation_proposal"` remain specialist surfaces.
+Use `knowledge_read` (`impact` for leaf scope and overlap, `search` for prior rulings, `records` for requirement and decision text). Use `dependent(staleOnly=true)` for closeout triage only (the compact default); pass `compact=false` when an evidence receipt requires full moved-link and unverifiable rows; triage never replaces Curator/Consolidator authoring, repairs, or full receipts, and `view="writers"`/`view="consolidation_proposal"` remain specialist surfaces.
 
 ## Worker: read before editing and after a test fails
 
@@ -63,8 +63,8 @@ When investigating repository code, call `knowledge_read` (`search` for claims, 
 
 ## Curator: inspect affected rules and verify dependents
 
-Before authoring, call `knowledge_read` (`impact` on changed files/folders, `search` for existing records and prior wording, `records` for verbatim text to reconcile). At closeout verification, use `dependent(staleOnly=true, compact=true)` for triage and full `dependent(staleOnly=true)` when the closeout receipt requires moved-link rows. `view="writers"` and `view="consolidation_proposal"` stay outside ordinary curation.
+Before authoring, call `knowledge_read` (`impact` on changed files/folders, `search` for existing records and prior wording, `records` for verbatim text to reconcile). At closeout verification, use `dependent(staleOnly=true)` for compact triage and `dependent(staleOnly=true, compact=false)` when the closeout receipt requires full moved-link and unverifiable rows. `view="writers"` and `view="consolidation_proposal"` stay outside ordinary curation.
 
 ## Consolidator: verify listed families, rules and dependents
 
-Start from the prebuilt `consolidationList` and use `knowledge_read` (`impact`/`search`/`records`) to inspect listed families, member rules, conditions, exclusions, and proofs alongside code and named tests. Use `dependent(staleOnly=true, compact=true)` for triage and full rows where evidence requires them (0 stale). Make no code or test edits and do not run `view="writers"` or `view="consolidation_proposal"`.
+Start from the prebuilt `consolidationList` and use `knowledge_read` (`impact`/`search`/`records`) to inspect listed families, member rules, conditions, exclusions, and proofs alongside code and named tests. Use `dependent(staleOnly=true)` for triage and `compact=false` for full rows where evidence requires them (0 stale). Make no code or test edits and do not run `view="writers"` or `view="consolidation_proposal"`.
