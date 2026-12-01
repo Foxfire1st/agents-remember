@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import threading
@@ -117,6 +118,31 @@ def _reset_process_worktree_watch(module: ModuleType, attribute: str) -> None:
         if callable(shutdown):
             shutdown()  # its reader thread and inotify instance end with the module
     held.clear()
+
+
+def _reap_handed_over(module: ModuleType, attribute: str) -> None:
+    """Forget each handed-over child that is reaped now or is no child of this process any more.
+
+    ``waitpid`` with ``WNOHANG`` reaps a child whose end has come, and an id that is no child of
+    this process (``ChildProcessError``) has nothing left to reap: both leave the set. A child that
+    answers 0 is still this process's own and unreaped: it stays in the set, owned by the module's
+    deferred reap (its sweep on the end of a child). Nothing is waited for, nothing is signalled.
+    """
+
+    held = getattr(module, attribute)
+    for child in tuple(held):
+        try:
+            ended = os.waitpid(child, os.WNOHANG)[0]
+        except ChildProcessError:
+            ended = child
+        if ended:
+            held.discard(child)
+
+
+def _declare_default_serving_way(module: ModuleType, attribute: str) -> None:
+    """Declare the default serving way again, a full server on its own streams."""
+
+    setattr(module, attribute, module.ServingWay())
 
 
 def _row(
@@ -284,6 +310,18 @@ PROCESS_MUTABLE_STATES = (
         "kernel.read_cancellation",
         "PAGE_READS",
         "Forget held page opens and active page-read counts between test modules.",
+    ),
+    _row(
+        "mcp.seat.children",
+        "_handed_over",
+        "Forget handed-over children reaped or no longer ours; a pending one stays with its sweep.",
+        _reap_handed_over,
+    ),
+    _row(
+        "mcp.serving_way",
+        "_declared",
+        "A module that declared a seat server or fallback must not set another's serving way.",
+        _declare_default_serving_way,
     ),
     _row(
         "memory.conversion.base",

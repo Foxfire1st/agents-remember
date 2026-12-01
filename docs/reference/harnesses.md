@@ -35,10 +35,19 @@ role agent.
 
 A role agent receives only its seat's role allowlist (`ROLE_TOOL_ALLOWLISTS[role]`) from the bound
 tool server that its start gives it, named `agents-remember-task` (a server whose role binding
-cannot be read fails closed to `server_info` only). Agents Remember registers no tool server in a
-harness. When a start finds that a seat may also load an AR server from the harness configuration,
-the start's answer and the dashboard warn that the registration should be removed; no start is
-refused.
+cannot be read fails closed to `server_info` only), unless the host reports that the provider of
+the role agent takes no tool servers; such a role agent gets none. Agents Remember registers no
+tool server in a harness. When a start finds that a seat may also load an AR server from the
+harness configuration, the start's answer and the dashboard warn that the registration should be
+removed; no start is refused.
+
+The definition of `agents-remember-task` is the same for each provider that takes tool servers: a
+command that starts a [forwarder](../concepts.md#forwarder) and speaks MCP over standard input and
+output. The harness starts the command once for each [thread](../concepts.md#thread). The forwarder
+joins the one [seat server](../concepts.md#seat-server) of the role agent, or starts it when there
+is none; a forwarder that can do neither within 15 seconds serves its thread as a tool server of its
+own, and `server_info` says so. A harness needs no setting for this.
+[The host](../host.md#the-tool-server-of-a-role-agent) describes the seat server.
 
 ## The harness ids of the role settings
 

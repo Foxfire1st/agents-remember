@@ -1,9 +1,11 @@
 <h1 align="center">Agents Remember MCP</h1>
 
 `agents-remember-mcp` is the package of Agents Remember. It installs two commands: the tool server
-`agents-remember-mcp`, which a role seat receives as its bound `agents-remember-task` server, and
-`agents-remember`, which starts and stops the dashboard and the host. Agents Remember registers no
-tool server in a harness.
+`agents-remember-mcp`, and `agents-remember`, which starts and stops the dashboard and the host.
+A role seat receives its bound `agents-remember-task` server as a forwarder. The forwarder joins
+the one tool server of its seat, and when it can neither join nor start that server, it serves
+its thread with the plain tool server itself. A seat whose provider takes no tool servers gets
+none. Agents Remember registers no tool server in a harness.
 
 Agents Remember gives a code repository a memory in a Git repository of its own: a note at the
 path of each file, records that tie each rule to all the code that expresses it, and role agents

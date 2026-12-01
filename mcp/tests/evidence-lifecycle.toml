@@ -305,6 +305,7 @@ consumers = [
   "mcp/tests/test_explainer_planned_binding.py",
   "mcp/tests/test_explainer_retirement_hooks.py",
   "mcp/tests/test_explainer_routes.py",
+  "mcp/tests/test_explainer_seat_tool_server.py",
   "mcp/tests/test_explainer_server.py",
   "mcp/tests/test_explainer_service.py",
   "mcp/tests/test_explainer_shared_preparation.py",
@@ -478,6 +479,7 @@ consumers = [
   "mcp/tests/test_language_set_and_tags_engine.py",
   "mcp/tests/test_launch_identity_brief.py",
   "mcp/tests/test_launch_identity_confirmation.py",
+  "mcp/tests/test_launch_seat_server_records.py",
   "mcp/tests/test_layering.py",
   "mcp/tests/test_leaf_agent_archive.py",
   "mcp/tests/test_leaf_doc_master_link_binding.py",
@@ -786,6 +788,12 @@ consumers = [
   "mcp/tests/test_route_index_memory_scope.py",
   "mcp/tests/test_route_review_clean_sync_door.py",
   "mcp/tests/test_runtime_checkout_environments.py",
+  "mcp/tests/test_seat_folder_bounds.py",
+  "mcp/tests/test_seat_forwarder_fallback.py",
+  "mcp/tests/test_seat_forwarder_parts.py",
+  "mcp/tests/test_seat_forwarder_processes.py",
+  "mcp/tests/test_seat_identity_reader.py",
+  "mcp/tests/test_seat_server_sessions.py",
   "mcp/tests/test_semantic_topology_refusals.py",
   "mcp/tests/test_semantic_topology_standalone.py",
   "mcp/tests/test_series_finalize_rules.py",
@@ -1123,6 +1131,7 @@ consumers = [
   "mcp/tests/test_explainer_planned_binding.py",
   "mcp/tests/test_explainer_retirement_hooks.py",
   "mcp/tests/test_explainer_routes.py",
+  "mcp/tests/test_explainer_seat_tool_server.py",
   "mcp/tests/test_explainer_server.py",
   "mcp/tests/test_explainer_service.py",
   "mcp/tests/test_explainer_shared_preparation.py",
@@ -1523,6 +1532,7 @@ replacement_contract = "contract:canvas-host-and-presenter-cases"
 consumer_scope = "exact"
 consumers = [
   "mcp/tests/test_explainer_host.py",
+  "mcp/tests/test_explainer_seat_tool_server.py",
 ]
 
 [[artifact]]
@@ -2875,6 +2885,7 @@ consumers = [
   "mcp/tests/test_explainer_planned_binding.py",
   "mcp/tests/test_explainer_retirement_hooks.py",
   "mcp/tests/test_explainer_routes.py",
+  "mcp/tests/test_explainer_seat_tool_server.py",
   "mcp/tests/test_explainer_server.py",
   "mcp/tests/test_explainer_service.py",
   "mcp/tests/test_explainer_shared_preparation.py",
@@ -3048,6 +3059,7 @@ consumers = [
   "mcp/tests/test_language_set_and_tags_engine.py",
   "mcp/tests/test_launch_identity_brief.py",
   "mcp/tests/test_launch_identity_confirmation.py",
+  "mcp/tests/test_launch_seat_server_records.py",
   "mcp/tests/test_layering.py",
   "mcp/tests/test_leaf_agent_archive.py",
   "mcp/tests/test_leaf_doc_master_link_binding.py",
@@ -3356,6 +3368,12 @@ consumers = [
   "mcp/tests/test_route_index_memory_scope.py",
   "mcp/tests/test_route_review_clean_sync_door.py",
   "mcp/tests/test_runtime_checkout_environments.py",
+  "mcp/tests/test_seat_folder_bounds.py",
+  "mcp/tests/test_seat_forwarder_fallback.py",
+  "mcp/tests/test_seat_forwarder_parts.py",
+  "mcp/tests/test_seat_forwarder_processes.py",
+  "mcp/tests/test_seat_identity_reader.py",
+  "mcp/tests/test_seat_server_sessions.py",
   "mcp/tests/test_semantic_topology_refusals.py",
   "mcp/tests/test_semantic_topology_standalone.py",
   "mcp/tests/test_series_finalize_rules.py",
@@ -4490,6 +4508,7 @@ consumers = [
   "mcp/tests/test_l84_unique_detail_pointers_actions.py",
   "mcp/tests/test_l84_unique_detail_pointers_rules.py",
   "mcp/tests/test_launch_identity_confirmation.py",
+  "mcp/tests/test_launch_seat_server_records.py",
   "mcp/tests/test_leaf_enclosure_start.py",
   "mcp/tests/test_memory_review_lane.py",
   "mcp/tests/test_mik_r196_bootstrap_delivery.py",
@@ -4505,6 +4524,7 @@ consumers = [
   "mcp/tests/test_paseo_role_tools.py",
   "mcp/tests/test_paseo_role_tools_start.py",
   "mcp/tests/test_paseo_status.py",
+  "mcp/tests/test_paseo_tool_server_start.py",
   "mcp/tests/test_previous_host_removed.py",
   "mcp/tests/test_product_start_messages.py",
   "mcp/tests/test_refusal_references.py",
@@ -4574,6 +4594,7 @@ consumers = [
   "mcp/tests/test_l84_unique_detail_pointers_actions.py",
   "mcp/tests/test_l84_unique_detail_pointers_rules.py",
   "mcp/tests/test_launch_identity_confirmation.py",
+  "mcp/tests/test_launch_seat_server_records.py",
   "mcp/tests/test_mik_r196_bootstrap_delivery.py",
   "mcp/tests/test_native_retire.py",
   "mcp/tests/test_paseo_launch_outcomes.py",
@@ -4631,6 +4652,7 @@ consumers = [
   "mcp/tests/test_l84_unique_detail_pointers_actions.py",
   "mcp/tests/test_l84_unique_detail_pointers_rules.py",
   "mcp/tests/test_launch_identity_confirmation.py",
+  "mcp/tests/test_launch_seat_server_records.py",
   "mcp/tests/test_leaf_enclosure_start.py",
   "mcp/tests/test_memory_review_lane.py",
   "mcp/tests/test_mik_r196_bootstrap_delivery.py",
@@ -4664,6 +4686,7 @@ consumers = [
   "mcp/tests/test_paseo_start.py",
   "mcp/tests/test_paseo_status.py",
   "mcp/tests/test_paseo_status_bridge.py",
+  "mcp/tests/test_paseo_tool_server_start.py",
   "mcp/tests/test_paseo_usage_reports.py",
   "mcp/tests/test_previous_host_removed.py",
   "mcp/tests/test_product_start_messages.py",
@@ -5036,6 +5059,25 @@ consumers = [
   "mcp/tests/test_sprint_archive_phases.py",
   "mcp/tests/test_standalone_master_retirement.py",
   "mcp/tests/test_untyped_sprint_rows.py",
+path = "mcp/tests/seat_forwarder_support.py"
+kind = "shared-support"
+authority = "internal-canonical"
+owner = "seat-tool-server"
+category = "integration"
+fidelity = "process-race"
+cadence = "affected"
+source_version_or_generator = "the product's forwarder and seat server as real processes, with the user's socket folder replaced by a launcher of the test tree"
+introduced_by = "261112-BUG-L14"
+lifetime = "permanent"
+permanence_rationale = "A test of a seat's forwarders and its one server must never write into the user's real socket folder; one launcher and one world keep every such test in a folder of its own."
+replacement_contract = "node:mcp/tests/test_seat_forwarder_processes.py::test_twenty_threads_that_start_at_once_share_one_server"
+consumer_scope = "exact"
+consumers = [
+  "mcp/tests/test_paseo_tool_server_start.py",
+  "mcp/tests/test_role_tool_scope.py",
+  "mcp/tests/test_seat_forwarder_fallback.py",
+  "mcp/tests/test_seat_forwarder_processes.py",
+  "mcp/tests/test_seat_identity_reader.py",
 ]
 
 [[artifact]]

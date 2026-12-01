@@ -18,6 +18,8 @@ from typing import Any
 
 PROC = Path("/proc")
 _LISTEN = "0A"
+# The flag of a listening socket in /proc/net/unix (__SO_ACCEPTCON).
+_UNIX_LISTENING = 0x10000
 _POLL_SECONDS = 0.1
 # How long, and how often, a child just started is read until its command line is in place.
 _STARTED_SECONDS = 5.0
@@ -199,6 +201,28 @@ def port_holders(port: int) -> list[int | None]:
             holders.add(int(entry.name))
     found: list[int | None] = [*sorted(holders)]
     return found or [None]
+
+
+def unix_listeners(pid: int) -> set[str]:
+    """The names the listening Unix sockets of ``pid`` were bound to; empty when it holds none.
+
+    The kernel keeps a socket's bound name after the file of that name is gone, so the name says
+    where the process bound it, not what lies at that path now.
+    """
+    try:
+        lines = (PROC / "net" / "unix").read_text(encoding="utf-8").splitlines()[1:]
+    except OSError:
+        return set()
+    names: dict[str, str] = {}
+    for line in lines:
+        fields = line.split(maxsplit=7)
+        if len(fields) == 8 and int(fields[3], 16) & _UNIX_LISTENING:
+            names[f"socket:[{fields[6]}]"] = fields[7]
+    try:
+        descriptors = list((PROC / str(pid) / "fd").iterdir())
+    except OSError:
+        return set()
+    return {names[target] for target in _link_targets(descriptors) if target in names}
 
 
 def wait_until(condition: Callable[[], bool], seconds: float) -> bool:

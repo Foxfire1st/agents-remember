@@ -180,6 +180,18 @@ def _confirmed(
     )
 
 
+def _attached(matching: list[ServerBindingRecord]) -> list[ServerBindingRecord]:
+    """The seat's records a confirmation may rest on: those of a process the harness started.
+
+    A seat server's record is detached: its parent is not the harness, so the check of what else
+    runs beside the seat cannot be made on it. It is written before the forwarder's record, which
+    carries the same binding and has the harness as its parent; until that one is there, the seat
+    waits.
+    """
+
+    return [r for r in matching if not r.detached]
+
+
 def _evaluate_under_roots(
     records: list[ServerBindingRecord],
     roots: list[ProcessAncestor],
@@ -189,7 +201,9 @@ def _evaluate_under_roots(
 ) -> tuple[_SnapshotStatus, BindingConfirmationResult | None]:
     root_pids = tuple(root.pid for root in roots)
     under = [
-        r for r in records if r.bindingState in {"bound", "unreadable"} and _under_roots(r, roots)
+        r
+        for r in records
+        if not r.detached and r.bindingState in {"bound", "unreadable"} and _under_roots(r, roots)
     ]
     unreadable = [r for r in under if r.bindingState == "unreadable"]
     if unreadable:
@@ -225,16 +239,18 @@ def _evaluate_without_roots(
     request_id: str,
     elapsed_ms: int,
 ) -> tuple[_SnapshotStatus, BindingConfirmationResult | None]:
-    if not matching:
+    attached = _attached(matching)
+    if not attached:
         return ("pending", None)
-    for match in matching:
+    for match in attached:
         if match.parentPid <= 0:
             continue
         parent = ProcessAncestor(pid=match.parentPid, processStart=match.parentProcessStart)
         siblings = [
             r
             for r in records
-            if r.bindingState in {"bound", "unreadable"}
+            if not r.detached
+            and r.bindingState in {"bound", "unreadable"}
             and r.parentPid > 0
             and not _matches_seat(r, agent_id, request_id)
             and _same_process(
@@ -259,7 +275,7 @@ def _evaluate_without_roots(
                 foreign_ids=foreign_ids,
             )
     return _confirmed(
-        matching[0].pid,
+        attached[0].pid,
         elapsed_ms,
         ancestry_checked=False,
         skipped_reason="harness-root-not-found",
@@ -275,10 +291,11 @@ def _evaluate_snapshot(
 ) -> tuple[_SnapshotStatus, BindingConfirmationResult | None]:
     matching = [r for r in records if _matches_seat(r, agent_id, request_id)]
     if roots is None:
-        if not matching:
+        attached = _attached(matching)
+        if not attached:
             return ("pending", None)
         return _confirmed(
-            matching[0].pid, elapsed_ms, ancestry_checked=False, skipped_reason="proc-unavailable"
+            attached[0].pid, elapsed_ms, ancestry_checked=False, skipped_reason="proc-unavailable"
         )
     if roots:
         return _evaluate_under_roots(records, roots, agent_id, request_id, elapsed_ms)
@@ -353,6 +370,20 @@ def _call_request_id(call: dict[str, Any]) -> str:
     raise ValueError("The saved launch call carries no request id for binding confirmation.")
 
 
+def _rewrite_seat_arg(args: list[Any], new_agent_id: str) -> None:
+    """Update ``--seat <id>`` or ``--seat=<id>`` in place for a retried forwarder launch."""
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token == "--seat" and index + 1 < len(args):
+            args[index + 1] = new_agent_id
+            index += 2
+            continue
+        if isinstance(token, str) and token.startswith("--seat="):
+            args[index] = f"--seat={new_agent_id}"
+        index += 1
+
+
 def _retry_launch_call(call: dict[str, Any], new_agent_id: str) -> dict[str, Any]:
     """Clone ``call`` for a single retry under the same ``requestId`` with a fresh agent id."""
     retried = copy.deepcopy(call)
@@ -363,9 +394,14 @@ def _retry_launch_call(call: dict[str, Any], new_agent_id: str) -> dict[str, Any
     agent["idempotencyKey"] = (
         f"{base_key}{':open-retry-1' if base_key.endswith(':retry-1') else ':retry-1'}"
     )
-    env = ((agent.get("mcpServers") or {}).get(TOOL_SERVER_NAME) or {}).get("env")
-    if isinstance(env, dict):
-        env[AGENT_ID_VARIABLE] = new_agent_id
+    server = (agent.get("mcpServers") or {}).get(TOOL_SERVER_NAME)
+    if isinstance(server, dict):
+        env = server.get("env")
+        if isinstance(env, dict):
+            env[AGENT_ID_VARIABLE] = new_agent_id
+        args = server.get("args")
+        if isinstance(args, list):
+            _rewrite_seat_arg(args, new_agent_id)
     return retried
 
 

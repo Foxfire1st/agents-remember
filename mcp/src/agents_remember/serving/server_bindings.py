@@ -29,7 +29,11 @@ BINDING_ANCESTOR_LIMIT = 8
 PROC_ROOT = Path("/proc")
 _STAT_PPID_INDEX = 1
 _STAT_STARTTIME_INDEX = 19
-_MCP_SERVER_CMDLINE_MARKER = b"agents_remember.mcp"
+_MCP_SERVER_CMDLINE_MARKERS: tuple[bytes, ...] = (
+    b"agents_remember.mcp",
+    b"agents_remember/mcp/seat/forwarder.py",
+    b"agents_remember/mcp/seat/serve.py",
+)
 
 
 class ProcessAncestor(BaseModel):
@@ -69,6 +73,7 @@ class ServerBindingRecord(BaseModel):
     bindingState: Literal["bound", "unbound", "unreadable"]
     binding: BoundIdentityPayload | None = None
     unreadableReason: str | None = None
+    detached: bool = False
 
 
 class _BindingWarnings:
@@ -155,6 +160,7 @@ def register_server_binding(
     binding_state: Literal["bound", "unbound", "unreadable"],
     binding: BoundIdentityPayload | None = None,
     unreadable_reason: str | None = None,
+    detached: bool = False,
 ) -> Callable[[], None]:
     """Write this server's binding record and return an idempotent exit cleanup callback."""
     pid = os.getpid()
@@ -170,11 +176,14 @@ def register_server_binding(
         bindingState=binding_state,
         binding=binding,
         unreadableReason=unreadable_reason,
+        detached=detached,
     )
     path = bindings_directory(config) / f"{record.pid}.json"
+    # Keep plain (non-detached) JSON byte-compatible with readers that predate the field.
+    exclude = None if record.detached else {"detached"}
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(path, record.model_dump_json(indent=2) + "\n")
+        atomic_write_text(path, record.model_dump_json(indent=2, exclude=exclude) + "\n")
     except OSError as error:
         _WARNINGS.report(error)
 
@@ -246,7 +255,7 @@ def _is_mcp_server_process(entry: Path) -> bool | None:
         raw_cmdline = (entry / "cmdline").read_bytes()
     except OSError:
         return None
-    return _MCP_SERVER_CMDLINE_MARKER in raw_cmdline
+    return any(marker in raw_cmdline for marker in _MCP_SERVER_CMDLINE_MARKERS)
 
 
 def harness_root_pids(agent_id: str) -> list[ProcessAncestor] | None:

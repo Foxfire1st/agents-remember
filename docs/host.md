@@ -204,7 +204,10 @@ nothing. You then have three ways:
 
 A new version of the package can pin another host or another Node. After you installed it:
 
-1. Reconnect or restart the harness, so that it starts the tool server of the new version.
+1. Reconnect or restart the harness, so that it starts the tool server of the new version. A
+   thread of a role agent keeps its [seat server](concepts.md#seat-server) of the earlier version
+   until it connects again: reconnect the tool server in the role agent's chat, or reload the
+   role agent. A thread that starts after the change gets a seat server of the new version.
 2. Call `runtime_install`. It renews the copied files, restarts a running dashboard of the older
    version, and brings a stopped host to the new version.
 3. Read the `host` part of the answer. When it names `restartRequired`, the running host was left
@@ -346,6 +349,68 @@ host profile and the role settings decide each of them.
 
 Agents Remember reads profiles and never writes them. When the host holds several profiles of
 one role name, the first one counts. When the host cannot be read, the role settings decide.
+
+## The tool server of a role agent
+
+A start hands the harness of a role agent one tool server, `agents-remember-task`, unless the
+host reports that the provider of the role agent takes no tool servers; such a role agent gets
+none. The command of the tool server starts a [forwarder](concepts.md#forwarder), and the
+forwarder joins the [seat server](concepts.md#seat-server) of the role agent or starts it. A
+forwarder that can do neither serves its thread alone, as the fallback below says. The chat of
+the explainer has a seat server of its own in the same way.
+
+- **One server for one role agent.** The harness starts the command once for each
+  [thread](concepts.md#thread). Every forwarder of a role agent joins the same seat server, save in
+  the cases below, and each thread has a tool session of its own on it. The threads of a role agent
+  share that server, and a long call of one thread slows the calls of the others.
+- **Who starts it.** The first forwarder that finds no seat server starts one, with the Python
+  files that the package holds at that moment: after an upgrade those can be newer than the build
+  that started the role agent. The seat server is a process of its own and no child of the harness
+  or of the host, so it stays when a harness ends a thread.
+- **When it ends.** The seat server ends by itself when it has been idle for 30 seconds: no
+  thread is connected, no call still runs and no background run of a tool still runs. Neither
+  the host nor a harness stops it, and a stop of the host leaves it to end in this way.
+- **Where it listens.** On a Unix socket in a folder of your user, with the mode 0700:
+  `/run/user/<uid>/agents-remember/` when `/run/user/<uid>` is a folder that belongs to you, and
+  `/tmp/agents-remember-<uid>/` otherwise. `<uid>` is the number of your user. The socket has the
+  mode 0600. No environment variable changes the place. A forwarder looks for the seat server in
+  both folders and starts one only in the folder that this list names at that moment, so a role
+  agent keeps its seat server in `/tmp/agents-remember-<uid>/` when `/run/user/<uid>` appears.
+  When `/run/user/<uid>` goes, the socket in it goes too: a thread that starts afterwards starts a
+  seat server in `/tmp/agents-remember-<uid>/`, and the role agent has two seat servers until the
+  first one has ended by itself.
+- **One server for each build.** The name of the socket is made from the role agent, the
+  settings file and the digest of the package's Python files. After those files changed, a
+  thread that starts gets a seat server of the changed files. A thread that was connected before
+  keeps its seat server until it connects again, so a role agent can have two seat servers for a
+  time. The earlier seat server runs files that are no longer installed, so it counts as stale.
+  In `server_info`, `runningServers` counts it in `staleCount` and under `mcp-seat` in `roles`,
+  and the call's record (`log`) holds the full inventory with an entry for every running server,
+  the earlier seat server among them.
+- **When a seat server is lost.** The forwarder starts or joins another seat server and opens the
+  tool session again by itself. The next call of the thread is answered. A call that ran at that
+  moment gets an error that says that the server was lost and that the outcome of the call is
+  not known.
+- **The fallback.** At its start, a forwarder that can neither reach a seat server nor start one
+  becomes a tool server itself, at the latest 15 seconds after its own start, and serves its thread
+  alone: every step on its way to a seat server ends at that time. A socket folder that belongs to
+  another user, that other users can open or that is no folder is such a case. `server_info` then
+  says `fallback` in `serving.way` and the cause in `serving.reason`.
+- **What is written down.** The file `<coordination-root>/logs/seat-serving.jsonl` gets one line
+  for each fallback and for each thread that came to a seat server after it had lost one.
+  [Runtime Layout](reference/runtime-layout.md#the-socket-folder-of-the-seat-servers) describes
+  the file and the socket folder.
+- **What a start records.** The receipt of a start, of a held role agent and the record of the
+  explainer's chat name the command in `toolServer.command` and the way it is planned to serve
+  the role agent in `toolServer.plannedServing`: `seat server`, `own server` or `unknown`, with
+  `plannedServingReason` beside `unknown`. An explainer chat that the host already held keeps the
+  command it was created with: its record takes that command from the record of its creation, or
+  says `unknown` and names the command it asked for in `toolServer.requestedCommand`. These
+  records are written before a thread runs. The way a thread is served is read from its
+  `server_info`, and the cause of a fallback also from `seat-serving.jsonl`.
+
+[Tool details](tool-details.md#server_info) lists what `server_info` reports about the way a
+thread is served and about the servers that run.
 
 ## The plug-in
 

@@ -175,11 +175,14 @@ class ToolServerDefinitionTests(unittest.TestCase):
                         {
                             "type": "stdio",
                             "command": sys.executable,
-                            # -P: the server's working directory is not a place to load from.
+                            # The forwarder, run isolated: no ``PYTHON*`` variable, no site
+                            # packages and nothing of the working directory is loaded for it.
                             "args": [
-                                "-P",
-                                "-m",
-                                "agents_remember.mcp",
+                                "-I",
+                                "-S",
+                                (PACKAGE / "mcp" / "seat" / "forwarder.py").as_posix(),
+                                "--seat",
+                                bound.agent_id,
                                 "--config",
                                 settings.as_posix(),
                             ],
@@ -1143,6 +1146,12 @@ class HandoverArtifactOnTheRouteTests(PaseoLaunchTestCase):
         receipt_path = self.receipt_path(request)
         saved = self.receipt(request)
         self.assertIs(saved.get("heldSeat"), True)
+        # A held seat's receipt names what will serve it, as a started seat's receipt does.
+        self.assertEqual(saved["toolServer"]["plannedServing"], "seat server")
+        self.assertEqual(
+            saved["toolServer"]["command"][1:4],
+            ["-I", "-S", (self.source / "mcp" / "seat" / "forwarder.py").as_posix()],
+        )
         self._hold_one_message(saved, "Report your role and operation.")
         damanaged = {**saved}
         damanaged["handoverFile"] = {**saved["handoverFile"], "sha256": "0" * 64}
