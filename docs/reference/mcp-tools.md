@@ -297,12 +297,17 @@ leaf:
   day's detail folder for a caller outside an enclosure), where the 16-hex prefix is the bundle
   digest. A pair already on disk with the exact bytes is reused; a stale or partial pair is
   replaced atomically, and an over-budget pair is refused with no file left behind.
-- The JSON holds `invariantCatalog` and `familyCatalog` (each record's prose once), one
-  `linkedItems[]` record per touched/stale worklist item with its anchors and ordered
-  `hunks[]`, and `unexplainedHunks[]`. `bundleDigest` never covers itself. The bundle byte cap
-  clamps only `diffText` (`diffTruncated` on the clamped hunk, `truncationReason:
-  "diff_text_clamped"`), never a catalog or item; metadata alone over the cap answers
-  `state: incomplete` with `incomplete[]`.
+- The lossless JSON holds `invariantCatalog` and `familyCatalog` (each record's prose and
+  candidate-first lifecycle `status` once), one `linkedItems[]` record per touched/stale worklist
+  item with its anchors and ordered `hunks[]`, and `unexplainedHunks[]`. `bundleDigest` never covers
+  itself. The bundle byte cap clamps only `diffText` (`diffTruncated` on the clamped hunk,
+  `truncationReason: "diff_text_clamped"`), never a catalog or item; metadata alone over the cap
+  answers `state: incomplete` with `incomplete[]`.
+- The companion Markdown is a deterministic, self-contained reading aid over the lossless JSON: it
+  inlines invariant prose, family guarantees, and non-empty `[<status>]` badges, collapses passive
+  anchors and mechanical-only diff sections, deduplicates repeated linked hunk diffs in rendering
+  order, and clamps individual Markdown diff previews at 4 KiB on whole-line boundaries while
+  retaining every `worklistItemId` and `hunkSubject`/`subject` from the JSON.
 - The answer carries `bundleDigest`, `gitMeta`, `summary`, `report`, `markdownReport` and
   `readOn`. The published pair under `<enclosure>/reports/` is the one declared artifact exception
   to `knowledge_read`'s read-only mark; the memory tree, the code repository, `.git/objects`,
@@ -807,6 +812,18 @@ is answered. A call that the loss met gets an MCP error in place of a tool answe
 
 After a seat server of another build took the thread over, the forwarder also tells the harness
 that the list of tools may have changed.
+
+For eager harnesses that start `agents-remember-task` at seat creation (and on legacy `open-held`
+re-confirmation), the start confirms one live attached bound server for the seat's
+`(agentId, requestId)` before sending the opening message and records the outcome in
+`bindingConfirmation` on the start receipt and held-seat opening answer. Direct-harness servers are
+confirmed under the seat's harness process tree (`ancestryChecked: true`) with zero foreign or
+unreadable bindings. When a seat-neutral external daemon spawns the forwarder outside the harness
+subtree, confirmation requires exactly one live attached matching server and a PID-reuse-safe
+ancestor check showing zero foreign-seat `PASEO_AGENT_ID` (and failing closed on unreadable
+same-UID ancestor environments), recording `ancestryChecked: false` and
+`ancestrySkippedReason: "external-mcp-spawner"`. On hosts without `/proc`, confirmation verifies
+`(agentId, requestId)` without ancestry and records `ancestrySkippedReason: "proc-unavailable"`.
 
 ### Messages
 

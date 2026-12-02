@@ -585,3 +585,108 @@ def test_detached_binding_record_serialization_keeps_plain_json_compatible(
         assert len(live_detached) == 1 and live_detached[0].detached is True
     finally:
         detached_cleanup()
+
+
+def test_check_record_ancestors_for_foreign_seat_handles_neutral_foreign_pid_reuse_and_uid_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L80-R2: ancestor guard covers seat-neutral, foreign, PID-reuse, and same-UID readability."""
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
+    monkeypatch.setattr(bindings, "PROC_ROOT", proc_root)
+    other_seat = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+
+    def _record(
+        parent_pid: int,
+        parent_start: str | None,
+        ancestors: list[bindings.ProcessAncestor],
+    ) -> bindings.ServerBindingRecord:
+        return bindings.ServerBindingRecord(
+            pid=os.getpid(),
+            processStart="fwd-start",
+            startedAt="2026-12-02T00:00:00Z",
+            configPath=str(tmp_path / "settings.json"),
+            parentPid=parent_pid,
+            parentProcessStart=parent_start,
+            ancestors=ancestors,
+            bindingState="bound",
+            binding=bindings.BoundIdentityPayload(
+                agentId=_AGENT_ID, requestId=_REQUEST_ID, role="worker"
+            ),
+        )
+
+    # Seat-neutral same-UID daemon under root-owned system ancestor whose environ is unreadable.
+    _write_proc_entry(
+        proc_root, 600, _FakeProc(ppid=500, start="gw-start", environ={"PATH": "/bin"})
+    )
+    _write_proc_entry(
+        proc_root, 500, _FakeProc(ppid=1, start="sys-start", environ={"PATH": "/bin"})
+    )
+    (proc_root / "500" / "environ").unlink()
+    (
+        proc_root / "500" / "environ"
+    ).mkdir()  # Reading raises IsADirectoryError (OSError) even as root.
+    uids: dict[int, int] = {600: os.getuid(), 500: os.getuid() + 1}
+    monkeypatch.setattr(bindings, "_process_uid", lambda pid: uids.get(pid, os.getuid()))
+
+    neutral = _record(
+        600,
+        "gw-start",
+        [
+            bindings.ProcessAncestor(pid=600, processStart="gw-start"),
+            bindings.ProcessAncestor(pid=500, processStart="sys-start"),
+        ],
+    )
+    assert bindings.check_record_ancestors_for_foreign_seat(neutral, _AGENT_ID) == (
+        bindings.AncestorBindingCheck()
+    )
+
+    # Same-UID unreadable environ fails closed.
+    uids[500] = os.getuid()
+    unreadable = bindings.check_record_ancestors_for_foreign_seat(neutral, _AGENT_ID)
+    assert unreadable.foreign_ancestors == ()
+    assert unreadable.unreadable_reason is not None and "500" in unreadable.unreadable_reason
+
+    # Foreign PASEO_AGENT_ID on parent or deeper ancestor is flagged immediately.
+    _write_proc_entry(
+        proc_root,
+        700,
+        _FakeProc(ppid=1, start="other-start", environ={"PASEO_AGENT_ID": other_seat}),
+    )
+    _write_proc_entry(proc_root, 701, _FakeProc(ppid=700, start="child-start", environ={}))
+    deeper_foreign = _record(
+        701,
+        "child-start",
+        [
+            bindings.ProcessAncestor(pid=701, processStart="child-start"),
+            bindings.ProcessAncestor(pid=700, processStart="other-start"),
+        ],
+    )
+    hit = bindings.check_record_ancestors_for_foreign_seat(deeper_foreign, _AGENT_ID)
+    assert hit.foreign_ancestors == ((700, other_seat),)
+    assert hit.unreadable_reason is None
+
+    # PID-reuse guard: recycled deeper ancestor (live start != recorded) is NOT env-read as foreign.
+    recycled_deeper = _record(
+        701,
+        "child-start",
+        [
+            bindings.ProcessAncestor(pid=701, processStart="child-start"),
+            bindings.ProcessAncestor(pid=700, processStart="older-start"),
+        ],
+    )
+    assert bindings.check_record_ancestors_for_foreign_seat(recycled_deeper, _AGENT_ID) == (
+        bindings.AncestorBindingCheck()
+    )
+
+    # Recycled direct parentPid is treated as unverifiable (unreadable_reason), never env-read.
+    recycled_parent = _record(
+        700,
+        "older-parent-start",
+        [bindings.ProcessAncestor(pid=700, processStart="older-parent-start")],
+    )
+    recycled_check = bindings.check_record_ancestors_for_foreign_seat(recycled_parent, _AGENT_ID)
+    assert recycled_check.foreign_ancestors == ()
+    assert (
+        recycled_check.unreadable_reason is not None and "700" in recycled_check.unreadable_reason
+    )

@@ -253,6 +253,16 @@ it as a [forwarder](concepts.md#forwarder), which joins the role agent's one
 server ends by itself when it has been idle for 30 seconds.
 [The host](host.md#the-tool-server-of-a-role-agent) describes it.
 
+Before delivering the first message to an eager harness (and when opening a held seat), the start
+confirms that a live attached `agents-remember-task` server matches the seat's `(agentId, requestId)`
+with no foreign or unreadable bindings, retrying once under a fresh agent id on failure and
+archiving both attempts if confirmation still fails. Harnesses that spawn the forwarder under their
+own process tree confirm with `ancestryChecked: true`; daemon-backed harnesses whose seat-neutral
+external spawner runs outside the harness subtree confirm on an exact-1 live attached match after
+verifying zero foreign-seat ancestor `PASEO_AGENT_ID`, recording
+`ancestrySkippedReason: "external-mcp-spawner"` alongside `ancestrySkippedReason: "proc-unavailable"`
+for hosts without `/proc`.
+
 The product stores this message before it sends the start. Launch files lie in the folder
 `role-launch` of the role agent's report folder. For a role agent of a task, each name begins with
 the id of the task, the role and the request id of the start. The request id is the UUID that

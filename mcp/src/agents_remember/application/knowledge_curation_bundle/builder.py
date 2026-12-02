@@ -43,6 +43,7 @@ from agents_remember.models.knowledge_files.anchor_content import (
     content_identity,
     range_bytes,
 )
+from agents_remember.models.knowledge_files.records import record_status
 from agents_remember.models.knowledge_files.sidecars import ProofEntry, RealizationEntry
 from agents_remember.models.knowledge_files.unexplained import ABSENT, hunk_subject
 
@@ -500,6 +501,7 @@ def _invariant_catalog(inputs: BundleInputs, invariants: set[str]) -> dict[str, 
         catalog[invariant] = {
             "id": record.id,
             "revision": record.revision,
+            "status": record_status(record) or None,
             "title": record.title,
             "statement": record.statement,
             "applicability": record.applicability,
@@ -524,6 +526,7 @@ def _family_catalog(inputs: BundleInputs, families: Mapping[str, list[str]]) -> 
         catalog[family] = {
             "id": record.id,
             "revision": record.revision,
+            "status": record_status(record) or None,
             "title": record.title,
             "guarantee": record.guarantee,
             "members": list(record.members),

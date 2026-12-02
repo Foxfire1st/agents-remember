@@ -23,6 +23,7 @@ from agents_remember.application.knowledge_curation_bundle import (
     run_curation_bundle_view,
 )
 from agents_remember.application.knowledge_curation_bundle.render_md import (
+    DEFAULT_MAX_MD_HUNK_BYTES,
     render_curation_bundle_markdown,
 )
 from agents_remember.application.knowledge_worklist import WORKLIST_FILE_NAME
@@ -37,6 +38,7 @@ from agents_remember.mcp.tools.knowledge import (
     knowledge_read_payload,
 )
 from agents_remember.mcp.tools.knowledge_views.read_request import ReadToolRequest
+from agents_remember.models.knowledge_files import canonical_text
 from agents_remember.worktrees.worktree_contract import load_contract
 from test_knowledge_worklist import (
     DATA,
@@ -44,6 +46,7 @@ from test_knowledge_worklist import (
     ENTRIES,
     LINES,
     LINES_V1,
+    ORIGIN,
     OTHER,
     OTHER_V1,
     REVIEW,
@@ -717,3 +720,119 @@ def test_the_cli_no_persist_leaves_the_enclosure_worklist_alone(
     assert knowledge_worklist.run(args) == 0
     assert json.loads(capsys.readouterr().out)["state"] == "complete"
     assert not (contract.parent / WORKLIST_FILE_NAME).exists()
+
+
+# --------------------------------------------------------------------------------------------------
+# Catalog lifecycle status and Markdown clamping end-to-end
+# --------------------------------------------------------------------------------------------------
+
+
+def _catalog_record_json(
+    record_id: str,
+    *,
+    kind: str,
+    status: str | None,
+    revision: int = 1,
+    title: str = "Rule title",
+) -> str:
+    if kind == "family":
+        doc: dict[str, Any] = {
+            "schema": "ar-family/v1",
+            "id": record_id,
+            "revision": revision,
+            "title": title,
+            "guarantee": "Family guarantee holds.",
+            "members": ["INV-AAAAAA", "INV-BBBBBB"],
+            "routes": ["pkg"],
+            "admission": "legacy-unassessed",
+            "origin": ORIGIN,
+        }
+    else:
+        doc = {
+            "schema": "ar-invariant/v1",
+            "id": record_id,
+            "revision": revision,
+            "title": title,
+            "statement": "Refuse unlisted paths.",
+            "applicability": "Every review path.",
+            "conditions": ["Path is checked before read."],
+            "exclusions": ["Synthetic fixtures."],
+            "supersedes": [],
+            "admission": "legacy-unassessed",
+            "origin": ORIGIN,
+        }
+    if status is not None:
+        doc["status"] = status
+    return canonical_text(doc)
+
+
+def test_catalog_status_is_candidate_first_strips_legacy_words_and_renders_inline_prose(
+    world: World,
+) -> None:
+    candidate_code = world.code_commit(
+        {
+            REVIEW: _edited_review().replace("return value + 1", "return value + 2"),
+        }
+    )
+    # Base has legacy "accepted" on all records; candidate sets "proposed" on INV-BBBBBB (must strip
+    # to None) and retires INV-AAAAAA + FAM-F00001 (must surface candidate-first as "retired").
+    world.memory_commit(
+        {
+            "knowledge/invariants/INV-AAAAAA-rule.json": _catalog_record_json(
+                "INV-AAAAAA", kind="invariant", status="retired", revision=2, title="Retired guard"
+            ),
+            "knowledge/invariants/INV-BBBBBB-rule.json": _catalog_record_json(
+                "INV-BBBBBB", kind="invariant", status="proposed", revision=2, title="Live rule"
+            ),
+            "knowledge/families/FAM-F00001-group.json": _catalog_record_json(
+                "FAM-F00001", kind="family", status="retired", revision=2, title="Retired family"
+            ),
+        },
+        candidate_code,
+    )
+    built, _ = build_for_request(
+        _request(world.code, world.code_base, candidate_code, world.memory, world.memory_base)
+    )
+    inv_cat = built.document["invariantCatalog"]
+    fam_cat = built.document["familyCatalog"]
+    assert inv_cat["INV-AAAAAA"]["status"] == "retired"
+    assert inv_cat["INV-BBBBBB"]["status"] is None
+    assert fam_cat["FAM-F00001"]["status"] == "retired"
+
+    md = built.markdown
+    assert "### INV-AAAAAA r2 — touched_invariant (1 hunks) [retired]" in md
+    assert "### INV-BBBBBB r2 — touched_invariant (1 hunks)\n" in md
+    assert "- title: Retired guard" in md
+    assert "- statement: Refuse unlisted paths." in md
+    assert "- applicability: Every review path." in md
+    assert "- conditions: Path is checked before read." in md
+    assert "- exclusions: Synthetic fixtures." in md
+    assert "`INV-AAAAAA` r2 — Retired guard [retired]" in md
+    assert "`FAM-F00001` r2 — Retired family [retired]; reached by:" in md
+    assert "guarantee: Family guarantee holds." in md
+    assert "[accepted]" not in md and "[proposed]" not in md
+
+
+def test_giant_hunk_clamps_in_markdown_only_with_recomputable_digest(world: World) -> None:
+    big_body = REVIEW_V1.replace(
+        "    return path not in LISTED\n",
+        "".join(f"    # padding line {i:03d} {'p' * 55}\n" for i in range(90))
+        + "    return path not in LISTED\n",
+    )
+    candidate = world.code_commit({REVIEW: big_body})
+    first, _ = build_for_request(
+        _request(world.code, world.code_base, candidate, world.memory, world.memory_base)
+    )
+    second, _ = build_for_request(
+        _request(world.code, world.code_base, candidate, world.memory, world.memory_base)
+    )
+    assert first.json_bytes == second.json_bytes
+    assert first.markdown_bytes == second.markdown_bytes
+    hunk_json = first.document["linkedItems"][0]["hunks"][0]
+    assert hunk_json["diffTruncated"] is False
+    assert len(hunk_json["diffText"].encode("utf-8")) > DEFAULT_MAX_MD_HUNK_BYTES
+    assert f"[diff preview clamped at {DEFAULT_MAX_MD_HUNK_BYTES}/" in first.markdown
+    payload = json.loads(first.json_bytes)
+    digest = payload.pop("bundleDigest")
+    body = first.markdown.split("\n", 1)[1]
+    assert prefixed_sha256_digest({"json": payload, "markdown": body}) == digest
