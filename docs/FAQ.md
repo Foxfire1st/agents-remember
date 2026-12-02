@@ -31,9 +31,9 @@ Three ways, matched to what the agent already knows:
 
 - **By path**: when it has the file in hand, the card is at a deterministic path (`src/foo/bar.ts` → `<memory-root>/onboarding/src/foo/bar.ts.md`). Nothing is searched or ranked: the path is the address, so reads stay predictable.
 - **By tool**: `read_ar_files` names the governing card and the knowledge records of up to 20
-  paths, and `knowledge_read` queries converted memory across 11 views (`impact`, `search`,
+  paths, and `knowledge_read` queries converted memory across 12 views (`impact`, `search`,
   `records`, `dependent`, `source_context`, `invariant`, `family`, `record`, `weakness`, `writers`,
-  and `consolidation_proposal`).
+  `consolidation_proposal`, and `curation_bundle`).
   `read_ar_files` also carries, per file, the short answer of its brief: the rules recorded at the
   file with their text. As the answer nears its size bound, the further paths get their counts
   and the path of their brief. If those rows would pass the bound too, every path gets a compact

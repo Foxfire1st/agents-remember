@@ -431,12 +431,15 @@ can reuse. A cache file named only by the memory-tree key, or by a serving diges
 reused nor written by this build; the age and budget eviction removes such files along with the
 current format and record-model names.
 
-MCP `knowledge_read` queries a selected memory tree across 11 views: `impact`
+MCP `knowledge_read` queries a selected memory tree across 12 views: `impact`
 (multi-file or folder blast radius) and `search` (FTS5 keyword search) return
 text-bearing rows, `records` returns verbatim full record text for up to 25 text
 IDs, `dependent` supports `compact=true` triage alongside full moved-link rows,
-and `source_context`, `invariant`, `family`, `record`, `weakness`, `writers`, and
-`consolidation_proposal` return structured metadata, locations, or reports. Auto-pairing
+and `source_context`, `invariant`, `family`, `record`, `weakness`, `writers`,
+`consolidation_proposal` and `curation_bundle` return structured metadata, locations, or reports.
+`curation_bundle` is the pre-curation pair: a leaf contract's worklist, its linked items with
+their exact hunks, and the unexplained hunks, published content-addressed under the enclosure's
+`reports/` directory (see the [MCP reference](mcp-tools.md#knowledge-operations)). Auto-pairing
 resolves the code tree from `repo_id`, `contractPath`, or `memoryRoot` (overridden by
 `repositoryRoot`/`codeTreeId`); reserve native file opens for source code, tests,
 briefs, and cards. `read_ar_files` names the cards and recorded knowledge for
@@ -529,6 +532,7 @@ fired stays with the writer, and a passing `handoff-check` does not authorize pu
 ```text
 agents-remember handoff-check handoff.json --code /path/to/code --tree <commit-or-tree> --memory /path/to/memory
 agents-remember knowledge-worklist --contract /path/to/series-contract.md
+agents-remember knowledge-worklist --contract /path/to/series-contract.md --bundle-dir /path/to/bundle-out
 agents-remember knowledge-ingest --contract /path/to/series-contract.md --list handoff.json --authorization-ref <authority>
 agents-remember knowledge-validate /path/to/memory --code /path/to/code --base <memory-base> --json
 ```
@@ -537,7 +541,10 @@ These examples inspect or plan; add the writer's explicit `--commit` only under
 its admitted write authority. `knowledge-worklist` computes the worklist of a task (`--contract`)
 or of four sides that the call names: `--code` with `--base` and `--candidate` or
 `--code-worktree`, and `--memory` with `--memory-base` and `--memory-candidate` or
-`--memory-worktree`. Invocation details, callers and examples for every
+`--memory-worktree`. `--no-persist` suppresses the enclosure's `knowledge-worklist.json`, and
+`--bundle-dir` publishes the shared `curation-bundle.json`/`curation-bundle.md` pair instead of
+the worklist, capturing `--code-worktree` into scratch objects and writing no runtime base cache.
+Invocation details, callers and examples for every
 knowledge command and tool are in the [knowledge command
 reference](https://github.com/Foxfire1st/agents-remember/blob/main/skills/l-01-agent-lifecycles/reference/knowledge/commands.md).
 The [MCP reference](mcp-tools.md#knowledge-operations) names the mounted tools.

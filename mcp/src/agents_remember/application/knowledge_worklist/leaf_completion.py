@@ -57,7 +57,7 @@ def worklist_over(contract: WorktreeContract, sides: ExplicitSides) -> dict[str,
     if document is None:
         return None
     if document.get("state") != "complete":
-        return _settled_unexplained(document)
+        return settled_unexplained(document)
     try:
         code_blobs = _candidate_code_blobs(sides, document)
     except (CodeReadError, subprocess.SubprocessError) as error:
@@ -79,7 +79,7 @@ def worklist_over(contract: WorktreeContract, sides: ExplicitSides) -> dict[str,
     )
     # MIK-R30's items join the one list (ruling Q2), over the worklist's own B..C paths.
     document = worklist_onboarding(document, contract, request, code_blobs=code_blobs)
-    return _settled_unexplained(document)
+    return settled_unexplained(document)
 
 
 def _candidate_code_blobs(
@@ -104,7 +104,7 @@ def _candidate_code_blobs(
     }
 
 
-def _settled_unexplained(document: dict[str, Any]) -> dict[str, Any]:
+def settled_unexplained(document: dict[str, Any]) -> dict[str, Any]:
     """MIK-R10: an uncovered file's unexplained change is answered by its onboarding trace."""
 
     if document.get("state") != "complete":

@@ -38,7 +38,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from agents_remember.application.review_relationship_movement import source_locations
-from agents_remember.kernel.git_command import run_git
+from agents_remember.kernel.git_command import GitRunnerOptions, run_git
 from agents_remember.kernel.read_cancellation import raise_if_read_cancelled
 from agents_remember.memory.knowledge.diff_display import (
     TREE_DIFF_ARGS,
@@ -203,7 +203,9 @@ def inventory_limitations(inventory: ReviewSourceInventory) -> tuple[str, ...]:
     return ()
 
 
-def tree_difference_observation(before: TreeSide, after: TreeSide) -> TreePaths:
+def tree_difference_observation(
+    before: TreeSide, after: TreeSide, *, object_inputs: Path | None = None
+) -> TreePaths:
     """Return the changed paths of two exact code trees, each with its status and renderability.
 
     This is the production ``TreeDifferenceProbe``: the shipped comparison calls it for its expansion
@@ -225,10 +227,10 @@ def tree_difference_observation(before: TreeSide, after: TreeSide) -> TreePaths:
     if before.root is None or after.root is None:
         return TreePaths(available=False, detail=_NO_ROOT_DETAIL)
     scope = _OBSERVATIONS.get()
-    key = _observation_key(before, after) if scope is not None else None
+    key = _observation_key(before, after) if scope is not None and object_inputs is None else None
     if scope is not None and key is not None and key in scope:
         return scope[key]
-    observed = _measure_tree_difference(before, after)
+    observed = _measure_tree_difference(before, after, object_inputs)
     if scope is not None and key is not None and observed.available:
         scope[key] = observed
     return observed
@@ -292,12 +294,18 @@ def _endpoint_tree(root: str, endpoint: str) -> str | None:
     return tree or None
 
 
-def _measure_tree_difference(before: TreeSide, after: TreeSide) -> TreePaths:
+def _measure_tree_difference(
+    before: TreeSide, after: TreeSide, object_inputs: Path | None = None
+) -> TreePaths:
     """Measure one pair's difference: the former body of :func:`tree_difference_observation`."""
 
     assert before.tree_id is not None and after.tree_id is not None and after.root is not None
     root = Path(after.root)
-    raw = run_git(root, [*_RAW_ARGS, before.tree_id, after.tree_id])
+    raw = run_git(
+        root,
+        [*_RAW_ARGS, before.tree_id, after.tree_id],
+        GitRunnerOptions(object_inputs=object_inputs),
+    )
     if raw.returncode != 0:
         return TreePaths(
             available=False,
