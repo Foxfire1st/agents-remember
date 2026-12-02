@@ -202,7 +202,7 @@ carryover.
 
 | Tool | Purpose | Main arguments |
 | --- | --- | --- |
-| `knowledge_read` | Read one of 11 views of a converted memory snapshot (`source_context`, `invariant`, `family`, `record`, `records`, `impact`, `search`, `weakness`, `dependent`, `writers`, `consolidation_proposal`). `records` returns verbatim full record text (up to 25 `recordIds`, up to 20 per page inside the answer bound); `impact` (`files`/`folder`) and `search` (`query`/`kinds`) return text-bearing rows (`impact` compact unless `compact=false`); `dependent` is compact unless `compact=false`; `record(compact=true)` bounds a large record inside the answer bound; `writers` returns bounded aggregates by role, harness and model with revision counts and the path to the complete report; `consolidation_proposal` proposes families and attached unaffiliated rules; `source_context`, `invariant`, `family`, `record` and `weakness` return structured metadata, locations and relationships. Auto-pairs the code tree from `repo_id`, `contractPath`, or `memoryRoot` (`repositoryRoot`/`codeTreeId` override). The short answer of `read_ar_files` carries a source file's rules. | `memoryRoot` (optional when `repo_id`/`contractPath` names the tree), `view`, `limit=32`, `continuation`, pairing overrides (`repo_id`, `contractPath`, `repositoryRoot`, `codeTreeId`), view selectors (`sourcePath`, `files`, `folder`, `query`, `kinds`, `invariantRevisionId`, `familyRevisionId`, `recordId`, `recordIds`, `masterId`), flags and filters (`compact`, `weaknessKind`, `includeClosed`, `staleOnly`, `standsOn`) |
+| `knowledge_read` | Read one of 12 views of a converted memory snapshot (`source_context`, `invariant`, `family`, `record`, `records`, `impact`, `search`, `weakness`, `dependent`, `writers`, `consolidation_proposal`, `curation_bundle`). `records` returns verbatim full record text (up to 25 `recordIds`, up to 20 per page inside the answer bound); `impact` (`files`/`folder`) and `search` (`query`/`kinds`) return text-bearing rows (`impact` compact unless `compact=false`); `dependent` is compact unless `compact=false`; `record(compact=true)` bounds a large record inside the answer bound; `writers` returns bounded aggregates by role, harness and model with revision counts and the path to the complete report; `consolidation_proposal` proposes families and attached unaffiliated rules; `curation_bundle` publishes the content-addressed pre-curation diff-to-worklist JSON/Markdown pair for a leaf contract and answers its digest, trees, counts and both paths. `source_context`, `invariant`, `family`, `record` and `weakness` return structured metadata, locations and relationships. Auto-pairs the code tree from `repo_id`, `contractPath`, or `memoryRoot` (`repositoryRoot`/`codeTreeId` override). The short answer of `read_ar_files` carries a source file's rules. | `memoryRoot` (optional when `repo_id`/`contractPath` names the tree), `view`, `limit=32`, `continuation`, pairing overrides (`repo_id`, `contractPath`, `repositoryRoot`, `codeTreeId`), view selectors (`sourcePath`, `files`, `folder`, `query`, `kinds`, `invariantRevisionId`, `familyRevisionId`, `recordId`, `recordIds`, `masterId`), flags and filters (`compact`, `weaknessKind`, `includeClosed`, `staleOnly`, `standsOn`) |
 | `knowledge_write` | Plan or write the [hand-off list](../concepts.md#hand-off-list) that a Curator gives it, through the one writer of knowledge files, which `agents-remember knowledge-ingest` and `agents-remember knowledge-bootstrap` also use. Without `commit` it plans and validates; with it, writes knowledge files and makes no Git commit. The answer names the whole report and all refusals, and its `notes` say what the write took but the caller should know, for example a revised invariant that has no title. When `state` is `refused`, `notes` also carries a `See skill://.../reference/curator/publication-report.md#read-the-ingest-report-before-claiming-publication.` pointer; an `invalid-input` refusal appends `See skill://.../reference/refused-write.md.` to `refusalDetail`. | `contractPath`, `handoff` + `handoffName` or `handoffPath`, `authorizationRef`, `commit=false`; for a [foundation wave](../concepts.md#knowledge-foundation), a write that belongs to no task, `repoId` + `wave`; for a crossing, a master's crossing sync or structural merge that parked before its merge commit and opened a history file, the master's `contractPath` + `crossing` |
 | `knowledge_diff` | Name the changed records of two memory trees beside a caller-readable report holding the whole comparison: the two trees, counts by kind, changed records, report location. | `memoryRoot`, `beforeRevision="HEAD"`, `afterRevision`, `recordId`, `path` |
 | `knowledge_integrity_check` | Validate a memory tree: `validation.ok`, refusal/report counts, rule counts and bounded violations. With `contractPath`, use the task's code and memory worktrees and return its latest persisted worklist; no semantic judgment is inferred. | `memoryRoot`, `codeRoot`, `baseCommits`, or a task's `contractPath` |
@@ -282,6 +282,31 @@ Each proposed family comes with the rules in no family that are realized in the 
 members are realized. Naming more than one of the three is refused. The answer holds the ids and
 counts of the first families; its `report` names a file with every proposed family and its rules.
 Whoever creates the task writes the chosen list into the task document's `consolidationList`.
+
+The view `curation_bundle` publishes the deterministic pre-curation diff-to-worklist pair for one
+leaf:
+
+- `contractPath` names the leaf's series contract. A missing or non-leaf contract is
+  `invalid-input`; the leaf's recorded `memory.base_commit` must be readable and an ancestor of its
+  memory candidate.
+- The call captures the code worktree into a scratch object store (no `.git/objects` write), reads
+  the recorded memory base (an unconverted base is converted without the runtime base cache),
+  captures the memory worktree, and runs the same worklist the gate computes -- so its items and
+  `worklistDigest` agree with `knowledge_worklist` and `knowledge_integrity_check`.
+- It writes `knowledge-curation-bundle-<16hex>.json` and `.md` under `<enclosure>/reports/` (or the
+  day's detail folder for a caller outside an enclosure), where the 16-hex prefix is the bundle
+  digest. A pair already on disk with the exact bytes is reused; a stale or partial pair is
+  replaced atomically, and an over-budget pair is refused with no file left behind.
+- The JSON holds `invariantCatalog` and `familyCatalog` (each record's prose once), one
+  `linkedItems[]` record per touched/stale worklist item with its anchors and ordered
+  `hunks[]`, and `unexplainedHunks[]`. `bundleDigest` never covers itself. The bundle byte cap
+  clamps only `diffText` (`diffTruncated` on the clamped hunk, `truncationReason:
+  "diff_text_clamped"`), never a catalog or item; metadata alone over the cap answers
+  `state: incomplete` with `incomplete[]`.
+- The answer carries `bundleDigest`, `gitMeta`, `summary`, `report`, `markdownReport` and
+  `readOn`. The published pair under `<enclosure>/reports/` is the one declared artifact exception
+  to `knowledge_read`'s read-only mark; the memory tree, the code repository, `.git/objects`,
+  `knowledge-worklist.json` and `<coord>/runtime/` are untouched.
 
 `knowledge_write` takes `status` only as `retired`, to retire a record, and as a decision's own
 status words. It refuses an entry, or the fields of a record, whose `status` is `proposed`,

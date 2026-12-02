@@ -63,7 +63,11 @@ from agents_remember.application.knowledge_worklist.consolidation import (
 )
 from agents_remember.application.knowledge_worklist.knowledge import KnowledgeSide
 from agents_remember.application.knowledge_worklist.link_targets import link_target_items
-from agents_remember.application.knowledge_worklist.linkage import change_linkage, non_text_linked
+from agents_remember.application.knowledge_worklist.linkage import (
+    LinkedHunk,
+    change_linkage_with_hunks,
+    non_text_linked,
+)
 from agents_remember.application.knowledge_worklist.marks import mark_items
 from agents_remember.application.knowledge_worklist.membership import membership_items
 from agents_remember.application.knowledge_worklist.planned_effects import (
@@ -106,7 +110,9 @@ __all__ = [
     "Incomplete",
     "Item",
     "WorklistInputs",
+    "WorklistRun",
     "compute_worklist",
+    "compute_worklist_run",
     "git_failure",
     "incomplete_worklist",
     "non_text_linked",
@@ -180,6 +186,19 @@ class WorklistInputs:
     """A consolidation task's list of its pass; ``None`` for every other task."""
 
 
+@dataclass(frozen=True)
+class WorklistRun:
+    """One run's document and the per-hunk linkage that produced its ``changes[]``.
+
+    ``hunks`` is the same pass's zero-context hunk set with each hunk's intersecting entry IDs
+    (:class:`~.linkage.LinkedHunk`); it is beside the document, never inside it, so the
+    worklist file's bytes and digest are exactly the ones the run always wrote.
+    """
+
+    document: dict[str, Any]
+    hunks: tuple[LinkedHunk, ...] = ()
+
+
 def worklist_digest(state: str, items: Iterable[Mapping[str, Any]], missing: Any) -> str:
     return prefixed_sha256_digest({"state": state, "items": list(items), "incomplete": missing})
 
@@ -204,28 +223,46 @@ def incomplete_worklist(
 def compute_worklist(inputs: WorklistInputs) -> dict[str, Any]:
     """Run the worklist over ``inputs`` and return its ``knowledge-worklist/v1`` document."""
 
+    return compute_worklist_run(inputs).document
+
+
+def compute_worklist_run(inputs: WorklistInputs) -> WorklistRun:
+    """Run the worklist over ``inputs`` and return its document with the per-hunk linkage.
+
+    The document is the exact value :func:`compute_worklist` returns. The hunks beside it are
+    the same pass's entry intersections, so a caller that groups diff hunks by worklist item
+    never asks Git for the same hunks again.
+    """
+
     try:
         return _Run(inputs).document()
     except WorklistIncomplete as error:
-        return incomplete_worklist(error.missing, owner=inputs.owner, pairing=inputs.pairing)
+        return WorklistRun(
+            incomplete_worklist(error.missing, owner=inputs.owner, pairing=inputs.pairing)
+        )
     except CodeReadError as error:
-        return incomplete_worklist(
-            Incomplete("C", str(error)), owner=inputs.owner, pairing=inputs.pairing
+        return WorklistRun(
+            incomplete_worklist(
+                Incomplete("C", str(error)), owner=inputs.owner, pairing=inputs.pairing
+            )
         )
     except subprocess.SubprocessError as error:
-        return incomplete_worklist(git_failure(error), owner=inputs.owner, pairing=inputs.pairing)
+        return WorklistRun(
+            incomplete_worklist(git_failure(error), owner=inputs.owner, pairing=inputs.pairing)
+        )
 
 
 def _changes(inputs: WorklistInputs) -> tuple[tuple[TreeChange, ...], int, dict[str, str]]:
     root = str(inputs.code.repository)
     before = TreeSide(tree_id=inputs.code.base_tree, root=root)
     after = TreeSide(tree_id=inputs.code.candidate_tree, root=root)
-    observed = tree_difference_observation(before, after)
+    object_inputs = inputs.code.objects.object_inputs
+    observed = tree_difference_observation(before, after, object_inputs=object_inputs)
     if not observed.available:
         raise WorklistIncomplete(Incomplete("B/C change inventory", observed.detail))
     if observed.partial:
         raise WorklistIncomplete(Incomplete("B/C change inventory", _partial_detail(observed)))
-    renames = git_rename_inference(before, after)
+    renames = git_rename_inference(before, after, object_inputs=object_inputs)
     if not renames.available:
         raise WorklistIncomplete(Incomplete("B/C renames", renames.detail))
     renamed = {pair.before_path: pair.after_path for pair in renames.pairs}
@@ -250,7 +287,7 @@ class _Run:
     inputs: WorklistInputs
     classified: dict[str, Classification] = field(default_factory=dict)
 
-    def document(self) -> dict[str, Any]:
+    def document(self) -> WorklistRun:
         inputs = self.inputs
         changes, unrepresentable, renamed = _changes(inputs)
         changed_paths = {change.path for change in changes}
@@ -271,7 +308,9 @@ class _Run:
         planned = reconcile_planned_effects(
             inputs.expected_effects, inputs.base, inputs.candidate, inputs.owner
         )
-        linkage = change_linkage(inputs.code, inputs.base, inputs.candidate, changes, renamed)
+        linkage, linked_hunks = change_linkage_with_hunks(
+            inputs.code, inputs.base, inputs.candidate, changes, renamed
+        )
         unexplained = unexplained_items(
             linkage,
             UnexplainedSides(
@@ -324,23 +363,26 @@ class _Run:
             else item
             for item in rendered
         ]
-        return {
-            "schema": WORKLIST_SCHEMA,
-            "owner": inputs.owner,
-            "state": "complete",
-            "incomplete": [],
-            "pairing": dict(inputs.pairing),
-            "scope": self._scope_document(changed_paths, unrepresentable, reached),
-            "entries": self._entries_document(),
-            "changes": linkage,
-            "plannedEffects": planned.summary(),
-            "unexplained": unexplained.summary(),
-            "identicalChanges": dict(unexplained.groups),
-            "reconsideration": reconsideration.summary,
-            "items": rendered,
-            "kinds": kinds_document(),
-            "digest": worklist_digest("complete", rendered, []),
-        }
+        return WorklistRun(
+            {
+                "schema": WORKLIST_SCHEMA,
+                "owner": inputs.owner,
+                "state": "complete",
+                "incomplete": [],
+                "pairing": dict(inputs.pairing),
+                "scope": self._scope_document(changed_paths, unrepresentable, reached),
+                "entries": self._entries_document(),
+                "changes": linkage,
+                "plannedEffects": planned.summary(),
+                "unexplained": unexplained.summary(),
+                "identicalChanges": dict(unexplained.groups),
+                "reconsideration": reconsideration.summary,
+                "items": rendered,
+                "kinds": kinds_document(),
+                "digest": worklist_digest("complete", rendered, []),
+            },
+            linked_hunks,
+        )
 
     def _scope(
         self, classifier: Classifier, changed_paths: set[str]

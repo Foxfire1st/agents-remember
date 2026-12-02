@@ -460,8 +460,8 @@ search, ranking or index stands between the file and its card.
 
 Two tools read the memory that belongs to source files. `read_ar_files` names, for up to 20 paths,
 the governing card and the knowledge records of each path. `knowledge_read` queries converted
-memory across 11 views (`impact`, `search`, `records`, `dependent`, `source_context`, `invariant`,
-`family`, `record`, `weakness`, `writers`, and `consolidation_proposal`), auto-pairing the code
+memory across 12 views (`impact`, `search`, `records`, `dependent`, `source_context`, `invariant`,
+`family`, `record`, `weakness`, `writers`, `consolidation_proposal`, and `curation_bundle`), auto-pairing the code
 tree from `repo_id`, `contractPath`, or `memoryRoot`. `read_ar_files` also carries, per file, the short answer of its [brief](#brief): the rules recorded at
 the file with their text. As the answer nears its size bound, the further paths get their counts
 and the path of their brief. If those rows would pass the bound too, every path gets a compact

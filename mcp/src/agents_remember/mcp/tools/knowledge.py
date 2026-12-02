@@ -57,6 +57,11 @@ from agents_remember.application.knowledge_code_pairing import (
 from agents_remember.application.knowledge_consolidation_proposal import (
     PROPOSAL_VIEW,
 )
+from agents_remember.application.knowledge_curation_bundle import (
+    BUNDLE_VIEW,
+    BundleRequest,
+    run_curation_bundle_view,
+)
 from agents_remember.application.knowledge_currentness import CodeTree
 from agents_remember.application.knowledge_diff_decisions import change_counts, decision_records
 from agents_remember.application.knowledge_file_diff import (
@@ -314,14 +319,17 @@ def _record_view(
 
 def _one_view(
     request: ReadToolRequest,
-    selected: SelectedKnowledgeDataset,
+    selected: SelectedKnowledgeDataset | None,
     repository_id: str,
     *,
     view_context: QueryViewContext | None = None,
 ) -> dict[str, Any]:
-    """The answer one single-record, marks, writers, or drafting query view holds."""
+    """The answer one single-record, marks, writers, drafting query or bundle view holds."""
 
     ctx = view_context if view_context is not None else QueryViewContext()
+    if request.view == BUNDLE_VIEW:
+        return _curation_bundle_view(request, ctx)
+    assert selected is not None
     if request.view in QUERY_VIEWS:
         return run_query_view(request, selected, repository_id, context=ctx)
     if request.view == "writers":
@@ -331,6 +339,28 @@ def _one_view(
     if request.view == "record":
         return _record_view(request, selected, repository_id, view_context=ctx)
     return _marks_view(request, selected, repository_id, view_context=ctx)
+
+
+def _curation_bundle_view(request: ReadToolRequest, ctx: QueryViewContext) -> dict[str, Any]:
+    """The pre-curation bundle: read ``contractPath``, publish its pair, answer its summary.
+
+    The view reads the leaf's contract, not the read's selected index: no derived index is
+    selected or built, so the runtime index cache is not written and no repository object is
+    created. The contract is the view's own subject, which is why the mounted read requires it.
+    """
+
+    if request.contract_path is None:
+        return _refused_read(
+            BUNDLE_VIEW,
+            request.repository_id,
+            "invalid-input",
+            "the curation_bundle view names a `contractPath`: a leaf's series contract",
+        )
+    return run_curation_bundle_view(
+        BundleRequest(contract_path=Path(request.contract_path)),
+        coordination_root=ctx.coordination_root,
+        repository_id=request.repository_id,
+    )
 
 
 def _marks_view(
@@ -492,9 +522,10 @@ def _refused_read(view: str, repository_id: str, code: str, detail: str) -> dict
     }
 
 
-# The tree views; `record`, the truth view of one record; the two record kinds' listings; and
-# `writers`, the table of how each writer did; and `consolidation_proposal`, the families a
-# consolidation pass could take. All are views of this one tool: no tool is added.
+# The tree views; `record`, the truth view of one record; the two record kinds' listings;
+# `writers`, the table of how each writer did; `consolidation_proposal`, the families a
+# consolidation pass could take; and `curation_bundle`, the deterministic pre-curation
+# diff-to-worklist bundle. All are views of this one tool: no tool is added.
 _ADMITTED_VIEWS: Final = (
     "source_context",
     "invariant",
@@ -507,17 +538,21 @@ _ADMITTED_VIEWS: Final = (
     "dependent",
     "writers",
     PROPOSAL_VIEW,
+    BUNDLE_VIEW,
 )
 
 
-def _submission_refusal(request: ReadToolRequest) -> dict[str, Any] | None:
+def _submission_refusal(
+    request: ReadToolRequest, *, check_tree: bool = True
+) -> dict[str, Any] | None:
     """The refusal a read earns before its tree is opened, or ``None``.
 
     The view name, the admitted-ordering closure and the tree itself are checked here, in
     that order. The ordering check runs **before** the tree is opened because the view
     layer's own refusal is the answer the caller needs and the request model cannot carry the
     unadmitted spelling to it: ``ViewRequest.ordering_input`` is a ``Literal``, so constructing
-    the request with a fifth ordering raises instead of refusing.
+    the request with a fifth ordering raises instead of refusing. ``check_tree=False`` is for
+    ``curation_bundle``: its contract, not a selected memory tree, is the read's subject.
     """
 
     view, repository_id = request.view, request.repository_id
@@ -531,6 +566,8 @@ def _submission_refusal(request: ReadToolRequest) -> dict[str, Any] | None:
     ordering_refusal = require_admitted_ordering_input(_ordering(request))
     if ordering_refusal is not None:
         return _refused_read(view, repository_id, ordering_refusal.code, ordering_refusal.detail)
+    if not check_tree:
+        return None
     unreadable = _memory_tree_refusal(request.selected_memory_root(), "knowledge_read")
     return None if unreadable is None else _refused_read(view, repository_id, *unreadable)
 
@@ -685,6 +722,26 @@ def _observe_source(
     )
 
 
+def _bundle_read(request: ReadToolRequest, *, coordination_root: str | None) -> dict[str, Any]:
+    """The bundle's answer before any memory root is resolved or index selected.
+
+    The view's subject is the leaf contract, so the admitted-view and ordering refusals still
+    run (an unknown view or an unadmitted ordering is the caller's real mistake) while the
+    memory-tree check is skipped: a missing, unreadable, or non-leaf ``contractPath`` is the
+    bundle handler's ``invalid-input``, whether or not the caller also passed ``memoryRoot``.
+    """
+
+    refusal = _submission_refusal(request, check_tree=False)
+    if refusal is not None:
+        return refusal
+    return _one_view(
+        request,
+        None,
+        request.repository_id,
+        view_context=QueryViewContext(coordination_root=coordination_root),
+    )
+
+
 def knowledge_read_payload(
     request: ReadToolRequest,
     *,
@@ -709,8 +766,17 @@ def knowledge_read_payload(
     The memory root is resolved before anything else runs: a request that
     names ``memoryRoot`` keeps it unchanged, and one that names it through
     ``contractPath`` or ``repo_id`` gets that root here, so no view ever
-    reads an unresolved selection.
+    reads an unresolved selection. ``curation_bundle`` is the exception that
+    proves the rule: its subject is the contract, so it refuses a missing or
+    non-leaf ``contractPath`` as ``invalid-input`` before any memory-root
+    resolution could answer a different refusal.
     """
+
+    if request.view == BUNDLE_VIEW:
+        body = _bundle_read(request, coordination_root=coordination_root)
+        if body["state"] == "refused":
+            body.setdefault("threshold", threshold_block())
+        return _tool_payload("knowledge_read", body)
 
     resolved_request, root_refusal = resolve_memory_root(
         request,
@@ -736,6 +802,10 @@ def knowledge_read_payload(
         # MIK-R02 rule 1: a refusal states the threshold too (a page states it in page).
         body.setdefault("threshold", threshold_block())
     elif selected is None:
+        if resolved_request.view == BUNDLE_VIEW:
+            # The bundle answers from its contract and publishes its own pair; it selects no
+            # derived index, so there is no selection to bind or project.
+            return _tool_payload("knowledge_read", body)
         # Unreachable: a non-refused body always carries the selection that
         # read it. The guard refuses rather than projecting unbound rows.
         code, detail = _selection_refusal(
@@ -847,7 +917,9 @@ def _read_result(
         # during selection refuses instead of binding a mixed epoch.
         before_commit = memory_checkout_commit(Path(memory_root))
         before_dirty = memory_checkout_dirty(Path(memory_root))
-        selected = _select(memory_root, coordination_root)
+        # The bundle reads its contract, not a derived index: selecting one would build and
+        # record the runtime index cache, which this read-only view must leave untouched.
+        selected = None if view == BUNDLE_VIEW else _select(memory_root, coordination_root)
         # The epoch binds the selection: commit and dirtiness are captured
         # here, at selection time, for the projection's move validation --
         # never re-probed as provenance at projection time.
@@ -861,7 +933,15 @@ def _read_result(
             # same moved-selection refusal as the projection seam: no
             # mixed epoch is ever bound to rows.
             raise SelectionMovedError(before_commit, provenance.commit)
-        if view in ("record", "weakness", "dependent", "writers", PROPOSAL_VIEW, *QUERY_VIEWS):
+        if view in (
+            "record",
+            "weakness",
+            "dependent",
+            "writers",
+            PROPOSAL_VIEW,
+            BUNDLE_VIEW,
+            *QUERY_VIEWS,
+        ):
             view_context = QueryViewContext(
                 repositories=repositories,
                 workspace_root=workspace_root,
@@ -872,6 +952,7 @@ def _read_result(
                 selected,
                 None,
             )
+        assert selected is not None
         seeded, seed_refusal = _record_seeded(request, selected)
         if seed_refusal is not None:
             return (_refused_read(view, repository_id, *seed_refusal), None, None)

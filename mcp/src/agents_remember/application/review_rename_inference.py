@@ -20,7 +20,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from agents_remember.kernel.git_command import PARSED_DIFF_OPTIONS, run_git
+from agents_remember.kernel.git_command import PARSED_DIFF_OPTIONS, GitRunnerOptions, run_git
 from agents_remember.memory.knowledge.diff_display import TreeSide
 from agents_remember.models.knowledge.review_relationships import (
     ReviewRelationshipMovement,
@@ -97,7 +97,9 @@ class RenameObservations:
 RenameInferenceProbe = Callable[[TreeSide, TreeSide], RenameObservations]
 
 
-def git_rename_inference(before: TreeSide, after: TreeSide) -> RenameObservations:
+def git_rename_inference(
+    before: TreeSide, after: TreeSide, *, object_inputs: Path | None = None
+) -> RenameObservations:
     """Git's own rename detection over two exact tree objects, as one labelled measurement.
 
     The two trees are addressed by object id and never by a branch, a working tree or ``HEAD``, so
@@ -110,7 +112,11 @@ def git_rename_inference(before: TreeSide, after: TreeSide) -> RenameObservation
         return RenameObservations(available=False, detail=_MISSING_TREE_RENAME_DETAIL)
     if before.root is None or after.root is None:
         return RenameObservations(available=False, detail=_UNROOTED_RENAME_DETAIL)
-    result = run_git(Path(after.root), [*_RENAME_ARGS, before.tree_id, after.tree_id])
+    result = run_git(
+        Path(after.root),
+        [*_RENAME_ARGS, before.tree_id, after.tree_id],
+        GitRunnerOptions(object_inputs=object_inputs),
+    )
     if result.returncode != 0:
         return RenameObservations(
             available=False,

@@ -23,6 +23,24 @@ from agents_remember.application.knowledge_worklist.knowledge import KnowledgeSi
 from agents_remember.memory.knowledge.tree_observation import TreeChange
 
 
+@dataclass(frozen=True)
+class LinkedHunk:
+    """One changed path's zero-context hunk and the entries its changed lines intersect.
+
+    ``before`` and ``after`` are the K_B and K_C entry IDs the hunk's *changed lines* hit on
+    their own side (MIK-R08 definition 8), the same sets ``_classify_hunk`` computes for the
+    path's linkage document. They are kept beside that document, never inside it: the worklist
+    file stays byte-identical while a caller that needs the mapping (a bundle builder) reads
+    it from this run instead of computing the hunk math again.
+    """
+
+    path: str
+    status: str
+    hunk: Hunk
+    before: frozenset[str]
+    after: frozenset[str]
+
+
 @dataclass
 class _Linkage:
     code: CodeTrees
@@ -31,10 +49,18 @@ class _Linkage:
 
     def _linkage(
         self, changes: tuple[TreeChange, ...], renamed: Mapping[str, str]
-    ) -> list[dict[str, Any]]:
-        return [self._change(change, renamed.get(change.path)) for change in changes]
+    ) -> tuple[list[dict[str, Any]], tuple[LinkedHunk, ...]]:
+        documents: list[dict[str, Any]] = []
+        hunks: list[LinkedHunk] = []
+        for change in changes:
+            document, linked = self._change(change, renamed.get(change.path))
+            documents.append(document)
+            hunks.extend(linked)
+        return documents, tuple(hunks)
 
-    def _change(self, change: TreeChange, renamed_to: str | None) -> dict[str, Any]:
+    def _change(
+        self, change: TreeChange, renamed_to: str | None
+    ) -> tuple[dict[str, Any], tuple[LinkedHunk, ...]]:
         code = self.code
         path = change.path
         base_blob, candidate_blob = code.base().get(path), code.candidate().get(path)
@@ -53,7 +79,7 @@ class _Linkage:
             document["fileLevel"] = {"linked": self._file_covered(path)}
         if hunks is None:
             share_path(PathClassification(change, hunks))
-            return document
+            return document, ()
         before = self._placements(self.base, path, base_blob, tree_side="base")
         after = self._placements(self.candidate, path, candidate_blob)
         classified = tuple(_classify_hunk(hunk, before, after) for hunk in hunks)
@@ -62,7 +88,10 @@ class _Linkage:
             {**one.hunk.to_document(), "linked": bool(one.before or one.after)}
             for one in classified
         ]
-        return document
+        linked = tuple(
+            LinkedHunk(path, change.status, one.hunk, one.before, one.after) for one in classified
+        )
+        return document, linked
 
     def _path_hunks(
         self, change: TreeChange, base_blob: str | None, candidate_blob: str | None
@@ -133,4 +162,22 @@ def change_linkage(
     changes: tuple[TreeChange, ...],
     renamed: Mapping[str, str],
 ) -> list[dict[str, Any]]:
+    """The run's ``changes[]`` linkage documents (MIK-R08 definition 8)."""
+
+    return change_linkage_with_hunks(code, base, candidate, changes, renamed)[0]
+
+
+def change_linkage_with_hunks(
+    code: CodeTrees,
+    base: KnowledgeSide,
+    candidate: KnowledgeSide,
+    changes: tuple[TreeChange, ...],
+    renamed: Mapping[str, str],
+) -> tuple[list[dict[str, Any]], tuple[LinkedHunk, ...]]:
+    """The linkage documents and, beside them, each text hunk's intersecting entry IDs.
+
+    One pass computes both: a caller that needs the per-hunk mapping (a curation bundle) reads
+    it here rather than asking Git for the same hunks a second time.
+    """
+
     return _Linkage(code, base, candidate)._linkage(changes, renamed)
