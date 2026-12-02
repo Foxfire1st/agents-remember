@@ -813,6 +813,18 @@ is answered. A call that the loss met gets an MCP error in place of a tool answe
 After a seat server of another build took the thread over, the forwarder also tells the harness
 that the list of tools may have changed.
 
+For eager harnesses that start `agents-remember-task` at seat creation (and on legacy `open-held`
+re-confirmation), the start confirms one live attached bound server for the seat's
+`(agentId, requestId)` before sending the opening message and records the outcome in
+`bindingConfirmation` on the start receipt and held-seat opening answer. Direct-harness servers are
+confirmed under the seat's harness process tree (`ancestryChecked: true`) with zero foreign or
+unreadable bindings. When a seat-neutral external daemon spawns the forwarder outside the harness
+subtree, confirmation requires exactly one live attached matching server and a PID-reuse-safe
+ancestor check showing zero foreign-seat `PASEO_AGENT_ID` (and failing closed on unreadable
+same-UID ancestor environments), recording `ancestryChecked: false` and
+`ancestrySkippedReason: "external-mcp-spawner"`. On hosts without `/proc`, confirmation verifies
+`(agentId, requestId)` without ancestry and records `ancestrySkippedReason: "proc-unavailable"`.
+
 ### Messages
 
 `role_message` sends one text to one role agent. Only a role agent that AR launched can call it

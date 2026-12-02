@@ -14,6 +14,7 @@ import logging
 import os
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -282,3 +283,109 @@ def harness_root_pids(agent_id: str) -> list[ProcessAncestor] | None:
         matching[pid] = _parent_pid(pid)
     roots = sorted(pid for pid, ppid in matching.items() if ppid not in matching)
     return [ProcessAncestor(pid=pid, processStart=process_start(pid)) for pid in roots]
+
+
+@dataclass(frozen=True, slots=True)
+class AncestorBindingCheck:
+    """Result of inspecting a binding record's recorded ancestors for foreign seats."""
+
+    foreign_ancestors: tuple[tuple[int, str], ...] = ()
+    unreadable_reason: str | None = None
+
+
+def _recorded_lineage(record: ServerBindingRecord) -> list[ProcessAncestor]:
+    lineage: list[ProcessAncestor] = []
+    seen: dict[int, int] = {}
+    candidates: list[ProcessAncestor] = []
+    if record.parentPid > 0:
+        candidates.append(
+            ProcessAncestor(pid=record.parentPid, processStart=record.parentProcessStart)
+        )
+    candidates.extend(record.ancestors)
+    for ancestor in candidates:
+        if ancestor.pid <= 0:
+            continue
+        existing_idx = seen.get(ancestor.pid)
+        if existing_idx is None:
+            seen[ancestor.pid] = len(lineage)
+            lineage.append(ancestor)
+        elif lineage[existing_idx].processStart is None and ancestor.processStart is not None:
+            lineage[existing_idx] = ancestor
+    return lineage
+
+
+def _process_uid(pid: int) -> int | None:
+    try:
+        return (PROC_ROOT / str(pid)).stat().st_uid
+    except OSError:
+        return None
+
+
+def _paseo_agent_id_from_env(raw_env: bytes) -> str | None:
+    prefix = b"PASEO_AGENT_ID="
+    for entry in raw_env.split(b"\x00"):
+        if entry.startswith(prefix):
+            value = entry[len(prefix) :].decode("utf-8", errors="replace")
+            return value or None
+    return None
+
+
+def _read_same_uid_ancestor_env(pid: int) -> tuple[bytes | None, str | None]:
+    uid = _process_uid(pid)
+    if uid is None or uid != os.getuid():
+        return (None, None)
+    try:
+        return ((PROC_ROOT / str(pid) / "environ").read_bytes(), None)
+    except OSError as error:
+        return (
+            None,
+            f"Could not read /proc/{pid}/environ for same-UID ancestor PID {pid} ({error}).",
+        )
+
+
+def _inspect_recorded_ancestor(
+    ancestor: ProcessAncestor,
+    *,
+    direct_parent_pid: int,
+    agent_id: str,
+) -> tuple[tuple[int, str] | None, str | None]:
+    # Read live starttime before environ so a recycled PID is never misread as a foreign seat.
+    live_start = process_start(ancestor.pid)
+    if live_start is None:
+        return (None, None)
+    if ancestor.processStart is not None and live_start != ancestor.processStart:
+        reason = (
+            f"Parent PID {ancestor.pid} was recycled "
+            f"(recorded processStart={ancestor.processStart}, live={live_start}); "
+            "parent identity cannot be verified."
+            if ancestor.pid == direct_parent_pid
+            else None
+        )
+        return (None, reason)
+    raw_env, unreadable = _read_same_uid_ancestor_env(ancestor.pid)
+    if raw_env is None:
+        return (None, unreadable)
+    paseo_id = _paseo_agent_id_from_env(raw_env)
+    hit = (ancestor.pid, paseo_id) if paseo_id is not None and paseo_id != agent_id else None
+    return (hit, None)
+
+
+def check_record_ancestors_for_foreign_seat(
+    record: ServerBindingRecord,
+    agent_id: str,
+) -> AncestorBindingCheck:
+    """Inspect ``record``'s recorded ancestors for a foreign ``PASEO_AGENT_ID`` (L80-R2)."""
+    foreign: list[tuple[int, str]] = []
+    unreadable_reason: str | None = None
+    for ancestor in _recorded_lineage(record):
+        hit, unreadable = _inspect_recorded_ancestor(
+            ancestor, direct_parent_pid=record.parentPid, agent_id=agent_id
+        )
+        if hit is not None:
+            foreign.append(hit)
+        elif unreadable is not None and unreadable_reason is None:
+            unreadable_reason = unreadable
+    return AncestorBindingCheck(
+        foreign_ancestors=tuple(foreign),
+        unreadable_reason=unreadable_reason,
+    )

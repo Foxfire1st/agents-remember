@@ -334,12 +334,11 @@ class TestTimeoutAndMultipleServers(_LaunchFixture):
         self.assertEqual(result.foreign_agent_ids, (foreign_id,))
         sleep_mock.assert_not_called()
 
-    def test_two_bound_servers_sharing_parent_pid_without_harness_root_refuse_immediately(
+    def test_two_bound_servers_sharing_parent_pid_without_harness_root_refuse_at_deadline(
         self,
     ) -> None:
         proc_root = self.root / "fake-proc"
         self.replace(server_bindings, "PROC_ROOT", proc_root)
-        self.replace(role_launch_confirmation, "BINDING_CONFIRM_WAIT_S", 5.0)
         seat_id, req_id, foreign_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
         live_pid = os.getpid()
         _write_fake_proc(proc_root, {live_pid: (55555, "self-start", b"", b"python")})
@@ -363,9 +362,10 @@ class TestTimeoutAndMultipleServers(_LaunchFixture):
             agent_id=foreign_id,
             request_id=str(uuid.uuid4()),
         )
-        result = confirm_seat_binding(self.config, seat_id, req_id)
+        result = confirm_seat_binding(self.config, seat_id, req_id, wait_s=0.04, poll_s=0.01)
         self.assertFalse(result.confirmed)
         self.assertEqual(result.reason, "multiple-bound-servers")
+        self.assertEqual(result.foreign_agent_ids, (foreign_id,))
 
     def test_unbound_server_allowed_and_unreadable_server_refused_under_same_harness(self) -> None:
         proc_root = self.root / "fake-proc"
@@ -691,6 +691,121 @@ class TestHeldSeatReconfirmation(RoleToolsTestCase):
         for aid in confirmation["archivedAgentIds"]:
             self.assertIn(aid, receipt["detail"])
             self.assertIsNotNone(self.runtime.agents[aid]["archivedAt"])
+
+    def test_open_held_external_spawner_confirms_and_retries_on_foreign_or_missing_binding(
+        self,
+    ) -> None:
+        proc_root = self.root / "fake-proc"
+        self.replace(server_bindings, "PROC_ROOT", proc_root)
+        manager = binding("manager")
+        started = start_leaf_set(
+            self.config,
+            RoleStartSetCall(request_id=uuid.uuid4(), **selection_of("worker")),
+            environment=manager.environment(),
+        )
+        reviewer_id = started["seats"]["reviewer"]["agentId"]
+        curator_id = started["seats"]["curator"]["agentId"]
+        self.runtime.write_server_bindings = False
+
+        # Promote both held receipts to legacy pre-created open-held mode (hostAgentExists=True).
+        for role, aid in (("reviewer", reviewer_id), ("curator", curator_id)):
+            selection = RoleSelection.model_validate({"role": role, **ROLE_REFS[role]})
+            path = _receipt_path(self.config, selection)
+            saved = _read_receipt(path)
+            assert saved is not None
+            agent_payload = {**saved["replayRequest"]["agent"], "workspaceId": "wks_1"}
+            self.runtime._agent_create(agent_payload)
+            self.runtime.agents[aid]["status"] = "idle"
+            _write_receipt(path, {**saved, "hostAgentExists": True})
+
+        gw_pid, gw_start, live_pid = 45100, "gw-start", os.getpid()
+        rev_req = self.receipt_for("reviewer")["requestId"]
+        _write_fake_proc(
+            proc_root,
+            {
+                gw_pid: (1, gw_start, b"PATH=/usr/bin\x00", b"external-daemon"),
+                45101: (1, "v-rev", f"PASEO_AGENT_ID={reviewer_id}\x00".encode(), b"acp"),
+                live_pid: (gw_pid, "self-start", b"", b"python -m agents_remember.mcp"),
+            },
+        )
+        rev_binding = _write_binding_file(
+            self.config,
+            "open-held-rev.json",
+            pid=live_pid,
+            proc_start="self-start",
+            parent_pid=gw_pid,
+            parent_start=gw_start,
+            ancestors=[ProcessAncestor(pid=gw_pid, processStart=gw_start)],
+            agent_id=reviewer_id,
+            request_id=rev_req,
+        )
+        opened = self.message(manager, agent_id=reviewer_id, text="Review candidate.")
+        self.assertEqual((opened["ok"], opened["openedHeldSeat"]), (True, True), opened)
+        self.assertEqual(opened["recipientAgentId"], reviewer_id)
+        self.assertIs(opened["bindingConfirmation"]["retried"], False)
+        self.assertIs(opened["bindingConfirmation"]["ancestryChecked"], False)
+        self.assertEqual(
+            opened["bindingConfirmation"]["ancestrySkippedReason"], "external-mcp-spawner"
+        )
+        rev_binding.unlink()
+
+        # Curator open-held: attempt 1 descends from a foreign-seat daemon; retry confirms cleanly.
+        cur_req = self.receipt_for("curator")["requestId"]
+        foreign_seat = str(uuid.uuid4())
+        _write_fake_proc(
+            proc_root,
+            {
+                gw_pid: (1, gw_start, f"PASEO_AGENT_ID={foreign_seat}\x00".encode(), b"daemon"),
+                45102: (1, "v-cur-1", f"PASEO_AGENT_ID={curator_id}\x00".encode(), b"acp"),
+                live_pid: (gw_pid, "self-start", b"", b"python -m agents_remember.mcp"),
+            },
+        )
+        cur_bad = _write_binding_file(
+            self.config,
+            "open-held-cur-bad.json",
+            pid=live_pid,
+            proc_start="self-start",
+            parent_pid=gw_pid,
+            parent_start=gw_start,
+            ancestors=[ProcessAncestor(pid=gw_pid, processStart=gw_start)],
+            agent_id=curator_id,
+            request_id=cur_req,
+        )
+
+        def on_retry_create(command: str, payload: dict[str, Any]) -> None:
+            if command != "agent-create" or "prompt" in payload:
+                return
+            cur_bad.unlink(missing_ok=True)
+            aid, req_id = payload["agentId"], payload["labels"]["ar.request-id"]
+            _write_fake_proc(
+                proc_root,
+                {
+                    gw_pid: (1, gw_start, b"PATH=/usr/bin\x00", b"external-daemon"),
+                    45103: (1, "v-cur-2", f"PASEO_AGENT_ID={aid}\x00".encode(), b"acp"),
+                    live_pid: (gw_pid, "self-start", b"", b"python -m agents_remember.mcp"),
+                },
+            )
+            _write_binding_file(
+                self.config,
+                "open-held-cur-retry.json",
+                pid=live_pid,
+                proc_start="self-start",
+                parent_pid=gw_pid,
+                parent_start=gw_start,
+                ancestors=[ProcessAncestor(pid=gw_pid, processStart=gw_start)],
+                agent_id=aid,
+                request_id=req_id,
+            )
+
+        self.runtime.observer = on_retry_create
+        cur_opened = self.message(manager, agent_id=curator_id, text="Curate memory.")
+        self.assertEqual((cur_opened["ok"], cur_opened["openedHeldSeat"]), (True, True), cur_opened)
+        self.assertNotEqual(cur_opened["recipientAgentId"], curator_id)
+        self.assertIs(cur_opened["bindingConfirmation"]["retried"], True)
+        self.assertEqual(cur_opened["bindingConfirmation"]["priorFailureReason"], "foreign-binding")
+        self.assertEqual(
+            cur_opened["bindingConfirmation"]["ancestrySkippedReason"], "external-mcp-spawner"
+        )
 
 
 class TestBridgeSkipToolServerWait(unittest.TestCase):

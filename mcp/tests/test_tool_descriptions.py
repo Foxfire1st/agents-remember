@@ -12,6 +12,7 @@ description under the same bound in the same commit.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 import sys
 import tempfile
@@ -25,6 +26,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(MCP_SRC))
 sys.path.insert(0, str(MCP_TESTS))
 
+from agents_remember.application.agent_binding import TOOL_SERVER_NAME
 from agents_remember.install import runtime as install_runtime
 from agents_remember.mcp.registration import TOOL_REGISTRARS
 from agents_remember.models.tools.public_roster import PUBLIC_TOOLS
@@ -180,6 +182,63 @@ class ToolDescriptionBoundsTests(unittest.TestCase):
         description = self.described["worktree_closeout_apply"]
         self.assertNotIn("poll", description.lower())
         self.assertIn("in one call", description)
+
+    def test_hermes_64_char_wire_clamping_keeps_core_tools_unclamped_and_descriptions_distinct(
+        self,
+    ) -> None:
+        """L80-R3: simulate Hermes v0.23.6 64-char wire clamping across all exposed AR tools."""
+        self.assertEqual(TOOL_SERVER_NAME, "agents-remember-task")
+        server_slug = f"editor_{TOOL_SERVER_NAME.replace('-', '_')}_a1b2c3d4"
+        prefix = f"mcp__{server_slug}__"
+        self.assertEqual(len(prefix), 43)
+        max_len = 64
+
+        for core_tool in ("role_message", "role_start", "task_doc", "server_info"):
+            self.assertIn(core_tool, self.described)
+            self.assertLessEqual(
+                len(f"{prefix}{core_tool}"),
+                max_len,
+                f"core tool {core_tool} must stay unclamped at <= {max_len} chars",
+            )
+
+        clamped_wire_names: dict[str, str] = {}
+        clamped_descriptions: dict[str, str] = {}
+        clamped_leading_phrases: dict[str, str] = {}
+        for name, description in sorted(self.described.items()):
+            full_name = f"{prefix}{name}"
+            if len(full_name) <= max_len:
+                continue
+            digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
+            visible_budget = max_len - len(prefix) - len(f"_{digest}")
+            self.assertEqual(visible_budget, 12)
+            wire_name = f"{prefix}{name[:visible_budget]}_{digest}"
+            self.assertEqual(len(wire_name), max_len)
+            clamped_wire_names[name] = wire_name
+            clamped_descriptions[name] = description
+            clamped_leading_phrases[name] = " ".join(description.split()[:3])
+
+        self.assertGreaterEqual(len(clamped_wire_names), 7)
+        self.assertEqual(len(set(clamped_wire_names.values())), len(clamped_wire_names))
+        self.assertEqual(len(set(clamped_descriptions.values())), len(clamped_descriptions))
+        self.assertEqual(
+            len(set(clamped_leading_phrases.values())),
+            len(clamped_leading_phrases),
+            "every clamped tool must keep a distinct leading action phrase",
+        )
+        self.assertIn("worktree_closeout_preview", clamped_wire_names)
+        self.assertIn("worktree_closeout_apply", clamped_wire_names)
+        self.assertEqual(
+            "worktree_closeout_preview"[:12],
+            "worktree_closeout_apply"[:12],
+        )
+        self.assertTrue(
+            self.described["worktree_closeout_preview"].startswith("Read-only preview"),
+            self.described["worktree_closeout_preview"],
+        )
+        self.assertTrue(
+            self.described["worktree_closeout_apply"].startswith("Apply an approved"),
+            self.described["worktree_closeout_apply"],
+        )
 
     def test_tool_descriptions_hold_bounds_and_name_where_the_rest_is(self) -> None:
         self.assertEqual(set(self.described), set(PUBLIC_TOOLS))
