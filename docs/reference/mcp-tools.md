@@ -297,12 +297,17 @@ leaf:
   day's detail folder for a caller outside an enclosure), where the 16-hex prefix is the bundle
   digest. A pair already on disk with the exact bytes is reused; a stale or partial pair is
   replaced atomically, and an over-budget pair is refused with no file left behind.
-- The JSON holds `invariantCatalog` and `familyCatalog` (each record's prose once), one
-  `linkedItems[]` record per touched/stale worklist item with its anchors and ordered
-  `hunks[]`, and `unexplainedHunks[]`. `bundleDigest` never covers itself. The bundle byte cap
-  clamps only `diffText` (`diffTruncated` on the clamped hunk, `truncationReason:
-  "diff_text_clamped"`), never a catalog or item; metadata alone over the cap answers
-  `state: incomplete` with `incomplete[]`.
+- The lossless JSON holds `invariantCatalog` and `familyCatalog` (each record's prose and
+  candidate-first lifecycle `status` once), one `linkedItems[]` record per touched/stale worklist
+  item with its anchors and ordered `hunks[]`, and `unexplainedHunks[]`. `bundleDigest` never covers
+  itself. The bundle byte cap clamps only `diffText` (`diffTruncated` on the clamped hunk,
+  `truncationReason: "diff_text_clamped"`), never a catalog or item; metadata alone over the cap
+  answers `state: incomplete` with `incomplete[]`.
+- The companion Markdown is a deterministic, self-contained reading aid over the lossless JSON: it
+  inlines invariant prose, family guarantees, and non-empty `[<status>]` badges, collapses passive
+  anchors and mechanical-only diff sections, deduplicates repeated linked hunk diffs in rendering
+  order, and clamps individual Markdown diff previews at 4 KiB on whole-line boundaries while
+  retaining every `worklistItemId` and `hunkSubject`/`subject` from the JSON.
 - The answer carries `bundleDigest`, `gitMeta`, `summary`, `report`, `markdownReport` and
   `readOn`. The published pair under `<enclosure>/reports/` is the one declared artifact exception
   to `knowledge_read`'s read-only mark; the memory tree, the code repository, `.git/objects`,

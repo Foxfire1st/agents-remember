@@ -252,6 +252,7 @@ unit-regression = [
   "mcp/tests/test_knowledge_crossing.py",
   "mcp/tests/test_knowledge_crossing_git_paths.py",
   "mcp/tests/test_knowledge_curation_bundle.py",
+  "mcp/tests/test_knowledge_curation_bundle_markdown.py",
   "mcp/tests/test_knowledge_currentness.py",
   "mcp/tests/test_knowledge_cutover.py",
   "mcp/tests/test_knowledge_database_retired.py",
