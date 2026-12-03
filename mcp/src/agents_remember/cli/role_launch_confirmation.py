@@ -69,6 +69,7 @@ class BindingConfirmationResult:
     server_pid: int | None = None
     harness_root_pids: tuple[int, ...] = ()
     foreign_agent_ids: tuple[str, ...] = ()
+    skipped_ancestors: tuple[tuple[int, str], ...] = ()
 
 
 @dataclass(slots=True)
@@ -192,19 +193,20 @@ def _confirmed(
     pid: int,
     elapsed_ms: int,
     *,
-    ancestry_checked: bool,
     skipped_reason: str | None = None,
     root_pids: tuple[int, ...] = (),
+    skipped_ancestors: tuple[tuple[int, str], ...] = (),
 ) -> tuple[_SnapshotStatus, BindingConfirmationResult]:
     return (
         "confirmed",
         BindingConfirmationResult(
             confirmed=True,
             wait_ms=elapsed_ms,
-            ancestry_checked=ancestry_checked,
+            ancestry_checked=skipped_reason is None,
             ancestry_skipped_reason=skipped_reason,
             server_pid=pid,
             harness_root_pids=root_pids,
+            skipped_ancestors=skipped_ancestors,
         ),
     )
 
@@ -225,14 +227,18 @@ def _check_external_ancestors(
     match: ServerBindingRecord,
     snap: _SnapshotContext,
     root_pids: tuple[int, ...],
-) -> tuple[_SnapshotStatus, BindingConfirmationResult] | None:
+) -> tuple[
+    tuple[_SnapshotStatus, BindingConfirmationResult] | None,
+    tuple[tuple[int, str], ...],
+]:
     ancestor_check = check_record_ancestors_for_foreign_seat(match, snap.agent_id)
+    skipped = ancestor_check.skipped_ancestors
     if ancestor_check.foreign_ancestors:
         foreign_ids = tuple(dict.fromkeys(fid for _, fid in ancestor_check.foreign_ancestors))
         ancestors_text = ", ".join(
             f"PID {pid} (PASEO_AGENT_ID={fid})" for pid, fid in ancestor_check.foreign_ancestors
         )
-        return _failed(
+        status, result = _failed(
             "foreign-binding",
             f"External tool server PID {match.pid} for seat {snap.agent_id} descends from an "
             f"ancestor carrying another seat's PASEO_AGENT_ID ({ancestors_text}); a shared daemon "
@@ -242,15 +248,17 @@ def _check_external_ancestors(
             root_pids=root_pids,
             foreign_ids=foreign_ids,
         )
+        return ((status, replace(result, skipped_ancestors=skipped)), skipped)
     if ancestor_check.unreadable_reason is not None:
-        return _failed(
+        status, result = _failed(
             "unreadable-binding",
             f"External tool server PID {match.pid} for seat {snap.agent_id} has an unverifiable "
             f"ancestor chain ({ancestor_check.unreadable_reason}).",
             snap.elapsed_ms,
             root_pids=root_pids,
         )
-    return None
+        return ((status, replace(result, skipped_ancestors=skipped)), skipped)
+    return (None, skipped)
 
 
 def _confirm_single_external(
@@ -271,7 +279,8 @@ def _confirm_single_external(
             root_pids=root_pids,
         )
     match = candidates[0]
-    if failure := _check_external_ancestors(match, snap, root_pids):
+    failure, skipped_ancestors = _check_external_ancestors(match, snap, root_pids)
+    if failure is not None:
         snap.reset_detached()
         return failure
     if detached and (
@@ -282,9 +291,9 @@ def _confirm_single_external(
     return _confirmed(
         match.pid,
         snap.elapsed_ms,
-        ancestry_checked=False,
         skipped_reason=skipped,
         root_pids=root_pids,
+        skipped_ancestors=skipped_ancestors,
     )
 
 
@@ -350,7 +359,7 @@ def _evaluate_under_roots(
             reason, detail, snap.elapsed_ms, root_pids=root_pids, foreign_ids=foreign_ids
         )
     if own:
-        return _confirmed(own[0].pid, snap.elapsed_ms, ancestry_checked=True, root_pids=root_pids)
+        return _confirmed(own[0].pid, snap.elapsed_ms, root_pids=root_pids)
     return ("pending", None)
 
 
@@ -415,7 +424,6 @@ def _evaluate_without_roots(
     return _confirmed(
         attached[0].pid,
         snap.elapsed_ms,
-        ancestry_checked=False,
         skipped_reason="harness-root-not-found",
     )
 
@@ -436,7 +444,6 @@ def _evaluate_snapshot(
         return _confirmed(
             attached[0].pid,
             snap.elapsed_ms,
-            ancestry_checked=False,
             skipped_reason="proc-unavailable",
         )
     return _evaluate_without_roots(records, matching, snap)
@@ -570,18 +577,20 @@ def _confirmation_record(
         "archivedAgentIds": list(archived_agent_ids),
         "harnessRootPids": list(result.harness_root_pids),
     }
-    if result.ancestry_skipped_reason:
-        record["ancestrySkippedReason"] = result.ancestry_skipped_reason
-    if len(archived_agent_ids) == 1:
-        record["archivedAgentId"] = archived_agent_ids[0]
-    if not result.confirmed and result.reason:
-        record["reason"] = result.reason
-    if prior_failure is not None and prior_failure.reason:
-        record["priorFailureReason"] = prior_failure.reason
-    if result.server_pid is not None:
-        record["serverPid"] = result.server_pid
-    if result.foreign_agent_ids:
-        record["foreignAgentIds"] = list(result.foreign_agent_ids)
+    optional_fields: dict[str, Any] = {
+        "ancestrySkippedReason": result.ancestry_skipped_reason or None,
+        "archivedAgentId": archived_agent_ids[0] if len(archived_agent_ids) == 1 else None,
+        "reason": result.reason if not result.confirmed and result.reason else None,
+        "priorFailureReason": (
+            prior_failure.reason if prior_failure is not None and prior_failure.reason else None
+        ),
+        "serverPid": result.server_pid,
+        "foreignAgentIds": list(result.foreign_agent_ids) or None,
+        "skippedAncestors": (
+            [{"pid": pid, "reason": reason} for pid, reason in result.skipped_ancestors] or None
+        ),
+    }
+    record.update({key: value for key, value in optional_fields.items() if value is not None})
     return record
 
 

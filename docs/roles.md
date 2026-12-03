@@ -264,7 +264,12 @@ verifying zero foreign-seat ancestor `PASEO_AGENT_ID`, recording
 discovery-then-disconnect external spawner disconnects its short-lived forwarder and leaves an
 exact-1 live detached seat server outside the harness subtree across a 1.0-second settle window,
 `ancestrySkippedReason: "external-mcp-spawner-detached-seat"`) alongside
-`ancestrySkippedReason: "proc-unavailable"` for hosts without `/proc`.
+`ancestrySkippedReason: "proc-unavailable"` for hosts without `/proc`. When a supervised external
+daemon runs under a capability-protected same-UID ancestor (such as `systemd --user` holding
+`CAP_WAKE_ALARM`), confirmation skips same-UID ancestors whose `/proc/<pid>/environ` returns
+`EACCES` due to permitted capabilities the reader lacks and discloses them via
+`bindingConfirmation.skippedAncestors` (`reason: "capability-protected"`, omitted when empty), while
+all other unreadable same-UID ancestors continue to refuse with `unreadable-binding`.
 
 The product stores this message before it sends the start. Launch files lie in the folder
 `role-launch` of the role agent's report folder. For a role agent of a task, each name begins with

@@ -93,10 +93,17 @@ belonging to other seats neither confirm the seat nor count against it, and the 
 attached forwarder or harness-run server record. On seat creation (`mode="create"`) with non-empty
 harness roots and no attached bound or unreadable record under roots or matching the seat
 externally, confirmation falls back to live detached matching records strictly outside harness
-roots: two or more refuse with `multiple-bound-servers`, a foreign `PASEO_AGENT_ID` or unreadable
-same-UID ancestor refuses immediately (`foreign-binding` or `unreadable-binding`), and an exact-1
-clear record confirms after persisting continuously for 1.0 second (`ancestryChecked: false`,
-`ancestrySkippedReason: "external-mcp-spawner-detached-seat"`).
+roots: two or more refuse with `multiple-bound-servers`, a foreign `PASEO_AGENT_ID` refuses
+immediately (`foreign-binding`), and an exact-1 clear record confirms after persisting continuously
+for 1.0 second (`ancestryChecked: false`,
+`ancestrySkippedReason: "external-mcp-spawner-detached-seat"`). On both attached and detached
+external-spawner paths (including a detached seat server whose direct `parentPid` is a user
+subreaper such as `systemd --user` holding `CAP_WAKE_ALARM`), a same-UID ancestor whose
+`/proc/<pid>/environ` returns `EACCES` while holding permitted capabilities the reader lacks is
+skipped and disclosed on `bindingConfirmation.skippedAncestors` (`reason: "capability-protected"`,
+omitted when empty), whereas every other unreadable same-UID ancestor (zero or subset capabilities,
+unreadable or malformed `status`, non-`EACCES` errors, or a recycled `parentPid`) still refuses
+immediately with `unreadable-binding`.
 
 ## What `runtime_install` writes, removes and leaves
 

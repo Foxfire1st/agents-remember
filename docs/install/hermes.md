@@ -101,7 +101,13 @@ The keys of Agents Remember stand in the user settings file. That file can be re
   `hermes acp`'s subtree; on seat creation, when no attached server is present, launch confirmation
   settles on that exact-1 live detached seat server after a 1.0-second settle window (applying the
   same foreign-ancestor check) and records `ancestryChecked: false` with
-  `ancestrySkippedReason: "external-mcp-spawner-detached-seat"`. If no gateway is running on
+  `ancestrySkippedReason: "external-mcp-spawner-detached-seat"`. Under `systemd --user` supervision
+  (where `systemd --user` holds permitted capabilities such as `CAP_WAKE_ALARM` that deny same-UID
+  reads of `/proc/<pid>/environ` with `EACCES`), external-spawner confirmation skips
+  capability-protected same-UID ancestors whose permitted capabilities exceed the reader's
+  effective capabilities and discloses them via `bindingConfirmation.skippedAncestors`
+  (`[{"pid": <pid>, "reason": "capability-protected"}]`), while all other unreadable same-UID
+  ancestors still fail closed with `unreadable-binding`. If no gateway is running on
   a non-systemd host, Hermes's unmanaged auto-spawn inherits the launching seat's `PASEO_AGENT_ID`,
   which causes subsequent seats to fail launch confirmation with `foreign-binding`.
   - Setting: run `hermes-gateway` as a seat-neutral pre-started or supervised daemon outside any
