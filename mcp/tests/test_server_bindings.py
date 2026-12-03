@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import importlib.util
 import json
 import os
@@ -690,3 +691,249 @@ def test_check_record_ancestors_for_foreign_seat_handles_neutral_foreign_pid_reu
     assert (
         recycled_check.unreadable_reason is not None and "700" in recycled_check.unreadable_reason
     )
+
+
+def _write_proc_status(proc_root: Path, pid_or_self: int | str, text: str) -> None:
+    entry = proc_root / str(pid_or_self)
+    entry.mkdir(parents=True, exist_ok=True)
+    (entry / "status").write_text(text, encoding="utf-8")
+
+
+def _binding_record_with_lineage(
+    tmp_path: Path,
+    parent_pid: int,
+    parent_start: str | None,
+    ancestors: list[bindings.ProcessAncestor],
+    *,
+    detached: bool = False,
+) -> bindings.ServerBindingRecord:
+    return bindings.ServerBindingRecord(
+        pid=os.getpid(),
+        processStart="srv-start",
+        startedAt="2026-12-03T00:00:00Z",
+        configPath=str(tmp_path / "settings.json"),
+        parentPid=parent_pid,
+        parentProcessStart=parent_start,
+        ancestors=ancestors,
+        bindingState="bound",
+        binding=bindings.BoundIdentityPayload(
+            agentId=_AGENT_ID, requestId=_REQUEST_ID, role="worker"
+        ),
+        detached=detached,
+    )
+
+
+def test_check_record_ancestors_skips_capability_protected_same_uid_direct_and_deeper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Capability-protected same-UID ancestors (deeper and direct parentPid) skip with disclosure."""
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
+    monkeypatch.setattr(bindings, "PROC_ROOT", proc_root)
+    _write_proc_entry(proc_root, 391, _FakeProc(ppid=1, start="sup-start", environ={}))
+    _write_proc_entry(proc_root, 600, _FakeProc(ppid=391, start="gw-start", environ={}))
+    _write_proc_status(proc_root, 391, "Name:\tsupervisor\nCapPrm:\t0000000800000000\n")
+
+    eacces_paths = {proc_root / "391" / "environ"}
+    real_read_bytes = Path.read_bytes
+
+    def _read_bytes(self: Path) -> bytes:
+        if self in eacces_paths:
+            raise PermissionError(errno.EACCES, "Permission denied", str(self))
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _read_bytes)
+    uids: dict[int, int] = {391: os.getuid(), 600: os.getuid()}
+    monkeypatch.setattr(bindings, "_process_uid", lambda pid: uids.get(pid, os.getuid()))
+
+    # Deeper capability-protected ancestor with absent PROC_ROOT/self/status (CapEff fallback 0).
+    deeper = _binding_record_with_lineage(
+        tmp_path,
+        600,
+        "gw-start",
+        [
+            bindings.ProcessAncestor(pid=600, processStart="gw-start"),
+            bindings.ProcessAncestor(pid=391, processStart="sup-start"),
+        ],
+    )
+    assert bindings.check_record_ancestors_for_foreign_seat(deeper, _AGENT_ID) == (
+        bindings.AncestorBindingCheck(skipped_ancestors=((391, "capability-protected"),))
+    )
+
+    # Explicit reader CapEff=0 and direct parentPid capability-protected (detached reparented).
+    _write_proc_status(proc_root, "self", "Name:\tpython\nCapEff:\t0000000000000000\n")
+    direct = _binding_record_with_lineage(
+        tmp_path,
+        391,
+        "sup-start",
+        [bindings.ProcessAncestor(pid=391, processStart="sup-start")],
+        detached=True,
+    )
+    assert bindings.check_record_ancestors_for_foreign_seat(direct, _AGENT_ID) == (
+        bindings.AncestorBindingCheck(skipped_ancestors=((391, "capability-protected"),))
+    )
+
+    # Non-same-UID ancestor stays silently skipped (never disclosed as capability-protected).
+    uids[391] = os.getuid() + 1
+    assert bindings.check_record_ancestors_for_foreign_seat(direct, _AGENT_ID) == (
+        bindings.AncestorBindingCheck()
+    )
+
+
+def test_check_record_ancestors_fails_closed_on_zero_subset_malformed_and_non_eacces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Zero/subset CapPrm, unreadable/malformed status, and non-EACCES OSError all fail closed."""
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
+    monkeypatch.setattr(bindings, "PROC_ROOT", proc_root)
+    _write_proc_entry(proc_root, 391, _FakeProc(ppid=1, start="sup-start", environ={}))
+    _write_proc_entry(proc_root, 600, _FakeProc(ppid=391, start="gw-start", environ={}))
+    monkeypatch.setattr(bindings, "_process_uid", lambda _pid: os.getuid())
+
+    byte_errors: dict[Path, BaseException] = {
+        proc_root / "391" / "environ": PermissionError(errno.EACCES, "Permission denied"),
+    }
+    real_read_bytes = Path.read_bytes
+
+    def _read_bytes(self: Path) -> bytes:
+        if self in byte_errors:
+            raise byte_errors[self]
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _read_bytes)
+    deeper = _binding_record_with_lineage(
+        tmp_path,
+        600,
+        "gw-start",
+        [
+            bindings.ProcessAncestor(pid=600, processStart="gw-start"),
+            bindings.ProcessAncestor(pid=391, processStart="sup-start"),
+        ],
+    )
+
+    for target_status, self_status in (
+        ("CapPrm:\t0000000000000000\n", "CapEff:\t0000000000000000\n"),
+        ("CapPrm:\t0000000800000000\n", "CapEff:\t0000000800000000\n"),
+        ("CapPrm:\t0000000800000000\n", "CapEff:\t0000000c00000000\n"),
+        ("Name:\tno-cap-line\n", "CapEff:\t0000000000000000\n"),
+        ("CapPrm:\tnot-hex\n", "CapEff:\t0000000000000000\n"),
+        ("CapPrm:\t0x0000000800000000\n", "CapEff:\t0000000000000000\n"),
+        ("CapPrm:\t-1\n", "CapEff:\t0000000000000000\n"),
+        ("CapPrm:\t0000000800000000\nCapPrm:\t0000000800000000\n", "CapEff:\t0000000000000000\n"),
+        ("CapPrm:\t0000000800000000\n", "CapEff:\tbad-hex\n"),
+    ):
+        _write_proc_status(proc_root, 391, target_status)
+        _write_proc_status(proc_root, "self", self_status)
+        res = bindings.check_record_ancestors_for_foreign_seat(deeper, _AGENT_ID)
+        assert res.skipped_ancestors == () and res.unreadable_reason is not None
+
+    # Unreadable /proc/<pid>/status (directory) and non-PermissionError OSError fail closed.
+    (proc_root / "391" / "status").unlink()
+    (proc_root / "391" / "status").mkdir()
+    _write_proc_status(proc_root, "self", "CapEff:\t0000000000000000\n")
+    res_dir = bindings.check_record_ancestors_for_foreign_seat(deeper, _AGENT_ID)
+    assert res_dir.skipped_ancestors == () and res_dir.unreadable_reason is not None
+    (proc_root / "391" / "status").rmdir()
+
+    _write_proc_status(proc_root, 391, "CapPrm:\t0000000800000000\n")
+    byte_errors[proc_root / "391" / "environ"] = OSError(errno.EIO, "I/O error")
+    res_eio = bindings.check_record_ancestors_for_foreign_seat(deeper, _AGENT_ID)
+    assert res_eio.skipped_ancestors == () and res_eio.unreadable_reason is not None
+
+
+def test_check_record_ancestors_fails_closed_on_midcheck_recycle_and_foreign_neighbors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PID recycled between environ and status refuses; foreign neighbors refuse and keep skip."""
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
+    monkeypatch.setattr(bindings, "PROC_ROOT", proc_root)
+    other_seat = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+    _write_proc_entry(proc_root, 391, _FakeProc(ppid=1, start="sup-start", environ={}))
+    _write_proc_entry(proc_root, 600, _FakeProc(ppid=391, start="gw-start", environ={}))
+    _write_proc_status(proc_root, 391, "CapPrm:\t0000000800000000\n")
+    _write_proc_status(proc_root, "self", "CapEff:\t0000000000000000\n")
+    monkeypatch.setattr(bindings, "_process_uid", lambda _pid: os.getuid())
+
+    on_status_read: list[str] = []
+    real_read_bytes = Path.read_bytes
+    real_read_text = Path.read_text
+
+    def _read_bytes(self: Path) -> bytes:
+        if self == proc_root / "391" / "environ":
+            raise PermissionError(errno.EACCES, "Permission denied", str(self))
+        return real_read_bytes(self)
+
+    def _read_text(self: Path, *args: object, **kwargs: object) -> str:
+        text = real_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+        if on_status_read and self == proc_root / "391" / "status":
+            (proc_root / "391" / "stat").write_text(
+                _stat_line(391, ppid=1, start=on_status_read.pop(0)), encoding="utf-8"
+            )
+        return text
+
+    monkeypatch.setattr(Path, "read_bytes", _read_bytes)
+    monkeypatch.setattr(Path, "read_text", _read_text)
+
+    deeper = _binding_record_with_lineage(
+        tmp_path,
+        600,
+        "gw-start",
+        [
+            bindings.ProcessAncestor(pid=600, processStart="gw-start"),
+            bindings.ProcessAncestor(pid=391, processStart="sup-start"),
+        ],
+    )
+    direct = _binding_record_with_lineage(
+        tmp_path,
+        391,
+        "sup-start",
+        [bindings.ProcessAncestor(pid=391, processStart="sup-start")],
+        detached=True,
+    )
+
+    on_status_read.append("recycled-direct")
+    res_recycled_direct = bindings.check_record_ancestors_for_foreign_seat(direct, _AGENT_ID)
+    assert res_recycled_direct.skipped_ancestors == ()
+    assert (
+        res_recycled_direct.unreadable_reason is not None
+        and "recycled" in res_recycled_direct.unreadable_reason
+    )
+    (proc_root / "391" / "stat").write_text(_stat_line(391, ppid=1, start="sup-start"))
+
+    on_status_read.append("recycled-deeper")
+    res_recycled_deeper = bindings.check_record_ancestors_for_foreign_seat(deeper, _AGENT_ID)
+    assert res_recycled_deeper.skipped_ancestors == ()
+    assert res_recycled_deeper.unreadable_reason is not None
+    (proc_root / "391" / "stat").write_text(_stat_line(391, ppid=1, start="sup-start"))
+
+    # Foreign PASEO_AGENT_ID below or above a capability-protected ancestor refuses and keeps skip.
+    _write_proc_entry(
+        proc_root,
+        600,
+        _FakeProc(ppid=391, start="gw-start", environ={"PASEO_AGENT_ID": other_seat}),
+    )
+    below_hit = bindings.check_record_ancestors_for_foreign_seat(deeper, _AGENT_ID)
+    assert below_hit.foreign_ancestors == ((600, other_seat),)
+    assert below_hit.skipped_ancestors == ((391, "capability-protected"),)
+
+    _write_proc_entry(proc_root, 600, _FakeProc(ppid=391, start="gw-start", environ={}))
+    _write_proc_entry(
+        proc_root,
+        200,
+        _FakeProc(ppid=1, start="top-start", environ={"PASEO_AGENT_ID": other_seat}),
+    )
+    above = _binding_record_with_lineage(
+        tmp_path,
+        600,
+        "gw-start",
+        [
+            bindings.ProcessAncestor(pid=600, processStart="gw-start"),
+            bindings.ProcessAncestor(pid=391, processStart="sup-start"),
+            bindings.ProcessAncestor(pid=200, processStart="top-start"),
+        ],
+    )
+    above_hit = bindings.check_record_ancestors_for_foreign_seat(above, _AGENT_ID)
+    assert above_hit.foreign_ancestors == ((200, other_seat),)
+    assert above_hit.skipped_ancestors == ((391, "capability-protected"),)

@@ -28,6 +28,8 @@ logger = logging.getLogger(__name__)
 
 BINDING_ANCESTOR_LIMIT = 8
 PROC_ROOT = Path("/proc")
+CAPABILITY_PROTECTED_SKIP_REASON = "capability-protected"
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 _STAT_PPID_INDEX = 1
 _STAT_STARTTIME_INDEX = 19
 _MCP_SERVER_CMDLINE_MARKERS: tuple[bytes, ...] = (
@@ -291,6 +293,14 @@ class AncestorBindingCheck:
 
     foreign_ancestors: tuple[tuple[int, str], ...] = ()
     unreadable_reason: str | None = None
+    skipped_ancestors: tuple[tuple[int, str], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _AncestorInspection:
+    foreign_hit: tuple[int, str] | None = None
+    unreadable_reason: str | None = None
+    skipped: tuple[int, str] | None = None
 
 
 def _recorded_lineage(record: ServerBindingRecord) -> list[ProcessAncestor]:
@@ -330,17 +340,109 @@ def _paseo_agent_id_from_env(raw_env: bytes) -> str | None:
     return None
 
 
-def _read_same_uid_ancestor_env(pid: int) -> tuple[bytes | None, str | None]:
-    uid = _process_uid(pid)
-    if uid is None or uid != os.getuid():
-        return (None, None)
+def _parse_status_cap_hex(raw: str, field_name: str) -> int | None:
+    prefix = f"{field_name}:"
+    parsed: int | None = None
+    for line in raw.splitlines():
+        if not line.startswith(prefix):
+            continue
+        if parsed is not None:
+            return None
+        value = line[len(prefix) :].strip()
+        if not value or not all(ch in _HEX_DIGITS for ch in value):
+            return None
+        parsed = int(value, 16)
+    return parsed
+
+
+def _process_permitted_caps(pid: int) -> int | None:
     try:
-        return ((PROC_ROOT / str(pid) / "environ").read_bytes(), None)
-    except OSError as error:
-        return (
-            None,
-            f"Could not read /proc/{pid}/environ for same-UID ancestor PID {pid} ({error}).",
+        raw = (PROC_ROOT / str(pid) / "status").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    return _parse_status_cap_hex(raw, "CapPrm")
+
+
+def _reader_effective_caps() -> int | None:
+    try:
+        raw = (PROC_ROOT / "self" / "status").read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return 0
+    except OSError:
+        return None
+    return _parse_status_cap_hex(raw, "CapEff")
+
+
+def _unreadable_ancestor_env_reason(pid: int, error: OSError) -> str:
+    return f"Could not read /proc/{pid}/environ for same-UID ancestor PID {pid} ({error})."
+
+
+def _recycled_parent_reason(pid: int, recorded: str, live: str | None) -> str:
+    return (
+        f"Parent PID {pid} was recycled "
+        f"(recorded processStart={recorded}, live={live}); "
+        "parent identity cannot be verified."
+    )
+
+
+def _classify_eacces_ancestor(
+    ancestor: ProcessAncestor,
+    *,
+    live_start: str,
+    direct_parent_pid: int,
+    error: PermissionError,
+) -> _AncestorInspection:
+    target_cap_prm = _process_permitted_caps(ancestor.pid)
+    # Re-check starttime after reading status so a PID recycled mid-check cannot spoof capabilities.
+    rechecked_start = process_start(ancestor.pid)
+    if rechecked_start != live_start:
+        if ancestor.pid == direct_parent_pid:
+            recorded = ancestor.processStart or live_start
+            return _AncestorInspection(
+                unreadable_reason=_recycled_parent_reason(ancestor.pid, recorded, rechecked_start)
+            )
+        return _AncestorInspection(
+            unreadable_reason=(
+                f"Same-UID ancestor PID {ancestor.pid} changed processStart during capability "
+                f"check (before={live_start}, after={rechecked_start}); "
+                "ancestor identity cannot be verified."
+            )
         )
+    if target_cap_prm is None:
+        return _AncestorInspection(
+            unreadable_reason=_unreadable_ancestor_env_reason(ancestor.pid, error)
+        )
+    reader_cap_eff = _reader_effective_caps()
+    if reader_cap_eff is None or (target_cap_prm & ~reader_cap_eff) == 0:
+        return _AncestorInspection(
+            unreadable_reason=_unreadable_ancestor_env_reason(ancestor.pid, error)
+        )
+    return _AncestorInspection(skipped=(ancestor.pid, CAPABILITY_PROTECTED_SKIP_REASON))
+
+
+def _read_ancestor_env_outcome(
+    ancestor: ProcessAncestor,
+    *,
+    live_start: str,
+    direct_parent_pid: int,
+    agent_id: str,
+) -> _AncestorInspection:
+    try:
+        raw_env = (PROC_ROOT / str(ancestor.pid) / "environ").read_bytes()
+    except PermissionError as error:
+        return _classify_eacces_ancestor(
+            ancestor,
+            live_start=live_start,
+            direct_parent_pid=direct_parent_pid,
+            error=error,
+        )
+    except OSError as error:
+        return _AncestorInspection(
+            unreadable_reason=_unreadable_ancestor_env_reason(ancestor.pid, error)
+        )
+    paseo_id = _paseo_agent_id_from_env(raw_env)
+    hit = (ancestor.pid, paseo_id) if paseo_id is not None and paseo_id != agent_id else None
+    return _AncestorInspection(foreign_hit=hit)
 
 
 def _inspect_recorded_ancestor(
@@ -348,26 +450,24 @@ def _inspect_recorded_ancestor(
     *,
     direct_parent_pid: int,
     agent_id: str,
-) -> tuple[tuple[int, str] | None, str | None]:
+) -> _AncestorInspection:
     # Read live starttime before environ so a recycled PID is never misread as a foreign seat.
     live_start = process_start(ancestor.pid)
     if live_start is None:
-        return (None, None)
+        return _AncestorInspection()
     if ancestor.processStart is not None and live_start != ancestor.processStart:
         reason = (
-            f"Parent PID {ancestor.pid} was recycled "
-            f"(recorded processStart={ancestor.processStart}, live={live_start}); "
-            "parent identity cannot be verified."
+            _recycled_parent_reason(ancestor.pid, ancestor.processStart, live_start)
             if ancestor.pid == direct_parent_pid
             else None
         )
-        return (None, reason)
-    raw_env, unreadable = _read_same_uid_ancestor_env(ancestor.pid)
-    if raw_env is None:
-        return (None, unreadable)
-    paseo_id = _paseo_agent_id_from_env(raw_env)
-    hit = (ancestor.pid, paseo_id) if paseo_id is not None and paseo_id != agent_id else None
-    return (hit, None)
+        return _AncestorInspection(unreadable_reason=reason)
+    uid = _process_uid(ancestor.pid)
+    if uid is None or uid != os.getuid():
+        return _AncestorInspection()
+    return _read_ancestor_env_outcome(
+        ancestor, live_start=live_start, direct_parent_pid=direct_parent_pid, agent_id=agent_id
+    )
 
 
 def check_record_ancestors_for_foreign_seat(
@@ -376,16 +476,20 @@ def check_record_ancestors_for_foreign_seat(
 ) -> AncestorBindingCheck:
     """Inspect ``record``'s recorded ancestors for a foreign ``PASEO_AGENT_ID`` (L80-R2)."""
     foreign: list[tuple[int, str]] = []
+    skipped: list[tuple[int, str]] = []
     unreadable_reason: str | None = None
     for ancestor in _recorded_lineage(record):
-        hit, unreadable = _inspect_recorded_ancestor(
+        outcome = _inspect_recorded_ancestor(
             ancestor, direct_parent_pid=record.parentPid, agent_id=agent_id
         )
-        if hit is not None:
-            foreign.append(hit)
-        elif unreadable is not None and unreadable_reason is None:
-            unreadable_reason = unreadable
+        if outcome.foreign_hit is not None:
+            foreign.append(outcome.foreign_hit)
+        elif outcome.skipped is not None:
+            skipped.append(outcome.skipped)
+        elif outcome.unreadable_reason is not None and unreadable_reason is None:
+            unreadable_reason = outcome.unreadable_reason
     return AncestorBindingCheck(
         foreign_ancestors=tuple(foreign),
         unreadable_reason=unreadable_reason,
+        skipped_ancestors=tuple(skipped),
     )
