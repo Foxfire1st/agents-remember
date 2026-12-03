@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import hashlib
 from collections import Counter
-from collections.abc import Collection, Iterator
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -31,6 +31,7 @@ from agents_remember.models.knowledge_files.anchor_content import (
     blob_lines,
     content_identity,
     range_bytes,
+    range_from_lines,
 )
 from agents_remember.models.knowledge_files.canonical import canonical_text, parse_json
 from agents_remember.models.knowledge_files.documents import LAYOUT_MARKER_PATH
@@ -56,12 +57,48 @@ def git_blob_id(data: bytes) -> str:
 class _WorkingFiles:
     root: Path
     _cache: dict[str, bytes | None] = field(default_factory=dict)
+    _blobs: dict[str, str] = field(default_factory=dict)
+    _lines: dict[str, tuple[bytes, ...]] = field(default_factory=dict)
+    _definitions: dict[str, dict[str, list[extents.Extent]] | None] = field(default_factory=dict)
 
     def read(self, path: str) -> bytes | None:
         if path not in self._cache:
             target = self.root / path
             self._cache[path] = target.read_bytes() if target.is_file() else None
         return self._cache[path]
+
+    def blob_id(self, path: str, data: bytes) -> str:
+        blob = self._blobs.get(path)
+        if blob is None:
+            blob = git_blob_id(data)
+            self._blobs[path] = blob
+        return blob
+
+    def lines(self, path: str, data: bytes) -> tuple[bytes, ...]:
+        cached = self._lines.get(path)
+        if cached is None:
+            cached = tuple(blob_lines(data))
+            self._lines[path] = cached
+        return cached
+
+    def definitions(self, path: str, data: bytes) -> dict[str, list[extents.Extent]] | None:
+        if path not in self._definitions:
+            if grammars.grammar_of(path) is None:
+                self._definitions[path] = None
+            else:
+                self._definitions[path] = extents.definitions(path, extents.source_lines(data))
+        return self._definitions[path]
+
+    def locate_inputs(
+        self, path: str, data: bytes, locator: Any
+    ) -> tuple[tuple[bytes, ...] | None, dict[str, list[extents.Extent]] | None]:
+        kind = locator.get("kind") if isinstance(locator, dict) else None
+        if kind == "symbol":
+            bound = self.definitions(path, data)
+            return (self.lines(path, data) if bound is not None else None), bound
+        if kind == "line_range":
+            return self.lines(path, data), None
+        return None, None
 
 
 @dataclass(frozen=True)
@@ -70,7 +107,14 @@ class _Located:
     scope_uncertain: bool = False
 
 
-def _locate(path: str, data: bytes, locator: dict[str, Any]) -> _Located:
+def _locate(
+    path: str,
+    data: bytes,
+    locator: dict[str, Any],
+    *,
+    lines: Sequence[bytes] | None = None,
+    bound: Mapping[str, list[extents.Extent]] | None = None,
+) -> _Located:
     kind = locator.get("kind")
     if kind == "file":
         return _Located(data)
@@ -79,32 +123,44 @@ def _locate(path: str, data: bytes, locator: dict[str, Any]) -> _Located:
         if grammar is None:
             return _Located(None)
         name = str(locator.get("name", ""))
-        bound = extents.definitions(path, extents.source_lines(data))
-        if grammar == grammars.LEAN and extents.uncertain_lean_scope(name, bound):
+        resolved_bound = (
+            extents.definitions(path, extents.source_lines(data)) if bound is None else bound
+        )
+        if grammar == grammars.LEAN and extents.uncertain_lean_scope(name, resolved_bound):
             return _Located(None, scope_uncertain=True)
-        spans = extents.qualified_spans(name, bound, grammar=grammar)
+        spans = extents.qualified_spans(name, resolved_bound, grammar=grammar)
         if len(spans) != 1:
             return _Located(None)
         start, end = spans[0]
     else:
         start, end = int(locator["start"]), int(locator["end"])
     try:
-        return _Located(range_bytes(data, start, end))
+        located_bytes = (
+            range_bytes(data, start, end) if lines is None else range_from_lines(lines, start, end)
+        )
+        return _Located(located_bytes)
     except RangeOutsideBlobError:
         return _Located(None)
 
 
-def located(path: str, data: bytes, locator: dict[str, Any]) -> bytes | None:
+def located(
+    path: str,
+    data: bytes,
+    locator: dict[str, Any],
+    *,
+    lines: Sequence[bytes] | None = None,
+    bound: Mapping[str, list[extents.Extent]] | None = None,
+) -> bytes | None:
     """The bytes ``locator`` names in ``data``, or ``None`` when it does not resolve."""
 
-    return _locate(path, data, locator).content
+    return _locate(path, data, locator, lines=lines, bound=bound).content
 
 
 def anchor_state(path: str, anchor: dict[str, Any], files: _WorkingFiles) -> str:
     data = files.read(path)
     if data is None:
         return "stale:path-absent"
-    same_blob = git_blob_id(data) == anchor.get("blob")
+    same_blob = files.blob_id(path, data) == anchor.get("blob")
     locator = anchor.get("locator")
     lean_symbol = (
         isinstance(locator, dict)
@@ -113,7 +169,8 @@ def anchor_state(path: str, anchor: dict[str, Any], files: _WorkingFiles) -> str
     )
     if same_blob and not lean_symbol:
         return "current"
-    result = _locate(path, data, anchor["locator"])
+    cached_lines, cached_bound = files.locate_inputs(path, data, locator)
+    result = _locate(path, data, anchor["locator"], lines=cached_lines, bound=cached_bound)
     if result.scope_uncertain:
         return _UNVERIFIABLE
     if same_blob:
@@ -179,7 +236,7 @@ def check_references(
     in ``unreadableSidecars`` and excluded from every count.
     """
 
-    with grammars.repository_language_set_scope(code_root):
+    with grammars.repository_language_set_scope(code_root), extents.definition_scope():
         files = _WorkingFiles(code_root)
         states: Counter[str] = Counter()
         reports: list[dict[str, Any]] = []
@@ -237,7 +294,50 @@ def _reference_report(
     }
 
 
-def refreshed_anchor(path: str, anchor: dict[str, Any], data: bytes) -> dict[str, Any] | None:
+@dataclass(frozen=True)
+class _ResolvedSource:
+    data: bytes
+    blob: str
+    lines: Sequence[bytes] | None = None
+    bound: Mapping[str, list[extents.Extent]] | None = None
+
+
+def _refresh_resolved(
+    path: str,
+    anchor: dict[str, Any],
+    source: _ResolvedSource,
+) -> dict[str, Any] | None:
+    if source.blob == anchor.get("blob"):
+        return None
+    locator = dict(anchor["locator"])
+    found = located(path, source.data, locator, lines=source.lines, bound=source.bound)
+    if found is not None and content_identity(found) == anchor.get("content"):
+        return {**anchor, "blob": source.blob}
+    if locator.get("kind") != "line_range":
+        return None
+    old_length = int(locator["end"]) - int(locator["start"]) + 1
+    split_lines = blob_lines(source.data) if source.lines is None else source.lines
+    matches = [
+        start
+        for start in range(1, len(split_lines) - old_length + 2)
+        if content_identity(b"".join(split_lines[start - 1 : start - 1 + old_length]))
+        == anchor.get("content")
+    ]
+    if len(matches) != 1:
+        return None
+    start = matches[0]
+    moved = {"kind": "line_range", "start": start, "end": start + old_length - 1}
+    return {**anchor, "locator": moved, "blob": source.blob}
+
+
+def refreshed_anchor(
+    path: str,
+    anchor: dict[str, Any],
+    data: bytes,
+    *,
+    lines: Sequence[bytes] | None = None,
+    bound: Mapping[str, list[extents.Extent]] | None = None,
+) -> dict[str, Any] | None:
     """The anchor re-recorded at ``data`` when only mechanical fields moved, else ``None``.
 
     This is the shipped repair rule: :func:`_refresh_document` applies exactly what it returns, and
@@ -246,50 +346,42 @@ def refreshed_anchor(path: str, anchor: dict[str, Any], data: bytes) -> dict[str
     send a mechanically repairable target to judgment (MIK-R198 rule 2).
     """
 
-    blob = git_blob_id(data)
+    return _refresh_resolved(path, anchor, _ResolvedSource(data, git_blob_id(data), lines, bound))
+
+
+def _refresh_target(target: dict[str, Any], own: str | None, files: _WorkingFiles) -> bool:
+    if target.get("kind") not in _ANCHOR_KINDS:
+        return False
+    anchor = target["anchor"]
+    path = anchor.get("path") or own
+    data = files.read(path) if path else None
+    if not path or data is None:
+        return False
+    blob = files.blob_id(path, data)
     if blob == anchor.get("blob"):
-        return None
-    locator = dict(anchor["locator"])
-    found = located(path, data, locator)
-    if found is not None and content_identity(found) == anchor.get("content"):
-        return {**anchor, "blob": blob}
-    if locator.get("kind") != "line_range":
-        return None
-    old_length = int(locator["end"]) - int(locator["start"]) + 1
-    lines = blob_lines(data)
-    matches = [
-        start
-        for start in range(1, len(lines) - old_length + 2)
-        if content_identity(b"".join(lines[start - 1 : start - 1 + old_length]))
-        == anchor.get("content")
-    ]
-    if len(matches) != 1:
-        return None
-    start = matches[0]
-    moved = {"kind": "line_range", "start": start, "end": start + old_length - 1}
-    return {**anchor, "locator": moved, "blob": blob}
+        return False
+    cached_lines, cached_bound = files.locate_inputs(path, data, anchor.get("locator"))
+    updated = _refresh_resolved(
+        path,
+        anchor,
+        _ResolvedSource(data, blob, cached_lines, cached_bound),
+    )
+    if updated is None:
+        return False
+    target["anchor"] = updated
+    return True
 
 
 def _refresh_document(document: dict[str, Any], files: _WorkingFiles) -> int:
     """Re-record the mechanically moved anchors of one sidecar in place; return how many."""
 
     own = document.get("path") if document.get("schema") == "ar-onboarding-file/v1" else None
-    refreshed = 0
-    for reference in document.get("references", {}).values():
-        for target in reference.get("targets", []):
-            if target.get("kind") not in _ANCHOR_KINDS:
-                continue
-            path = target["anchor"].get("path") or own
-            data = files.read(path) if path else None
-            updated = (
-                refreshed_anchor(path, target["anchor"], data)
-                if path and data is not None
-                else None
-            )
-            if updated is not None:
-                target["anchor"] = updated
-                refreshed += 1
-    return refreshed
+    return sum(
+        1
+        for reference in document.get("references", {}).values()
+        for target in reference.get("targets", [])
+        if _refresh_target(target, own, files)
+    )
 
 
 def fix_references(
@@ -315,7 +407,7 @@ def fix_references(
     """
 
     excluded = set(exclude)
-    with grammars.repository_language_set_scope(code_root):
+    with grammars.repository_language_set_scope(code_root), extents.definition_scope():
         files = _WorkingFiles(code_root)
         rewritten: list[str] = []
         unreadable: list[str] = []
