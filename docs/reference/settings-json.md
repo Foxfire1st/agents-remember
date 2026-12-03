@@ -570,9 +570,10 @@ reason.
 repository settings file refuse the load, in `roles` and in `rolesPerLevel`; the message names
 the file and the key. The features are split the same way. `service_tier` and Claude's
 `fast_mode` are speed features: either file and a start (`feature_values` of `role_start`)
-may state them. Codex's `plan_mode`, the feature `auto_accept` of a harness that the host drives
-through the Agent Client Protocol (for Hermes, see [Install for Hermes](../install/hermes.md)) and
-every feature the product does not know bear on permission: only the user settings file and
+may state them. Codex's `plan_mode`, the feature `auto_accept` of a generic Agent Client Protocol
+harness (such as `antigravity-acp` or `opencode`; on Paseo 0.17.4+, Hermes uses
+`mode: "full-access"` instead — see [Install for Hermes](../install/hermes.md)) and every feature
+the product does not know bear on permission: only the user settings file and
 a host profile may state them. The user of a running agent changes its mode in the host's chat;
 no repeated start, settings edit or landing changes it.
 

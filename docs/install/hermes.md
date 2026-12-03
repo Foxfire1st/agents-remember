@@ -23,9 +23,10 @@ the page [Install](README.md) names them for every harness.
 
 ## Role agents on this harness
 
-The host has no built-in host provider for Hermes. It runs Hermes over the Agent Client Protocol
-(ACP) once the settings file, `~/.config/agents-remember/agents-remember-settings.json`, names
-Hermes under `paseoRuntime.providers`. The cold launcher writes that entry itself when the `hermes`
+Paseo 0.17.4 ships a bundled `hermes-provider` plugin with `requiresConfiguration: true`, so
+Hermes is not enabled automatically: the host runs Hermes over the Agent Client Protocol (ACP)
+once the settings file, `~/.config/agents-remember/agents-remember-settings.json`, names Hermes
+under `paseoRuntime.providers`. The cold launcher writes that entry itself when the `hermes`
 command is installed, as part of the one host-install step before it shows the choices. A machine
 whose only harness is Hermes completes the cold first start in the four install steps. The entry it
 writes is:
@@ -54,33 +55,87 @@ No registration in Hermes is needed in any case.
 ## What this harness needs
 
 Each entry says what you see without the setting, the setting with its file and key, and who makes
-it. The entries were checked on Hermes v0.21.7 with the host this build installs, unless an
-entry names another ground under "Checked".
+it. The entries were checked on Hermes v0.23.6 with Paseo 0.17.4 (the host this build installs),
+unless an entry names another ground under "Checked".
 
 The keys of Agents Remember stand in the user settings file. That file can be read-only; the
 [settings reference](../reference/settings-json.md) shows the two commands that open and close it.
 
-- **A role agent on Hermes asks before every file edit.** Hermes advertises `default` as its own
-  default mode and lists the modes its sessions offer. Agents Remember chooses a
-  [permission mode](../concepts.md#permission-mode) this way: use a launcher-chosen mode first;
-  otherwise use the mode named by an applicable host profile, then the mode named by an applicable
-  settings row; if neither applies, use the host-advertised default when the harness's modes are known
-  and the host advertises a default; if no mode applies, send no mode field. Hermes advertises
-  `default`, so on this harness the last step supplies it wherever the modes are known.
-  [Harnesses](../reference/harnesses.md) gives the same rule across harnesses.
-  - Setting: `orchestration.roles.<role>.mode` in the user settings file, for example
-    `"accept_edits"`. The host offers the permission modes that Hermes names for its sessions, and
-    the role launcher's "Role mode override" offers the same ones for the chat it starts. Agents
-    Remember passes a named mode to the host as named.
-    `orchestration.roles.<role>.featureValues.auto_accept` set to `true` lets the host approve the
-    agent's permission prompts.
-  - Who: you state both keys. Agents Remember sends them with the start, so the first turn already
-    runs with them. A repository's settings file that states either key is refused.
-  - Checked: the keys, in the code of Agents Remember; that the modes come from Hermes, in the
-    source of the host this build installs. No agent was started for it.
+- **A role agent on Hermes asks before every file edit.** Under Paseo 0.17.4's bundled
+  `hermes-provider` plugin, Hermes sessions map legacy ACP `default` to the edit-approval default
+  `"ask"` and list the modes the provider offers (`"ask"`, `"workspace_session"`, `"session"`, and
+  `"full-access"`). Agents Remember chooses a [permission mode](../concepts.md#permission-mode)
+  this way: use a launcher-chosen mode first; otherwise use the mode named by an applicable host
+  profile, then the mode named by an applicable settings row; if neither applies, use the
+  host-advertised default when the harness's modes are known and the host advertises a default; if
+  no mode applies, send no mode field. When no higher source sets a mode, the last step supplies
+  the host-advertised default (`"ask"` under Paseo 0.17.4's bundled `hermes-provider`) wherever the
+  modes are known. [Harnesses](../reference/harnesses.md) gives the same rule across harnesses.
+  - Setting: `orchestration.roles.<role>.mode` in the user settings file. Paseo 0.17.4 ships a
+    bundled `hermes-provider` plugin (`requiresConfiguration: true`, so `paseoRuntime.providers.hermes`
+    is still required to enable it) that maps Hermes's legacy ACP session modes (`default`,
+    `accept_edits`, `dont_ask`) to Hermes's `edit_approval_policy` modes (`"ask"`,
+    `"workspace_session"`, `"session"`) and adds `"full-access"` ("Approve tool requests without
+    asking.") in place of generic ACP's `featureValues.auto_accept` toggle. Set `mode` to
+    `"full-access"` to auto-approve tool requests (or `"ask"` / `"workspace_session"` / `"session"`
+    for edit-approval modes), and omit `orchestration.roles.<role>.featureValues.auto_accept` on
+    Hermes: Paseo 0.17.4 advertises `offered: []` for Hermes models (such as
+    `opencode-go:deepseek-v4.1-flash`) and refuses unknown `featureValues` overrides, while generic
+    `"extends": "acp"` harnesses (such as `antigravity-acp` and `opencode`) still use
+    `featureValues.auto_accept`. Agents Remember passes a named mode to the host as named.
+  - Who: you state `mode` in user settings. Agents Remember sends it with the start, so the first
+    turn already runs with it. A repository's settings file that states `mode` or `featureValues`
+    is refused.
+  - Checked: the keys, mode mapping, and feature-override refusal in Agents Remember and Paseo
+    0.17.4 (`builtin-plugins/hermes-provider/server/provider.ts` and `legacy-modes.ts`) with Hermes
+    v0.23.6.
+- **Gateway-owned MCP spawning requires a seat-neutral `hermes-gateway`.** In Hermes v0.23.6,
+  `hermes acp` is a thin viewer over `~/.hermes/gateway.sock`, and the persistent user-level
+  `hermes-gateway` daemon spawns each seat's `agents-remember-task` forwarder outside `hermes acp`'s
+  process subtree. Launch confirmation accepts this when exactly one live attached bound server
+  matches the seat's `(agentId, requestId)` and none of its recorded ancestors carries another
+  seat's `PASEO_AGENT_ID`, recording `ancestryChecked: false` and
+  `ancestrySkippedReason: "external-mcp-spawner"` in the launch receipt. If no gateway is running on
+  a non-systemd host, Hermes's unmanaged auto-spawn inherits the launching seat's `PASEO_AGENT_ID`,
+  which causes subsequent seats to fail launch confirmation with `foreign-binding`.
+  - Setting: run `hermes-gateway` as a seat-neutral pre-started or supervised daemon outside any
+    Paseo seat — for example via `systemd --user` (`hermes-gateway.service`), `launchd`, or an
+    explicit `hermes gateway start` in a plain user shell that carries no `PASEO_AGENT_ID`.
+  - Who: you. If a gateway was accidentally auto-spawned inside a Paseo seat, restart it outside
+    Paseo and start the role again.
+  - Checked: live Hermes v0.23.6 (`hermes-gateway` under `systemd --user` carries zero `PASEO_*`
+    variables; unmanaged `spawn_unmanaged_gateway` inherits `os.environ`) and Agents Remember launch
+    confirmation tests.
+- **Hermes updates can change ACP transport and MCP spawning without notice.** Upgrading Hermes in
+  place can alter how `hermes acp` connects to `hermes-gateway` or prefixes MCP tool names.
+  - Setting: pin your Hermes version rather than auto-updating during active runs, and smoke-test a
+    role start after upgrading.
+  - Who: you.
+  - Checked: Hermes v0.21.7 → v0.23.6 transition.
+- **Long MCP tool names are hash-shortened to 64 characters in Hermes v0.23.6.** Hermes renames
+  editor-injected servers to `editor_agents_remember_task_<8hex>`, producing the 43-character prefix
+  `mcp__editor_agents_remember_task_<8hex>__`. Core coordination tools (`role_message`, `role_start`,
+  `task_doc`, `server_info`) stay at or below 64 characters unclamped. Tools longer than 21
+  characters (12 tools across all role allowlists, including `worktree_closeout_preview` and
+  `worktree_closeout_apply`) clamp to 12 visible characters plus `_<8hex>` (for example
+  `...__worktree_clo_<8hex>`). Dispatch is unaffected because Hermes maps each shortened name back
+  to the original tool, and both closeout tools keep distinct leading descriptions
+  (`Read-only preview` vs `Apply an approved`).
+  - Setting: none.
+  - Who: Agents Remember keeps `agents-remember-task` stable and verifies clamped tool descriptions
+    in tests.
+  - Checked: Hermes v0.23.6 `gateway/session_local_mcp.py` and Agents Remember unit tests.
+- **Session-local MCP tool timeout vs Hermes config timeout.** Hermes v0.23.6's
+  `gateway/session_local_mcp.py` constructs editor-injected MCP sessions with a `tool_timeout=30`
+  default rather than reading `~/.hermes/config.yaml`'s `timeouts.mcp.tool_call` (`300s` default)
+  unless Hermes updates that wiring; long-running tool calls (such as `worktree_sync` or
+  `worktree_closeout_apply`) can time out at the client while continuing on the seat server.
+  - Setting: none in Agents Remember; check the tool-log row or `worktree_status` if a long call
+    times out on the Hermes side.
+  - Who: you / upstream Hermes.
+  - Checked: Hermes v0.23.6 `gateway/session_local_mcp.py` source inspection.
 - **Every inline script asks for approval.** This holds for `python3 -c`, for `node -e`, and for a
-  script or a shell passed as a heredoc. The check is Hermes' own; the host's automatic approval,
-  `featureValues.auto_accept` of the entry above, does not answer it.
+  script or a shell passed as a heredoc. The check is Hermes' own.
   - Setting: `command_allowlist` in `~/.hermes/config.yaml`, with the three entries shown below.
     Hermes reads the list when its process starts, so the list holds for agents started after the
     change.
@@ -134,7 +189,7 @@ The keys of Agents Remember stand in the user settings file. That file can be re
     `agent.reasoning_effort` in `~/.hermes/config.yaml`, not from a role.
   - Who: you.
   - Checked: the refusals, in the code of Agents Remember; the model names and the missing
-    choices, in the list that the host gives for Hermes v0.21.7. No refused start was run.
+    choices, in the list that the host gives for Hermes v0.23.6 with Paseo 0.17.4. No refused start was run.
 - **An agent that waits for its [helpers](../concepts.md#helper), the agents that it started in
   the background, stays idle after they have finished.** Hermes does not wake an agent whose turn
   has ended.

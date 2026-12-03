@@ -3790,3 +3790,102 @@ test("L184-R1-F13: the deferred resume and parent-flush stores have one fleet bu
     );
   });
 });
+
+test("Hermes v0.23.6 editor_agents_remember_task_<8hex> wire names are recognised", async () => {
+  const prefix = "mcp__editor_agents_remember_task_a1b2c3d4__";
+  const parent = { role: "manager", task: "agents-remember/master/01_leaf.json", reportPath: "/p.md" };
+
+  const msgBare = hermesRow(
+    "role_message",
+    { ok: true, status: "accepted", recipientAgentId: "parent" },
+    { exactTitle: true, title: `${prefix}role_message` },
+  );
+  const msgPrefixed = hermesRow(
+    "role_message",
+    { ok: true, status: "accepted", recipientAgentId: "parent" },
+    { exactTitle: true, title: `tool_call: ${prefix}role_message` },
+  );
+  const msgPreview = hermesRow(
+    "role_message",
+    { ok: true, status: "accepted", recipientAgentId: "parent" },
+    { exactTitle: true, title: `${prefix}role_message: Freeze ready` },
+  );
+  const taskDocRow = hermesRow(
+    "task_doc",
+    { ok: true, updated: "step done" },
+    { exactTitle: true, title: `${prefix}task_doc` },
+  );
+  const reviewerId = "0b155c18-78a9-4e37-a007-7bf9ca989dba";
+  const roleStartRow = hermesRow(
+    "role_start",
+    { ok: true, agentId: reviewerId },
+    { exactTitle: true, title: `${prefix}role_start` },
+  );
+
+  for (const row of [msgBare, msgPrefixed, msgPreview]) {
+    assert.equal(recogniseArTool(row), "role_message");
+    assert.equal(turnHasHandoff([row]), true);
+    assert.equal(turnHasReturnToParent([row], "parent", parent), true);
+  }
+  assert.equal(recogniseArTool(taskDocRow), "task_doc");
+  assert.equal(turnHasHandoff([taskDocRow]), true);
+
+  // role_start is never a leaf hand-off, but is recognised as an awaited-agent request.
+  assert.equal(recogniseArTool(roleStartRow), null);
+  assert.equal(turnHasHandoff([roleStartRow]), false);
+  const idleHost = async () => [hostState({ id: "seat" }), hostState({ id: "parent" })];
+  const rows: LogRow[] = [];
+  const tracker = recordingTracker(rows);
+  const sender = makeSender();
+  const clock = fakeClock();
+  const records: Record<string, TurnEndedFacts> = {
+    ...SEAT_RECORDS,
+    [reviewerId]: { role: "reviewer", task: SEAT.task, reportPath: "/r.md" },
+  };
+  await noteTurnEnded(
+    SEAT_AGENT,
+    [
+      { type: "user_message", text: "go on" },
+      roleStartRow,
+      { type: "assistant_message", text: "WAITING FOR reviewer: waiting on review." },
+    ],
+    records,
+    tracker,
+    sender,
+    {
+      outcome: "completed",
+      now: clock.now,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      readHost: idleHost,
+    },
+  );
+  assert.deepEqual(sender.sent, [], "delivered editor-prefixed role_start satisfies awaited-agent wait");
+
+  // Positive control: without the role_start call, WAITING FOR reviewer notifies the parent.
+  const controlTracker = recordingTracker([]);
+  const controlSender = makeSender();
+  const controlClock = fakeClock();
+  await noteTurnEnded(
+    SEAT_AGENT,
+    [
+      { type: "user_message", text: "go on" },
+      { type: "assistant_message", text: "WAITING FOR reviewer: waiting on review." },
+    ],
+    records,
+    controlTracker,
+    controlSender,
+    {
+      outcome: "completed",
+      now: controlClock.now,
+      setTimeout: controlClock.setTimeout,
+      clearTimeout: controlClock.clearTimeout,
+      readHost: idleHost,
+    },
+  );
+  assert.equal(
+    controlSender.sent.filter((sent) => sent.agentId === "parent").length,
+    1,
+    "control without role_start notifies parent of unrequested agent wait",
+  );
+});

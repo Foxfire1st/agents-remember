@@ -42,6 +42,7 @@ from agents_remember.models.role_launch import LaunchExecutionPolicy, LaunchOutc
 from agents_remember.serving.server_bindings import (
     ProcessAncestor,
     ServerBindingRecord,
+    check_record_ancestors_for_foreign_seat,
     harness_root_pids,
     live_server_bindings,
 )
@@ -183,6 +184,59 @@ def _attached(matching: list[ServerBindingRecord]) -> list[ServerBindingRecord]:
     return [r for r in matching if not r.detached]
 
 
+def _evaluate_external_spawner(
+    records: list[ServerBindingRecord],
+    root_pids: tuple[int, ...],
+    agent_id: str,
+    request_id: str,
+    elapsed_ms: int,
+) -> tuple[_SnapshotStatus, BindingConfirmationResult | None]:
+    """Confirm a seat whose tool server is spawned outside its harness subtree (L80-R2)."""
+    attached_matching = _attached([r for r in records if _matches_seat(r, agent_id, request_id)])
+    if not attached_matching:
+        return ("pending", None)
+    if len(attached_matching) >= 2:
+        pids = ", ".join(str(r.pid) for r in attached_matching)
+        return _failed(
+            "multiple-bound-servers",
+            f"Multiple live bound tool servers match seat {agent_id} outside its harness subtree (PIDs: {pids}).",
+            elapsed_ms,
+            root_pids=root_pids,
+        )
+    match = attached_matching[0]
+    ancestor_check = check_record_ancestors_for_foreign_seat(match, agent_id)
+    if ancestor_check.foreign_ancestors:
+        foreign_ids = tuple(dict.fromkeys(fid for _, fid in ancestor_check.foreign_ancestors))
+        ancestors_text = ", ".join(
+            f"PID {pid} (PASEO_AGENT_ID={fid})" for pid, fid in ancestor_check.foreign_ancestors
+        )
+        return _failed(
+            "foreign-binding",
+            f"External tool server PID {match.pid} for seat {agent_id} descends from an ancestor "
+            f"carrying another seat's PASEO_AGENT_ID ({ancestors_text}); a shared daemon launched "
+            "inside another seat may have inherited PASEO_AGENT_ID. Restart the external daemon "
+            "outside any Paseo seat and start the role again.",
+            elapsed_ms,
+            root_pids=root_pids,
+            foreign_ids=foreign_ids,
+        )
+    if ancestor_check.unreadable_reason is not None:
+        return _failed(
+            "unreadable-binding",
+            f"External tool server PID {match.pid} for seat {agent_id} has an unverifiable "
+            f"ancestor chain ({ancestor_check.unreadable_reason}).",
+            elapsed_ms,
+            root_pids=root_pids,
+        )
+    return _confirmed(
+        match.pid,
+        elapsed_ms,
+        ancestry_checked=False,
+        skipped_reason="external-mcp-spawner",
+        root_pids=root_pids,
+    )
+
+
 def _evaluate_under_roots(
     records: list[ServerBindingRecord],
     roots: list[ProcessAncestor],
@@ -196,6 +250,8 @@ def _evaluate_under_roots(
         for r in records
         if not r.detached and r.bindingState in {"bound", "unreadable"} and _under_roots(r, roots)
     ]
+    if not under:
+        return _evaluate_external_spawner(records, root_pids, agent_id, request_id, elapsed_ms)
     unreadable = [r for r in under if r.bindingState == "unreadable"]
     if unreadable:
         reasons = ", ".join(r.unreadableReason or "unreadable binding" for r in unreadable)
@@ -233,6 +289,13 @@ def _evaluate_without_roots(
     attached = _attached(matching)
     if not attached:
         return ("pending", None)
+    if len(attached) >= 2:
+        pids = ", ".join(str(r.pid) for r in attached)
+        return _failed(
+            "multiple-bound-servers",
+            f"Multiple live bound tool servers match seat {agent_id} (PIDs: {pids}).",
+            elapsed_ms,
+        )
     for match in attached:
         if match.parentPid <= 0:
             continue
@@ -259,11 +322,22 @@ def _evaluate_without_roots(
         foreign = [r for r in siblings if r.bindingState == "bound"]
         if foreign:
             foreign_ids = tuple(r.binding.agentId for r in foreign if r.binding is not None)
-            return _failed(
-                "multiple-bound-servers",
-                f"Multiple bound tool servers share parent process {match.parentPid} with seat {agent_id} (foreign bindings: {', '.join(foreign_ids)}).",
-                elapsed_ms,
-                foreign_ids=foreign_ids,
+            # Defer sibling refusal while roots == [] until the poll deadline so a transient tick
+            # before the harness registers PASEO_AGENT_ID hands off to _evaluate_under_roots, while
+            # persistent roots == [] still fails closed at deadline (L80-R2).
+            return (
+                "pending",
+                BindingConfirmationResult(
+                    confirmed=False,
+                    reason="multiple-bound-servers",
+                    detail=(
+                        f"Multiple bound tool servers share parent process {match.parentPid} "
+                        f"with seat {agent_id} (foreign bindings: {', '.join(foreign_ids)})."
+                    ),
+                    wait_ms=elapsed_ms,
+                    ancestry_checked=True,
+                    foreign_agent_ids=foreign_ids,
+                ),
             )
     return _confirmed(
         attached[0].pid,
@@ -327,6 +401,7 @@ def confirm_seat_binding(
     started = time.monotonic()
     deadline = started + max(0.0, budget)
     last_roots: list[ProcessAncestor] | None = None
+    deferred_failure: BindingConfirmationResult | None = None
     while True:
         records = live_server_bindings(config)
         roots = harness_root_pids(agent_id)
@@ -335,8 +410,11 @@ def confirm_seat_binding(
         state, result = _evaluate_snapshot(records, roots, agent_id, request_id, elapsed_ms)
         if state != "pending" and result is not None:
             return result
+        deferred_failure = result if state == "pending" else None
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            if deferred_failure is not None:
+                return replace(deferred_failure, wait_ms=elapsed_ms)
             return _timeout_result(agent_id, elapsed_ms, last_roots)
         time.sleep(min(interval, remaining))
 
