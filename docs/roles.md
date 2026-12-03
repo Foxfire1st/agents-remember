@@ -260,8 +260,11 @@ archiving both attempts if confirmation still fails. Harnesses that spawn the fo
 own process tree confirm with `ancestryChecked: true`; daemon-backed harnesses whose seat-neutral
 external spawner runs outside the harness subtree confirm on an exact-1 live attached match after
 verifying zero foreign-seat ancestor `PASEO_AGENT_ID`, recording
-`ancestrySkippedReason: "external-mcp-spawner"` alongside `ancestrySkippedReason: "proc-unavailable"`
-for hosts without `/proc`.
+`ancestrySkippedReason: "external-mcp-spawner"` (or, on seat creation when a
+discovery-then-disconnect external spawner disconnects its short-lived forwarder and leaves an
+exact-1 live detached seat server outside the harness subtree across a 1.0-second settle window,
+`ancestrySkippedReason: "external-mcp-spawner-detached-seat"`) alongside
+`ancestrySkippedReason: "proc-unavailable"` for hosts without `/proc`.
 
 The product stores this message before it sends the start. Launch files lie in the folder
 `role-launch` of the role agent's report folder. For a role agent of a task, each name begins with
