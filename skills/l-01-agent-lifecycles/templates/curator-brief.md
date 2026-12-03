@@ -74,12 +74,13 @@ Before checking the supplied producer lists, read [the Curator handoff-list cont
 
 ## Knowledge reads
 
-Before authoring, use `knowledge_read` on `agents-remember-task` against `<memory-worktree-path>` with `contractPath: "<enclosure-contract-path>"`:
+On intake, before authoring, call `knowledge_read` directly on `agents-remember-task` with `contractPath: "<enclosure-contract-path>"` (against `<memory-worktree-path>` when a view needs `memoryRoot`):
 
-- `view="impact"` (`files`/`folder`): inspect touched invariants, families, siblings, and standing dependents; compact by default, `compact=false` for full family guarantees and siblings.
-- `view="search"` (`query`, optional `kinds`): check existing records and prior wording before drafting.
-- `view="records"` (`recordIds`, up to 25): read verbatim record statements, conditions, exclusions, and proofs.
-- `view="dependent"` (`staleOnly=true`): compact rows by default for triage; pass `compact=false` when the closeout evidence receipt requires full moved-link and unverifiable rows.
+- `view="curation_bundle"` (`contractPath`): start here for leaf curation. Open the returned `markdownReport` first for compact grouped worklist obligations, inline invariant prose and status, and deduplicated `B..C` diffs; open `report` (lossless JSON) only when a Markdown diff preview is clamped (`> 4096 B`) or full raw anchors and metadata are needed.
+- `view="search"` (`query`, optional `kinds`): check existing records and prior wording before authoring new records.
+- `view="records"` (`recordIds`, up to 25): batch-read verbatim full statements, conditions, exclusions, proofs, timelines, realizations, or out-of-bundle records.
+- `view="dependent"` (`staleOnly=true`): check standing dependents (`curation_bundle` does not evaluate standing dependents); compact rows by default for triage, `compact=false` when closeout evidence receipts require full moved-link and unverifiable rows.
+- `view="impact"` (`files`/`folder`, fallback only): use only when `curation_bundle` returns `incomplete` or refuses, on zero-diff or foundation tasks, or when inspecting out-of-scope `familySiblings` (`compact=false`) or open `weaknesses` on touched files.
 
 ## Routing and handoff
 

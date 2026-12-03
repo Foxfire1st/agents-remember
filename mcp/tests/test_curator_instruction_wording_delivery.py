@@ -554,3 +554,43 @@ class CuratorInstructionWordingDeliveryTests(unittest.TestCase):
                 self.assertEqual("role_message" in tools, role != "bootstrap")
                 self.assertEqual("role_start" in tools, role in STARTERS)
                 self.assertEqual(set(tools) - set(PUBLIC_TOOLS), set())
+
+    def test_curator_instructions_default_to_curation_bundle_within_ceilings(self) -> None:
+        role = role_text("curator")
+        curation = " ".join(read(LIFECYCLE / "operations/curation.md").split())
+        outcome = _compiled_outcome("curator", "curation")
+        self.assertTrue(outcome.ok and outcome.result is not None)
+        assert outcome.result is not None
+        compiled = " ".join(outcome.result.render_instructions().split())
+        for text in (role, curation, compiled):
+            self.assertIn("`knowledge_read` curation_bundle/search/records", text)
+            self.assertNotIn("impact/search/records", text)
+        self.assertIn("batch `recordIds` (up to 25) in `records`, not one ID per call.", role)
+
+        brief = read(LIFECYCLE / "templates/curator-brief.md").split("## Knowledge reads", 1)[1]
+        use_raw = read(LIFECYCLE / "reference/knowledge/use.md")
+        curator_use = use_raw.split("## Curator:", 1)[1].split("## Consolidator:", 1)[0]
+        commands = read(LIFECYCLE / "reference/knowledge/commands.md")
+        worklist = read(LIFECYCLE / "reference/curator/worklist.md")
+        self.assertLessEqual(len(commands.split()), 2750)
+        for text in (brief, curator_use):
+            self.assertLess(text.index('view="curation_bundle"'), text.index('view="impact"'))
+        for text in (brief, use_raw):
+            self.assertNotIn("markdownPath", text)
+            self.assertNotIn("jsonPath", text)
+        expected = (
+            (brief, ("contractPath", "markdownReport", "`report`", 'view="dependent"')),
+            (brief, ("staleOnly=true", "fallback only", "incomplete", "familySiblings")),
+            (brief, ("weaknesses",)),
+            (curator_use, ('view="curation_bundle"', "contractPath", "markdownReport", "`report`")),
+            (curator_use, ("dependent(staleOnly=true)", "compact=false", "incomplete")),
+            (curator_use, ("familySiblings", "weaknesses")),
+            (commands, ("--bundle-dir", "--no-persist", "curation-bundle.{json,md}")),
+            (commands, ("Curator leaf intake starting with `curation_bundle`", "markdownReport")),
+            (commands, ("`report`",)),
+            (worklist, ('knowledge_read(view="curation_bundle", contractPath=...)', "`report`")),
+            (worklist, ("markdownReport", "worklistDigest")),
+        )
+        for text, tokens in expected:
+            for token in tokens:
+                self.assertIn(token, text)

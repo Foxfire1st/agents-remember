@@ -14,6 +14,8 @@ Before correcting a target's rationale or role in a rerun, read [Realization rat
 
 ## Worklist and gate response blocks
 
+For leaf intake, start with `knowledge_read(view="curation_bundle", contractPath=...)` as the prepared single-call reading aid over the leaf worklist. Open the returned `markdownReport` first (falling back to the lossless `report` JSON for clamped diffs over `4096` bytes or full metadata); its `worklistDigest` matches the computed worklist 1:1 without modifying `.git/objects` or persisting `<enclosure>/knowledge-worklist.json`.
+
 Read the persisted worklist and the full memory-quality result in its log together. The bounded Model Context Protocol (MCP) answer names artifacts rather than inlining these blocks. On converted memory, `knowledgeWorklist` summarizes the computed worklist; it is not a verdict that its items are answered. A block is present only when that worklist or gate was computed; an absent block is not a passing judgment or an empty result. Its fields mean:
 
 | Field | Meaning |
