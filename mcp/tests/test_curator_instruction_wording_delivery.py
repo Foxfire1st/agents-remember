@@ -586,8 +586,11 @@ class CuratorInstructionWordingDeliveryTests(unittest.TestCase):
             (curator_use, ("dependent(staleOnly=true)", "compact=false", "incomplete")),
             (curator_use, ("familySiblings", "weaknesses")),
             (commands, ("--bundle-dir", "--no-persist", "curation-bundle.{json,md}")),
+            (commands, ("base/candidate code trees (`B`/`C`)", "captured objects/cache")),
+            (commands, ("paired memory trees (`K_B`/`K_C`)", "`--contract` persists the worklist")),
+            (commands, ("can provision configured runtime/plugin assets",)),
+            (commands, ("defers needed restarts", "`report`")),
             (commands, ("Curator leaf intake starting with `curation_bundle`", "markdownReport")),
-            (commands, ("`report`",)),
             (worklist, ('knowledge_read(view="curation_bundle", contractPath=...)', "`report`")),
             (worklist, ("markdownReport", "worklistDigest")),
         )
