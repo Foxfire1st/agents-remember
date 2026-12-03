@@ -406,6 +406,18 @@ PROCESS_MUTABLE_STATES = (
         "Forget loaded cached grammar instances between test modules.",
     ),
     _row(
+        "memory_quality.style.citations.language_cache",
+        "_select_platform_wheel_cached",
+        "Forget memoized platform wheel selection between test modules.",
+        _clear_cache,
+    ),
+    _row(
+        "memory_quality.style.citations.language_cache",
+        "_supported_platform_tags",
+        "Forget memoized supported platform tags between test modules.",
+        _clear_cache,
+    ),
+    _row(
         "memory_quality.style.citations.language_catalog",
         "load_language_catalog",
         "Forget memoized language catalog lock between test modules.",

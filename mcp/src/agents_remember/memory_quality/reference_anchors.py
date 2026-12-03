@@ -25,7 +25,7 @@ The classes are the requirement's own:
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
@@ -39,8 +39,13 @@ from agents_remember.errors import SourceFileUnavailableError
 if TYPE_CHECKING:
     from agents_remember.memory_quality.knowledge_validator.parsed import SidecarFile
     from agents_remember.memory_quality.knowledge_validator.trees import CodeTree, KnowledgeTree
-from agents_remember.memory_quality.reference_state import git_blob_id, located, refreshed_anchor
-from agents_remember.memory_quality.style.citations import grammars
+from agents_remember.memory_quality.reference_state import (
+    _refresh_resolved,
+    _ResolvedSource,
+    git_blob_id,
+    located,
+)
+from agents_remember.memory_quality.style.citations import extents, grammars
 from agents_remember.models.knowledge_files.anchor_content import (
     blob_lines,
     content_identity,
@@ -142,15 +147,184 @@ def render_locator(locator: dict[str, Any]) -> str:
     return kind
 
 
-def _range_matches(data: bytes, content: str, length: int) -> list[int]:
+def _range_matches(
+    data: bytes,
+    content: str,
+    length: int,
+    *,
+    lines: Sequence[bytes] | None = None,
+) -> list[int]:
     """Every start whose ``length`` lines carry ``content`` (the fixer's own rule, counted)."""
 
-    lines = blob_lines(data)
+    split_lines = blob_lines(data) if lines is None else lines
     return [
         start
-        for start in range(1, len(lines) - length + 2)
-        if content_identity(b"".join(lines[start - 1 : start - 1 + length])) == content
+        for start in range(1, len(split_lines) - length + 2)
+        if content_identity(b"".join(split_lines[start - 1 : start - 1 + length])) == content
     ]
+
+
+@dataclass(frozen=True, slots=True)
+class _AnchorSite:
+    sidecar: str
+    field: str
+    target: AnchorTarget
+    path: str
+
+
+@dataclass(slots=True)
+class _ObservedFile:
+    data: bytes | None = None
+    unavailable_reason: str | None = None
+    blob: str | None = None
+    lines: tuple[bytes, ...] | None = None
+    bound_loaded: bool = False
+    bound: dict[str, list[extents.Extent]] | None = None
+
+
+class _ObservedFileCache:
+    """Strictly per-call local cache for one reference-anchor traversal."""
+
+    def __init__(self, source: CodeTree) -> None:
+        self._source = source
+        self._files: dict[str, _ObservedFile] = {}
+
+    def entry(self, path: str) -> _ObservedFile:
+        cached = self._files.get(path)
+        if cached is not None:
+            return cached
+        try:
+            data = self._source.read(path)
+        except SourceFileUnavailableError as error:
+            entry = _ObservedFile(unavailable_reason=str(error))
+        else:
+            entry = _ObservedFile(data=data)
+        self._files[path] = entry
+        return entry
+
+    def blob_id(self, entry: _ObservedFile) -> str:
+        if entry.blob is None:
+            assert entry.data is not None
+            entry.blob = git_blob_id(entry.data)
+        return entry.blob
+
+    def lines(self, entry: _ObservedFile) -> tuple[bytes, ...]:
+        if entry.lines is None:
+            assert entry.data is not None
+            entry.lines = tuple(blob_lines(entry.data))
+        return entry.lines
+
+    def bound(self, path: str, entry: _ObservedFile) -> dict[str, list[extents.Extent]] | None:
+        if not entry.bound_loaded:
+            entry.bound_loaded = True
+            if entry.data is not None and grammars.grammar_of(path) is not None:
+                entry.bound = extents.definitions(path, extents.source_lines(entry.data))
+        return entry.bound
+
+    def locate_inputs(
+        self, path: str, entry: _ObservedFile, locator: dict[str, Any]
+    ) -> tuple[tuple[bytes, ...] | None, dict[str, list[extents.Extent]] | None]:
+        kind = locator.get("kind")
+        if kind == "symbol":
+            bound = self.bound(path, entry)
+            return (self.lines(entry) if bound is not None else None), bound
+        if kind == "line_range":
+            return self.lines(entry), None
+        return None, None
+
+
+def _repo_root_of(source: CodeTree) -> Path | None:
+    repo_root = getattr(source, "root", None) or getattr(source, "repository", None)
+    return repo_root if isinstance(repo_root, Path) else None
+
+
+def _missing_observation(site: _AnchorSite, state: str, reason: str) -> AnchorObservation:
+    anchor = site.target.anchor
+    rendered = render_locator(anchor.locator.model_dump())
+    return AnchorObservation(
+        site.sidecar,
+        site.field,
+        site.target.kind,
+        site.path,
+        rendered,
+        anchor.blob,
+        None,
+        anchor.content,
+        None,
+        state,
+        REPAIR_JUDGMENT,
+        reason,
+    )
+
+
+def _observe_readable(
+    site: _AnchorSite, entry: _ObservedFile, cache: _ObservedFileCache
+) -> AnchorObservation:
+    """Classify one anchor whose source file is readable, inside an active language/definition scope."""
+
+    anchor = site.target.anchor
+    locator = anchor.locator.model_dump()
+    recorded, recorded_content = anchor.blob, anchor.content
+    rendered = render_locator(locator)
+    data = entry.data
+    assert data is not None
+    actual = cache.blob_id(entry)
+    cached_lines, cached_bound = cache.locate_inputs(site.path, entry, locator)
+    # Full content verification stays mandatory even when actual == recorded so a same-blob anchor
+    # with wrong recorded content is still refused.
+    found = located(site.path, data, locator, lines=cached_lines, bound=cached_bound)
+    actual_content = content_identity(found) if found is not None else None
+    if actual_content == recorded_content:
+        state, repair, reason = (
+            (CURRENT, REPAIR_NONE, "names the paired tree's blob and its recorded content")
+            if actual == recorded
+            else (
+                STALE_BLOB,
+                REPAIR_BLOB,
+                "the located bytes are the recorded content; re-record the blob",
+            )
+        )
+    else:
+        refreshed = _refresh_resolved(
+            site.path,
+            {"blob": recorded, "content": recorded_content, "locator": locator},
+            _ResolvedSource(data, actual, cached_lines, cached_bound),
+        )
+        if refreshed is not None:
+            state, repair, reason = (
+                MOVED_RANGE,
+                REPAIR_RANGE,
+                f"the shipped repair rule re-records it at {render_locator(refreshed['locator'])}",
+            )
+        else:
+            state, reason = _judged(
+                data, locator, recorded_content, found=found, lines=cached_lines
+            )
+            repair = _REPAIRS.get(state, REPAIR_JUDGMENT)
+    return AnchorObservation(
+        site.sidecar,
+        site.field,
+        site.target.kind,
+        site.path,
+        rendered,
+        recorded,
+        actual,
+        recorded_content,
+        actual_content,
+        state,
+        repair,
+        reason,
+    )
+
+
+def _observe_entry(
+    site: _AnchorSite, entry: _ObservedFile, cache: _ObservedFileCache
+) -> AnchorObservation:
+    if entry.unavailable_reason is not None:
+        return _missing_observation(site, "not-indexed", entry.unavailable_reason)
+    if entry.data is None:
+        return _missing_observation(site, STALE_PATH_ABSENT, _PATH_ABSENT_REASON)
+    return _observe_readable(site, entry, cache)
 
 
 def observe(
@@ -165,115 +339,24 @@ def observe(
     -- without ever relabelling uncertainty as a false claim.
     """
 
-    anchor = target.anchor
-    kind = target.kind
-    locator = anchor.locator.model_dump()
-    recorded, recorded_content = anchor.blob, anchor.content
-    try:
-        data = source.read(path)
-    except SourceFileUnavailableError as error:
-        return AnchorObservation(
-            sidecar,
-            field,
-            kind,
-            path,
-            render_locator(locator),
-            recorded,
-            None,
-            recorded_content,
-            None,
-            "not-indexed",
-            REPAIR_JUDGMENT,
-            str(error),
-        )
-    if data is None:
-        return AnchorObservation(
-            sidecar,
-            field,
-            kind,
-            path,
-            render_locator(locator),
-            recorded,
-            None,
-            recorded_content,
-            None,
-            STALE_PATH_ABSENT,
-            REPAIR_JUDGMENT,
-            _PATH_ABSENT_REASON,
-        )
-    actual = git_blob_id(data)
-    repo_root = getattr(source, "root", None) or getattr(source, "repository", None)
-    with grammars.repository_language_set_scope(repo_root if isinstance(repo_root, Path) else None):
-        found = located(path, data, locator)
-        actual_content = content_identity(found) if found is not None else None
-        if actual_content == recorded_content:
-            if actual == recorded:
-                return AnchorObservation(
-                    sidecar,
-                    field,
-                    kind,
-                    path,
-                    render_locator(locator),
-                    recorded,
-                    actual,
-                    recorded_content,
-                    actual_content,
-                    CURRENT,
-                    REPAIR_NONE,
-                    "names the paired tree's blob and its recorded content",
-                )
-            return AnchorObservation(
-                sidecar,
-                field,
-                kind,
-                path,
-                render_locator(locator),
-                recorded,
-                actual,
-                recorded_content,
-                actual_content,
-                STALE_BLOB,
-                REPAIR_BLOB,
-                "the located bytes are the recorded content; re-record the blob",
-            )
-        refreshed = refreshed_anchor(
-            path, {"blob": recorded, "content": recorded_content, "locator": locator}, data
-        )
-    if refreshed is not None:
-        moved = refreshed["locator"]
-        return AnchorObservation(
-            sidecar,
-            field,
-            kind,
-            path,
-            render_locator(locator),
-            recorded,
-            actual,
-            recorded_content,
-            actual_content,
-            MOVED_RANGE,
-            REPAIR_RANGE,
-            f"the shipped repair rule re-records it at {render_locator(moved)}",
-        )
-    state, reason = _judged(data, locator, recorded_content, found=found)
-    return AnchorObservation(
-        sidecar,
-        field,
-        kind,
-        path,
-        render_locator(locator),
-        recorded,
-        actual,
-        recorded_content,
-        actual_content,
-        state,
-        _REPAIRS.get(state, REPAIR_JUDGMENT),
-        reason,
-    )
+    site = _AnchorSite(sidecar, field, target, path)
+    cache = _ObservedFileCache(source)
+    entry = cache.entry(path)
+    if entry.unavailable_reason is not None:
+        return _missing_observation(site, "not-indexed", entry.unavailable_reason)
+    if entry.data is None:
+        return _missing_observation(site, STALE_PATH_ABSENT, _PATH_ABSENT_REASON)
+    with grammars.repository_language_set_scope(_repo_root_of(source)):
+        return _observe_readable(site, entry, cache)
 
 
 def _judged(
-    data: bytes, locator: dict[str, Any], content: str, *, found: bytes | None
+    data: bytes,
+    locator: dict[str, Any],
+    content: str,
+    *,
+    found: bytes | None,
+    lines: Sequence[bytes] | None = None,
 ) -> tuple[str, str]:
     """Name a stale anchor the shipped repair rule refuses (MIK-R198 rule 2)."""
 
@@ -281,7 +364,7 @@ def _judged(
         return STALE_CONTENT, _FILE_CAPTION
     if locator.get("kind") != "line_range":
         return _unlocated(found, "the located bytes differ from the recorded content")
-    return _judged_range(data, locator, content, found=found)
+    return _judged_range(data, locator, content, found=found, lines=lines)
 
 
 def _unlocated(found: bytes | None, reason: str) -> tuple[str, str]:
@@ -291,12 +374,17 @@ def _unlocated(found: bytes | None, reason: str) -> tuple[str, str]:
 
 
 def _judged_range(
-    data: bytes, locator: dict[str, Any], content: str, *, found: bytes | None
+    data: bytes,
+    locator: dict[str, Any],
+    content: str,
+    *,
+    found: bytes | None,
+    lines: Sequence[bytes] | None = None,
 ) -> tuple[str, str]:
     """Name a stale line-range anchor the shipped repair rule refuses."""
 
     length = int(locator["end"]) - int(locator["start"]) + 1
-    matches = _range_matches(data, content, length)
+    matches = _range_matches(data, content, length, lines=lines)
     if len(matches) > 1:
         named = ", ".join(str(start) for start in matches[:5])
         return STALE_AMBIGUOUS, f"{len(matches)} identical same-length ranges (starts {named})"
@@ -332,17 +420,17 @@ def observations_of(
     knowledge tree once instead of once per rule.
     """
 
-    sites: list[tuple[str, str, AnchorTarget, str]] = []
+    sites: list[_AnchorSite] = []
     for sidecar in sidecars:
         own = sidecar.sidecar.path
         for field, target in reference_targets(sidecar):
-            sites.append((sidecar.path, field, target, target.anchor.path or own))
+            sites.append(_AnchorSite(sidecar.path, field, target, target.anchor.path or own))
     prefetch = getattr(source, "prefetch", None)
     if prefetch is not None:
-        prefetch({path for *_, path in sites})
-    return tuple(
-        observe(sidecar, field, target, path, source) for sidecar, field, target, path in sites
-    )
+        prefetch({site.path for site in sites})
+    cache = _ObservedFileCache(source)
+    with grammars.repository_language_set_scope(_repo_root_of(source)), extents.definition_scope():
+        return tuple(_observe_entry(site, cache.entry(site.path), cache) for site in sites)
 
 
 def _sidecars(tree: KnowledgeTree) -> tuple[SidecarFile, ...]:

@@ -9,7 +9,7 @@ Before first/resumed knowledge foundation, read [foundation](../reference/curato
 <!-- ar:roles curator -->
 ## Workflow
 
-Verify writer outputs resolve in `workspace.memoryRoot`. Read `worktree_status`; require readable worklist before ingest; read scoped `knowledge_read` + full `knowledge_diff` before semantic changes. Use `knowledge_read` impact/search/records.
+Verify writer outputs resolve in `workspace.memoryRoot`. Read `worktree_status`; require readable worklist before ingest; read scoped `knowledge_read` + full `knowledge_diff` before semantic changes. Use `knowledge_read` curation_bundle/search/records.
 
 Record staleness known at task intake as the task’s curation work.
 

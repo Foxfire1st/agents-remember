@@ -29,15 +29,16 @@ class RangeOutsideBlobError(ValueError):
 def blob_lines(data: bytes) -> list[bytes]:
     """Return the blob's lines, each keeping its own ``\\n`` (the last one may have none)."""
 
-    lines = data.splitlines(keepends=True)
-    # ``splitlines`` also splits on \r, \v, \f and others; rejoin so only \n ends a line.
-    joined: list[bytes] = []
-    for piece in lines:
-        if joined and not joined[-1].endswith(b"\n"):
-            joined[-1] += piece
-        else:
-            joined.append(piece)
-    return joined
+    if not data:
+        return []
+    parts = data.split(b"\n")
+    if parts[-1] == b"":
+        parts.pop()
+        return [part + b"\n" for part in parts]
+    last = parts.pop()
+    lines = [part + b"\n" for part in parts]
+    lines.append(last)
+    return lines
 
 
 def line_count(data: bytes) -> int:

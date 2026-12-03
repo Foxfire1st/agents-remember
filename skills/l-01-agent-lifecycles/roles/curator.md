@@ -7,7 +7,7 @@ description: "Curator: one fresh session per leaf coherence pass. Reconciles cur
 
 Reconcile one leaf's intent and implementation in one fresh session, update affected memory, and deliver the coherence record.
 
-Leaf task doc only. Open briefs (`read_ar_files`/`context_packet`: `task_context`; `knowledge_read`: `workspace.memoryRoot`). Scope MCP calls with contract (else refresh blocks start); `onboardingRoot`, `dry_run=true`. Use `knowledge_read` impact/search/records before authoring; batch `recordIds` (up to 25) in `records`, not one ID per call. Curate uncommitted freeze (`knowledge_write` `commit: true` writes files, not Git).
+Leaf task doc only. Open briefs (`read_ar_files`/`context_packet`: `task_context`; `knowledge_read`: `workspace.memoryRoot`). Scope MCP calls with contract (else refresh blocks start); `onboardingRoot`, `dry_run=true`. Use `knowledge_read` curation_bundle/search/records before authoring; batch `recordIds` (up to 25) in `records`, not one ID per call. Curate uncommitted freeze (`knowledge_write` `commit: true` writes files, not Git).
 
 <!-- ar:needs producer-list from worker: list-file, freeze-identity, handoff-check-result -->
 <!-- ar:needs producer-list from reviewer: list-file, freeze-identity, handoff-check-result -->

@@ -30,11 +30,12 @@ import zipfile
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Final
 
-from packaging.tags import sys_tags
+from packaging.tags import Tag, sys_tags
 from packaging.utils import InvalidWheelFilename, parse_wheel_filename
 from tree_sitter import LANGUAGE_VERSION, MIN_COMPATIBLE_LANGUAGE_VERSION, Language
 
@@ -70,9 +71,14 @@ def resolve_language_cache_root(override: Path | None = None) -> Path:
     return (state_home / "agents-remember" / "grammars").resolve()
 
 
-def select_platform_wheel(wheels: Sequence[WheelArtifact]) -> WheelArtifact | None:
-    """Pick the highest-priority wheel compatible with the running interpreter and platform."""
-    supported = {tag: priority for priority, tag in enumerate(sys_tags())}
+@cache
+def _supported_platform_tags() -> dict[Tag, int]:
+    return {tag: priority for priority, tag in enumerate(sys_tags())}
+
+
+@cache
+def _select_platform_wheel_cached(wheels: tuple[WheelArtifact, ...]) -> WheelArtifact | None:
+    supported = _supported_platform_tags()
     best: tuple[int, WheelArtifact] | None = None
     for wheel in wheels:
         try:
@@ -86,6 +92,11 @@ def select_platform_wheel(wheels: Sequence[WheelArtifact]) -> WheelArtifact | No
         if best is None or rank < best[0]:
             best = (rank, wheel)
     return None if best is None else best[1]
+
+
+def select_platform_wheel(wheels: Sequence[WheelArtifact]) -> WheelArtifact | None:
+    """Pick the highest-priority wheel compatible with the running interpreter and platform."""
+    return _select_platform_wheel_cached(tuple(wheels))
 
 
 def default_wheel_downloader(url: str) -> bytes:
