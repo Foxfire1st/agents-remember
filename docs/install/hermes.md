@@ -95,7 +95,13 @@ The keys of Agents Remember stand in the user settings file. That file can be re
   process subtree. Launch confirmation accepts this when exactly one live attached bound server
   matches the seat's `(agentId, requestId)` and none of its recorded ancestors carries another
   seat's `PASEO_AGENT_ID`, recording `ancestryChecked: false` and
-  `ancestrySkippedReason: "external-mcp-spawner"` in the launch receipt. If no gateway is running on
+  `ancestrySkippedReason: "external-mcp-spawner"` in the launch receipt. Hermes v0.23.6 also
+  disconnects its short-lived discovery forwarder when `session.create` finishes tool discovery and
+  reconnects on the first turn, leaving the seat's detached seat server (`serve.py`) live outside
+  `hermes acp`'s subtree; on seat creation, when no attached server is present, launch confirmation
+  settles on that exact-1 live detached seat server after a 1.0-second settle window (applying the
+  same foreign-ancestor check) and records `ancestryChecked: false` with
+  `ancestrySkippedReason: "external-mcp-spawner-detached-seat"`. If no gateway is running on
   a non-systemd host, Hermes's unmanaged auto-spawn inherits the launching seat's `PASEO_AGENT_ID`,
   which causes subsequent seats to fail launch confirmation with `foreign-binding`.
   - Setting: run `hermes-gateway` as a seat-neutral pre-started or supervised daemon outside any
