@@ -822,8 +822,13 @@ unreadable bindings. When a seat-neutral external daemon spawns the forwarder ou
 subtree, confirmation requires exactly one live attached matching server and a PID-reuse-safe
 ancestor check showing zero foreign-seat `PASEO_AGENT_ID` (and failing closed on unreadable
 same-UID ancestor environments), recording `ancestryChecked: false` and
-`ancestrySkippedReason: "external-mcp-spawner"`. On hosts without `/proc`, confirmation verifies
-`(agentId, requestId)` without ancestry and records `ancestrySkippedReason: "proc-unavailable"`.
+`ancestrySkippedReason: "external-mcp-spawner"`. On seat creation (never legacy `open-held`), when
+a discovery-then-disconnect external spawner exits its short-lived forwarder before confirmation
+finishes, confirmation settles on an exact-1 live detached seat server outside the harness subtree
+after a 1.0-second settle window (applying the same foreign-ancestor check) and records
+`ancestryChecked: false` with `ancestrySkippedReason: "external-mcp-spawner-detached-seat"`. On
+hosts without `/proc`, confirmation verifies `(agentId, requestId)` without ancestry and records
+`ancestrySkippedReason: "proc-unavailable"`.
 
 ### Messages
 
