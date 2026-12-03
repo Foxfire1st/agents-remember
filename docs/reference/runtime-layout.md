@@ -86,10 +86,17 @@ Each record holds:
 
 Each server and each forwarder removes its own file on normal exit through an idempotent cleanup
 hook. When readers list live binding records, they verify liveness against `pid` and
-`processStart` and unlink records belonging to exited or recycled processes. A role start's
-confirmation of a seat leaves detached records out of its checks of the harness: such a record
-neither confirms the seat nor counts against it, and the seat is confirmed on its forwarder's
-record.
+`processStart` and unlink records belonging to exited or recycled processes. Under direct harness
+roots, on legacy `open-held` re-confirmation, without harness roots, and without `/proc`,
+confirmation leaves detached records out of its checks: detached records under harness roots or
+belonging to other seats neither confirm the seat nor count against it, and the seat confirms on an
+attached forwarder or harness-run server record. On seat creation (`mode="create"`) with non-empty
+harness roots and no attached bound or unreadable record under roots or matching the seat
+externally, confirmation falls back to live detached matching records strictly outside harness
+roots: two or more refuse with `multiple-bound-servers`, a foreign `PASEO_AGENT_ID` or unreadable
+same-UID ancestor refuses immediately (`foreign-binding` or `unreadable-binding`), and an exact-1
+clear record confirms after persisting continuously for 1.0 second (`ancestryChecked: false`,
+`ancestrySkippedReason: "external-mcp-spawner-detached-seat"`).
 
 ## What `runtime_install` writes, removes and leaves
 

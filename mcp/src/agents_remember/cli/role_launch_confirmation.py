@@ -49,6 +49,7 @@ from agents_remember.serving.server_bindings import (
 
 BINDING_CONFIRM_WAIT_S: float = 5.0
 BINDING_CONFIRM_POLL_S: float = 0.1
+DETACHED_SEAT_SETTLE_S: float = 1.0
 BINDING_CONFIRMATION_FAILED_CODE = "binding_confirmation_failed"
 _TEXT_LIMIT = 800
 
@@ -77,6 +78,41 @@ class _RetryState:
     retried: bool = False
 
 
+@dataclass(slots=True)
+class _DetachedSettleState:
+    """Tracks continuous persistence of one detached external seat server across poll ticks."""
+
+    settle_s: float
+    seen: tuple[tuple[int, str | None], float] | None = None
+
+    @classmethod
+    def for_poll(cls, allow: bool, settle_s: float | None) -> _DetachedSettleState | None:
+        budget = DETACHED_SEAT_SETTLE_S if settle_s is None else settle_s
+        return cls(settle_s=max(0.0, budget)) if allow else None
+
+    def reset(self) -> None:
+        self.seen = None
+
+    def observe(self, record: ServerBindingRecord, now: float) -> bool:
+        key = (record.pid, record.processStart)
+        if self.seen is None or self.seen[0] != key:
+            self.seen = (key, now)
+        return (now - self.seen[1]) >= self.settle_s
+
+
+@dataclass(frozen=True, slots=True)
+class _SnapshotContext:
+    agent_id: str
+    request_id: str
+    elapsed_ms: int
+    now: float
+    detached_settle: _DetachedSettleState | None = None
+
+    def reset_detached(self) -> None:
+        if self.detached_settle is not None:
+            self.detached_settle.reset()
+
+
 @dataclass(frozen=True, slots=True)
 class _AttemptContext:
     config: McpRuntimeConfig
@@ -86,6 +122,7 @@ class _AttemptContext:
     predecessor_settled: bool
     workspace_preparation: str | None
     on_retry_agent: Callable[[str], Any] | None
+    allow_detached_external: bool = False
 
 
 def confirmation_skip_reason(call: dict[str, Any]) -> str | None:
@@ -184,27 +221,12 @@ def _attached(matching: list[ServerBindingRecord]) -> list[ServerBindingRecord]:
     return [r for r in matching if not r.detached]
 
 
-def _evaluate_external_spawner(
-    records: list[ServerBindingRecord],
+def _check_external_ancestors(
+    match: ServerBindingRecord,
+    snap: _SnapshotContext,
     root_pids: tuple[int, ...],
-    agent_id: str,
-    request_id: str,
-    elapsed_ms: int,
-) -> tuple[_SnapshotStatus, BindingConfirmationResult | None]:
-    """Confirm a seat whose tool server is spawned outside its harness subtree (L80-R2)."""
-    attached_matching = _attached([r for r in records if _matches_seat(r, agent_id, request_id)])
-    if not attached_matching:
-        return ("pending", None)
-    if len(attached_matching) >= 2:
-        pids = ", ".join(str(r.pid) for r in attached_matching)
-        return _failed(
-            "multiple-bound-servers",
-            f"Multiple live bound tool servers match seat {agent_id} outside its harness subtree (PIDs: {pids}).",
-            elapsed_ms,
-            root_pids=root_pids,
-        )
-    match = attached_matching[0]
-    ancestor_check = check_record_ancestors_for_foreign_seat(match, agent_id)
+) -> tuple[_SnapshotStatus, BindingConfirmationResult] | None:
+    ancestor_check = check_record_ancestors_for_foreign_seat(match, snap.agent_id)
     if ancestor_check.foreign_ancestors:
         foreign_ids = tuple(dict.fromkeys(fid for _, fid in ancestor_check.foreign_ancestors))
         ancestors_text = ", ".join(
@@ -212,37 +234,85 @@ def _evaluate_external_spawner(
         )
         return _failed(
             "foreign-binding",
-            f"External tool server PID {match.pid} for seat {agent_id} descends from an ancestor "
-            f"carrying another seat's PASEO_AGENT_ID ({ancestors_text}); a shared daemon launched "
-            "inside another seat may have inherited PASEO_AGENT_ID. Restart the external daemon "
-            "outside any Paseo seat and start the role again.",
-            elapsed_ms,
+            f"External tool server PID {match.pid} for seat {snap.agent_id} descends from an "
+            f"ancestor carrying another seat's PASEO_AGENT_ID ({ancestors_text}); a shared daemon "
+            "launched inside another seat may have inherited PASEO_AGENT_ID. Restart the external "
+            "daemon outside any Paseo seat and start the role again.",
+            snap.elapsed_ms,
             root_pids=root_pids,
             foreign_ids=foreign_ids,
         )
     if ancestor_check.unreadable_reason is not None:
         return _failed(
             "unreadable-binding",
-            f"External tool server PID {match.pid} for seat {agent_id} has an unverifiable "
+            f"External tool server PID {match.pid} for seat {snap.agent_id} has an unverifiable "
             f"ancestor chain ({ancestor_check.unreadable_reason}).",
-            elapsed_ms,
+            snap.elapsed_ms,
             root_pids=root_pids,
         )
+    return None
+
+
+def _confirm_single_external(
+    candidates: list[ServerBindingRecord],
+    snap: _SnapshotContext,
+    root_pids: tuple[int, ...],
+    *,
+    detached: bool,
+) -> tuple[_SnapshotStatus, BindingConfirmationResult | None]:
+    if len(candidates) >= 2:
+        snap.reset_detached()
+        pids = ", ".join(str(r.pid) for r in candidates)
+        kind = "detached bound" if detached else "bound"
+        return _failed(
+            "multiple-bound-servers",
+            f"Multiple live {kind} tool servers match seat {snap.agent_id} outside its harness subtree (PIDs: {pids}).",
+            snap.elapsed_ms,
+            root_pids=root_pids,
+        )
+    match = candidates[0]
+    if failure := _check_external_ancestors(match, snap, root_pids):
+        snap.reset_detached()
+        return failure
+    if detached and (
+        snap.detached_settle is None or not snap.detached_settle.observe(match, snap.now)
+    ):
+        return ("pending", None)
+    skipped = "external-mcp-spawner-detached-seat" if detached else "external-mcp-spawner"
     return _confirmed(
         match.pid,
-        elapsed_ms,
+        snap.elapsed_ms,
         ancestry_checked=False,
-        skipped_reason="external-mcp-spawner",
+        skipped_reason=skipped,
         root_pids=root_pids,
     )
+
+
+def _evaluate_external_spawner(
+    records: list[ServerBindingRecord],
+    roots: list[ProcessAncestor],
+    root_pids: tuple[int, ...],
+    snap: _SnapshotContext,
+) -> tuple[_SnapshotStatus, BindingConfirmationResult | None]:
+    """Confirm a seat whose tool server is spawned outside its harness subtree (L80-R2, L81-R2)."""
+    matching = [r for r in records if _matches_seat(r, snap.agent_id, snap.request_id)]
+    attached = _attached(matching)
+    if attached:
+        snap.reset_detached()
+        return _confirm_single_external(attached, snap, root_pids, detached=False)
+    if snap.detached_settle is None:
+        return ("pending", None)
+    detached_external = [r for r in matching if r.detached and not _under_roots(r, roots)]
+    if not detached_external:
+        snap.reset_detached()
+        return ("pending", None)
+    return _confirm_single_external(detached_external, snap, root_pids, detached=True)
 
 
 def _evaluate_under_roots(
     records: list[ServerBindingRecord],
     roots: list[ProcessAncestor],
-    agent_id: str,
-    request_id: str,
-    elapsed_ms: int,
+    snap: _SnapshotContext,
 ) -> tuple[_SnapshotStatus, BindingConfirmationResult | None]:
     root_pids = tuple(root.pid for root in roots)
     under = [
@@ -251,40 +321,43 @@ def _evaluate_under_roots(
         if not r.detached and r.bindingState in {"bound", "unreadable"} and _under_roots(r, roots)
     ]
     if not under:
-        return _evaluate_external_spawner(records, root_pids, agent_id, request_id, elapsed_ms)
+        return _evaluate_external_spawner(records, roots, root_pids, snap)
+    snap.reset_detached()
     unreadable = [r for r in under if r.bindingState == "unreadable"]
     if unreadable:
         reasons = ", ".join(r.unreadableReason or "unreadable binding" for r in unreadable)
         return _failed(
             "unreadable-binding",
-            f"Seat {agent_id}'s harness runs a tool server with an unreadable binding ({reasons}).",
-            elapsed_ms,
+            f"Seat {snap.agent_id}'s harness runs a tool server with an unreadable binding ({reasons}).",
+            snap.elapsed_ms,
             root_pids=root_pids,
         )
-    own = [r for r in under if _matches_seat(r, agent_id, request_id)]
+    own = [r for r in under if _matches_seat(r, snap.agent_id, snap.request_id)]
     foreign = [
-        r for r in under if r.bindingState == "bound" and not _matches_seat(r, agent_id, request_id)
+        r
+        for r in under
+        if r.bindingState == "bound" and not _matches_seat(r, snap.agent_id, snap.request_id)
     ]
     if foreign:
         foreign_ids = tuple(r.binding.agentId for r in foreign if r.binding is not None)
         reason = "multiple-bound-servers" if own else "foreign-binding"
         detail = (
-            f"Multiple bound tool servers run under seat {agent_id}'s harness (foreign bindings: {', '.join(foreign_ids)})."
+            f"Multiple bound tool servers run under seat {snap.agent_id}'s harness (foreign bindings: {', '.join(foreign_ids)})."
             if own
-            else f"Seat {agent_id}'s harness runs a tool server bound to another seat ({', '.join(foreign_ids)})."
+            else f"Seat {snap.agent_id}'s harness runs a tool server bound to another seat ({', '.join(foreign_ids)})."
         )
-        return _failed(reason, detail, elapsed_ms, root_pids=root_pids, foreign_ids=foreign_ids)
+        return _failed(
+            reason, detail, snap.elapsed_ms, root_pids=root_pids, foreign_ids=foreign_ids
+        )
     if own:
-        return _confirmed(own[0].pid, elapsed_ms, ancestry_checked=True, root_pids=root_pids)
+        return _confirmed(own[0].pid, snap.elapsed_ms, ancestry_checked=True, root_pids=root_pids)
     return ("pending", None)
 
 
 def _evaluate_without_roots(
     records: list[ServerBindingRecord],
     matching: list[ServerBindingRecord],
-    agent_id: str,
-    request_id: str,
-    elapsed_ms: int,
+    snap: _SnapshotContext,
 ) -> tuple[_SnapshotStatus, BindingConfirmationResult | None]:
     attached = _attached(matching)
     if not attached:
@@ -293,8 +366,8 @@ def _evaluate_without_roots(
         pids = ", ".join(str(r.pid) for r in attached)
         return _failed(
             "multiple-bound-servers",
-            f"Multiple live bound tool servers match seat {agent_id} (PIDs: {pids}).",
-            elapsed_ms,
+            f"Multiple live bound tool servers match seat {snap.agent_id} (PIDs: {pids}).",
+            snap.elapsed_ms,
         )
     for match in attached:
         if match.parentPid <= 0:
@@ -306,7 +379,7 @@ def _evaluate_without_roots(
             if not r.detached
             and r.bindingState in {"bound", "unreadable"}
             and r.parentPid > 0
-            and not _matches_seat(r, agent_id, request_id)
+            and not _matches_seat(r, snap.agent_id, snap.request_id)
             and _same_process(
                 ProcessAncestor(pid=r.parentPid, processStart=r.parentProcessStart), parent
             )
@@ -316,8 +389,8 @@ def _evaluate_without_roots(
             reasons = ", ".join(r.unreadableReason or "unreadable binding" for r in unreadable)
             return _failed(
                 "unreadable-binding",
-                f"Seat {agent_id}'s parent process {match.parentPid} hosts an unreadable binding ({reasons}).",
-                elapsed_ms,
+                f"Seat {snap.agent_id}'s parent process {match.parentPid} hosts an unreadable binding ({reasons}).",
+                snap.elapsed_ms,
             )
         foreign = [r for r in siblings if r.bindingState == "bound"]
         if foreign:
@@ -332,16 +405,16 @@ def _evaluate_without_roots(
                     reason="multiple-bound-servers",
                     detail=(
                         f"Multiple bound tool servers share parent process {match.parentPid} "
-                        f"with seat {agent_id} (foreign bindings: {', '.join(foreign_ids)})."
+                        f"with seat {snap.agent_id} (foreign bindings: {', '.join(foreign_ids)})."
                     ),
-                    wait_ms=elapsed_ms,
+                    wait_ms=snap.elapsed_ms,
                     ancestry_checked=True,
                     foreign_agent_ids=foreign_ids,
                 ),
             )
     return _confirmed(
         attached[0].pid,
-        elapsed_ms,
+        snap.elapsed_ms,
         ancestry_checked=False,
         skipped_reason="harness-root-not-found",
     )
@@ -350,21 +423,23 @@ def _evaluate_without_roots(
 def _evaluate_snapshot(
     records: list[ServerBindingRecord],
     roots: list[ProcessAncestor] | None,
-    agent_id: str,
-    request_id: str,
-    elapsed_ms: int,
+    snap: _SnapshotContext,
 ) -> tuple[_SnapshotStatus, BindingConfirmationResult | None]:
-    matching = [r for r in records if _matches_seat(r, agent_id, request_id)]
+    if roots:
+        return _evaluate_under_roots(records, roots, snap)
+    snap.reset_detached()
+    matching = [r for r in records if _matches_seat(r, snap.agent_id, snap.request_id)]
     if roots is None:
         attached = _attached(matching)
         if not attached:
             return ("pending", None)
         return _confirmed(
-            attached[0].pid, elapsed_ms, ancestry_checked=False, skipped_reason="proc-unavailable"
+            attached[0].pid,
+            snap.elapsed_ms,
+            ancestry_checked=False,
+            skipped_reason="proc-unavailable",
         )
-    if roots:
-        return _evaluate_under_roots(records, roots, agent_id, request_id, elapsed_ms)
-    return _evaluate_without_roots(records, matching, agent_id, request_id, elapsed_ms)
+    return _evaluate_without_roots(records, matching, snap)
 
 
 def _timeout_result(
@@ -387,13 +462,15 @@ def _timeout_result(
     )
 
 
-def confirm_seat_binding(
+def confirm_seat_binding(  # noqa: PLR0913 -- optional keyword parameters extend the existing public confirmation signature
     config: McpRuntimeConfig,
     agent_id: str,
     request_id: str,
     *,
     wait_s: float | None = None,
     poll_s: float | None = None,
+    allow_detached_external: bool = False,
+    detached_settle_s: float | None = None,
 ) -> BindingConfirmationResult:
     """Poll live server binding records until ``(agent_id, request_id)`` is confirmed or fails."""
     budget = BINDING_CONFIRM_WAIT_S if wait_s is None else wait_s
@@ -402,12 +479,15 @@ def confirm_seat_binding(
     deadline = started + max(0.0, budget)
     last_roots: list[ProcessAncestor] | None = None
     deferred_failure: BindingConfirmationResult | None = None
+    detached_settle = _DetachedSettleState.for_poll(allow_detached_external, detached_settle_s)
     while True:
         records = live_server_bindings(config)
         roots = harness_root_pids(agent_id)
         last_roots = roots
-        elapsed_ms = round((time.monotonic() - started) * 1000)
-        state, result = _evaluate_snapshot(records, roots, agent_id, request_id, elapsed_ms)
+        now = time.monotonic()
+        elapsed_ms = round((now - started) * 1000)
+        snap = _SnapshotContext(agent_id, request_id, elapsed_ms, now, detached_settle)
+        state, result = _evaluate_snapshot(records, roots, snap)
         if state != "pending" and result is not None:
             return result
         deferred_failure = result if state == "pending" else None
@@ -598,7 +678,12 @@ def _create_confirm_and_send(
             ),
             None,
         )
-    result = confirm_seat_binding(ctx.config, current_agent_id, ctx.request_id)
+    result = confirm_seat_binding(
+        ctx.config,
+        current_agent_id,
+        ctx.request_id,
+        allow_detached_external=ctx.allow_detached_external,
+    )
     if not result.confirmed:
         return (None, result)
     confirmation = _confirmation_record(
@@ -699,6 +784,7 @@ def execute_confirmed_launch(
         predecessor_settled=request.predecessor_settled,
         workspace_preparation=request.workspace_preparation,
         on_retry_agent=request.execution.on_retry_agent,
+        allow_detached_external=request.execution.mode == "create",
     )
     if request.execution.mode == "open-held":
         first_result = confirm_seat_binding(config, agent_id, ctx.request_id)

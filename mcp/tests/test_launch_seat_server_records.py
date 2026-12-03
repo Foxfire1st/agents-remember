@@ -23,7 +23,12 @@ from agents_remember.application.agent_binding import (
     TOOL_SERVER_NAME,
 )
 from agents_remember.cli import role_launch_confirmation
-from agents_remember.cli.role_launch_confirmation import confirm_seat_binding
+from agents_remember.cli.role_launch_confirmation import (
+    confirm_seat_binding,
+    execute_confirmed_launch,
+)
+from agents_remember.models.host.port import SeatCreationContext
+from agents_remember.models.role_launch import LaunchExecutionPolicy, LaunchOutcome
 from agents_remember.serving import server_bindings
 from agents_remember.serving.server_bindings import ProcessAncestor
 from test_launch_identity_confirmation import (
@@ -671,3 +676,303 @@ class TestExternalSpawnerConfirmation(_LaunchFixture):
         self.assertEqual(confirmation["foreignAgentIds"], [other_seat])
         self.assertIn(str(gw_pid), public["detail"])
         self.assertIn("PASEO_AGENT_ID", public["detail"])
+
+
+class _OpenHeldSeatsStub:
+    """Minimal SeatCreation double proving open-held retries once and never confirms detached."""
+
+    def __init__(self, on_create_unopened: Any) -> None:
+        self.created, self.archived, self.opened = [], [], []
+        self._on_create_unopened = on_create_unopened
+
+    def create(self, call: Any) -> LaunchOutcome:
+        raise AssertionError(f"unexpected direct create: {call}")
+
+    def create_unopened(self, call: Any) -> LaunchOutcome:
+        aid = str(call["agent"]["agentId"])
+        self.created.append(aid)
+        self._on_create_unopened(aid, str(call["agent"]["labels"]["ar.request-id"]))
+        return LaunchOutcome(kind="created", execution={"agentId": aid})
+
+    def open_confirmed(self, call: Any) -> LaunchOutcome:
+        aid = str(call["agent"]["agentId"])
+        self.opened.append(aid)
+        return LaunchOutcome(kind="created", execution={"agentId": aid})
+
+    def archive(self, agent_id: str) -> None:
+        self.archived.append(agent_id)
+
+
+class TestDetachedExternalSpawnerConfirmation(_LaunchFixture):
+    """L81-R2: create-only, outside-roots, settled detached seat-server fallback."""
+
+    def _seed_external(
+        self, seat_id: str, gw_pid: int, viewer_pid: int, gw_env: bytes = b"PATH=/usr/bin\x00"
+    ) -> list[ProcessAncestor]:
+        proc_root = self.root / "fake-proc"
+        self.replace(server_bindings, "PROC_ROOT", proc_root)
+        _write_fake_proc(
+            proc_root,
+            {
+                gw_pid: (1, "gw-start", gw_env, b"external-daemon"),
+                viewer_pid: (1, "v-start", f"PASEO_AGENT_ID={seat_id}\x00".encode(), b"acp-viewer"),
+            },
+        )
+        return [ProcessAncestor(pid=gw_pid, processStart="gw-start")]
+
+    def _write_rec(
+        self, name: str, pid: int, seat_req: tuple[str, str], anc: list[ProcessAncestor], **kw: Any
+    ) -> Any:
+        return _write_binding_file(
+            self.config,
+            name,
+            pid=pid,
+            proc_start=f"start-{pid}",
+            parent_pid=anc[0].pid,
+            parent_start=anc[0].processStart,
+            ancestors=anc,
+            agent_id=seat_req[0],
+            request_id=seat_req[1],
+            detached=kw.get("detached", True),
+        )
+
+    def _confirm(self, seat_id: str, req_id: str, **kw: Any) -> Any:
+        kw.setdefault("wait_s", 0.3)
+        kw.setdefault("poll_s", 0.01)
+        kw.setdefault("allow_detached_external", True)
+        kw.setdefault("detached_settle_s", 0.04)
+        return confirm_seat_binding(self.config, seat_id, req_id, **kw)
+
+    def _run_with_tick2(self, seat_id: str, req_id: str, add_on_tick2: Any) -> Any:
+        real_live = role_launch_confirmation.live_server_bindings
+        ticks = 0
+
+        def on_tick(cfg: Any) -> Any:
+            nonlocal ticks
+            ticks += 1
+            if ticks == 2:
+                add_on_tick2()
+            return real_live(cfg)
+
+        with patch.object(role_launch_confirmation, "live_server_bindings", side_effect=on_tick):
+            res = self._confirm(seat_id, req_id, wait_s=0.5, detached_settle_s=0.2)
+        self.assertEqual(ticks, 2)
+        return res
+
+    def test_detached_external_fallback_confirms_after_settle_window(self) -> None:
+        seat_id, req_id, other_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        det_pid, other_det = _live_pids(self, 2)
+        gw_anc = self._seed_external(seat_id, 61100, 61101)
+        self._write_rec("own-det.json", det_pid, (seat_id, req_id), gw_anc)
+        self._write_rec("other-det.json", other_det, (other_id, str(uuid.uuid4())), gw_anc)
+        res = self._confirm(seat_id, req_id)
+        self.assertEqual(
+            (res.confirmed, res.ancestry_checked, res.ancestry_skipped_reason, res.server_pid),
+            (True, False, "external-mcp-spawner-detached-seat", det_pid),
+        )
+        self.assertEqual(res.harness_root_pids, (61101,))
+        self.assertGreaterEqual(res.wait_ms, 35)
+
+    def test_attached_forwarder_under_roots_wins_before_settle_window(self) -> None:
+        seat_id, req_id = str(uuid.uuid4()), str(uuid.uuid4())
+        det_pid, fwd_pid = _live_pids(self, 2)
+        gw_anc = self._seed_external(seat_id, 61200, 61201)
+        root_anc = [ProcessAncestor(pid=61201, processStart="v-start")]
+        self._write_rec("det.json", det_pid, (seat_id, req_id), gw_anc)
+        res = self._run_with_tick2(
+            seat_id,
+            req_id,
+            lambda: self._write_rec(
+                "fwd.json", fwd_pid, (seat_id, req_id), root_anc, detached=False
+            ),
+        )
+        self.assertEqual(
+            (res.confirmed, res.ancestry_checked, res.ancestry_skipped_reason, res.server_pid),
+            (True, True, None, fwd_pid),
+        )
+        self.assertEqual(res.harness_root_pids, (61201,))
+
+    def test_attached_external_forwarder_wins_before_settle_window(self) -> None:
+        seat_id, req_id = str(uuid.uuid4()), str(uuid.uuid4())
+        det_pid, fwd_pid = _live_pids(self, 2)
+        gw_anc = self._seed_external(seat_id, 61300, 61301)
+        self._write_rec("det.json", det_pid, (seat_id, req_id), gw_anc)
+        res = self._run_with_tick2(
+            seat_id,
+            req_id,
+            lambda: self._write_rec("fwd.json", fwd_pid, (seat_id, req_id), gw_anc, detached=False),
+        )
+        self.assertEqual(
+            (res.confirmed, res.ancestry_checked, res.ancestry_skipped_reason, res.server_pid),
+            (True, False, "external-mcp-spawner", fwd_pid),
+        )
+
+    def test_direct_harness_foreign_binding_during_settle_window_refuses_immediately(self) -> None:
+        seat_id, req_id, foreign_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        det_pid, bad_pid = _live_pids(self, 2)
+        gw_anc = self._seed_external(seat_id, 61400, 61401)
+        root_anc = [ProcessAncestor(pid=61401, processStart="v-start")]
+        self._write_rec("det.json", det_pid, (seat_id, req_id), gw_anc)
+        res = self._run_with_tick2(
+            seat_id,
+            req_id,
+            lambda: self._write_rec(
+                "foreign.json", bad_pid, (foreign_id, str(uuid.uuid4())), root_anc, detached=False
+            ),
+        )
+        self.assertEqual(
+            (res.confirmed, res.reason, res.ancestry_checked, res.foreign_agent_ids),
+            (False, "foreign-binding", True, (foreign_id,)),
+        )
+
+    def test_disappearing_detached_server_resets_settle_timer_and_times_out(self) -> None:
+        seat_id, req_id = str(uuid.uuid4()), str(uuid.uuid4())
+        (det_pid,) = _live_pids(self, 1)
+        gw_anc = self._seed_external(seat_id, 61500, 61501)
+        det_path = self._write_rec("det.json", det_pid, (seat_id, req_id), gw_anc)
+        real_live = role_launch_confirmation.live_server_bindings
+        clock = iter([0.0, 0.0, 0.0, 0.6, 0.6, 0.7, 0.7, 1.2, 1.2])
+        ticks = 0
+
+        def on_tick(cfg: Any) -> Any:
+            nonlocal ticks
+            ticks += 1
+            if ticks == 2:
+                det_path.unlink()
+            elif ticks == 3:
+                self._write_rec("det.json", det_pid, (seat_id, req_id), gw_anc)
+            return real_live(cfg)
+
+        with (
+            patch.object(role_launch_confirmation, "live_server_bindings", side_effect=on_tick),
+            patch.object(role_launch_confirmation.time, "monotonic", side_effect=clock),
+            patch.object(role_launch_confirmation.time, "sleep"),
+        ):
+            res = self._confirm(seat_id, req_id, wait_s=1.2, poll_s=0.1, detached_settle_s=1.0)
+        self.assertEqual((res.confirmed, res.reason), (False, "binding-not-registered"))
+
+    def test_open_held_mode_never_confirms_on_detached_record_and_retries_once(self) -> None:
+        seat_id, req_id = str(uuid.uuid4()), str(uuid.uuid4())
+        (det_pid,) = _live_pids(self, 1)
+        gw_anc = self._seed_external(seat_id, 61600, 61601)
+        self._write_rec("det-1.json", det_pid, (seat_id, req_id), gw_anc)
+        self.replace(role_launch_confirmation, "DETACHED_SEAT_SETTLE_S", 0.0)
+        direct = confirm_seat_binding(self.config, seat_id, req_id, wait_s=0.04, poll_s=0.01)
+        self.assertEqual((direct.confirmed, direct.reason), (False, "binding-not-registered"))
+
+        def on_retry(aid: str, rid: str) -> None:
+            self._write_rec(
+                "det-2.json", det_pid, (aid, rid), self._seed_external(aid, 61600, 61602)
+            )
+
+        seats = _OpenHeldSeatsStub(on_retry)
+        call: dict[str, Any] = {
+            "agent": {
+                "agentId": seat_id,
+                "provider": "codex",
+                "idempotencyKey": f"ar-role-launch:{req_id}",
+                "labels": {"ar.request-id": req_id},
+                "prompt": "Open held seat.",
+                "mcpServers": {
+                    TOOL_SERVER_NAME: {
+                        "type": "stdio",
+                        "command": "/usr/bin/python3",
+                        "args": ["-I", "-S", "/pkg/forwarder.py", "--seat", seat_id],
+                        "env": {AGENT_ID_VARIABLE: seat_id, REQUEST_ID_VARIABLE: req_id},
+                    }
+                },
+            }
+        }
+        ctx = SeatCreationContext(seats, True, None, LaunchExecutionPolicy(mode="open-held"))
+        outcome = execute_confirmed_launch(self.config, call, ctx)
+        self.assertEqual((outcome.kind, len(seats.created), seats.opened), ("refused", 1, []))
+        self.assertEqual(len(seats.archived), 2)
+        assert outcome.binding_confirmation is not None
+        self.assertEqual(
+            (outcome.binding_confirmation["reason"], outcome.binding_confirmation["retried"]),
+            ("binding-not-registered", True),
+        )
+
+    def test_detached_fallback_uniqueness_foreign_ancestor_and_exclusions(self) -> None:
+        seat_id, req_id, foreign_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        det_a, det_b = _live_pids(self, 2)
+        gw_anc = self._seed_external(seat_id, 61700, 61701)
+        p1 = self._write_rec("a.json", det_a, (seat_id, req_id), gw_anc)
+        p2 = self._write_rec("b.json", det_b, (seat_id, req_id), gw_anc)
+        with patch.object(role_launch_confirmation.time, "sleep") as sleep_mock:
+            multi = self._confirm(seat_id, req_id, detached_settle_s=0.5)
+        sleep_mock.assert_not_called()
+        self.assertEqual((multi.confirmed, multi.reason), (False, "multiple-bound-servers"))
+        self.assertIn(str(det_a), multi.detail or "")
+        self.assertIn(str(det_b), multi.detail or "")
+
+        p2.unlink()
+        self._seed_external(seat_id, 61700, 61701, f"PASEO_AGENT_ID={foreign_id}\x00".encode())
+        with patch.object(role_launch_confirmation.time, "sleep") as sleep_mock:
+            bad = self._confirm(seat_id, req_id, detached_settle_s=0.5)
+        sleep_mock.assert_not_called()
+        self.assertEqual(
+            (bad.confirmed, bad.reason, bad.ancestry_checked, bad.foreign_agent_ids),
+            (False, "foreign-binding", True, (foreign_id,)),
+        )
+
+        # Recycled direct parentPid refuses unreadable-binding immediately on detached path too.
+        p1.unlink()
+        self._seed_external(seat_id, 61700, 61701)
+        stale_anc = [ProcessAncestor(pid=61700, processStart="gw-older-start")]
+        recycled_path = self._write_rec("recycled.json", det_a, (seat_id, req_id), stale_anc)
+        with patch.object(role_launch_confirmation.time, "sleep") as sleep_mock:
+            unreadable = self._confirm(seat_id, req_id, detached_settle_s=0.5)
+        sleep_mock.assert_not_called()
+        self.assertEqual((unreadable.confirmed, unreadable.reason), (False, "unreadable-binding"))
+
+        recycled_path.unlink()
+        under = self._write_rec(
+            "under.json",
+            det_a,
+            (seat_id, req_id),
+            [ProcessAncestor(pid=61701, processStart="v-start")],
+        )
+        under_res = self._confirm(seat_id, req_id, wait_s=0.02, detached_settle_s=0.0)
+        self.assertEqual((under_res.confirmed, under_res.reason), (False, "binding-not-registered"))
+
+        under.unlink()
+        self._write_rec("ext.json", det_a, (seat_id, req_id), gw_anc)
+        for fake_roots in ([], None):
+            with patch.object(
+                role_launch_confirmation, "harness_root_pids", return_value=fake_roots
+            ):
+                blocked = self._confirm(seat_id, req_id, wait_s=0.02, detached_settle_s=0.0)
+            self.assertEqual((blocked.confirmed, blocked.reason), (False, "binding-not-registered"))
+
+    def test_execute_confirmed_launch_create_confirms_detached_external_in_one_attempt(
+        self,
+    ) -> None:
+        self.replace(role_launch_confirmation, "BINDING_CONFIRM_WAIT_S", 0.3)
+        self.replace(role_launch_confirmation, "BINDING_CONFIRM_POLL_S", 0.01)
+        self.replace(role_launch_confirmation, "DETACHED_SEAT_SETTLE_S", 0.03)
+        (det_pid,) = _live_pids(self, 1)
+
+        def on_launch(command: str, payload: dict[str, Any]) -> None:
+            if command != "agent-create" or "prompt" in payload:
+                return
+            aid, rid = payload["agentId"], payload["labels"]["ar.request-id"]
+            self._write_rec("srv.json", det_pid, (aid, rid), self._seed_external(aid, 61800, 61801))
+
+        self.runtime.observer = on_launch
+        request = self.request("worker")
+        status, public = self.dispatch(request)
+        confirmation = self.receipt(request)["bindingConfirmation"]
+        self.assertEqual((status, public["status"]), (200, "running"))
+        self.assertEqual(
+            (
+                confirmation["status"],
+                confirmation["retried"],
+                confirmation["archivedAgentIds"],
+                confirmation["ancestryChecked"],
+                confirmation["ancestrySkippedReason"],
+                confirmation["serverPid"],
+                confirmation["harnessRootPids"],
+            ),
+            ("confirmed", False, [], False, "external-mcp-spawner-detached-seat", det_pid, [61801]),
+        )
