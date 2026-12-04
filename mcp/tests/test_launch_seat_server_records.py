@@ -9,11 +9,13 @@ against one. A retried launch names its new seat in the forwarder's ``--seat`` a
 
 from __future__ import annotations
 
+import errno
 import os
 import subprocess
 import sys
 import unittest
 import uuid
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -975,4 +977,186 @@ class TestDetachedExternalSpawnerConfirmation(_LaunchFixture):
                 confirmation["harnessRootPids"],
             ),
             ("confirmed", False, [], False, "external-mcp-spawner-detached-seat", det_pid, [61801]),
+        )
+
+
+class TestCapabilityProtectedAncestors(_LaunchFixture):
+    """Capability-protected same-UID ancestor skip and refusal coverage on external spawners."""
+
+    def _patch_env_errors(self, errors: dict[Path, BaseException]) -> None:
+        real_read_bytes = Path.read_bytes
+
+        def _read_bytes(path_self: Path) -> bytes:
+            if path_self in errors:
+                raise errors[path_self]
+            return real_read_bytes(path_self)
+
+        self.replace(Path, "read_bytes", _read_bytes)
+
+    def _seed_tree(
+        self,
+        proc_root: Path,
+        seat_id: str,
+        pids: tuple[int, int, int],
+        *,
+        above_pid: int | None = None,
+    ) -> None:
+        sup_pid, gw_pid, viewer_pid = pids
+        entries: dict[int, tuple[int, str, bytes, bytes]] = {
+            sup_pid: (above_pid or 1, "sup-start", b"", b"supervisor"),
+            gw_pid: (sup_pid, "gw-start", b"PATH=/usr/bin\x00", b"external-daemon"),
+            viewer_pid: (1, "v-start", f"PASEO_AGENT_ID={seat_id}\x00".encode(), b"acp-viewer"),
+        }
+        if above_pid is not None:
+            entries[above_pid] = (1, "above-start", b"", b"session")
+        _write_fake_proc(proc_root, entries)
+
+    def _write_ext(
+        self, name: str, pid: int, seat_req: tuple[str, str], anc: list[ProcessAncestor], **kw: Any
+    ) -> Path:
+        return _write_binding_file(
+            self.config,
+            name,
+            pid=pid,
+            proc_start=f"start-{pid}",
+            parent_pid=anc[0].pid,
+            parent_start=anc[0].processStart,
+            ancestors=anc,
+            agent_id=seat_req[0],
+            request_id=seat_req[1],
+            detached=kw.get("detached", False),
+        )
+
+    def test_attached_and_detached_confirm_across_capability_protected_deeper_and_direct_parent(
+        self,
+    ) -> None:
+        proc_root = self.root / "fake-proc"
+        self.replace(server_bindings, "PROC_ROOT", proc_root)
+        seat_id, req_id = str(uuid.uuid4()), str(uuid.uuid4())
+        fwd_pid, det_pid = _live_pids(self, 2)
+        sup_pid, gw_pid, viewer_pid = 62100, 62101, 62102
+        self._seed_tree(proc_root, seat_id, (sup_pid, gw_pid, viewer_pid))
+        (proc_root / str(sup_pid) / "status").write_text("CapPrm:\t0000000800000000\n")
+        self._patch_env_errors(
+            {proc_root / str(sup_pid) / "environ": PermissionError(errno.EACCES, "denied")}
+        )
+        sup_anc = ProcessAncestor(pid=sup_pid, processStart="sup-start")
+        gw_anc = [ProcessAncestor(pid=gw_pid, processStart="gw-start"), sup_anc]
+
+        fwd_path = self._write_ext("fwd.json", fwd_pid, (seat_id, req_id), gw_anc)
+        attached = confirm_seat_binding(self.config, seat_id, req_id)
+        self.assertEqual(
+            (
+                attached.confirmed,
+                attached.ancestry_checked,
+                attached.ancestry_skipped_reason,
+                attached.skipped_ancestors,
+            ),
+            (True, False, "external-mcp-spawner", ((sup_pid, "capability-protected"),)),
+        )
+
+        # Detached seat server reparented directly to capability-protected parentPid settles cleanly.
+        fwd_path.unlink()
+        (proc_root / "self").mkdir(parents=True, exist_ok=True)
+        (proc_root / "self" / "status").write_text("CapEff:\t0000000000000000\n")
+        self._write_ext("det.json", det_pid, (seat_id, req_id), [sup_anc], detached=True)
+        detached = confirm_seat_binding(
+            self.config,
+            seat_id,
+            req_id,
+            wait_s=0.3,
+            poll_s=0.01,
+            allow_detached_external=True,
+            detached_settle_s=0.03,
+        )
+        self.assertEqual(
+            (
+                detached.confirmed,
+                detached.ancestry_checked,
+                detached.ancestry_skipped_reason,
+                detached.skipped_ancestors,
+            ),
+            (
+                True,
+                False,
+                "external-mcp-spawner-detached-seat",
+                ((sup_pid, "capability-protected"),),
+            ),
+        )
+
+    def test_capability_protected_refusals_and_foreign_above_or_below(self) -> None:
+        proc_root = self.root / "fake-proc"
+        self.replace(server_bindings, "PROC_ROOT", proc_root)
+        seat_id, req_id, foreign_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        (fwd_pid,) = _live_pids(self, 1)
+        sup_pid, gw_pid, viewer_pid, above_pid = 62200, 62201, 62202, 62203
+        self._seed_tree(proc_root, seat_id, (sup_pid, gw_pid, viewer_pid), above_pid=above_pid)
+        errors: dict[Path, BaseException] = {
+            proc_root / str(sup_pid) / "environ": PermissionError(errno.EACCES, "denied")
+        }
+        self._patch_env_errors(errors)
+        (proc_root / "self").mkdir(parents=True, exist_ok=True)
+        sup_anc = ProcessAncestor(pid=sup_pid, processStart="sup-start")
+        chain = [
+            ProcessAncestor(pid=gw_pid, processStart="gw-start"),
+            sup_anc,
+            ProcessAncestor(pid=above_pid, processStart="above-start"),
+        ]
+        fwd_path = self._write_ext("fwd.json", fwd_pid, (seat_id, req_id), chain)
+
+        for sup_status, self_status in (
+            ("CapPrm:\t0000000000000000\n", "CapEff:\t0000000000000000\n"),
+            ("CapPrm:\t0000000800000000\n", "CapEff:\t0000000800000000\n"),
+            ("Name:\tmissing-cap\n", "CapEff:\t0000000000000000\n"),
+            ("CapPrm:\tzzzz\n", "CapEff:\t0000000000000000\n"),
+        ):
+            (proc_root / str(sup_pid) / "status").write_text(sup_status)
+            (proc_root / "self" / "status").write_text(self_status)
+            refused = confirm_seat_binding(self.config, seat_id, req_id)
+            self.assertEqual(
+                (refused.confirmed, refused.reason, refused.skipped_ancestors),
+                (False, "unreadable-binding", ()),
+            )
+
+        (proc_root / str(sup_pid) / "status").write_text("CapPrm:\t0000000800000000\n")
+        errors[proc_root / str(sup_pid) / "environ"] = OSError(errno.EIO, "i/o error")
+        eio_res = confirm_seat_binding(self.config, seat_id, req_id)
+        self.assertEqual((eio_res.confirmed, eio_res.reason), (False, "unreadable-binding"))
+
+        errors[proc_root / str(sup_pid) / "environ"] = PermissionError(errno.EACCES, "denied")
+        foreign_env = f"PASEO_AGENT_ID={foreign_id}\x00".encode()
+        (proc_root / str(gw_pid) / "environ").write_bytes(foreign_env)
+        below = confirm_seat_binding(self.config, seat_id, req_id)
+        self.assertEqual(
+            (below.confirmed, below.reason, below.foreign_agent_ids, below.skipped_ancestors),
+            (False, "foreign-binding", (foreign_id,), ((sup_pid, "capability-protected"),)),
+        )
+
+        (proc_root / str(gw_pid) / "environ").write_bytes(b"PATH=/usr/bin\x00")
+        (proc_root / str(above_pid) / "environ").write_bytes(foreign_env)
+        above = confirm_seat_binding(self.config, seat_id, req_id)
+        self.assertEqual(
+            (above.confirmed, above.reason, above.foreign_agent_ids, above.skipped_ancestors),
+            (False, "foreign-binding", (foreign_id,), ((sup_pid, "capability-protected"),)),
+        )
+
+        # Direct parentPid recycled between environ and status refuses unreadable-binding.
+        fwd_path.unlink()
+        self._write_ext("direct-recycled.json", fwd_pid, (seat_id, req_id), [sup_anc])
+        real_read_text = Path.read_text
+
+        def _recycle_on_status(path_self: Path, *args: object, **kwargs: object) -> str:
+            text = real_read_text(path_self, *args, **kwargs)  # type: ignore[arg-type]
+            if path_self == proc_root / str(sup_pid) / "status":
+                fields = ["S", "1"] + ["0"] * 17 + ["sup-recycled"]
+                (proc_root / str(sup_pid) / "stat").write_text(
+                    f"{sup_pid} (proc) {' '.join(fields)}\n"
+                )
+            return text
+
+        with patch.object(Path, "read_text", _recycle_on_status):
+            recycled = confirm_seat_binding(self.config, seat_id, req_id)
+        self.assertEqual(
+            (recycled.confirmed, recycled.reason, recycled.skipped_ancestors),
+            (False, "unreadable-binding", ()),
         )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import sys
 import time
@@ -893,3 +894,196 @@ class TestRule5SenderIdentityFromBinding(RoleToolsTestCase):
         self.assertTrue(reply["ok"])
         self.assertEqual(reply["senderLine"], f"From worker · 01_LEAF · agent {worker_id}")
         self.assertNotIn(manager.agent_id, reply["senderLine"])
+
+
+class TestSkippedAncestorsReceiptDisclosure(_LaunchFixture):
+    """Receipt disclosure for skippedAncestors: present when non-empty, omitted when empty."""
+
+    def _patch_eacces(self, target: Path) -> None:
+        real_read_bytes = Path.read_bytes
+
+        def _read_bytes(path_self: Path) -> bytes:
+            if path_self == target:
+                raise PermissionError(errno.EACCES, "Permission denied", str(path_self))
+            return real_read_bytes(path_self)
+
+        self.replace(Path, "read_bytes", _read_bytes)
+
+    def test_attached_and_detached_receipts_disclose_skipped_ancestors_and_omit_when_empty(
+        self,
+    ) -> None:
+        self.replace(role_launch_confirmation, "BINDING_CONFIRM_WAIT_S", 0.3)
+        self.replace(role_launch_confirmation, "DETACHED_SEAT_SETTLE_S", 0.03)
+        proc_root = self.root / "fake-proc"
+        self.replace(server_bindings, "PROC_ROOT", proc_root)
+        sup_pid, gw_pid = 46100, 46101
+        self._patch_eacces(proc_root / str(sup_pid) / "environ")
+
+        # 1) Attached external-spawner across capability-protected ancestor discloses skippedAncestors.
+        def on_attached(command: str, payload: dict[str, Any]) -> None:
+            if command != "agent-create" or "prompt" in payload:
+                return
+            aid, rid = payload["agentId"], payload["labels"]["ar.request-id"]
+            _write_fake_proc(
+                proc_root,
+                {
+                    sup_pid: (1, "sup-start", b"", b"supervisor"),
+                    gw_pid: (sup_pid, "gw-start", b"PATH=/usr/bin\x00", b"daemon"),
+                    46102: (1, "v-1", f"PASEO_AGENT_ID={aid}\x00".encode(), b"acp"),
+                    os.getpid(): (gw_pid, "self-start", b"", b"python -m agents_remember.mcp"),
+                },
+            )
+            (proc_root / str(sup_pid) / "status").write_text(
+                "CapPrm:\t0000000800000000\n", encoding="utf-8"
+            )
+            _write_binding_file(
+                self.config,
+                "attached-cap.json",
+                pid=os.getpid(),
+                proc_start="self-start",
+                parent_pid=gw_pid,
+                parent_start="gw-start",
+                ancestors=[
+                    ProcessAncestor(pid=gw_pid, processStart="gw-start"),
+                    ProcessAncestor(pid=sup_pid, processStart="sup-start"),
+                ],
+                agent_id=aid,
+                request_id=rid,
+            )
+
+        self.runtime.observer = on_attached
+        req_attached = self.request("worker")
+        status, public = self.dispatch(req_attached)
+        conf_attached = self.receipt(req_attached)["bindingConfirmation"]
+        self.assertEqual((status, public["status"]), (200, "running"))
+        self.assertEqual(conf_attached["ancestrySkippedReason"], "external-mcp-spawner")
+        self.assertEqual(
+            conf_attached["skippedAncestors"],
+            [{"pid": sup_pid, "reason": "capability-protected"}],
+        )
+        (bindings_directory(self.config) / "attached-cap.json").unlink()
+
+        # 2) Create-mode detached settle with direct capability-protected parentPid discloses it.
+        def on_detached(command: str, payload: dict[str, Any]) -> None:
+            if command != "agent-create" or "prompt" in payload:
+                return
+            aid, rid = payload["agentId"], payload["labels"]["ar.request-id"]
+            _write_fake_proc(
+                proc_root,
+                {
+                    sup_pid: (1, "sup-start", b"", b"supervisor"),
+                    46103: (1, "v-2", f"PASEO_AGENT_ID={aid}\x00".encode(), b"acp"),
+                    os.getpid(): (sup_pid, "self-start", b"", b"python -m agents_remember.mcp"),
+                },
+            )
+            (proc_root / str(sup_pid) / "status").write_text(
+                "CapPrm:\t0000000800000000\n", encoding="utf-8"
+            )
+            _write_binding_file(
+                self.config,
+                "detached-cap.json",
+                pid=os.getpid(),
+                proc_start="self-start",
+                parent_pid=sup_pid,
+                parent_start="sup-start",
+                ancestors=[ProcessAncestor(pid=sup_pid, processStart="sup-start")],
+                agent_id=aid,
+                request_id=rid,
+                detached=True,
+            )
+
+        self.runtime.observer = on_detached
+        req_detached = self.request("reviewer")
+        status, public = self.dispatch(req_detached)
+        conf_detached = self.receipt(req_detached)["bindingConfirmation"]
+        self.assertEqual((status, public["status"]), (200, "running"))
+        self.assertEqual(
+            conf_detached["ancestrySkippedReason"], "external-mcp-spawner-detached-seat"
+        )
+        self.assertEqual(
+            conf_detached["skippedAncestors"],
+            [{"pid": sup_pid, "reason": "capability-protected"}],
+        )
+        (bindings_directory(self.config) / "detached-cap.json").unlink()
+
+        # 3) Clean confirmation without skipped ancestors omits skippedAncestors completely.
+        def on_plain(command: str, payload: dict[str, Any]) -> None:
+            if command != "agent-create" or "prompt" in payload:
+                return
+            aid, rid = payload["agentId"], payload["labels"]["ar.request-id"]
+            hpid, hstart = 46104, "h-start"
+            live_pid = _seed_harness(proc_root, hpid, hstart, aid)
+            _write_binding_file(
+                self.config,
+                "direct-plain.json",
+                pid=live_pid,
+                proc_start="self-start",
+                parent_pid=hpid,
+                parent_start=hstart,
+                ancestors=[ProcessAncestor(pid=hpid, processStart=hstart)],
+                agent_id=aid,
+                request_id=rid,
+            )
+
+        self.runtime.observer = on_plain
+        req_plain = self.request("curator")
+        status, public = self.dispatch(req_plain)
+        conf_plain = self.receipt(req_plain)["bindingConfirmation"]
+        self.assertEqual((status, public["status"]), (200, "running"))
+        self.assertIs(conf_plain["ancestryChecked"], True)
+        self.assertNotIn("skippedAncestors", conf_plain)
+
+    def test_foreign_binding_refusal_receipt_preserves_skipped_ancestors(self) -> None:
+        proc_root = self.root / "fake-proc"
+        self.replace(server_bindings, "PROC_ROOT", proc_root)
+        sup_pid, gw_pid = 46200, 46201
+        foreign_seat = str(uuid.uuid4())
+        self._patch_eacces(proc_root / str(sup_pid) / "environ")
+
+        def on_foreign(command: str, payload: dict[str, Any]) -> None:
+            if command != "agent-create" or "prompt" in payload:
+                return
+            aid, rid = payload["agentId"], payload["labels"]["ar.request-id"]
+            _write_fake_proc(
+                proc_root,
+                {
+                    sup_pid: (1, "sup-start", b"", b"supervisor"),
+                    gw_pid: (
+                        sup_pid,
+                        "gw-start",
+                        f"PASEO_AGENT_ID={foreign_seat}\x00".encode(),
+                        b"gw",
+                    ),
+                    46202: (1, "v-1", f"PASEO_AGENT_ID={aid}\x00".encode(), b"acp"),
+                    os.getpid(): (gw_pid, "self-start", b"", b"python -m agents_remember.mcp"),
+                },
+            )
+            (proc_root / str(sup_pid) / "status").write_text(
+                "CapPrm:\t0000000800000000\n", encoding="utf-8"
+            )
+            _write_binding_file(
+                self.config,
+                "foreign-with-cap.json",
+                pid=os.getpid(),
+                proc_start="self-start",
+                parent_pid=gw_pid,
+                parent_start="gw-start",
+                ancestors=[
+                    ProcessAncestor(pid=gw_pid, processStart="gw-start"),
+                    ProcessAncestor(pid=sup_pid, processStart="sup-start"),
+                ],
+                agent_id=aid,
+                request_id=rid,
+            )
+
+        self.runtime.observer = on_foreign
+        request = self.request("worker")
+        status, public = self.dispatch(request)
+        confirmation = self.receipt(request)["bindingConfirmation"]
+        self.assertEqual((status, public["status"]), (502, "rejected"))
+        self.assertEqual(confirmation["reason"], "foreign-binding")
+        self.assertEqual(confirmation["foreignAgentIds"], [foreign_seat])
+        self.assertEqual(
+            confirmation["skippedAncestors"],
+            [{"pid": sup_pid, "reason": "capability-protected"}],
+        )

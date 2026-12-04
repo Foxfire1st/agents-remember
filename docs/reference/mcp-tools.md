@@ -820,13 +820,18 @@ re-confirmation), the start confirms one live attached bound server for the seat
 confirmed under the seat's harness process tree (`ancestryChecked: true`) with zero foreign or
 unreadable bindings. When a seat-neutral external daemon spawns the forwarder outside the harness
 subtree, confirmation requires exactly one live attached matching server and a PID-reuse-safe
-ancestor check showing zero foreign-seat `PASEO_AGENT_ID` (and failing closed on unreadable
-same-UID ancestor environments), recording `ancestryChecked: false` and
+ancestor check showing zero foreign-seat `PASEO_AGENT_ID`, recording `ancestryChecked: false` and
 `ancestrySkippedReason: "external-mcp-spawner"`. On seat creation (never legacy `open-held`), when
 a discovery-then-disconnect external spawner exits its short-lived forwarder before confirmation
 finishes, confirmation settles on an exact-1 live detached seat server outside the harness subtree
 after a 1.0-second settle window (applying the same foreign-ancestor check) and records
-`ancestryChecked: false` with `ancestrySkippedReason: "external-mcp-spawner-detached-seat"`. On
+`ancestryChecked: false` with `ancestrySkippedReason: "external-mcp-spawner-detached-seat"`. Across
+both external-spawner paths, a same-UID ancestor (such as `systemd --user` holding
+`CAP_WAKE_ALARM`) whose `/proc/<pid>/environ` returns `EACCES` while `/proc/<pid>/status` shows
+permitted capabilities the reader lacks (`(CapPrm & ~CapEff) != 0`, with `processStart` re-checked
+after reading `status`) is skipped and disclosed in `bindingConfirmation.skippedAncestors` as
+`[{"pid": <pid>, "reason": "capability-protected"}]` (omitted when empty); every other unreadable
+same-UID ancestor still fails closed with `unreadable-binding`. On
 hosts without `/proc`, confirmation verifies `(agentId, requestId)` without ancestry and records
 `ancestrySkippedReason: "proc-unavailable"`.
 
