@@ -286,8 +286,10 @@ never reads it back.
 `prepare` writes the candidates to the enclosure's
 `reports/curator-coherence-candidates.json` (with a `.md` rendering beside it for reading),
 together with the six `expected_…` values that `publish` needs under `expected`, and answers with
-the count of candidates by kind, the set's digest and the locations; the Curator reads the
-candidates from the file. `status` and `validate` answer with the state, the counts and what
+the count of candidates by kind, the set's digest, the locations, and an inline schema cue naming
+every `judgments[]` item field (`sourceFile`, `onboardingFile`, `classification`, `disposition`,
+`rationale`, `evidenceRef` with `code:<path>`, `memory:<path>`, or `task:<path>`) and `caller`
+(`{role, task_document_ref: {repository, path}}` where `path` is `<task-slug>/<leaf>.json`); the Curator reads the candidates from the file. `status` and `validate` answer with the state, the counts and what
 blocks. `publish` requires the unchanged candidates plus one `disposition`, `rationale` and
 `evidenceRef` for every candidate, written by the caller; the tool fills in none of them, and the
 [Curator's guidance on coherence judgments](https://github.com/Foxfire1st/agents-remember/blob/main/skills/l-01-agent-lifecycles/reference/curator/coherence-judgments.md)

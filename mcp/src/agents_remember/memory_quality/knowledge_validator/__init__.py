@@ -53,6 +53,7 @@ from agents_remember.memory_quality.knowledge_validator.report import (
     ValidationReport,
     Violation,
 )
+from agents_remember.memory_quality.knowledge_validator.shared_parses import CallParsePool
 from agents_remember.memory_quality.knowledge_validator.trees import (
     CodeDirectory,
     CodePathSet,
@@ -70,6 +71,7 @@ from agents_remember.memory_quality.knowledge_validator.validator import (
 )
 
 __all__ = [
+    "CallParsePool",
     "CodeDirectory",
     "CodePathSet",
     "CodeTree",

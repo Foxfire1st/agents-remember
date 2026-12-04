@@ -123,26 +123,37 @@ __all__ = [
 def checked_history_files(context: ValidationContext) -> list[tuple[str, HistoryFile]]:
     """The candidate's history files the re-anchor check reads (see the module docstring)."""
 
+    if context.artifacts is not None and context.artifacts.checked_histories is not None:
+        return list(context.artifacts.checked_histories)
     checked = []
     for path, history in context.parsed.histories:
         if not history.closed:
             checked.append((path, history))
-        elif context.leaf_publication and not any(
-            is_closed_history(base.get(path)) for base in context.closed_before
-        ):
-            checked.append((path, history))  # the leaf's own file: closed here, not before
+        elif context.leaf_publication:
+            cand_bytes = context.candidate.get(path)
+            if not any(
+                _is_closed_in_base(base, path, cand_bytes, history.closed)
+                for base in context.closed_before
+            ):
+                checked.append((path, history))  # the leaf's own file: closed here, not before
     return checked
+
+
+def _governing_attempts_from_histories(
+    histories: tuple[tuple[str, HistoryFile], ...],
+) -> dict[tuple[str, str], int]:
+    latest: dict[tuple[str, str], int] = {}
+    for _path, history in histories:
+        for row in history.rows:
+            key = (history.owner_id, row.subject)
+            latest[key] = max(latest.get(key, 0), history.attempt_number)
+    return latest
 
 
 def _governing_attempts(context: ValidationContext) -> dict[tuple[str, str], int]:
     """``(owner, subject) -> attempt`` of the owner's latest row about the subject in the candidate."""
 
-    latest: dict[tuple[str, str], int] = {}
-    for _path, history in context.parsed.histories:
-        for row in history.rows:
-            key = (history.owner_id, row.subject)
-            latest[key] = max(latest.get(key, 0), history.attempt_number)
-    return latest
+    return _governing_attempts_from_histories(context.parsed.histories)
 
 
 def _anchors(sidecars: Iterator[FileSidecar] | tuple[FileSidecar, ...]) -> dict[str, Anchor]:
@@ -197,6 +208,10 @@ class _BaseRows:
 def _mismatches(context: ValidationContext) -> Iterator[tuple[str, InvariantRow, list[str], bool]]:
     """``(path, row, mismatched entries, moved by the merge)`` for every disagreeing row."""
 
+    if context.artifacts is not None and context.artifacts.history_mismatches is not None:
+        for item in context.artifacts.history_mismatches:
+            yield item.path, item.row, list(item.mismatched), item.moved
+        return
     histories = checked_history_files(context)
     if not histories:
         return
@@ -218,6 +233,17 @@ def _mismatches(context: ValidationContext) -> Iterator[tuple[str, InvariantRow,
 Judgment = InvariantRow | FamilyRow
 
 
+def _is_closed_in_base(
+    tree: KnowledgeTree, path: str, cand_bytes: bytes | None, cand_closed: bool
+) -> bool:
+    data = tree.get(path)
+    if data is None:
+        return False
+    if data == cand_bytes:
+        return cand_closed
+    return is_closed_history(data)
+
+
 def _unlanded_judgments(
     context: ValidationContext,
 ) -> Iterator[tuple[tuple[str, str], str, Judgment]]:
@@ -228,7 +254,10 @@ def _unlanded_judgments(
         (
             (history.owner_id, history.attempt_number, path, history)
             for path, history in context.parsed.histories
-            if not any(is_closed_history(base.get(path)) for base in context.bases)
+            if not any(
+                _is_closed_in_base(base, path, context.candidate.get(path), history.closed)
+                for base in context.bases
+            )
         ),
         key=lambda one: one[:2],
     )

@@ -103,10 +103,7 @@ from agents_remember.application.knowledge_reader.selection import (
 )
 from agents_remember.application.knowledge_reader.truth import record_view
 from agents_remember.application.knowledge_reports import ReportWriteError, write_report
-from agents_remember.application.knowledge_routes_report import (
-    family_route_documents,
-    working_tree_files,
-)
+from agents_remember.application.knowledge_routes_report import routes_report_for_integrity
 from agents_remember.application.knowledge_worklist.surface import leaf_worklist_fields
 from agents_remember.application.knowledge_write_answer import write_answer
 from agents_remember.application.knowledge_write_route import (
@@ -145,8 +142,8 @@ from agents_remember.memory.knowledge_index import (
     MemoryTreeError,
 )
 from agents_remember.memory.knowledge_index.projection import text_uuid
-from agents_remember.memory_quality.knowledge_validator.parsed import parse_tree
 from agents_remember.memory_quality.knowledge_validator.report import ValidationReport
+from agents_remember.memory_quality.knowledge_validator.shared_parses import CallParsePool
 from agents_remember.memory_quality.knowledge_validator.trees import (
     CodeDirectory,
     KnowledgeTreeReadError,
@@ -1436,7 +1433,8 @@ def _integrity_check_result(request: IntegrityCheckRequest) -> dict[str, Any]:
         )
     try:
         tree = knowledge_tree_from_directory(inputs.memory_root)
-        parsed = parse_tree(tree)
+        pool = CallParsePool()
+        parsed = pool.parsed_tree(tree)
         report = validate_tree(
             tree,
             bases=[
@@ -1444,17 +1442,12 @@ def _integrity_check_result(request: IntegrityCheckRequest) -> dict[str, Any]:
                 for base in inputs.bases
             ],
             code=CodeDirectory(label=inputs.code_root.as_posix(), root=inputs.code_root),
+            shared_parses=pool,
         )
         # MIK-R73 rule 4: every family of the validated tree, its routes, the
         # mechanical suggestion and whether they differ -- the rows the
         # `agents-remember knowledge-routes` command prints.
-        try:
-            working_files = working_tree_files(inputs.code_root)
-        except KnowledgeTreeReadError:
-            # A code root that is not a Git checkout has no working tree to suggest routes from;
-            # the validator's report still stands and each route row says so.
-            working_files = None
-        routes = family_route_documents(parsed, set(), working_files)
+        routes = routes_report_for_integrity(inputs.memory_root, inputs.code_root, parsed=parsed)
     except (OSError, KnowledgeTreeReadError, ValueError) as error:
         return _refused_check(
             memory_root,

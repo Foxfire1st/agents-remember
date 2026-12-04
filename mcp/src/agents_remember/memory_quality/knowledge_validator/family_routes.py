@@ -202,8 +202,13 @@ def _without_descendants(directories: set[str]) -> set[str]:
 def _only_family_code(
     parent: str, family_files: frozenset[str], code_files: frozenset[str]
 ) -> bool:
-    under = [path for path in code_files if route_covers(parent, path)]
-    return bool(under) and all(path in family_files for path in under)
+    found = False
+    for path in code_files:
+        if route_covers(parent, path):
+            if path not in family_files:
+                return False
+            found = True
+    return found
 
 
 def _collapse_once(
@@ -233,7 +238,7 @@ def suggest_routes(
     """
 
     paths = frozenset(realization_paths)
-    code = frozenset(code_files)
+    code = code_files if isinstance(code_files, frozenset) else frozenset(code_files)
     directories = _without_descendants({dirname(path) for path in paths if dirname(path)})
     while (collapsed := _collapse_once(directories, paths, code)) is not None:
         directories = collapsed

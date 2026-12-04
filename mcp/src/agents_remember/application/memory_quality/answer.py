@@ -10,11 +10,14 @@ in repair order.
 
 from __future__ import annotations
 
-import textwrap
 from collections.abc import Mapping
 from typing import Any
 
 from agents_remember.application.role_capsules.refusal_references import with_refusal_reference
+from agents_remember.application.tool_inline_summaries import (
+    shorten_inline,
+    summarize_quality_blocking,
+)
 from agents_remember.models.memory import (
     MemoryQualityPollRequest,
     MemoryQualityStartRequest,
@@ -26,6 +29,9 @@ from agents_remember.models.tools.tool_answer import (
 )
 
 _QUALITY_FINDING_KEYS = ("check", "code", "path", "document", "place", "reason")
+QUALITY_REASON_MAX_CHARS = 115
+QUALITY_DENSE_REASON_MAX_CHARS = 40
+_QUALITY_DENSE_RULE_THRESHOLD = 4
 _QUALITY_OUTCOME_KEYS = (
     "checklistStatus",
     "qualityChecklistStatus",
@@ -66,6 +72,8 @@ def project_quality_finding(entry: Any) -> dict[str, str]:
             "reason": str(entry),
         }
     projected = {key: str(entry.get(key, "")) for key in _QUALITY_FINDING_KEYS}
+    if not projected["code"] and entry.get("rule"):
+        projected["code"] = str(entry["rule"])
     if not projected["document"]:
         projected["document"] = projected["path"]
     if not projected["reason"]:
@@ -125,15 +133,68 @@ def quality_finding_counts(whole: Mapping[str, Any]) -> dict[str, int]:
     return kinds
 
 
-def _shorten_reason(reason: str) -> str:
+def _shorten_reason(reason: str, *, max_chars: int = QUALITY_REASON_MAX_CHARS) -> str:
     """Shorten one blocking reason at a word boundary for the status answer.
 
-    Reasons at most ``TOOL_ANSWER_REASON_MAX_CHARS`` pass through unchanged;
-    longer ones are cut with an ellipsis marker. The full sentence stays in
-    the whole result the log records.
+    Reasons within the inline budget pass through unchanged; longer ones are
+    cut with an ellipsis marker. The full sentence stays in the logged result.
     """
 
-    return textwrap.shorten(reason, TOOL_ANSWER_REASON_MAX_CHARS, placeholder="...")
+    return shorten_inline(reason, min(max_chars, TOOL_ANSWER_REASON_MAX_CHARS))
+
+
+def _blocking_population(whole: Mapping[str, Any]) -> list[dict[str, str]]:
+    """Collect the complete un-sliced blocking finding population in repair order."""
+
+    has_checklist = any(
+        isinstance(whole.get(key), list)
+        for key in ("repairFindings", "missingOnboardingRows", "staleRouteIndexes")
+    )
+    entries: list[dict[str, str]] = []
+    repair = whole.get("repairFindings")
+    if isinstance(repair, list):
+        entries.extend(
+            project_quality_finding(entry) for entry in repair if isinstance(entry, dict)
+        )
+    missing = whole.get("missingOnboardingRows")
+    if isinstance(missing, list):
+        entries.extend(project_missing_onboarding(row) for row in missing)
+    stale = whole.get("staleRouteIndexes")
+    if isinstance(stale, list):
+        entries.extend(project_stale_route_index(path) for path in stale)
+    if not has_checklist:
+        findings = whole.get("findings")
+        if isinstance(findings, list):
+            entries.extend(project_quality_finding(entry) for entry in findings)
+    return entries
+
+
+def _slice_blocking(
+    whole: Mapping[str, Any],
+    population: list[dict[str, str]],
+    *,
+    reason_limit: int = QUALITY_REASON_MAX_CHARS,
+) -> tuple[int, list[dict[str, str]]]:
+    entries = [
+        {
+            key: (
+                _shorten_reason(entry[key], max_chars=reason_limit)
+                if key == "reason"
+                else entry[key]
+            )
+            for key in ("check", "code", "document", "place", "reason")
+        }
+        for entry in population[:TOOL_ANSWER_STATUS_ENTRY_MAX]
+    ]
+    actionable = whole.get("curatorActionableCount")
+    if isinstance(actionable, bool):
+        actionable = None
+    total = (
+        actionable if isinstance(actionable, int) and actionable >= 0 else whole.get("findingCount")
+    )
+    if not isinstance(total, int) or isinstance(total, bool) or total < 0:
+        total = len(entries)
+    return total, entries
 
 
 def quality_blocking(whole: Mapping[str, Any]) -> tuple[int, list[dict[str, str]]]:
@@ -151,38 +212,7 @@ def quality_blocking(whole: Mapping[str, Any]) -> tuple[int, list[dict[str, str]
     records.
     """
 
-    entries: list[dict[str, str]] = []
-    repair = whole.get("repairFindings")
-    if isinstance(repair, list):
-        entries.extend(
-            project_quality_finding(entry) for entry in repair if isinstance(entry, dict)
-        )
-    missing = whole.get("missingOnboardingRows")
-    if isinstance(missing, list):
-        entries.extend(project_missing_onboarding(row) for row in missing)
-    stale = whole.get("staleRouteIndexes")
-    if isinstance(stale, list):
-        entries.extend(project_stale_route_index(path) for path in stale)
-    if not entries:
-        findings = whole.get("findings")
-        if isinstance(findings, list):
-            entries.extend(project_quality_finding(entry) for entry in findings)
-    entries = [
-        {
-            key: (_shorten_reason(entry[key]) if key == "reason" else entry[key])
-            for key in ("check", "code", "document", "place", "reason")
-        }
-        for entry in entries[:TOOL_ANSWER_STATUS_ENTRY_MAX]
-    ]
-    actionable = whole.get("curatorActionableCount")
-    if isinstance(actionable, bool):
-        actionable = None
-    total = (
-        actionable if isinstance(actionable, int) and actionable >= 0 else whole.get("findingCount")
-    )
-    if not isinstance(total, int) or isinstance(total, bool) or total < 0:
-        total = len(entries)
-    return total, entries
+    return _slice_blocking(whole, _blocking_population(whole))
 
 
 _QUALITY_LANDING_CUT_KEYS = ("path", "linesRemoved", "linesAdded")
@@ -240,6 +270,53 @@ def carry_landing_answer(whole: Mapping[str, Any], answer: dict[str, Any]) -> No
         answer["addedFiles"] = added_rows[:TOOL_ANSWER_STATUS_ENTRY_MAX]
 
 
+def _int_field(mapping: Mapping[str, Any], key: str) -> int:
+    value = mapping.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _attach_knowledge_summaries(whole: Mapping[str, Any], answer: dict[str, Any]) -> None:
+    gate = whole.get("knowledgeGate")
+    if isinstance(gate, Mapping):
+        answer["knowledgeGateSummary"] = {
+            "state": str(gate.get("state") or ""),
+            "openItemCount": _int_field(gate, "openItemCount"),
+            "violationCount": _int_field(gate, "violationCount"),
+            "findingCount": _int_field(gate, "findingCount"),
+        }
+    worklist = whole.get("knowledgeWorklist")
+    if isinstance(worklist, Mapping):
+        summary: dict[str, Any] = {
+            "state": str(worklist.get("state") or ""),
+            "itemCount": _int_field(worklist, "itemCount"),
+        }
+        incomplete = worklist.get("incomplete")
+        if isinstance(incomplete, list) and incomplete:
+            summary["incompleteCount"] = len(incomplete)
+        answer["knowledgeWorklistSummary"] = summary
+
+
+def _attach_blocking_summary(whole: Mapping[str, Any], answer: dict[str, Any]) -> int:
+    population = _blocking_population(whole)
+    by_rule: list[dict[str, Any]] = []
+    by_rule_truncated = False
+    if population:
+        by_rule, by_rule_truncated = summarize_quality_blocking(population)
+    dense = len(by_rule) > _QUALITY_DENSE_RULE_THRESHOLD
+    reason_limit = QUALITY_DENSE_REASON_MAX_CHARS if dense else QUALITY_REASON_MAX_CHARS
+    total, entries = _slice_blocking(whole, population, reason_limit=reason_limit)
+    answer["blockingCount"] = total
+    if entries:
+        answer["blocking"] = entries
+    if by_rule:
+        answer["blockingByRule"] = (
+            [{**row, "paths": row["paths"][:1]} for row in by_rule] if dense else by_rule
+        )
+        if by_rule_truncated:
+            answer["blockingByRuleTruncated"] = True
+    return total
+
+
 def quality_result_answer(whole: dict[str, Any]) -> dict[str, Any]:
     """MIK-R110 rule 4: a sync (or completed poll) whole result answered as a status.
 
@@ -278,10 +355,8 @@ def quality_result_answer(whole: dict[str, Any]) -> dict[str, Any]:
     if kinds:
         answer["findingCountsByKind"] = kinds
     carry_landing_answer(whole, answer)
-    total, entries = quality_blocking(whole)
-    answer["blockingCount"] = total
-    if entries:
-        answer["blocking"] = entries
+    _attach_knowledge_summaries(whole, answer)
+    total = _attach_blocking_summary(whole, answer)
     if not ok and answer["status"] == "failed":
         carry_failed_quality_reason(whole, answer, total)
     if "memoryCensus" in whole and isinstance(answer.get("reportPath"), str):

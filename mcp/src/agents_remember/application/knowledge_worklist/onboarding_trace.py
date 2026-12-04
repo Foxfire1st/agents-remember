@@ -53,6 +53,7 @@ from agents_remember.memory.conversion.base import pinned_version
 from agents_remember.memory.conversion.code_objects import CodeObjects
 from agents_remember.memory_quality.knowledge_validator.trees import (
     KnowledgeTree,
+    is_excluded_from_knowledge,
     knowledge_tree_from_directory,
     knowledge_tree_from_git,
 )
@@ -69,8 +70,10 @@ from agents_remember.worktrees.worktree_contract import WorktreeContract
 
 __all__ = [
     "ONBOARDING_TRACE_KIND",
+    "PreloadedTraceFiles",
     "TraceSideRequest",
     "onboarding_trace_sides",
+    "onboarding_trace_sides_from_files",
     "trace_context",
     "with_onboarding_items",
     "worklist_onboarding",
@@ -112,6 +115,89 @@ class TraceSideRequest:
     """The converted-base cache (:mod:`.base_cache`); ``None`` converts on every run."""
     held_base_tree: str | None = None
     """The comparison's already converted K_B; no new conversion when supplied."""
+
+
+@dataclass(frozen=True)
+class PreloadedTraceFiles:
+    """Already-loaded base and candidate file maps reused without re-reading the memory trees."""
+
+    base_files: Mapping[str, bytes]
+    candidate_files: Mapping[str, bytes]
+    converted_base: bool = False
+
+
+def _is_onboarding_trace_path(path: str) -> bool:
+    if path == LAYOUT_MARKER_PATH:
+        return True
+    if is_excluded_from_knowledge(path):
+        return False
+    if path.startswith("onboarding/"):
+        return path.endswith((".md", ".json"))
+    if path.startswith(("knowledge/history/", "knowledge/dependents/")):
+        return path.endswith(".json")
+    return False
+
+
+def _onboarding_file_subset(files: Mapping[str, bytes]) -> dict[str, bytes]:
+    # Dependents classify documents before the gate constructs source-card and route duties.
+    return {path: data for path, data in files.items() if _is_onboarding_trace_path(path)}
+
+
+def _trace_pairing(request: TraceSideRequest, *, converted_base: bool) -> dict[str, Any]:
+    return {
+        "base": request.code_base,
+        "memoryBase": request.memory_base,
+        "convertedBase": converted_base,
+        "memoryCandidate": request.memory_candidate
+        if isinstance(request.memory_candidate, str)
+        else request.memory_candidate.as_posix(),
+    }
+
+
+def onboarding_trace_sides_from_files(
+    request: TraceSideRequest,
+    *,
+    base_files: Mapping[str, bytes],
+    candidate_files: Mapping[str, bytes],
+    converted_base: bool = False,
+) -> OnboardingTraceSides | None:
+    """Build :class:`OnboardingTraceSides` from already-loaded ``K_B`` and ``K_C`` file maps."""
+
+    base_converted = converted_base or LAYOUT_MARKER_PATH in base_files
+    cand_converted = LAYOUT_MARKER_PATH in candidate_files
+    if not base_converted and not cand_converted:
+        return None
+    if base_converted and not cand_converted:
+        return OnboardingTraceSides(
+            owner=request.owner,
+            incomplete="K_C is unconverted while K_B is converted; the crossing sync converts it",
+        )
+    candidate_tree = KnowledgeTree(label="K_C", files=candidate_files)
+    try:
+        version = pinned_version(candidate_tree)
+    except (KeyError, TypeError, ValueError):
+        version = None
+    if version is None:
+        return OnboardingTraceSides(
+            owner=request.owner,
+            incomplete=(
+                "K_C holds the layout marker without a pinned conversion-format version, so K_B "
+                "cannot be compared as its conversion"
+            ),
+        )
+    if LAYOUT_MARKER_PATH not in base_files:
+        return OnboardingTraceSides(
+            owner=request.owner,
+            incomplete=(
+                "K_B is unconverted while K_C is converted; preloaded base files must be converted"
+            ),
+        )
+    return OnboardingTraceSides(
+        owner=request.owner,
+        base=_onboarding_file_subset(base_files),
+        candidate=_onboarding_file_subset(candidate_files),
+        pairing=_trace_pairing(request, converted_base=converted_base),
+    )
 
 
 def onboarding_trace_sides(request: TraceSideRequest) -> OnboardingTraceSides | None:
@@ -170,25 +256,12 @@ def onboarding_trace_sides(request: TraceSideRequest) -> OnboardingTraceSides | 
         owner=request.owner,
         base=_onboarding_inputs(base),
         candidate=_onboarding_inputs(candidate),
-        pairing={
-            "base": request.code_base,
-            "memoryBase": request.memory_base,
-            "convertedBase": converted_base,
-            "memoryCandidate": str(request.memory_candidate)
-            if isinstance(request.memory_candidate, str)
-            else request.memory_candidate.as_posix(),
-        },
+        pairing=_trace_pairing(request, converted_base=converted_base),
     )
 
 
 def _onboarding_inputs(tree: KnowledgeTree) -> dict[str, bytes]:
-    # Dependents classify documents before the gate constructs source-card and route duties.
-    return {
-        path: data
-        for path, data in tree.files.items()
-        if path.startswith(("onboarding/", "knowledge/history/", "knowledge/dependents/"))
-        or path == LAYOUT_MARKER_PATH
-    }
+    return _onboarding_file_subset(tree.files)
 
 
 def trace_context(contract: WorktreeContract) -> Any:
@@ -275,13 +348,23 @@ def worklist_onboarding(
     request: TraceSideRequest,
     *,
     code_blobs: Mapping[str, str | None],
+    preloaded: PreloadedTraceFiles | None = None,
 ) -> dict[str, Any]:
     """Compute the gate over the worklist's own changed paths and merge its items (ruling Q2)."""
 
     if document.get("state") != "complete":
         return document
     try:
-        sides = onboarding_trace_sides(request)
+        sides = (
+            onboarding_trace_sides(request)
+            if preloaded is None
+            else onboarding_trace_sides_from_files(
+                request,
+                base_files=preloaded.base_files,
+                candidate_files=preloaded.candidate_files,
+                converted_base=preloaded.converted_base,
+            )
+        )
     except Exception as error:  # any side failure is named, never a short list (review N4)
         return incomplete_worklist(
             Incomplete(

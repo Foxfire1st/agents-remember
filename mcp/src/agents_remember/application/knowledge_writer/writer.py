@@ -57,6 +57,7 @@ from agents_remember.application.knowledge_writer.worklist_checks import (
     worklist_shape_problem,
 )
 from agents_remember.memory_quality.knowledge_validator import (
+    CallParsePool,
     CodePathSet,
     KnowledgeTree,
     ValidationReport,
@@ -64,6 +65,7 @@ from agents_remember.memory_quality.knowledge_validator import (
     validate_tree,
     writer_reported_rule_ids,
 )
+from agents_remember.memory_quality.knowledge_validator.parsed import parse_tree
 from agents_remember.models.knowledge_files.canonical import canonical_text
 from agents_remember.models.knowledge_files.decisions import stored_superseded_fields
 from agents_remember.models.knowledge_files.documents import (
@@ -129,6 +131,9 @@ class WriteRequest:
     """The caller's stamp, resolved once by the write's route from its launch binding and receipt,
     never from the hand-off. Without it every revision is stamped ``unknown``
     with the reason."""
+    preparsed_models: Mapping[str, tuple[bytes, Any]] | None = None
+    """Optional per-call map of ``path -> (exact_bytes, FileModel)`` already validated in this
+    operation, used to skip redundant Pydantic model validation on byte-identical files."""
 
 
 def write_knowledge(request: WriteRequest, *, code: CodeSnapshot | None = None) -> WriteReport:
@@ -211,8 +216,16 @@ def write_knowledge(request: WriteRequest, *, code: CodeSnapshot | None = None) 
     if links is None:
         marker.pop("dependent_links")
     files[LAYOUT_MARKER_PATH] = canonical_text(marker).encode("utf-8")
+    candidate_tree = KnowledgeTree(label=f"{request.owner.id} candidate", files=files)
+    pool: CallParsePool | None = None
+    if request.preparsed_models is not None:
+        pool = CallParsePool()
+        pool.seed_parsed_tree(
+            candidate_tree,
+            parse_tree(candidate_tree, preparsed_models=request.preparsed_models),
+        )
     validation = validate_tree(
-        KnowledgeTree(label=f"{request.owner.id} candidate", files=files),
+        candidate_tree,
         bases=state.validation_bases,
         code=CodePathSet(
             label=f"code candidate {snapshot.tree}",
@@ -220,6 +233,7 @@ def write_knowledge(request: WriteRequest, *, code: CodeSnapshot | None = None) 
             blobs=dict(snapshot.blobs),
             repository=snapshot.root,
         ),
+        shared_parses=pool,
     )
     refusals, reports = _writer_split(validation)
     if refusals:

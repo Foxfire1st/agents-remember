@@ -18,7 +18,10 @@ if str(SCRIPTS_ROOT) not in sys.path:
 
 from agent_evals.adapters import stdio_probe
 from agents_remember.application.agent_binding import AgentBinding
-from agents_remember.application.knowledge_write_answer import compact_write_answer
+from agents_remember.application.knowledge_write_answer import (
+    COMPACT_WRITE_LIST_MAX,
+    compact_write_answer,
+)
 from agents_remember.application.landing_answer_shapes import project_landing_answer
 from agents_remember.application.task_docs.task_doc_tools import (
     TaskDocCall,
@@ -313,13 +316,13 @@ def test_worktree_sync_and_knowledge_write_cap_large_lists_without_overflow(
             answer=compact_write_answer(write_whole),
         )
     assert write_answer.get("overflow") is not True
-    assert len(write_answer["violations"]) == 5
+    assert len(write_answer["violations"]) == COMPACT_WRITE_LIST_MAX
     assert write_answer["violationCount"] == 20
     assert write_answer["violationsTruncated"] is True
-    assert len(write_answer["written"]) == 5
+    assert len(write_answer["written"]) == COMPACT_WRITE_LIST_MAX
     assert write_answer["writtenCount"] == 20
     assert write_answer["writtenTruncated"] is True
-    assert len(write_answer["removed"]) == 5
+    assert len(write_answer["removed"]) == COMPACT_WRITE_LIST_MAX
     assert write_answer["removedCount"] == 12
     assert write_answer["removedTruncated"] is True
     assert write_answer["reportPath"] == str(tmp_path / "write-report.json")

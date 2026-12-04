@@ -187,10 +187,11 @@ class KnowledgeIntegrityCheckResponse(ToolResponse):
 
     ``validation`` is the knowledge validator's report (MIK-R22) over the tree at ``memoryRoot``,
     against ``bases`` (memory commits) and the code checkout ``codeRoot``: ``ok``, ``refusalCount``,
-    ``reportCount``, ``byRule`` (every rule that fired, with its count and whether it only reports),
-    and ``violations`` -- every finding, refusing violations first, with ``violationsTruncated``
-    set when the answer's list bound drops rows (the whole result stays whole: the log's detail
-    file is the report's location). The counts always cover the whole report. ``ok`` is the
+    ``reportCount``, ``byRule`` (capped at 8 rules in the inline answer, refusing rules first, with
+    ``pathCount``, sample ``paths``, ``ruleCount`` and optional ``byRuleTruncated``), and
+    ``violations`` -- a plain list of compacted rows when ``<= 10`` or a bounded
+    ``{count, items, truncated}`` object when ``> 10`` (the whole uncompacted result stays in the
+    log's detail file). The counts always cover the whole report. ``ok`` is the
     validator's own answer for this tree and these inputs; it is not a statement about the
     code, and a report-only finding never makes it false.
 
@@ -245,11 +246,19 @@ class KnowledgeWriteResponse(ToolResponse):
     codeTree: str | None = None
     authorization: str | None = None
     counts: dict[str, int] | None = None
+    recordsSummary: list[dict[str, Any]] | None = None
+    recordsSummaryTruncated: bool | None = None
+    evidenceSummary: dict[str, Any] | None = None
     problems: list[dict[str, Any]] | None = None
+    problemCount: int | None = None
     problemsTruncated: bool | None = None
+    problemsByField: dict[str, dict[str, Any]] | None = None
+    problemsByFieldTruncated: bool | None = None
     violations: list[dict[str, Any]] | None = None
     violationsTruncated: bool | None = None
     violationCount: int | None = None
+    violationsByRule: dict[str, dict[str, Any]] | None = None
+    violationsByRuleTruncated: bool | None = None
     # What the write took but the caller should know, such as a revised rule with no title.
     notes: list[str] | None = None
     notesTruncated: bool | None = None

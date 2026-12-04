@@ -605,4 +605,4 @@ def test_the_census_rule_cache_keeps_no_tree_after_validation() -> None:
     report = _validate(files, (files,))
     assert {violation.rule for violation in report.refusals} == {LEGACY_COUNT}
     gc.collect()
-    assert rules_census._FINDINGS == {}
+    assert not hasattr(rules_census, "_FINDINGS")

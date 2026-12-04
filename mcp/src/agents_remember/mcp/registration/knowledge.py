@@ -80,7 +80,7 @@ def _register_knowledge_read(server: MCPServer[Any], config: McpRuntimeConfig) -
         compact: bool | None = None,
         masterId: str | None = None,
     ) -> dict[str, Any]:
-        """Read memory. Views: source_context, invariant, family, record, records, impact (files/folder), search (FTS5), weakness, dependent, writers, consolidation_proposal (masterId), curation_bundle (contractPath). impact/dependent default compact. Auto-pairs code tree; memoryRoot optional via repo_id/contractPath. recordId/recordIds take INV-/WKN-/DPD-. Writes: `agents-remember knowledge-ingest` or `agents-remember knowledge-bootstrap`. Docs: docs/reference/mcp-tools.md."""
+        """Read memory. Views: source_context, invariant, family, record, records, impact (files/folder), search (FTS5), weakness, dependent, writers, consolidation_proposal (masterId), curation_bundle (contractPath). impact/dependent default compact. Auto-pairs code tree; memoryRoot optional via repo_id/contractPath. recordId/recordIds take INV-/FAM-/WKN-/DPD-. Writes: `agents-remember knowledge-ingest` or `agents-remember knowledge-bootstrap`. Docs: docs/reference/mcp-tools.md."""
 
         return tools.knowledge_read_payload(
             tools.ReadToolRequest(

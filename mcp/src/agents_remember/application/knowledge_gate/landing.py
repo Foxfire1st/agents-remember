@@ -36,6 +36,7 @@ from pathlib import Path
 from agents_remember.application.knowledge_currentness.observe import (
     CodeTree,
     EntryObservation,
+    OpenedCodeTree,
     open_code_tree,
 )
 from agents_remember.application.knowledge_gate.document_staleness import (
@@ -250,7 +251,13 @@ def _latest_history_path(request: LandingGateRequest) -> str | GateFinding:
     return attempts[max(attempts)] if attempts else history_path(request.leaf_owner)
 
 
-def net_stale_entries(request: LandingGateRequest, *, merge: bool = True) -> list[GateFinding]:
+def net_stale_entries(
+    request: LandingGateRequest,
+    *,
+    merge: bool = True,
+    candidate: KnowledgeSide | None = None,
+    code: OpenedCodeTree | None = None,
+) -> list[GateFinding]:
     """Every entry at a path the net code diff changed must be current at the candidate tree.
 
     ``merge=True`` is the master's landing: the net diff runs from the merge base of the recorded
@@ -263,16 +270,28 @@ def net_stale_entries(request: LandingGateRequest, *, merge: bool = True) -> lis
     if isinstance(net, GateFinding):
         return [net]
     changed, tree = net
-    try:
-        side = KnowledgeSide.from_snapshot(
-            "K_C", git_tree_snapshot(request.memory_repository, request.memory_commit)
-        )
-    except (KnowledgeSideUnreadable, MemoryTreeError, OSError, ValueError) as error:
-        return [_unreadable("K_C", f"{type(error).__name__}: {error}")]
-    code = open_code_tree(CodeTree(request.code_repository, tree))
-    if code.problem is not None:
-        return [_unreadable("C", code.problem)]
-    context = GateContext(owner=None, history=None, candidate=side, code=code)
+    if candidate is not None:
+        side = candidate
+    else:
+        try:
+            side = KnowledgeSide.from_snapshot(
+                "K_C", git_tree_snapshot(request.memory_repository, request.memory_commit)
+            )
+        except (KnowledgeSideUnreadable, MemoryTreeError, OSError, ValueError) as error:
+            return [_unreadable("K_C", f"{type(error).__name__}: {error}")]
+    if (
+        code is not None
+        and code.problem is None
+        and code.tree is not None
+        and code.tree.tree in (tree, request.code_commit)
+        and code.tree.repository.resolve() == request.code_repository.resolve()
+    ):
+        resolved_code = code
+    else:
+        resolved_code = open_code_tree(CodeTree(request.code_repository, tree))
+        if resolved_code.problem is not None:
+            return [_unreadable("C", resolved_code.problem)]
+    context = GateContext(owner=None, history=None, candidate=side, code=resolved_code)
     try:
         return [
             _not_current(request, path, entry_id, observed)

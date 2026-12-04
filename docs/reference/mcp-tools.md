@@ -51,6 +51,9 @@ unless the table gives another type.
 | `memory_carryover_plan` | `true` | `state`, `next.summary`, `counts` (map from names to integers) |
 | `memory_carryover_plan` | `false` | `nextAction`, `message` |
 | `knowledge_integrity_check` | `true` | `state`, `validation.candidate`, `bases` (list of strings) |
+| `knowledge_write` | `true` | `state`, `counts` (map from names to integers), `reportPath`, `problemCount` (integer), `violationCount` (integer) |
+| `memory_quality_check` | `true` | `status`, `checklistStatus`, `qualityChecklistStatus`, `closeoutReady` (boolean), `curatorActionableCount` (integer), `knowledgeGate.state`, `knowledgeWorklist.state`, `reportPath` |
+| `memory_quality_check` | `false` | `status`, `nextAction`, `checklistStatus`, `qualityChecklistStatus`, `closeoutReady` (boolean), `curatorActionableCount` (integer), `knowledgeGate.state`, `knowledgeWorklist.state`, `reportPath` |
 | `memory_init` | `true` | `git.repairAttempted` (boolean) |
 | `memory_init` | `false` | `memoryRoot`, `initialBranch` |
 | `worktree_record_landing` | `true` for `recorded` and `would-record` | `state`, `next` (object with `summary` and `tool` strings), `staleEntries.count` (integer), `staleEntries.record` (list of up to 20 strings) |
@@ -125,8 +128,8 @@ covered. The row's `cardState` is the card's currentness.
 | Tool | Purpose | Main arguments |
 | --- | --- | --- |
 | `memory_init` | Initialize (or repair) the memory repository of a code repository. Its `knowledge` block reports `not-recorded` (no authored records), `recorded` (records present, with the exact identity) or `unusable` (a partial index, with its code, detail and next action). The `datasetPath` names the derived index; its existence does not prove an authored knowledge foundation. The call writes the layout marker `knowledge/layout.json` when it creates the memory; never create the marker by hand. | `repo_id`, `dry_run=false`, `initialize_git=true`, `initial_branch` |
-| `memory_quality_check` | Closeout memory-quality checks; the full logged result includes the `knowledgeWorklist` and exact-tree `knowledgeGate` blocks of a task. A full contract-scoped call atomically replaces `<enclosure>/reports/curator-memory-quality.md` and its attestation `curator-memory-quality.json`, combining quality findings, current-addition coverage, route-index preview, drift candidates and report-only evidence. The persisted change-to-knowledge worklist is a separate artifact. | `request={"mode":"sync", "repo_id":..., "checks":..., "detail_limit":50, "contract_path":...}`; use `mode:"start"` for async admission and poll only with `mode:"poll"`, `repo_id`, `run_id` and, for a candidate run, the same `contract_path` |
-| `citation_fix` | Regenerate anchored citation ranges in an admitted memory scope; preview synchronously or in the shared background run registry. Ambiguous anchors, renames and deletions remain Curator work. | `repo_id`, `contract_path`, `document` or `documents`, `dry_run=false`, `mode="sync"`; preview with `mode="start", dry_run=true`, then `mode="poll", run_id=...` with the same repository and contract and no selectors |
+| `memory_quality_check` | Closeout memory-quality checks; the bounded inline answer includes `blockingByRule` (and `blockingByRuleTruncated` when capped) grouped across the full blocking population before the inline `blocking` slice, plus compact `knowledgeGateSummary` and `knowledgeWorklistSummary` counters whenever those blocks were computed, while the full logged result includes the full `knowledgeWorklist` and exact-tree `knowledgeGate` blocks of a task. A full contract-scoped call atomically replaces `<enclosure>/reports/curator-memory-quality.md` and its attestation `curator-memory-quality.json`, combining quality findings, current-addition coverage, route-index preview, drift candidates and report-only evidence. The persisted change-to-knowledge worklist is a separate artifact. | `request={"mode":"sync", "repo_id":..., "checks":..., "detail_limit":50, "contract_path":...}`; use `mode:"start"` for async admission and poll only with `mode:"poll"`, `repo_id`, `run_id` and, for a candidate run, the same `contract_path` |
+| `citation_fix` | Regenerate anchored citation ranges in an admitted memory scope; preview synchronously or in the shared background run registry. On converted runs (including when `ok` is true), the inline status answer carries compact `authoringSummary` counters, bounded `rewrittenSidecarsSample` (capped at 12, with `rewrittenSidecarsTruncated` when capped), and — whenever judgment-required stale references remain — `judgmentByFile` (sidecar path to count, ref numbers and reasons), `judgmentFileCount` and optional `judgmentByFileTruncated`. Ambiguous anchors, renames and deletions remain Curator work. | `repo_id`, `contract_path`, `document` or `documents`, `dry_run=false`, `mode="sync"`; preview with `mode="start", dry_run=true`, then `mode="poll", run_id=...` with the same repository and contract and no selectors |
 | `citation_note_revision` | Revise the note of one sidecar reference in a task's memory worktree, preserving targets, anchors and other references. Refuse a stale sidecar digest, missing key or empty note. | `repo_id`, `contract_path`, `card`, reference number `reference`, `note`, `base_digest`, `dry_run=false` |
 | `route_index_refresh` | Regenerate the [route indexes](../concepts.md#route-index), the files `overview.index.json` that list the files of each route that have a card, to match the cards under `onboarding/`. **Writes** into the memory root it resolves. | `repo_id`, `dry_run=false`, `contract_path` |
 | `memory_baseline_status` | Report drift and Git attribution/cache observations for adopting a memory baseline. | `repo_id` |
@@ -292,36 +295,58 @@ leaf:
 - The call captures the code worktree into a scratch object store (no `.git/objects` write), reads
   the recorded memory base (an unconverted base is converted without the runtime base cache),
   captures the memory worktree, and runs the same worklist the gate computes -- so its items and
-  `worklistDigest` agree with `knowledge_worklist` and `knowledge_integrity_check`.
+  `worklistDigest` agree with `agents-remember knowledge-worklist` and `knowledge_integrity_check`.
 - It writes `knowledge-curation-bundle-<16hex>.json` and `.md` under `<enclosure>/reports/` (or the
   day's detail folder for a caller outside an enclosure), where the 16-hex prefix is the bundle
   digest. A pair already on disk with the exact bytes is reused; a stale or partial pair is
   replaced atomically, and an over-budget pair is refused with no file left behind.
-- The lossless JSON holds `invariantCatalog` and `familyCatalog` (each record's prose and
-  candidate-first lifecycle `status` once), one `linkedItems[]` record per touched/stale worklist
-  item with its anchors and ordered `hunks[]`, and `unexplainedHunks[]`. `bundleDigest` never covers
-  itself. The bundle byte cap clamps only `diffText` (`diffTruncated` on the clamped hunk,
-  `truncationReason: "diff_text_clamped"`), never a catalog or item; metadata alone over the cap
-  answers `state: incomplete` with `incomplete[]`.
+- The lossless JSON holds `invariantCatalog` and `familyCatalog` (each record's prose,
+  `recordPath` and candidate-first lifecycle `status` once), one `linkedItems[]` record per
+  touched/stale worklist item with its anchors and ordered `hunks[]`, `unexplainedHunks[]`, and a
+  separate `obligations` projection covering non-invariant worklist kinds with `recordPath` and
+  action cues, stale sidecar reference anchors (`repairableDocuments` vs `judgmentDocuments`, with
+  `bySidecar[].judgmentAnchors` bounded at `20` per sidecar and `200` total), due or orphaned
+  deferrals, and `touchedStaleDependents` (with `unrelatedStaleDependentCount`); if computing
+  `obligations` hits an unreadable input, `obligations` degrades with `incomplete: true` and
+  `incompleteReason` while keeping core `state: "complete"`, `linkedItems` and `unexplainedHunks`
+  intact. `bundleDigest` never covers itself. The bundle byte cap clamps only `diffText`
+  (`diffTruncated` on the clamped hunk, `truncationReason: "diff_text_clamped"`), never a catalog
+  or item; metadata
+  alone over the cap answers `state: incomplete` with `incomplete[]`.
 - The companion Markdown is a deterministic, self-contained reading aid over the lossless JSON: it
-  inlines invariant prose, family guarantees, and non-empty `[<status>]` badges, collapses passive
-  anchors and mechanical-only diff sections, deduplicates repeated linked hunk diffs in rendering
-  order, and clamps individual Markdown diff previews at 4 KiB on whole-line boundaries while
-  retaining every `worklistItemId` and `hunkSubject`/`subject` from the JSON.
-- The answer carries `bundleDigest`, `gitMeta`, `summary`, `report`, `markdownReport` and
-  `readOn`. The published pair under `<enclosure>/reports/` is the one declared artifact exception
-  to `knowledge_read`'s read-only mark; the memory tree, the code repository, `.git/objects`,
-  `knowledge-worklist.json` and `<coord>/runtime/` are untouched.
+  inlines invariant prose (capping verbose inline clauses with `records` pointers), family
+  guarantees, exact `recordPath` lines, and `[<status>]` / `[whole-file anchor]` badges, collapses
+  passive anchors and mechanical-only diff sections, deduplicates repeated hunk diffs upstream,
+  places `## Obligations` (with `worklistItemId` on non-invariant items, `judgment refs` numbers
+  plus per-anchor target/locator details, and 25-row section caps) after the core diff sections
+  while keeping whole-population counts in `## Summary` at the top, and adaptively clamps
+  non-whole-file Markdown diff previews from `4096 B` down to a `1200 B` floor under the `45 KB`
+  formatted single-read target (including `NNN: ` line-number prefixes, printing a `Single-read
+  budget` summary notice when even the `1200 B` floor exceeds the target; `600 B` fixed for
+  whole-file-anchor items) on whole-line boundaries while retaining `worklistItemId` on linked,
+  moved, non-invariant and covered file items and exact writer `rowSubject` on covered unexplained
+  items (leaving raw SHA-256 hashes and every `hunkSubject` in the lossless JSON).
+- The answer carries `bundleDigest`, `gitMeta`, `summary`, `obligationsSummary`, `formattedBytes`,
+  `estimatedReads`, `report`, `markdownReport` and `readOn`. The published pair under `<enclosure>/reports/` is the one
+  declared artifact exception to `knowledge_read`'s read-only mark; the memory tree, the code
+  repository, `.git/objects`, `knowledge-worklist.json` and `<coord>/runtime/` are untouched.
 
 `knowledge_write` takes `status` only as `retired`, to retire a record, and as a decision's own
 status words. It refuses an entry, or the fields of a record, whose `status` is `proposed`,
-`accepted`, `reviewed` or `consolidated`, and says that the product sets the state. It stamps each
+`accepted`, `reviewed` or `consolidated`, and says that the product sets the state. For a leaf
+contract, `knowledge_write` resolves `<enclosure>/knowledge-worklist.json` on demand in memory when
+absent or stale without persisting the file (`memory_quality_check` and
+`agents-remember knowledge-worklist` persist it) while refusing unreadable worklist files. Its compact inline answer carries `recordsSummary` (capped at 15, with `recordsSummaryTruncated` when capped) and `evidenceSummary` on planned/written runs, whole-population `problemCount`, `problemsByField` and `violationsByRule` summaries alongside capped `problems`, `violations`, `notes`, `written` and `removed` lists (keeping up to 220 characters per single-side refusal message and tightening to 120/80 characters when problems and violations appear together or alongside `recordsSummary`/`evidenceSummary` so inline answers stay within their token bound). It stamps each
 revision it writes with its caller from the caller's launch, never from its input
 ([State, writer and review](knowledge-system.md#state-writer-and-review)).
 
 A task closes its own weakness with the task and a reason, and the reader supplies the code commit from the closing memory commit's `Code-Commit` trailer after closeout or says that the commit comes with the task's closeout beforehand; a closure by another task names a real commit of the code repository.
 
-`knowledge_integrity_check` also answers, in `routes`, a compact summary of family route state
+`knowledge_integrity_check` also answers, in `validation`, an enriched `byRule` summary (capped at
+8 rules, refusing rules first, with `pathCount`, sample `paths`, `ruleCount` and optional
+`byRuleTruncated`) alongside compacted inline `violations` (a plain list when `<= 10`, or a bounded
+`{count, items, truncated}` object when `> 10`) while keeping the full uncompacted violation list in
+the detail log. In `routes`, it returns a compact summary of family route state
 (`familyCount`, `byStatus`, `routeUnassigned`, `routeless`, and `differs`), and in `worklist`
 compact summary metadata (`path`, `digest`, `itemCount`, `state`, `owner`, and `itemsByKind`)
 without inlining per-family route rows or worklist items. The full per-family route rows

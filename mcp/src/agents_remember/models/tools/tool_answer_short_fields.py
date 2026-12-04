@@ -11,6 +11,34 @@ _DECLARED_FIELDS = {
     ("memory_carryover_plan", True): ("state", "next.summary", "counts"),
     ("memory_carryover_plan", False): ("nextAction", "message"),
     ("knowledge_integrity_check", True): ("state", "validation.candidate", "bases"),
+    ("knowledge_write", True): (
+        "state",
+        "counts",
+        "reportPath",
+        "problemCount",
+        "violationCount",
+    ),
+    ("memory_quality_check", True): (
+        "status",
+        "checklistStatus",
+        "qualityChecklistStatus",
+        "closeoutReady",
+        "curatorActionableCount",
+        "knowledgeGate.state",
+        "knowledgeWorklist.state",
+        "reportPath",
+    ),
+    ("memory_quality_check", False): (
+        "status",
+        "nextAction",
+        "checklistStatus",
+        "qualityChecklistStatus",
+        "closeoutReady",
+        "curatorActionableCount",
+        "knowledgeGate.state",
+        "knowledgeWorklist.state",
+        "reportPath",
+    ),
     ("memory_init", True): ("git.repairAttempted",),
     ("memory_init", False): ("memoryRoot", "initialBranch"),
     ("worktree_record_landing", True): (
@@ -20,7 +48,7 @@ _DECLARED_FIELDS = {
         "staleEntries.record",
     ),
 }
-_OUTCOME_AND_ACTION_FIELDS = frozenset({"state", "next", "next.summary", "nextAction"})
+_OUTCOME_AND_ACTION_FIELDS = frozenset({"state", "status", "next", "next.summary", "nextAction"})
 
 
 @dataclass(frozen=True)
@@ -59,13 +87,18 @@ def _has_declared_type(name: str, value: object) -> bool:
         )
     if name in ("bases", "staleEntries.record"):
         return isinstance(value, list) and all(isinstance(base, str) for base in value)
-    if name == "staleEntries.count":
+    if name in (
+        "staleEntries.count",
+        "problemCount",
+        "violationCount",
+        "curatorActionableCount",
+    ):
         return type(value) is int
     if name == "next":
         return isinstance(value, dict) and all(
             isinstance(value.get(key), str) and value[key] for key in ("summary", "tool")
         )
-    if name == "git.repairAttempted":
+    if name in ("git.repairAttempted", "closeoutReady"):
         return isinstance(value, bool)
     return isinstance(value, str)
 

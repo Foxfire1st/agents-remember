@@ -253,7 +253,7 @@ def test_ingest_structurally_unreadable_worklist_refuses_without_mutation(
     before = tree_bytes(world.memory)
     assert _ingest(world, listed, "--commit") in (1, 2)
     text = capsys.readouterr().out
-    assert str(path) in text and "memory_quality_check" in text
+    assert str(path) in text and "knowledge-worklist --contract" in text
     assert tree_bytes(world.memory) == before
 
 

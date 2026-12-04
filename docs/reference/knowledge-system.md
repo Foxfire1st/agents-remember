@@ -438,11 +438,13 @@ IDs, `dependent` supports `compact=true` triage alongside full moved-link rows,
 and `source_context`, `invariant`, `family`, `record`, `weakness`, `writers`,
 `consolidation_proposal` and `curation_bundle` return structured metadata, locations, or reports.
 `curation_bundle` is the pre-curation pair: a lossless JSON bundle holding the leaf contract's
-worklist, candidate-first catalog prose and lifecycle status, linked items with their exact hunks,
-and unexplained hunks, alongside a compact, self-contained Markdown reading companion that retains
-every worklist item ID and hunk subject while deduplicating or clamping diff previews, published
-content-addressed under the enclosure's `reports/` directory (see the
-[MCP reference](mcp-tools.md#knowledge-operations)). Auto-pairing
+worklist, candidate-first catalog prose, `recordPath` and lifecycle status, linked items with their
+exact hunks, unexplained hunks, and a separate `obligations` projection (non-invariant worklist
+kinds, stale sidecar reference anchors, due or orphaned deferrals, and `B..C`-touched stale
+dependents), alongside a compact, self-contained Markdown reading companion that retains linked
+worklist item IDs, covered unexplained row subjects, and `## Obligations` while deduplicating or
+clamping diff previews, published content-addressed under the enclosure's `reports/` directory (see
+the [MCP reference](mcp-tools.md#knowledge-operations)). Auto-pairing
 resolves the code tree from `repo_id`, `contractPath`, or `memoryRoot` (overridden by
 `repositoryRoot`/`codeTreeId`); reserve native file opens for source code, tests,
 briefs, and cards. `read_ar_files` names the cards and recorded knowledge for

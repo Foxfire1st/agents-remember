@@ -262,7 +262,7 @@ def test_curator_receives_ruled_step_details_separately_and_keeps_writer_boundar
     )
     exceptions = references["reference/curator/exceptions-and-recovery.md"].content.decode()
     for boundary in (
-        "require readable worklist before ingest",
+        "knowledge_write resolves the worklist; repair a refused worklist before ingest",
         "Verify writer outputs resolve in `workspace.memoryRoot`.",
         "`knowledge_write` `commit: true` writes files, not Git",
     ):

@@ -45,12 +45,13 @@ yet the purpose) adopts cleanly and is brought to the order by curation instead
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from typing import Final
 
 from agents_remember.memory_quality.knowledge_validator.markers import find_markers
 from agents_remember.memory_quality.knowledge_validator.registry import (
     Finding,
+    OverviewScan,
     ValidationContext,
     ValidationRule,
     register_rule,
@@ -125,11 +126,8 @@ def _atx_heading(line: str) -> tuple[int, str] | None:
     return len(match.group(1)), name
 
 
-def overview_headings(text: str) -> list[tuple[int, int, str]]:
-    """Every ATX heading of an overview as (1-based line, level, name).
-
-    Fenced code blocks hold no headings: a template example may show ``#`` text.
-    """
+def scan_overview(text: str) -> OverviewScan:
+    """Parse fenced line numbers and ATX headings of one overview in a single pass."""
 
     fenced = _fenced_lines(text)
     found: list[tuple[int, int, str]] = []
@@ -139,7 +137,26 @@ def overview_headings(text: str) -> list[tuple[int, int, str]]:
         parsed = _atx_heading(line)
         if parsed is not None:
             found.append((number, *parsed))
-    return found
+    return OverviewScan(headings=tuple(found), fenced=frozenset(fenced))
+
+
+def overview_headings(text: str) -> list[tuple[int, int, str]]:
+    """Every ATX heading of an overview as (1-based line, level, name).
+
+    Fenced code blocks hold no headings: a template example may show ``#`` text.
+    """
+
+    return list(scan_overview(text).headings)
+
+
+def _overview_scan(context: ValidationContext, path: str, text: str) -> OverviewScan:
+    if (
+        context.artifacts is not None
+        and context.artifacts.overview_scans is not None
+        and path in context.artifacts.overview_scans
+    ):
+        return context.artifacts.overview_scans[path]
+    return scan_overview(text)
 
 
 def _overviews(context: ValidationContext) -> Iterator[tuple[str, str]]:
@@ -152,7 +169,8 @@ def check_purpose_first(context: ValidationContext) -> Iterator[Finding]:
     if context.conversion or not context.leaf_publication:
         return
     for path, text in _overviews(context):
-        sections = [(number, name) for number, level, name in overview_headings(text) if level == 2]
+        scan = _overview_scan(context, path, text)
+        sections = [(number, name) for number, level, name in scan.headings if level == 2]
         if sections and sections[0][1] == _GOVERNING_HEADING:
             sections = sections[1:]
         if not sections:
@@ -186,7 +204,7 @@ def check_no_leaf_sections(context: ValidationContext) -> Iterator[Finding]:
     if context.conversion or not context.leaf_publication:
         return
     for path, text in _overviews(context):
-        headings = overview_headings(text)
+        headings = list(_overview_scan(context, path, text).headings)
         if headings and headings[0][1] == 1:
             headings = headings[1:]  # the document title is not a section
         for _, level, name in headings:
@@ -205,7 +223,7 @@ def _region_offenders(
     text: str,
     first: int,
     marker_lines: set[int],
-    fenced: set[int],
+    fenced: Collection[int],
 ) -> Iterator[int]:
     """The 1-based lines from ``first`` that break the trailing citation region.
 
@@ -227,9 +245,8 @@ def check_citations_at_end(context: ValidationContext) -> Iterator[Finding]:
     if context.conversion or not context.leaf_publication:
         return
     for path, text in _overviews(context):
-        level_two = [
-            (number, name) for number, level, name in overview_headings(text) if level == 2
-        ]
+        scan = _overview_scan(context, path, text)
+        level_two = [(number, name) for number, level, name in scan.headings if level == 2]
         if not level_two:
             continue  # the purpose rule already reports an overview with no sections
         last_line, last_name = level_two[-1]
@@ -249,7 +266,7 @@ def check_citations_at_end(context: ValidationContext) -> Iterator[Finding]:
         if first is None:
             continue  # no citations in the last section
         marker_lines = {marker.line for marker in markers}
-        for number in _region_offenders(text, first, marker_lines, _fenced_lines(text)):
+        for number in _region_offenders(text, first, marker_lines, scan.fenced):
             yield Finding(
                 path,
                 f"line {number}",

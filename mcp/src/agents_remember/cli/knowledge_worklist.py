@@ -1,12 +1,12 @@
 """CLI adapter: compute the change-to-knowledge worklist (MIK-R08) for a leaf or for named sides.
 
-    agents-remember knowledge-worklist --contract CONTRACT [--no-persist]
+    agents-remember knowledge-worklist --contract CONTRACT [--no-persist] [--json]
     agents-remember knowledge-worklist --code REPO --base B (--candidate C | --code-worktree DIR)
                                        --memory REPO --memory-base K_B
                                        (--memory-candidate REV | --memory-worktree DIR)
                                        [--maintenance-scope] [--owner LEAF] [--output FILE]
-                                       [--cache-dir DIR] [--coordination-root DIR]
-    agents-remember knowledge-worklist ... --bundle-dir DIR
+                                       [--cache-dir DIR] [--coordination-root DIR] [--json]
+    agents-remember knowledge-worklist ... --bundle-dir DIR [--json]
 
 ``--contract`` computes a leaf's worklist using the code and memory base commits recorded in its
 series contract, as the curator's memory-quality run does. It persists the worklist beside the
@@ -80,6 +80,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--no-persist",
         action="store_true",
         help="With --contract, compute the worklist without writing knowledge-worklist.json.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Print JSON output (default; accepted for parity with other knowledge commands).",
     )
 
 

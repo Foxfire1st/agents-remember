@@ -15,12 +15,15 @@ and each half now asserts exactly what the whole file asserted before the split.
 
 from __future__ import annotations
 
+import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest import mock
 
 import pytest
+from agents_remember.errors import CuratorCoherenceError
 from agents_remember.models.declared_caller import DeclaredCaller
 from agents_remember.models.lifecycles import curator_coherence as coherence_models
 from agents_remember.models.lifecycles.curator_coherence import (
@@ -33,7 +36,12 @@ from agents_remember.models.lifecycles.curator_coherence import (
 )
 from agents_remember.models.task_document_ref import TaskDocumentRef
 from agents_remember.models.task_intent import TaskIntentIdentity
+from agents_remember.models.tokens import count_response_tokens
+from agents_remember.models.tools.tool_answer import bound_for
 from agents_remember.worktrees.integration.closeout import curator_coherence_publication
+from agents_remember.worktrees.integration.closeout.curator_coherence_paths import (
+    resolve_curator_evidence_ref,
+)
 from pydantic import ValidationError
 
 _CODE_TREE = "c" * 40
@@ -287,3 +295,77 @@ def test_freeze_snapshot_keeps_its_own_named_refusal() -> None:
     )
 
     assert message == "Value error, only publish may freeze an immutable attempt snapshot"
+
+
+def test_prepare_inline_hints_and_refusals_state_evidence_and_caller_path_formats(
+    tmp_path: Path,
+) -> None:
+    payload = _prepared_payload(tmp_path)
+    summary = cast(str, payload["summary"])
+    for token in (
+        "sourceFile",
+        "onboardingFile",
+        "classification",
+        "disposition",
+        "rationale",
+        "evidenceRef",
+        "code:<path>",
+        "memory:<path>",
+        "task:<path>",
+        "role",
+        "task_document_ref",
+        "repository",
+        "path",
+        "<task-slug>/<leaf>.json",
+    ):
+        assert token in summary
+    assert count_response_tokens(payload) <= bound_for("curator_coherence")
+
+    for bad_path in ("/abs/path/leaf.json", "master/leaf.md"):
+        with pytest.raises(ValidationError) as caught:
+            TaskDocumentRef(repository="repo", path=bad_path)
+        assert "<task-slug>/<leaf>.json" in caught.value.errors()[0]["msg"]
+
+    contract: Any = SimpleNamespace(
+        code_worktree=tmp_path / "code",
+        memory_worktree=tmp_path / "memory",
+        task_root=tmp_path / "task",
+    )
+    with pytest.raises(CuratorCoherenceError) as evidence_error:
+        resolve_curator_evidence_ref(contract, "mcp/src/foo.py")
+    assert "code:<path>, memory:<path>, or task:<path>" in str(evidence_error.value)
+    assert "'mcp/src/foo.py'" in str(evidence_error.value)
+
+
+def test_coherence_judgments_doc_publish_skeleton_validates_with_request_model() -> None:
+    doc_path = (
+        Path(__file__).resolve().parents[2]
+        / "skills/l-01-agent-lifecycles/reference/curator/coherence-judgments.md"
+    )
+    text = doc_path.read_text(encoding="utf-8")
+    section = text.split("## Publish request shape", 1)[1]
+    assert "verbatim from the candidates file" in section
+    match = re.search(r"```json\s*(\{.*?\})\s*```", section, re.DOTALL)
+    assert match is not None
+    payload = json.loads(match.group(1))
+    payload["contract_path"] = _CONTRACT_PATH
+    payload["semantic_requirement_revision"] = "KS-R24@v1"
+    payload["delivery_attempt"] = "261204-CUR-L1-A1"
+    payload["expected_predecessor_digest"] = ""
+    payload["expected_code_candidate_tree"] = _CODE_TREE
+    payload["expected_memory_candidate_tree"] = "b" * 40
+    payload["expected_task_topology_fingerprint"] = "c" * 64
+    payload["expected_task_intent"]["digest"] = "d" * 64
+    payload["expected_attestation_sha256"] = "e" * 64
+    payload["caller"]["task_document_ref"] = {
+        "repository": "agents-remember",
+        "path": "261204_demo/01_leaf.json",
+    }
+
+    validated = CuratorCoherenceRequest.model_validate(payload)
+    assert validated.action == "publish"
+    assert len(validated.judgments) == 1
+    judgment = validated.judgments[0]
+    assert judgment.onboardingFile == "src/example.py.md"
+    assert not judgment.onboardingFile.startswith("onboarding/")
+    assert judgment.classification == "file-sidecar"

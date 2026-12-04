@@ -37,12 +37,15 @@ subset at a commit route.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from functools import cached_property
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
-from agents_remember.memory_quality.knowledge_census.files import onboarding_routes, read_censuses
+from agents_remember.memory_quality.knowledge_census.files import (
+    CensusTree,
+    onboarding_routes,
+    read_censuses,
+)
 from agents_remember.memory_quality.knowledge_validator.family_routes import (
     RoutedFamily,
     family_route_states,
@@ -60,6 +63,10 @@ from agents_remember.models.knowledge_files.sidecars import (
     ProofEntry,
     RealizationEntry,
 )
+
+if TYPE_CHECKING:
+    from agents_remember.memory_quality.reference_anchors import AnchorObservation
+    from agents_remember.models.knowledge_files.history import HistoryFile, InvariantRow
 
 
 @dataclass(frozen=True)
@@ -179,11 +186,15 @@ class BaseAnchors:
         return (sidecar_path, key) in self.references
 
 
-def _base_anchors(bases: Iterable[KnowledgeTree]) -> BaseAnchors:
+def base_anchors_from_sidecars(
+    sidecar_groups: Iterable[Iterable[SidecarFile]],
+) -> BaseAnchors:
+    """Build :class:`BaseAnchors` from already-parsed lenient base sidecars."""
+
     entries: set[tuple[str, str]] = set()
     references: set[tuple[str, str]] = set()
-    for base in bases:
-        for sidecar in parse_sidecars_leniently(base):
+    for sidecars in sidecar_groups:
+        for sidecar in sidecars:
             for reference in sidecar.sidecar.references.values():
                 for target in reference.targets:
                     if isinstance(target, AnchorTarget):
@@ -191,6 +202,10 @@ def _base_anchors(bases: Iterable[KnowledgeTree]) -> BaseAnchors:
             for entry in sidecar_entries(sidecar):
                 entries.add((entry.id, anchor_key(entry.anchor, sidecar)))
     return BaseAnchors(frozenset(entries), frozenset(references))
+
+
+def _base_anchors(bases: Iterable[KnowledgeTree]) -> BaseAnchors:
+    return base_anchors_from_sidecars(parse_sidecars_leniently(base) for base in bases)
 
 
 MIGRATED_ROUTE_STATUSES: Final = frozenset({"migrated", "excluded"})
@@ -212,14 +227,16 @@ class MigrationState:
     unmigrated: tuple[str, ...] = ()
 
 
-def migration_state(candidate: KnowledgeTree) -> MigrationState:
+def migration_state(
+    candidate: KnowledgeTree, *, census_tree: CensusTree | None = None
+) -> MigrationState:
     """Read the candidate's migration state from its census files (MIK-R77's ``--final`` reading).
 
     Every onboarding route is a route that governs at least one inventory row, or that a status
     file names; its governing status is the latest entry across every census (MIK-R10 rule 1).
     """
 
-    tree = read_censuses(candidate.files)
+    tree = read_censuses(candidate.files) if census_tree is None else census_tree
     routes: set[str] = set()
     for census in tree.censuses.values():
         if census.inventory is not None:
@@ -304,6 +321,69 @@ def debt_reports_at(context: ValidationContext, *, carried: bool) -> bool:
 
 
 @dataclass(frozen=True)
+class AbsentSidecarAnchor:
+    sidecar: str
+    field: str
+    path: str
+    carried: bool
+
+
+@dataclass(frozen=True)
+class EntryFacts:
+    """Per invariant: the files its realization entries sit in, and whether any proof names it."""
+
+    realized_in: Mapping[str, frozenset[str]]
+    proven: frozenset[str]
+
+
+@dataclass(frozen=True)
+class AbsentFamilyRoute:
+    family: RoutedFamily
+    index: int
+    route: str
+    carried: bool
+    code: str
+
+
+@dataclass(frozen=True)
+class HistoryMismatch:
+    path: str
+    row: InvariantRow
+    mismatched: tuple[str, ...]
+    moved: bool
+
+
+@dataclass(frozen=True)
+class OverviewScan:
+    headings: tuple[tuple[int, int, str], ...]
+    fenced: frozenset[int]
+
+
+@dataclass(frozen=True)
+class ValidationArtifacts:
+    """Immutable per-validation artifacts computed upfront before running rules."""
+
+    migration: MigrationState
+    route_families: tuple[RoutedFamily, ...]
+    record_ids: frozenset[str]
+    census_findings_by_rule: Mapping[str, tuple[Finding, ...]]
+    base_record_ids: frozenset[str]
+    admission_entry_facts: EntryFacts
+    retired_record_ids: frozenset[str]
+    parsed_bases: tuple[ParsedTree, ...] | None = None
+    lenient_base_sidecars: tuple[tuple[SidecarFile, ...], ...] | None = None
+    base_anchors: BaseAnchors | None = None
+    absent_sidecar_anchors: tuple[AbsentSidecarAnchor, ...] | None = None
+    base_sidecars_without_markdown: tuple[frozenset[str], frozenset[str]] | None = None
+    absent_routes: tuple[AbsentFamilyRoute, ...] | None = None
+    base_routeless_family_ids: frozenset[str] | None = None
+    checked_histories: tuple[tuple[str, HistoryFile], ...] | None = None
+    history_mismatches: tuple[HistoryMismatch, ...] | None = None
+    overview_scans: Mapping[str, OverviewScan] | None = None
+    reference_observations: tuple[AnchorObservation, ...] | None = None
+
+
+@dataclass(frozen=True)
 class ValidationContext:
     """One validation: the candidate K_C, its comparison bases and its paired code tree.
 
@@ -329,6 +409,7 @@ class ValidationContext:
     file closed there was closed by an earlier closeout of the same leaf that was not integrated:
     it is frozen and historical exactly like one closed in a base, and the leaf's later rows go to
     its next attempt file (L37 ruling of 2026-10-01T17:17:07, B)."""
+    artifacts: ValidationArtifacts | None = None
 
     @property
     def closed_before(self) -> tuple[KnowledgeTree, ...]:
@@ -346,22 +427,31 @@ class ValidationContext:
 
         return len(self.bases) >= 2 and not self.leaf_publication
 
-    @cached_property
+    @property
     def migration(self) -> MigrationState:
         """The candidate's migration state, read from its census files (MIK-R53 rule 10)."""
 
+        if self.artifacts is not None:
+            return self.artifacts.migration
         return migration_state(self.candidate)
 
-    @cached_property
+    @property
     def route_families(self) -> tuple[RoutedFamily, ...]:
         """Each family's route state, computed once for every route rule in this validation."""
+
+        if self.artifacts is not None:
+            return self.artifacts.route_families
         return family_route_states(self.parsed)
 
-    @cached_property
+    @property
     def record_ids(self) -> frozenset[str]:
+        if self.artifacts is not None:
+            return self.artifacts.record_ids
         parsed = frozenset(record.record.id for record in self.parsed.records)
         return parsed | self.parsed.unparsed_record_ids
 
-    @cached_property
+    @property
     def base_anchors(self) -> BaseAnchors:
+        if self.artifacts is not None and self.artifacts.base_anchors is not None:
+            return self.artifacts.base_anchors
         return _base_anchors(self.bases)

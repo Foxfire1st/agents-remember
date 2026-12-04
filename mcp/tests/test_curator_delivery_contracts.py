@@ -78,7 +78,7 @@ CURATOR_ROLE_CLAUSES = (
 )
 
 FULL_CHECKS_CLAUSES = (
-    "Report sidecars, overviews/indexes/entities, `git diff --check`, `knowledge_integrity_check` + full `memory_quality_check` (scoped checks never substitute; rerun until `curatorActionableCount=0` + `qualityChecklistStatus=ready-for-closeout`).",
+    "Report sidecars, overviews/indexes/entities, `git diff --check`, full `memory_quality_check` (scoped checks never substitute; rerun until `curatorActionableCount=0` + `qualityChecklistStatus=ready-for-closeout`). It covers integrity (`knowledge_integrity_check` for routes only).",
     "Closeout runs stale `dependent` check (see exceptions).",
     "Non-authoring seat runs [OM-2](../criteria/onboarding-memory.md#om-2--independent-fact-check-of-curated-knowledge).",
 )

@@ -51,6 +51,7 @@ from agents_remember.application.knowledge_writer.handoff_test_names import (
     TEST_ID,
     TestFileMention,
     TestReference,
+    not_a_test_reference,
     tests_named_in,
 )
 from agents_remember.application.knowledge_writer.row_items import read_row_items
@@ -65,6 +66,9 @@ from agents_remember.models.knowledge_files.shapes import require_repository_pat
 
 HANDLE_PREFIX: Final = "handoff:"
 WRITER_OWNED_FIELDS: Final = frozenset({"id", "schema", "origin", "revision", "writer"})
+DEPENDENT_DEFERRAL_OP_KEYS: Final[frozenset[str]] = frozenset(
+    {"defer", "redefer", "lift", "resolveDeferrals"}
+)
 SECTIONS: Final = ("entries", "records", "history")
 _ROW_KEYS: Final = frozenset(
     {
@@ -455,7 +459,7 @@ def read_test_reference(value: Any) -> TestReference | TestRangeReference | str:
         return _mapping_test_reference(value)
     if isinstance(value, str):
         return _written_test_reference(value)
-    return _not_a_test_reference(value)
+    return not_a_test_reference(value)
 
 
 def _mapping_test_reference(value: Mapping[str, Any]) -> TestReference | TestRangeReference | str:
@@ -466,7 +470,7 @@ def _mapping_test_reference(value: Mapping[str, Any]) -> TestReference | TestRan
         return TestReference(path, name)
     if path and "locator" in value:
         return _range_test_reference(path, value.get("locator"))
-    return _not_a_test_reference(value)
+    return not_a_test_reference(value)
 
 
 def _range_test_reference(path: str, locator: Any) -> TestRangeReference | str:
@@ -492,14 +496,7 @@ def _written_test_reference(value: str) -> TestReference | str:
     match = TEST_ID.fullmatch(value.strip())
     if match is not None:
         return TestReference(match["path"], match["name"].replace("::", "."))
-    return _not_a_test_reference(value)
-
-
-def _not_a_test_reference(value: Any) -> str:
-    return (
-        f"not a test reference: {value!r}; write '<path>::<name>', {{path, symbol}} or "
-        "{path, locator: {kind: line_range, start, end}}"
-    )
+    return not_a_test_reference(value)
 
 
 def _proofs(
@@ -656,6 +653,24 @@ def _record_kind(value: Any) -> RecordKind | None:
     return next((kind for kind in RECORD_PREFIXES if kind == value), None)
 
 
+def _misplaced_dependent_deferral_keys(
+    kind: RecordKind | None, raw: Mapping[str, Any], where: str, problems: list[Problem]
+) -> set[str]:
+    if kind != "dependent":
+        return set()
+    misplaced = sorted(DEPENDENT_DEFERRAL_OP_KEYS & set(raw))
+    for bad_key in misplaced:
+        problems.append(
+            Problem(
+                f"{where}.{bad_key}",
+                f"move '{bad_key}' inside 'fields' (never top-level on the record); "
+                "confirmation writes on an edited document may combine 'confirmed' + "
+                "'stands_on' with 'redefer', 'resolveDeferrals', or 'defer' in one write",
+            )
+        )
+    return set(misplaced)
+
+
 def _record(position: int, raw: Any, problems: list[Problem]) -> RecordRequest | None:
     where = f"records[{position}]"
     if not isinstance(raw, Mapping):
@@ -663,6 +678,7 @@ def _record(position: int, raw: Any, problems: list[Problem]) -> RecordRequest |
         return None
     key = _text(raw.get("key"))
     kind = _record_kind(raw.get("kind"))
+    misplaced_deferrals = _misplaced_dependent_deferral_keys(kind, raw, where, problems)
     fields = raw.get("fields")
     if key is None:
         problems.append(Problem(where, "a record carries its local 'key'"))
@@ -676,7 +692,9 @@ def _record(position: int, raw: Any, problems: list[Problem]) -> RecordRequest |
         problems.append(Problem(where, f"the writer owns {owned}; remove them from 'fields'"))
     if refusal := typed_state_refusal(fields.get("status")):
         problems.append(Problem(f"{where}.fields.status", refusal))
-    unknown = sorted(set(raw) - {"key", "kind", "entry", "id", "slug", "fields", "remove"})
+    unknown = sorted(
+        set(raw) - {"key", "kind", "entry", "id", "slug", "fields", "remove"} - misplaced_deferrals
+    )
     if unknown:
         problems.append(Problem(where, f"unknown record key(s) {unknown}"))
     record_id, slug = _text(raw.get("id")), _text(raw.get("slug"))
@@ -797,7 +815,13 @@ def _row(position: int, raw: Any, problems: list[Problem]) -> RowRequest | None:
     if unknown:
         problems.append(Problem(where, f"unknown row key(s) {unknown}; known: {sorted(_ROW_KEYS)}"))
     if raw.get("because") is not None and not isinstance(raw.get("because"), list):
-        problems.append(Problem(where, "'because' is a list of decision IDs and requirements"))
+        problems.append(
+            Problem(
+                where,
+                "'because' is a list of decision IDs or requirement objects "
+                '(e.g. ["DEC-..."]), never a bare string',
+            )
+        )
     if raw.get("ref") is not None and not isinstance(raw.get("ref"), Mapping):
         problems.append(Problem(where, "'ref' is an object naming one row, invariant, ..."))
     considered_raw = raw.get("considered")

@@ -23,6 +23,7 @@ from agents_remember.application.knowledge_read import (
     open_read_context,
     read_knowledge_scope,
 )
+from agents_remember.application.tool_inline_summaries import compact_validation_violation
 from agents_remember.mcp.tools import knowledge as knowledge_tools
 from agents_remember.mcp.tools.knowledge import (
     DiffToolRequest,
@@ -963,9 +964,14 @@ def test_the_integrity_check_runs_the_validator_and_bounds_its_listing(
     # full count; the whole result with every finding is resolved above
     # (MIK-R110 rule 6, status-answer ruling). Refusals list first, so
     # the cut never hides one behind report-only findings.
+    expected_items = (
+        ordered[:10]
+        if reported.get("overflow")
+        else [compact_validation_violation(one) for one in ordered[:10]]
+    )
     assert window == {
         "count": len(ordered),
-        "items": ordered[:10],
+        "items": expected_items,
         "truncated": True,
     }
     assert validation["violationsTruncated"] is True

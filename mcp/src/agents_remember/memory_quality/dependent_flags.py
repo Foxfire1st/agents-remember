@@ -79,6 +79,8 @@ class DependentFlagInputs:
     code: CodeTree
     base_tree: KnowledgeTree | None = None
     scope: DependentFlagScope | None = None
+    parsed_candidate: ParsedTree | None = None
+    parsed_base: ParsedTree | None = None
 
 
 @dataclass(frozen=True)
@@ -443,7 +445,11 @@ def _open_deferral_warnings(
 def collect_dependent_report_only_findings(inputs: DependentFlagInputs) -> list[dict[str, Any]]:
     """Collect Lever-1 confirmation flags, lifted-deferral flags, and deferral warnings."""
 
-    parsed_candidate = parse_tree(inputs.candidate_tree)
+    parsed_candidate = (
+        parse_tree(inputs.candidate_tree)
+        if inputs.parsed_candidate is None
+        else inputs.parsed_candidate
+    )
     candidate_dependents = {
         rf.record.id: rf
         for rf in parsed_candidate.records
@@ -465,7 +471,11 @@ def collect_dependent_report_only_findings(inputs: DependentFlagInputs) -> list[
         except (KnowledgeTreeReadError, ValueError, OSError, subprocess.SubprocessError):
             base_code = None
     changed_files = _changed_files_from_base(inputs.code_root, code_base, base_code)
-    base_parsed = parse_tree(inputs.base_tree) if inputs.base_tree is not None else None
+    base_parsed = (
+        inputs.parsed_base
+        if inputs.parsed_base is not None
+        else (parse_tree(inputs.base_tree) if inputs.base_tree is not None else None)
+    )
 
     findings: list[dict[str, Any]] = []
     findings.extend(

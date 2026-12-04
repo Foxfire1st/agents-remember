@@ -16,6 +16,7 @@ from agents_remember.memory_quality.dependent_flags import (
     DependentFlagScope,
     collect_dependent_report_only_findings,
 )
+from agents_remember.memory_quality.knowledge_validator.shared_parses import CallParsePool
 from agents_remember.memory_quality.knowledge_validator.trees import (
     CodeDirectory,
     KnowledgeTree,
@@ -83,7 +84,7 @@ def _unbuildable_base(problem: str) -> dict[str, Any]:
     }
 
 
-def converted_knowledge_check(  # noqa: PLR0913 -- optional dependent_scope rides the existing public check signature
+def converted_knowledge_check(  # noqa: PLR0913 -- optional scopes ride the existing public check signature
     memory_root: Path,
     code_root: Path | QualitySourceFiles,
     *,
@@ -91,6 +92,7 @@ def converted_knowledge_check(  # noqa: PLR0913 -- optional dependent_scope ride
     landing_base: LandingBasePort | None = None,
     include_landing: bool = True,
     dependent_scope: DependentFlagScope | None = None,
+    shared_parses: CallParsePool | None = None,
 ) -> dict[str, Any]:
     """Validate the converted tree and report its stale references (report-only).
 
@@ -106,7 +108,10 @@ def converted_knowledge_check(  # noqa: PLR0913 -- optional dependent_scope ride
     surface only validator and stale-reference state (the drift summary).
     """
 
+    pool = shared_parses if shared_parses is not None else CallParsePool()
     tree = knowledge_tree_from_directory(memory_root)
+    candidate_parsed = pool.parsed_tree(tree)
+    pool.record_working_candidate(memory_root, tree, candidate_parsed)
     bases, problem = _comparison_bases(memory_root, tree, base)
     code = (
         CodeDirectory(label=code_root.as_posix(), root=code_root)
@@ -114,7 +119,9 @@ def converted_knowledge_check(  # noqa: PLR0913 -- optional dependent_scope ride
         else code_root
     )
     code_root = code_root if isinstance(code_root, Path) else code_root.root
-    report = validate_tree(tree, bases=bases, code=code, conversion_debt=not bases)
+    report = validate_tree(
+        tree, bases=bases, code=code, conversion_debt=not bases, shared_parses=pool
+    )
     findings = [_unbuildable_base(problem)] if problem is not None else []
     refused = [violation.to_document() for violation in report.refusals]
     if problem is not None:
@@ -124,7 +131,14 @@ def converted_knowledge_check(  # noqa: PLR0913 -- optional dependent_scope ride
         {"check": CONVERTED_KNOWLEDGE_CHECK, **violation.to_document()}
         for violation in report.reports
     ]
-    census = reference_census(tree, code, memory=memory_root.as_posix())
+    observed = pool.observations_for(tree, candidate_parsed.sidecars, code)
+    census = reference_census(
+        tree,
+        code,
+        memory=memory_root.as_posix(),
+        parsed=candidate_parsed,
+        observed=observed,
+    )
     debt = census["debtCount"]
     reference_states = {"current": census["currentCount"], "stale": debt}
     drift_rows = [
@@ -166,6 +180,7 @@ def converted_knowledge_check(  # noqa: PLR0913 -- optional dependent_scope ride
             if resolved_leaf_base is not None and resolved_leaf_base.cards is not None
             else (bases[0] if bases else None)
         )
+        base_parsed = None if base_memory_tree is None else pool.parsed_tree(base_memory_tree)
         report_only.extend(
             collect_dependent_report_only_findings(
                 DependentFlagInputs(
@@ -175,6 +190,8 @@ def converted_knowledge_check(  # noqa: PLR0913 -- optional dependent_scope ride
                     code=code,
                     base_tree=base_memory_tree,
                     scope=dependent_scope,
+                    parsed_candidate=candidate_parsed,
+                    parsed_base=base_parsed,
                 )
             )
         )

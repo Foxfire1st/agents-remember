@@ -838,7 +838,7 @@ class CuratorInstructionWordingTests(unittest.TestCase):
                 (
                     (
                         "operations/curation.md",
-                        "require readable worklist before ingest;",
+                        "knowledge_write resolves the worklist; repair a refused worklist before ingest;",
                     ),
                     (
                         "reference/curator/exceptions-and-recovery.md",

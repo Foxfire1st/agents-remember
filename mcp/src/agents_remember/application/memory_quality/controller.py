@@ -33,6 +33,7 @@ from agents_remember.application.memory_quality.converted_base import (
 )
 from agents_remember.application.memory_quality.knowledge_inputs import (
     build_route_indexes,
+    census_blocker_findings,
 )
 from agents_remember.application.memory_quality.knowledge_inputs import (
     knowledge_briefs as _knowledge_briefs,
@@ -95,6 +96,7 @@ from agents_remember.memory_quality.knowledge_review import (
     AssessmentSummaryInput,
     summarise_assessment_state,
 )
+from agents_remember.memory_quality.knowledge_validator.shared_parses import CallParsePool
 from agents_remember.models.knowledge_files.documents import LAYOUT_MARKER_PATH
 from agents_remember.models.lifecycles.review_assessment import assessment_subject_id
 from agents_remember.models.memory import (
@@ -435,8 +437,11 @@ def _execute_memory_quality(execution: MemoryQualityExecution) -> dict[str, obje
     candidate_inputs = (
         _curator_candidate_inputs(scope) if execution.publish_curator_report else None
     )
+    shared_parses = CallParsePool()
     census = prepare_memory_census(scope)
-    gate, worklist = _knowledge_gate_and_worklist(scope, candidate_inputs)
+    gate, worklist = _knowledge_gate_and_worklist(
+        scope, candidate_inputs, shared_parses=shared_parses
+    )
     leaf_request = leaf_base_request(scope.contract, execution.config.coordination_root)
     route_indexes = None
     if execution.full_run:
@@ -464,6 +469,7 @@ def _execute_memory_quality(execution: MemoryQualityExecution) -> dict[str, obje
                 coordination_root=execution.config.coordination_root,
                 repo_name=scope.repo_id,
             ),
+            shared_parses=shared_parses,
         ),
         include_report_only_findings=execution.publish_curator_report,
     )
@@ -488,7 +494,11 @@ def _execute_memory_quality(execution: MemoryQualityExecution) -> dict[str, obje
     response.update(_knowledge_briefs(worklist, gate))
     if route_indexes is not None:
         response["routeIndexCacheBuild"] = route_indexes.cache_build_summary()
-    proof = _without_proof(scope.onboarding_root.parent, execution.config.coordination_root)
+    proof = _without_proof(
+        scope.onboarding_root.parent,
+        execution.config.coordination_root,
+        shared_parses=shared_parses,
+    )
     if proof is not None:
         response["invariantsWithoutProofCount"] = len(proof.rows)
     if not execution.publish_curator_report:
@@ -540,18 +550,24 @@ class _PreparedInputs:
 
 
 def _knowledge_gate_and_worklist(
-    scope: MemoryScope, candidate_inputs: _CuratorCandidateInputs | None
+    scope: MemoryScope,
+    candidate_inputs: _CuratorCandidateInputs | None,
+    *,
+    shared_parses: CallParsePool | None = None,
 ) -> tuple[GateResult | None, tuple[dict[str, Any], str | None] | None]:
     """The gate's verdict and the worklist it recomputed; without a gate, the plain recompute."""
 
-    gate = _knowledge_gate(scope, candidate_inputs)
+    gate = _knowledge_gate(scope, candidate_inputs, shared_parses=shared_parses)
     if gate is None:
         return None, _knowledge_worklist(scope)
     return gate, (dict(gate.worklist), gate.worklist_path)
 
 
 def _knowledge_gate(
-    scope: MemoryScope, candidate_inputs: _CuratorCandidateInputs | None
+    scope: MemoryScope,
+    candidate_inputs: _CuratorCandidateInputs | None,
+    *,
+    shared_parses: CallParsePool | None = None,
 ) -> GateResult | None:
     """The mandatory gate over the exact candidate this curator publication attests (MIK-R09).
 
@@ -571,6 +587,7 @@ def _knowledge_gate(
     return evaluate_leaf_gate(
         contract,
         CandidateTrees(code=candidate_inputs.code_tree, memory=candidate_inputs.memory_tree),
+        shared_parses=shared_parses,
     )
 
 
@@ -722,7 +739,7 @@ def _attach_curator_checklist(
                 scope.quality_context, scope.contract.code_worktree
             )
         )
-    repair_findings.extend(_prepared_findings(prepared))
+    repair_findings.extend(census_blocker_findings(prepared.census))
     checklist = write_curator_checklist(
         CuratorChecklist(
             report_path=scope.curator_report_path,
@@ -756,33 +773,6 @@ def _attach_curator_checklist(
         missing_onboarding=missing_onboarding,
         stale_route_indexes=route_indexes.stale_indexes,
     )
-
-
-def _prepared_findings(prepared: _PreparedInputs) -> list[dict[str, Any]]:
-    """The census's blockers, as repair findings."""
-
-    assert prepared.census is not None
-    findings: list[dict[str, Any]] = []
-    for blocker in prepared.census.result.blockers:
-        path = (
-            blocker.identity.memoryRootRelativePath
-            if blocker.identity
-            else blocker.sourcePath or ""
-        )
-        findings.append(
-            {
-                "check": "memory-census",
-                "code": blocker.code,
-                "path": path,
-                "message": blocker.detail,
-                # MIK-R110 rule 4: what the repair loop opens (document),
-                # what motivated it (place), and why it blocks (reason).
-                "document": path,
-                "place": blocker.sourcePath or "",
-                "reason": blocker.detail,
-            }
-        )
-    return findings
 
 
 def _with_gate(findings: list[Any], gate: GateResult | None) -> list[Any]:

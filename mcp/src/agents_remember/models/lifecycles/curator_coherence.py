@@ -470,6 +470,11 @@ def publication_input_statement(
     statement += (
         "; judgments and review assessments may be supplied inline or from one JSON file "
         "(judgments_file) holding both lists, whose SHA-256 the publish answer carries"
+        "; each judgments[] item carries {sourceFile, onboardingFile, classification, "
+        "disposition, rationale, evidenceRef} where evidenceRef uses an explicit "
+        "code:<path>, memory:<path>, or task:<path> prefix, and caller carries "
+        "{role, task_document_ref: {repository, path}} where path names the "
+        "task-root-relative JSON document (<task-slug>/<leaf>.json)"
     )
     return statement + "."
 

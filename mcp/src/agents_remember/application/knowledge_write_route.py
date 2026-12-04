@@ -28,18 +28,17 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 from agents_remember.application.file_briefs.triggers import (
     IndexBefore,
     after_memory_files_written,
     index_before_write,
 )
-from agents_remember.application.knowledge_worklist.leaf import (
-    WORKLIST_FILE_NAME,
-    read_leaf_worklist,
-)
+from agents_remember.application.knowledge_worklist.knowledge import KnowledgeSide
 from agents_remember.application.knowledge_worklist.recorded_base import (
     RecordedMemoryBaseError,
     recorded_memory_base,
@@ -56,6 +55,9 @@ from agents_remember.application.knowledge_writer.code_anchors import (
     AnchorResolutionError,
     CodeSnapshot,
 )
+from agents_remember.application.knowledge_writer.leaf_worklist_resolver import (
+    resolve_leaf_worklist,
+)
 from agents_remember.application.knowledge_writer.open_questions import (
     TaskDocOpenQuestions,
     UnavailableOpenQuestions,
@@ -65,9 +67,9 @@ from agents_remember.application.knowledge_writer.revision_stamps import (
     stamp_owner,
     unresolved_stamp,
 )
-from agents_remember.application.knowledge_writer.worklist_checks import worklist_shape_problem
 from agents_remember.application.writer_stamp_source import caller_stamp
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.knowledge_files.converted_reviews import CONVERTED_REVIEWS_PATH
 from agents_remember.models.knowledge_files.documents import LAYOUT_MARKER_PATH, history_path
 from agents_remember.models.knowledge_files.writer_stamp import WriterStamp
 from agents_remember.tasks.leaf_decisions import leaf_decision_refusal
@@ -315,6 +317,32 @@ class WaveTarget:
     repo_name: str | None = None
 
 
+def _collect_models(
+    models: dict[str, tuple[bytes, Any]],
+    files: Mapping[str, bytes],
+    pairs: Iterable[tuple[str, Any]],
+) -> None:
+    for path, model in pairs:
+        if (data := files.get(path)) is not None:
+            models[path] = (data, model)
+
+
+def _preparsed_models_from_side(side: KnowledgeSide) -> dict[str, tuple[bytes, Any]]:
+    models: dict[str, tuple[bytes, Any]] = {}
+    files = side.files
+    parsed = side.parsed
+    singles = [
+        (LAYOUT_MARKER_PATH, parsed.layout),
+        (CONVERTED_REVIEWS_PATH, parsed.converted_reviews),
+    ]
+    _collect_models(models, files, ((path, obj) for path, obj in singles if obj is not None))
+    _collect_models(models, files, ((rec.path, rec.record) for rec in parsed.records.values()))
+    _collect_models(models, files, parsed.file_sidecars.items())
+    _collect_models(models, files, parsed.route_sidecars.items())
+    _collect_models(models, files, parsed.history_files.items())
+    return models
+
+
 def leaf_write_report(
     contract: WorktreeContract,
     submission: WriteSubmission,
@@ -335,17 +363,20 @@ def leaf_write_report(
     if not authorization:
         return BLANK_AUTHORIZATION
     assert contract.memory_worktree is not None  # a converted contract has one
-    try:
-        worklist = read_leaf_worklist(contract.contract_path)
-    except (OSError, ValueError) as error:
-        return (
-            f"{contract.contract_path.parent / WORKLIST_FILE_NAME}: unreadable worklist: "
-            f"{error}; recompute with memory_quality_check"
-        )
-    if shape := worklist_shape_problem(worklist):
-        return f"{contract.contract_path.parent / WORKLIST_FILE_NAME}: {shape.message}"
+    resolved = resolve_leaf_worklist(contract)
+    if isinstance(resolved, str):
+        return resolved
     owner = leaf_owner(contract)
-    before = index_before_write(contract.memory_worktree, contract.coordination_root)
+    before = (
+        index_before_write(contract.memory_worktree, contract.coordination_root)
+        if submission.commit
+        else None
+    )
+    preparsed = (
+        None
+        if resolved.candidate_side is None
+        else _preparsed_models_from_side(resolved.candidate_side)
+    )
     report = write_knowledge(
         WriteRequest(
             memory_root=contract.memory_worktree,
@@ -359,11 +390,13 @@ def leaf_write_report(
             coordination_root=contract.coordination_root,
             repo_name=contract.repo_name,
             questions=LeafQuestions(contract, config=config, command=command),
-            worklist=worklist,
+            worklist=resolved.document,
             code_base=contract.code_base_commit or None,
             memory_base=_leaf_memory_base(contract),
             stamp=write_stamp(owner, contract.coordination_root),
-        )
+            preparsed_models=preparsed,
+        ),
+        code=resolved.code,
     )
     return _with_briefs(contract, report, before)
 

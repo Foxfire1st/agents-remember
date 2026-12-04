@@ -10,6 +10,7 @@ The report reads only: no route is written, suggested or repaired here.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
@@ -18,7 +19,7 @@ from agents_remember.memory_quality.knowledge_validator.family_routes import (
     FamilyRouteState,
     family_route_state,
     realization_locations,
-    suggest_family_routes,
+    suggest_routes,
 )
 from agents_remember.memory_quality.knowledge_validator.parsed import ParsedTree, parse_tree
 from agents_remember.memory_quality.knowledge_validator.trees import (
@@ -28,7 +29,29 @@ from agents_remember.memory_quality.knowledge_validator.trees import (
 )
 from agents_remember.models.knowledge_files.records import FamilyRecord
 
-__all__ = ["family_route_documents", "routes_report", "working_tree_files"]
+__all__ = [
+    "CodeFiles",
+    "PreloadedRoutesInputs",
+    "family_route_documents",
+    "routes_report",
+    "routes_report_for_integrity",
+    "working_tree_files",
+]
+
+
+@dataclass(frozen=True)
+class CodeFiles:
+    """Explicit wrapper distinguishing an unavailable working tree (``None``) from omitted."""
+
+    paths: frozenset[str] | None
+
+
+@dataclass(frozen=True)
+class PreloadedRoutesInputs:
+    """Optional pre-parsed inputs reused within one call without re-reading the tree."""
+
+    parsed: ParsedTree | None = None
+    code_files: CodeFiles | None = None
 
 
 def working_tree_files(code_root: Path) -> frozenset[str]:
@@ -88,7 +111,9 @@ def family_route_documents(
             }
             row["differs"] = False
         else:
-            suggestion = suggest_family_routes(family, locations, code_files)
+            suggestion = suggest_routes(
+                family.id, (location.path for location in state.locations), code_files
+            )
             row["suggestion"] = suggestion.to_document()
             row["differs"] = set(family.routes) != set(suggestion.routes)
         documents.append(row)
@@ -101,13 +126,40 @@ def routes_report(
     *,
     families: set[str] | None = None,
     code_commit: str | None = None,
+    preloaded: PreloadedRoutesInputs | None = None,
 ) -> list[dict[str, Any]]:
     """The route rows of one memory tree, read against ``code_root`` or a commit of it."""
 
-    parsed = parse_tree(knowledge_tree_from_directory(memory_root.resolve()))
-    code_files = (
-        code_tree_from_git(code_root.resolve(), code_commit).paths
-        if code_commit
-        else working_tree_files(code_root.resolve())
+    parsed = (
+        preloaded.parsed
+        if preloaded is not None and preloaded.parsed is not None
+        else parse_tree(knowledge_tree_from_directory(memory_root.resolve()))
     )
+    if preloaded is not None and preloaded.code_files is not None:
+        code_files = preloaded.code_files.paths
+    else:
+        code_files = (
+            code_tree_from_git(code_root.resolve(), code_commit).paths
+            if code_commit
+            else working_tree_files(code_root.resolve())
+        )
     return family_route_documents(parsed, families or set(), code_files)
+
+
+def routes_report_for_integrity(
+    memory_root: Path,
+    code_root: Path,
+    *,
+    parsed: ParsedTree,
+) -> list[dict[str, Any]]:
+    """Integrity-check wrapper around :func:`routes_report` reusing an already-parsed tree."""
+
+    try:
+        working_files: frozenset[str] | None = working_tree_files(code_root.resolve())
+    except KnowledgeTreeReadError:
+        working_files = None
+    return routes_report(
+        memory_root,
+        code_root,
+        preloaded=PreloadedRoutesInputs(parsed=parsed, code_files=CodeFiles(working_files)),
+    )

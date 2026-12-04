@@ -14,6 +14,9 @@ from typing import TYPE_CHECKING, Any, Final
 
 from pydantic import ValidationError
 
+from agents_remember.application.knowledge_writer.handoff import (
+    DEPENDENT_DEFERRAL_OP_KEYS as DEFERRAL_OP_KEYS,
+)
 from agents_remember.models.knowledge_files.history import DEFERRAL_RECORD_DISPOSITIONS
 from agents_remember.models.knowledge_files.ids import RECORD_PREFIXES, mint_id
 from agents_remember.models.knowledge_files.records import DependentDeferral
@@ -24,9 +27,6 @@ if TYPE_CHECKING:
     from agents_remember.application.knowledge_writer.authoring_rows import HistoryRowAuthoring
     from agents_remember.application.knowledge_writer.handoff import RowRequest
 
-DEFERRAL_OP_KEYS: Final[frozenset[str]] = frozenset(
-    {"defer", "redefer", "lift", "resolveDeferrals"}
-)
 _DEFER_KEYS: Final[frozenset[str]] = frozenset({"passage", "reason", "owner", "condition"})
 _REDEFER_KEYS: Final[frozenset[str]] = frozenset(
     {"targetId", "reason", "condition", "passage", "owner"}

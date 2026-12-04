@@ -40,10 +40,13 @@ from agents_remember.kernel.memory_ignore import ignore_briefs
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig, RepositoryScope
 from agents_remember.mcp.registration.memory import register_memory_tools
 from agents_remember.mcp.tools.read_files import read_ar_files_payload
+from agents_remember.memory.conversion import card_authoring as ca_mod
 from agents_remember.memory.conversion.code_objects import CodeObjects
 from agents_remember.memory.conversion.convert import convert_memory
 from agents_remember.memory.conversion.inputs import memory_from_directory, write_changed
 from agents_remember.memory.knowledge_index.tree import directory_key
+from agents_remember.memory_quality import reference_state as rs_mod
+from agents_remember.memory_quality.style.citations import extents as ext_mod
 from agents_remember.models.lifecycles.curator_coherence import MAX_CURATOR_SOURCE_CANDIDATES
 from knowledge_conversion_test_support import (
     APP,
@@ -353,6 +356,45 @@ class ConvertedListFixTests(unittest.TestCase):
             )
         self.assertEqual(seen.get("only"), "onboarding/x.json")
         self.assertEqual(seen.get("exclude"), {"onboarding/x.json"})
+
+    def test_batched_documents_share_code_capture_and_working_files_and_clean_up_scopes(
+        self,
+    ) -> None:
+        app_doc, route_doc = f"{APP}.md", "src/overview.md"
+        with tempfile.TemporaryDirectory() as raw:
+            code, memory = self._stale_converted_tree(Path(raw))
+            table = (
+                "\n| Finding | Anchor | Source |\n"
+                "| --- | --- | --- |\n"
+                f"| Helper check. | `alpha` | {APP}:5-6 |\n"
+            )
+            (memory / "onboarding" / app_doc).write_text(
+                (memory / "onboarding" / app_doc).read_text(encoding="utf-8") + table,
+                encoding="utf-8",
+            )
+            (memory / "onboarding" / route_doc).write_text(
+                (memory / "onboarding" / route_doc).read_text(encoding="utf-8") + table,
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(
+                    ca_mod, "worktree_candidate_tree", wraps=ca_mod.worktree_candidate_tree
+                ) as capture_spy,
+                mock.patch.object(ext_mod, "_definitions", wraps=ext_mod._definitions) as defs_spy,
+                mock.patch.object(Path, "rglob", wraps=Path.rglob) as rglob_spy,
+            ):
+                result = self._fix(
+                    memory, code, CitationOperationScope(documents=(app_doc, route_doc))
+                )
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(len(result["authoring"]["authoredCards"]), 2)
+            self.assertEqual(result["authoring"]["unresolvedTargets"], [])
+            self.assertEqual(capture_spy.call_count, 1)
+            self.assertEqual(defs_spy.call_count, 1)
+            self.assertEqual(rglob_spy.call_count, 0)
+            self.assertIsNone(ca_mod._authoring_code_in_call.get())
+            self.assertIsNone(rs_mod._working_files_in_call.get())
+            self.assertIsNone(ext_mod._definitions_in_call.get())
 
 
 class CitationFixCommandTests(unittest.TestCase):

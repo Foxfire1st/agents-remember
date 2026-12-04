@@ -54,7 +54,8 @@ def resolve_curator_evidence_ref(contract: WorktreeContract, reference: str) -> 
     ):
         raise CuratorCoherenceError(
             "curator-coherence-evidence-invalid",
-            "judgment evidence must use one explicit code:, memory:, or task: file reference",
+            "judgment evidence must use one explicit code:<path>, memory:<path>, or task:<path> "
+            f"file reference; received {reference!r}",
             next_action="publish",
         )
     resolved_root = root.resolve()

@@ -472,7 +472,8 @@ def test_the_markdown_names_every_hunk_and_groups_clusters_and_moves() -> None:
         ],
     }
     markdown = render_curation_bundle_markdown(bundle)
-    assert "- hunk `hunk:pkg/a.py@sha256:aaa..sha256:bbb`" in markdown
+    assert "- hunk [H1] `pkg/a.py`" in markdown
+    assert "hunk:pkg/a.py@sha256:aaa..sha256:bbb" not in markdown
     assert "hunk `None`" not in markdown
     assert "## Identical-change clusters" in markdown
     assert "## Moved invariants (unique match)" in markdown
@@ -796,19 +797,23 @@ def test_catalog_status_is_candidate_first_strips_legacy_words_and_renders_inlin
     inv_cat = built.document["invariantCatalog"]
     fam_cat = built.document["familyCatalog"]
     assert inv_cat["INV-AAAAAA"]["status"] == "retired"
+    assert inv_cat["INV-AAAAAA"]["recordPath"] == "knowledge/invariants/INV-AAAAAA-rule.json"
     assert inv_cat["INV-BBBBBB"]["status"] is None
     assert fam_cat["FAM-F00001"]["status"] == "retired"
+    assert fam_cat["FAM-F00001"]["recordPath"] == "knowledge/families/FAM-F00001-group.json"
 
     md = built.markdown
     assert "### INV-AAAAAA r2 — touched_invariant (1 hunks) [retired]" in md
     assert "### INV-BBBBBB r2 — touched_invariant (1 hunks)\n" in md
+    assert "- record: `knowledge/invariants/INV-AAAAAA-rule.json`" in md
     assert "- title: Retired guard" in md
     assert "- statement: Refuse unlisted paths." in md
     assert "- applicability: Every review path." in md
     assert "- conditions: Path is checked before read." in md
     assert "- exclusions: Synthetic fixtures." in md
-    assert "`INV-AAAAAA` r2 — Retired guard [retired]" in md
+    assert "### Invariants" not in md
     assert "`FAM-F00001` r2 — Retired family [retired]; reached by:" in md
+    assert "  - record: `knowledge/families/FAM-F00001-group.json`" in md
     assert "guarantee: Family guarantee holds." in md
     assert "[accepted]" not in md and "[proposed]" not in md
 

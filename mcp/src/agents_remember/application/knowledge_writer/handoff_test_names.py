@@ -13,12 +13,14 @@ import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 __all__ = [
     "CASE_PROOF",
     "TEST_ID",
     "TestFileMention",
     "TestReference",
+    "not_a_test_reference",
     "tests_named_in",
 ]
 
@@ -65,6 +67,16 @@ class TestFileMention:
     @property
     def spelling(self) -> str:
         return self.path
+
+
+def not_a_test_reference(value: Any) -> str:
+    """Clear refusal spelling every admitted proof reference form without widening ``TEST_ID``."""
+
+    return (
+        f"not a test reference: {value!r}; write '<path>::<name>' or '<path>::<Class>::<method>' "
+        "(use '::' for Python class methods, not 'Class.method'), {path, symbol}, or "
+        "{path, locator: {kind: line_range, start, end}}"
+    )
 
 
 def tests_named_in(evidence: Sequence[str]) -> tuple[TestReference | TestFileMention, ...]:

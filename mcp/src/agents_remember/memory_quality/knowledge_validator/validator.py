@@ -48,7 +48,9 @@ from agents_remember.memory_quality.knowledge_validator import (
 from agents_remember.memory_quality.knowledge_validator import (
     rules_structure as _rules_structure,  # noqa: F401  # registers MIK-R22 rules 1, 2, 4, 6, 7
 )
-from agents_remember.memory_quality.knowledge_validator.parsed import parse_tree
+from agents_remember.memory_quality.knowledge_validator.context_builder import (
+    build_validation_context,
+)
 from agents_remember.memory_quality.knowledge_validator.registry import (
     Finding,
     ValidationContext,
@@ -62,6 +64,7 @@ from agents_remember.memory_quality.knowledge_validator.report import (
     ValidationReport,
     Violation,
 )
+from agents_remember.memory_quality.knowledge_validator.shared_parses import CallParsePool
 from agents_remember.memory_quality.knowledge_validator.trees import CodeTree, KnowledgeTree
 
 
@@ -100,6 +103,7 @@ def validate_tree(  # noqa: PLR0913 -- conversion_debt names the converted check
     conversion: bool = False,
     conversion_debt: bool = False,
     leaf_publication: bool | LeafCommit = False,
+    shared_parses: CallParsePool | None = None,
 ) -> ValidationReport:
     """Validate ``candidate`` with every registered rule.
 
@@ -131,15 +135,15 @@ def validate_tree(  # noqa: PLR0913 -- conversion_debt names the converted check
             f"publication, but this run combines conversion with {', '.join(combined)} "
             "(MIK-R53 rule 10)"
         )
-    context = ValidationContext(
-        candidate=candidate,
-        parsed=parse_tree(candidate),
-        bases=tuple(bases),
+    context = build_validation_context(
+        candidate,
+        bases=bases,
         code=code,
         conversion=conversion,
         conversion_debt=conversion_debt,
         leaf_publication=bool(leaf_publication),
         frozen=leaf_publication.frozen if isinstance(leaf_publication, LeafCommit) else (),
+        shared_parses=shared_parses,
     )
     violations = [
         Violation(

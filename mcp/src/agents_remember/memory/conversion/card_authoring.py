@@ -53,6 +53,9 @@ from __future__ import annotations
 import copy
 import hashlib
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
@@ -84,6 +87,7 @@ __all__ = [
     "NoteRevision",
     "NoteRevisionRefused",
     "author_card_references",
+    "authoring_code_scope",
     "revise_reference_note",
 ]
 
@@ -110,6 +114,28 @@ class _Code:
                 CodeObjects.link_paths(objects.tree_modes(tree)),
             )
         return self._context
+
+
+_authoring_code_in_call: ContextVar[_Code | None] = ContextVar("card_authoring_code", default=None)
+
+
+@contextmanager
+def authoring_code_scope(code_root: Path) -> Iterator[_Code]:
+    """Share one lazy :class:`_Code` capture across cards authored in one tool call."""
+
+    code = _Code(code_root)
+    token = _authoring_code_in_call.set(code)
+    try:
+        yield code
+    finally:
+        _authoring_code_in_call.reset(token)
+
+
+def _active_code(code_root: Path) -> _Code:
+    active = _authoring_code_in_call.get()
+    if active is not None and active.root == code_root:
+        return active
+    return _Code(code_root)
 
 
 @dataclass
@@ -394,7 +420,7 @@ def author_card_references(
     if not (memory_root / LAYOUT_MARKER_PATH).is_file():
         raise ValueError(f"{memory_root} is not converted: its cards are not authored this way")
     report = _Report()
-    code = _Code(code_root)
+    code = _active_code(code_root)
     authored: list[_Card] = []
     for path in _cards(memory_root, only):
         try:

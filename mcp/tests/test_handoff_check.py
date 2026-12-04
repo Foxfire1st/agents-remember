@@ -4,11 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 import pytest
+from agents_remember.application.knowledge_writer.handoff import (
+    DEPENDENT_DEFERRAL_OP_KEYS,
+    read_handoff,
+    read_handoff_shapes,
+)
 from agents_remember.cli.__main__ import main
+from agents_remember.models.knowledge.effect import ADMITTED_EFFECT_LABELS, EffectLabel
 from knowledge_writer_test_support import (
     BASE_INVARIANT,
     CODE_FILE,
@@ -20,6 +28,7 @@ from knowledge_writer_test_support import (
     target,
     write,
 )
+from pydantic import TypeAdapter
 
 
 def _invoke(world, document, capsys, *, memory=False, tree="HEAD"):
@@ -289,3 +298,105 @@ def test_invocation_error_returns_two(tmp_path, capsys) -> None:
     world = build_world(tmp_path)
     status, text = _invoke(world, _producer(), capsys, tree="no-such-tree")
     assert status == 2, text
+
+
+@pytest.mark.parametrize("bad_key", sorted(DEPENDENT_DEFERRAL_OP_KEYS))
+@pytest.mark.parametrize("with_fields", [True, False])
+@pytest.mark.parametrize("reader", [read_handoff, read_handoff_shapes])
+def test_top_level_deferral_key_on_dependent_emits_self_correcting_refusal(
+    bad_key: str, with_fields: bool, reader
+) -> None:
+    record: dict[str, Any] = {
+        "key": "dep-1",
+        "kind": "dependent",
+        "id": "DPD-AAA111",
+        bad_key: {"reason": "deferred"},
+    }
+    if with_fields:
+        record["fields"] = {"document": CODE_FILE, "stands_on": []}
+    _, problems = reader({"records": [record]})
+    by_where = {p.where: p.message for p in problems}
+    assert f"records[1].{bad_key}" in by_where
+    message = by_where[f"records[1].{bad_key}"]
+    assert f"move '{bad_key}' inside 'fields'" in message
+    assert "combine 'confirmed' + 'stands_on'" in message
+    assert not any("unknown record key(s)" in p.message for p in problems)
+
+
+def test_unknown_record_keys_still_reported_for_non_deferral_and_non_dependent() -> None:
+    _, dep_problems = read_handoff(
+        {
+            "records": [
+                {
+                    "key": "dep-1",
+                    "kind": "dependent",
+                    "id": "DPD-AAA111",
+                    "fields": {"document": CODE_FILE, "stands_on": []},
+                    "extraKey": 1,
+                }
+            ]
+        }
+    )
+    assert any("unknown record key(s) ['extraKey']" in p.message for p in dep_problems)
+
+    _, inv_problems = read_handoff(
+        {
+            "records": [
+                {
+                    "key": "inv-1",
+                    "kind": "invariant",
+                    "slug": "sample",
+                    "fields": {"title": "Sample", "statement": "Holds."},
+                    "redefer": [],
+                }
+            ]
+        }
+    )
+    assert any("unknown record key(s) ['redefer']" in p.message for p in inv_problems)
+    assert not any("move 'redefer' inside 'fields'" in p.message for p in inv_problems)
+
+
+def test_history_because_bare_string_emits_list_refusal() -> None:
+    _, problems = read_handoff(
+        {
+            "history": [
+                {
+                    "subject": BASE_INVARIANT,
+                    "disposition": "changed",
+                    "reason": "Updated anchor.",
+                    "because": "DEC-AAA111",
+                }
+            ]
+        }
+    )
+    assert any(
+        p.where == "history[1]"
+        and "'because' is a list" in p.message
+        and "never a bare string" in p.message
+        for p in problems
+    )
+
+
+def test_curator_handoff_ingestion_doc_history_example_parses_cleanly() -> None:
+    doc_path = (
+        Path(__file__).resolve().parents[2]
+        / "skills/l-01-agent-lifecycles/templates/curator-handoff-ingestion.md"
+    )
+    text = doc_path.read_text(encoding="utf-8")
+    after_marker = text.split("Minimal valid `history[]` entry", 1)[1]
+    match = re.search(r"```json\s*(\{.*?\})\s*```", after_marker, re.DOTALL)
+    assert match is not None
+    raw_json = (
+        match.group(1)
+        .replace("INV-...", "INV-AAA111")
+        .replace("RLZ-...", "RLZ-AAA111")
+        .replace("DEC-...", "DEC-AAA111")
+    )
+    row = json.loads(raw_json)
+    assert row["effect"] in ADMITTED_EFFECT_LABELS
+    assert TypeAdapter(EffectLabel).validate_python(row["effect"]) == row["effect"]
+    parsed, problems = read_handoff({"history": [row]})
+    assert problems == []
+    assert parsed is not None
+    assert len(parsed.rows) == 1
+    assert parsed.rows[0].effect == row["effect"]
