@@ -15,6 +15,7 @@ from agents_remember.memory_quality.converted_check import (
     converted_knowledge_check,
 )
 from agents_remember.memory_quality.dependent_flags import DependentFlagScope
+from agents_remember.memory_quality.knowledge_validator.shared_parses import CallParsePool
 from agents_remember.memory_quality.landing_report import LandingBasePort
 from agents_remember.memory_quality.reference_state import is_converted_memory
 from agents_remember.memory_quality.source_files import QualitySourceFiles
@@ -78,6 +79,8 @@ class DriftCheckContext:
     """The leaf's admitted memory base for the landing report (MIK-R120 rule 1)."""
     dependent_scope: DependentFlagScope | None = None
     """Optional leaf scope for dependent-deferral and pre-base-stale confirmation flags."""
+    shared_parses: CallParsePool | None = None
+    """Optional per-call parse pool shared with the enclosing memory-quality run."""
 
 
 def run_memory_quality_check(
@@ -133,6 +136,7 @@ def _converted_check(
             base=drift_context.knowledge_base,
             landing_base=drift_context.landing_base,
             dependent_scope=drift_context.dependent_scope,
+            shared_parses=drift_context.shared_parses,
         )
     return check, run_check(check, onboarding_root)
 

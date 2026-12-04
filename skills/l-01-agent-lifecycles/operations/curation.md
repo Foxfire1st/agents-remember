@@ -9,7 +9,7 @@ Before first/resumed knowledge foundation, read [foundation](../reference/curato
 <!-- ar:roles curator -->
 ## Workflow
 
-Verify writer outputs resolve in `workspace.memoryRoot`. Read `worktree_status`; require readable worklist before ingest; read scoped `knowledge_read` + full `knowledge_diff` before semantic changes. Use `knowledge_read` curation_bundle/search/records.
+Verify writer outputs resolve in `workspace.memoryRoot`. Read `worktree_status`; knowledge_write resolves the worklist; repair a refused worklist before ingest; read scoped `knowledge_read` + full `knowledge_diff` before semantic changes. Use `knowledge_read` curation_bundle/search/records (skip intake `memory_quality_check` unless bundle fails).
 
 Record staleness known at task intake as the task’s curation work.
 
@@ -21,7 +21,7 @@ Record staleness known at task intake as the task’s curation work.
 <!-- ar:roles all -->
 ### Checks and gates
 
-Report sidecars, overviews/indexes/entities, `git diff --check`, `knowledge_integrity_check` + full `memory_quality_check` (scoped checks never substitute; rerun until `curatorActionableCount=0` + `qualityChecklistStatus=ready-for-closeout`). Closeout runs stale `dependent` check (see exceptions). Non-authoring seat runs [OM-2](../criteria/onboarding-memory.md#om-2--independent-fact-check-of-curated-knowledge).
+Report sidecars, overviews/indexes/entities, `git diff --check`, full `memory_quality_check` (scoped checks never substitute; rerun until `curatorActionableCount=0` + `qualityChecklistStatus=ready-for-closeout`). It covers integrity (`knowledge_integrity_check` for routes only). Closeout runs stale `dependent` check (see exceptions). Non-authoring seat runs [OM-2](../criteria/onboarding-memory.md#om-2--independent-fact-check-of-curated-knowledge).
 
 <!-- ar:roles manager -->
 Curator runs no Git writes, edits no code/gate/lifecycle/contract/closeout state, invents no hash, advances no uncommitted fingerprint, adds no silencing attestation.

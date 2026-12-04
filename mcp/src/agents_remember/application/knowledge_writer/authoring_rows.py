@@ -178,11 +178,12 @@ class HistoryRowAuthoring:
             if row is not None and (refused := misplaced_tests_refusal(row, request.tests)):
                 self.problem(f"history[{request.position}]", refused)
             elif row is not None:
+                # Skip _fill_items for unchanged replayed rows so idempotent replays keep exact bytes.
+                if rows.get(row["subject"]) != row:
+                    written.append(row)
                 rows[row["subject"]] = row
                 self.rows.append(RowOutcome(row["id"], row["subject"], row["disposition"], path))
-                written.append(row)
-        # The file is read again once the rows are built: a row that places a record names its
-        # stamped revision in this file's ``written``. The product's parts stay as they are.
+        # Read again so placed records keep their stamped revisions in ``written``.
         latest = self.state.document(path)
         document = deep_copy(latest) if latest else new_history_document(self.owner, attempt)
         document["rows"] = list(rows.values())

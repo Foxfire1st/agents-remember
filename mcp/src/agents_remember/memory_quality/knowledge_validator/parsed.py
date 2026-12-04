@@ -37,8 +37,8 @@ from agents_remember.models.knowledge_files.documents import (
     ONBOARDING_ROOT,
     RECORD_DIRECTORIES,
     file_sidecar_path,
+    history_document,
     parse_document,
-    parse_history_document,
     route_sidecar_path,
     split_record_filename,
 )
@@ -127,13 +127,22 @@ def _model_problems(path: str, error: ValidationError, *, is_record: bool) -> li
 
 
 class _Parser:
-    def __init__(self) -> None:
+    def __init__(self, *, preparsed_models: Mapping[str, tuple[bytes, Any]] | None = None) -> None:
         self.records: list[RecordFile] = []
         self.sidecars: list[SidecarFile] = []
         self.histories: list[tuple[str, HistoryFile]] = []
         self.markdown: dict[str, str] = {}
         self.problems: list[ParseProblem] = []
         self.unparsed_record_ids: set[str] = set()
+        self._preparsed_models = preparsed_models
+
+    def _preparsed(self, path: str, data: bytes) -> Any:
+        if self._preparsed_models is None:
+            return None
+        cached = self._preparsed_models.get(path)
+        if cached is not None and cached[0] == data:
+            return cached[1]
+        return None
 
     def problem(
         self, path: str, message: str, *, field: str = "", category: ProblemCategory = "shape"
@@ -213,10 +222,13 @@ class _Parser:
         if "/" in path.removeprefix(HISTORY_DIRECTORY) or not path.endswith(".json"):
             self.problem(path, "a history file is knowledge/history/<owner-id>.json")
             return
-        if self.json_document(path, data) is None:
+        document = self.json_document(path, data)
+        if document is None:
             return
         try:
-            self.histories.append((path, parse_history_document(path, data.decode("utf-8"))))
+            cached = self._preparsed(path, data)
+            model = cached if isinstance(cached, HistoryFile) else parse_document(document)
+            self.histories.append((path, history_document(path, model)))
         except ValidationError as error:
             self.problems.extend(_model_problems(path, error, is_record=False))
         except ValueError as error:
@@ -278,7 +290,11 @@ class _Parser:
     def record_json(self, path: str, data: bytes, *, kind: RecordKind, file_id: str) -> None:
         document = self.json_document(path, data)
         disallowed = document is not None and self.disallowed_relations(path, document, kind)
-        record = None if document is None else self.model(path, document, is_record=True)
+        cached = None if (document is None or disallowed) else self._preparsed(path, data)
+        if cached is not None:
+            record = cached
+        else:
+            record = None if document is None else self.model(path, document, is_record=True)
         if disallowed:
             self.drop_unnamed_relation_error(path)
         if record is None or getattr(record, "record_kind", None) != kind:
@@ -298,7 +314,12 @@ class _Parser:
 
     def sidecar(self, path: str, data: bytes) -> None:
         document = self.json_document(path, data)
-        sidecar = None if document is None else self.model(path, document)
+        cached = None if document is None else self._preparsed(path, data)
+        sidecar = (
+            cached
+            if cached is not None
+            else (None if document is None else self.model(path, document))
+        )
         if sidecar is None:
             return
         if not isinstance(sidecar, FileSidecar | RouteSidecar):
@@ -314,10 +335,29 @@ class _Parser:
         self.sidecars.append(SidecarFile(path, sidecar))
 
 
-def parse_tree(tree: KnowledgeTree) -> ParsedTree:
+def parse_file_sidecar_if_valid(path: str, data: bytes) -> FileSidecar | None:
+    """Parse one onboarding file sidecar with exact placement checks, ignoring canonical formatting."""
+
+    try:
+        document = parse_json(data.decode("utf-8"))
+        sidecar = parse_document(document) if isinstance(document, dict) else None
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(sidecar, FileSidecar):
+        return None
+    if file_sidecar_path(sidecar.path) != path:
+        return None
+    return sidecar
+
+
+def parse_tree(
+    tree: KnowledgeTree,
+    *,
+    preparsed_models: Mapping[str, tuple[bytes, Any]] | None = None,
+) -> ParsedTree:
     """Parse every file of ``tree`` once; unparseable files become problems."""
 
-    parser = _Parser()
+    parser = _Parser(preparsed_models=preparsed_models)
     for path in sorted(tree.files):
         if path.startswith((f"{KNOWLEDGE_ROOT}/", f"{ONBOARDING_ROOT}/")):
             parser.parse(path, tree.files[path])

@@ -76,11 +76,12 @@ Before checking the supplied producer lists, read [the Curator handoff-list cont
 
 On intake, before authoring, call `knowledge_read` directly on `agents-remember-task` with `contractPath: "<enclosure-contract-path>"` (against `<memory-worktree-path>` when a view needs `memoryRoot`):
 
-- `view="curation_bundle"` (`contractPath`): start here for leaf curation. Open the returned `markdownReport` first for compact grouped worklist obligations, inline invariant prose and status, and deduplicated `B..C` diffs; open `report` (lossless JSON) only when a Markdown diff preview is clamped (`> 4096 B`) or full raw anchors and metadata are needed.
+- `view="curation_bundle"` (`contractPath`): start here for leaf curation. Open the returned `markdownReport` first for compact grouped worklist obligations (including non-invariant items, stale sidecar reference anchors, due or orphaned deferrals, and `B..C`-touched stale dependents), inline invariant prose and status, exact `recordPath` locations, and deduplicated `B..C` diffs; skip an intake `memory_quality_check` unless `curation_bundle` is incomplete or refused; open `report` (lossless JSON) only when a Markdown diff preview is clamped (up to `4096 B` normal, adaptively down to `1200 B` on large bundles, or `600 B` for whole-file anchors) or full raw anchors and metadata are needed.
 - `view="search"` (`query`, optional `kinds`): check existing records and prior wording before authoring new records.
 - `view="records"` (`recordIds`, up to 25): batch-read verbatim full statements, conditions, exclusions, proofs, timelines, realizations, or out-of-bundle records.
-- `view="dependent"` (`staleOnly=true`): check standing dependents (`curation_bundle` does not evaluate standing dependents); compact rows by default for triage, `compact=false` when closeout evidence receipts require full moved-link and unverifiable rows.
+- `view="dependent"` (`staleOnly=true`): check full-repository standing dependents at closeout (compact rows by default for triage; `compact=false` when closeout evidence receipts require full moved-link and unverifiable rows).
 - `view="impact"` (`files`/`folder`, fallback only): use only when `curation_bundle` returns `incomplete` or refuses, on zero-diff or foundation tasks, or when inspecting out-of-scope `familySiblings` (`compact=false`) or open `weaknesses` on touched files.
+- Closing checks: after `knowledge_write(commit: true)`, run full `memory_quality_check` (it runs converted integrity validation; reserve `knowledge_integrity_check` for inspecting the `routes` summary or standalone checks), and after `curator_coherence(publish/validate)` run only the closing `memory_quality_check` because coherence never writes to `memoryRoot`.
 
 ## Routing and handoff
 

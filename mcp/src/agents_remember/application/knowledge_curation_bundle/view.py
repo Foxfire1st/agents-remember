@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -34,6 +35,14 @@ from agents_remember.application.knowledge_curation_bundle.builder import (
     BundleInputs,
     build_curation_bundle,
     build_incomplete_bundle,
+)
+from agents_remember.application.knowledge_curation_bundle.obligations import (
+    ObligationContext,
+    obligation_mcp_summary,
+)
+from agents_remember.application.knowledge_curation_bundle.render_md import (
+    TARGET_SINGLE_READ_MD_BYTES,
+    formatted_read_bytes,
 )
 from agents_remember.application.knowledge_reports import (
     ReportWriteError,
@@ -61,6 +70,7 @@ from agents_remember.application.knowledge_worklist.leaf import (
 )
 from agents_remember.application.knowledge_worklist.leaf_completion import settled_unexplained
 from agents_remember.application.knowledge_worklist.onboarding_trace import (
+    PreloadedTraceFiles,
     TraceSideRequest,
     worklist_onboarding,
 )
@@ -176,6 +186,7 @@ class _Sides:
     consolidation: Listing | None = None
     memory_repository: Path | None = None
     memory_base: str | None = None
+    converted_base: bool = False
 
     def close(self) -> None:
         if self.capture is not None:
@@ -226,6 +237,18 @@ def build_for_request(request: BundleRequest) -> tuple[BuiltBundle, dict[str, An
             "worklistDigest": worklist.document.get("digest"),
             **_persisted_worklist(sides.contract_path, worklist.document.get("digest")),
         }
+        obligation_ctx = ObligationContext(
+            owner=sides.owner,
+            coordination_root=(
+                sides.contract.coordination_root
+                if sides.contract is not None
+                else request.coordination_root
+            ),
+            repo_name=sides.contract.repo_name if sides.contract is not None else None,
+            base_code_commit=str(sides.meta["baseCommit"]),
+            memory_repository=sides.memory_repository or Path("."),
+            memory_tree=str(sides.meta["memoryCandidateTree"]),
+        )
         built = build_curation_bundle(
             BundleInputs(
                 code=sides.code,
@@ -236,6 +259,7 @@ def build_for_request(request: BundleRequest) -> tuple[BuiltBundle, dict[str, An
                 context_lines=request.context_lines,
                 max_hunk_bytes=request.max_hunk_bytes,
                 max_bundle_bytes=request.max_bundle_bytes,
+                obligations_context=obligation_ctx,
             )
         )
     finally:
@@ -275,7 +299,17 @@ def _leaf_completed(run: WorklistRun, sides: _Sides) -> WorklistRun:
                 code_base=str(sides.meta["baseCommit"]),
                 cache_directory=None,
             )
-            document = worklist_onboarding(document, contract, request, code_blobs=code_blobs)
+            document = worklist_onboarding(
+                document,
+                contract,
+                request,
+                code_blobs=code_blobs,
+                preloaded=PreloadedTraceFiles(
+                    base_files=sides.base.files,
+                    candidate_files=sides.candidate.files,
+                    converted_base=sides.converted_base,
+                ),
+            )
     return WorklistRun(document=settled_unexplained(document), hunks=run.hunks)
 
 
@@ -366,6 +400,8 @@ def _answer(
     repository_id: str,
 ) -> dict[str, Any]:
     document = built.document
+    formatted_bytes = formatted_read_bytes(built.markdown)
+    estimated_reads = max(1, math.ceil(formatted_bytes / TARGET_SINGLE_READ_MD_BYTES))
     payload = {
         "state": document.get("state"),
         "incomplete": document.get("incomplete"),
@@ -374,6 +410,9 @@ def _answer(
         "bundleDigest": document.get("bundleDigest"),
         "gitMeta": document.get("gitMeta"),
         "summary": document.get("summary"),
+        "obligationsSummary": obligation_mcp_summary(document.get("obligations")),
+        "formattedBytes": formatted_bytes,
+        "estimatedReads": estimated_reads,
         "report": report.as_posix(),
         "markdownReport": markdown_report.as_posix(),
         "readOn": _READ_ON,
@@ -547,7 +586,7 @@ def _sides(spec: _SideSpec) -> _Sides:
             object_inputs=None if capture is None else capture.object_directory,
         )
         candidate_snapshot = _snapshot(spec.memory_repository, spec.memory_candidate, "K_C")
-        base_side, coverage, base_snapshot = _knowledge_sides(
+        base_side, coverage, base_snapshot, converted_base = _knowledge_sides(
             spec.memory_repository,
             spec.memory_base,
             candidate_snapshot,
@@ -599,6 +638,7 @@ def _sides(spec: _SideSpec) -> _Sides:
             consolidation=spec.consolidation,
             memory_repository=spec.memory_repository,
             memory_base=spec.memory_base,
+            converted_base=converted_base,
         )
     except BaseException:
         if capture is not None:
@@ -638,7 +678,7 @@ def _knowledge_sides(
     candidate: MemoryTreeSnapshot,
     code_repository: Path,
     code_base: str,
-) -> tuple[KnowledgeSide, RouteCoverage, MemoryTreeSnapshot]:
+) -> tuple[KnowledgeSide, RouteCoverage, MemoryTreeSnapshot, bool]:
     base_snapshot = _snapshot(memory_repository, memory_base, "K_B")
     base_tree = KnowledgeTree(label="K_B", files=base_snapshot.files)
     candidate_tree = KnowledgeTree(label="K_C", files=candidate.files)
@@ -652,20 +692,21 @@ def _knowledge_sides(
                 KnowledgeSide.from_snapshot("K_B", base_snapshot),
                 _files_coverage(dict(base_snapshot.files)),
                 base_snapshot,
+                False,
             )
         version = pinned_version(candidate_tree)
         if version is None:
             raise ValueError("the candidate names no conversion version")
         files = converted_base_files(
             memory_repository,
-            base_snapshot.key,
+            memory_base,
             code=(code_repository, code_base),
             version=version,
             cache_directory=None,
         )
         label = f"converted:{base_snapshot.key}"
         side = KnowledgeSide.from_tree("K_B", label, KnowledgeTree(label=label, files=files))
-        return side, _files_coverage(dict(files)), base_snapshot
+        return side, _files_coverage(dict(files)), base_snapshot, True
     except (KnowledgeSideUnreadable, CoverageUnreadable, ValueError, OSError) as error:
         raise BundleIncomplete("K_B", f"the memory base cannot be compared: {error}") from error
 

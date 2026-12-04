@@ -10,7 +10,7 @@ Carry a judgment from an earlier record only after checking the current evidence
 
 Use `prepare` as the read-only planning step for the `curator_coherence` record. It writes the candidate report for verification. Before publishing, verify the code and memory trees and the candidate-set digest against `prepare`. If either tree or the digest has changed, withhold publication. Once the binding matches, call `publish` directly. The tool has no preview action or `dry_run` field.
 
-When publishing `curator_coherence`, set `semantic_requirement_revision` to the leaf's primary requirement as `<ID>@v<N>`. Set `delivery_attempt` to the Worker's delivery-attempt identifier from its attempt journal. Each judgment's `evidenceRef` names one existing file and its namespace, such as `code:src/example.py`.
+When publishing `curator_coherence`, set `semantic_requirement_revision` to the leaf's primary requirement as `<ID>@v<N>`, `delivery_attempt` to the Worker's delivery-attempt identifier from its attempt journal, and `caller.task_document_ref` to `{"repository": "<repo-id>", "path": "<task-slug>/<leaf>.json"}` (task-root-relative JSON document). Each judgment's `evidenceRef` names one existing file with an explicit `code:<path>`, `memory:<path>`, or `task:<path>` prefix (such as `code:src/example.py`). Because `curator_coherence` writes only task and enclosure artifacts (never `memoryRoot`), follow `publish` and `validate` directly with the closing `memory_quality_check` without an extra `knowledge_integrity_check`.
 
 Use the disposition that describes what happened to the artifact:
 
@@ -23,3 +23,36 @@ Use the disposition that describes what happened to the artifact:
 | `no-route-impact` | An overview remains correct and its bytes are unchanged. |
 | `contradicted` | Requirement and code cannot both hold. Report the blocker to its owner. |
 | `capture-candidate` | Possible knowledge nobody requested. Put it in the report; it never closes a judgment alone. |
+
+## Publish request shape
+
+Copy the six `expected_*` values from the `expected` block of the JSON file at `candidatesPath` returned by `prepare` (`predecessorAuthorityDigest`, `codeCandidateTree`, `memoryCandidateTree`, `taskTopologyFingerprint`, `taskIntent`, `attestationSha256`). Supply `judgments` (and optional `review_assessments`) either inline or via one JSON file named by `judgments_file`, never both. Copy each judgment's `sourceFile`, `onboardingFile`, and `classification` verbatim from the candidates file (`candidates`):
+
+```json
+{
+  "action": "publish",
+  "contract_path": "<enclosure-contract-path>",
+  "semantic_requirement_revision": "<ID>@v<N>",
+  "delivery_attempt": "<worker-delivery-attempt>",
+  "expected_predecessor_digest": "<candidatesPath expected.predecessorAuthorityDigest or empty string>",
+  "expected_code_candidate_tree": "<candidatesPath expected.codeCandidateTree>",
+  "expected_memory_candidate_tree": "<candidatesPath expected.memoryCandidateTree>",
+  "expected_task_topology_fingerprint": "<candidatesPath expected.taskTopologyFingerprint>",
+  "expected_task_intent": {"schema": "task-intent/v1", "digest": "<candidatesPath expected.taskIntent.digest>"},
+  "expected_attestation_sha256": "<candidatesPath expected.attestationSha256>",
+  "caller": {
+    "role": "curator",
+    "task_document_ref": {"repository": "<repo-id>", "path": "<task-slug>/<leaf>.json"}
+  },
+  "judgments": [
+    {
+      "sourceFile": "src/example.py",
+      "onboardingFile": "src/example.py.md",
+      "classification": "file-sidecar",
+      "disposition": "reconciled",
+      "rationale": "Updated card and sidecar citations to match the landed implementation.",
+      "evidenceRef": "code:src/example.py"
+    }
+  ]
+}
+```

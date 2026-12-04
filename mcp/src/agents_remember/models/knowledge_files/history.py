@@ -843,4 +843,4 @@ def frozen_history_violation(bases: Iterable[bytes | None], candidate: bytes | N
     ``closed`` on any base side must be byte-identical in K_C.
     """
 
-    return any(is_closed_history(base) and base != candidate for base in bases)
+    return any(base is not None and base != candidate and is_closed_history(base) for base in bases)

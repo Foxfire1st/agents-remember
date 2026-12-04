@@ -9,6 +9,12 @@ from typing import Any, Final
 from agents_remember.application import memory_initialization
 from agents_remember.application.census_artifacts import write_census_artifact
 from agents_remember.application.census_inputs import measured_census
+from agents_remember.application.citation_fix_converted import (
+    citation_fix_document_count,
+    citation_fix_result,
+    citation_fix_status,
+    converted_citation_fix,
+)
 from agents_remember.application.file_briefs.triggers import after_citation_fix
 from agents_remember.application.memory_quality.converted_base import converted_check_base
 from agents_remember.application.memory_scope import (
@@ -29,13 +35,10 @@ from agents_remember.kernel.route_index import build_route_indexes
 from agents_remember.memory import baseline, carryover
 from agents_remember.memory.conversion import card_authoring
 from agents_remember.memory_quality import reference_state
-from agents_remember.memory_quality.converted_cards import card_sidecar_path
 from agents_remember.memory_quality.integrity.onboarding_drift_check.summary import (
     DriftSummaryOutput,
     run_drift_summary,
 )
-from agents_remember.memory_quality.knowledge_validator.trees import is_excluded_from_knowledge
-from agents_remember.models.knowledge_files.documents import ONBOARDING_ROOT
 from agents_remember.models.lifecycles.curator_coherence import MAX_CURATOR_SOURCE_CANDIDATES
 from agents_remember.worktrees.cutover_lock import (
     LEGACY_FORMAT_CODE,
@@ -541,15 +544,17 @@ def citation_fix_tool(
         full = _converted_citation_fix(memory_root, scope.code_root, operation_scope, dry_run)
         if not dry_run:
             after_citation_fix(memory_root, scope.code_root, config.coordination_root, full)
-        return _citation_fix_result(
+        return citation_fix_result(
             {
                 "repoId": scope.repo_id,
                 # MIK-R110 rule 1: the answer's locations name where the call wrote.
                 "onboardingRoot": scope.onboarding_root.as_posix(),
                 **full,
-                **_citation_fix_status(
+                **citation_fix_status(
                     full,
-                    document_count=_citation_fix_document_count(memory_root, operation_scope, full),
+                    document_count=citation_fix_document_count(
+                        memory_root, operation_scope.selected_documents, full
+                    ),
                 ),
             }
         )
@@ -571,177 +576,18 @@ def citation_fix_tool(
     }
 
 
-def _citation_fix_result(result: dict[str, Any]) -> dict[str, Any]:
-    """Name the recovery on a failed run beside its entries.
-
-    MIK-R110 rule 1: a failed run is recovered by working the actionable
-    entries, then running the tool again.
-    """
-
-    if not result.get("ok", False):
-        result["nextAction"] = "citation_fix"
-    return result
-
-
-def _citation_fix_document_count(
-    memory_root: Path, operation_scope: CitationOperationScope, full: dict[str, Any]
-) -> int:
-    """How many documents one ``citation_fix`` call covered (MIK-R110 rule 2).
-
-    The named selection, with ``document`` meaning a list of one; without a named
-    document, the documents the run scanned.
-    """
-
-    selected = operation_scope.selected_documents
-    if selected is not None:
-        return len(selected)
-    scanned = full.get("documentsScanned")
-    if isinstance(scanned, int):
-        return scanned
-    onboarding = memory_root / ONBOARDING_ROOT
-    return sum(
-        1
-        for path in onboarding.rglob("*.md")
-        if path.is_file()
-        and not is_excluded_from_knowledge(path.relative_to(memory_root).as_posix())
-    )
-
-
-def _citation_fix_status(full: dict[str, Any], *, document_count: int) -> dict[str, Any]:
-    """One ``citation_fix`` result answered as a status (MIK-R110 rules 1-2).
-
-    The outcome, how many documents the call covered, and the counts: rewritten,
-    stale, unreadable, refused. The lists themselves stay in the whole result --
-    the answer keeps the first entries up to the list bound and the log names the
-    detail file holding the rest.
-    """
-
-    authoring = full.get("authoring")
-    refused = authoring.get("refused") if isinstance(authoring, dict) else None
-    return {
-        "documentCount": document_count,
-        "rewrittenCount": len(full.get("rewrittenSidecars") or []),
-        "staleCount": len(full.get("stale") or []),
-        "unreadableCount": len(full.get("unreadableSidecars") or []),
-        "refusedCount": len(refused or []),
-    }
-
-
 def _converted_citation_fix(
     memory_root: Path, code_root: Path, scope: CitationOperationScope, dry_run: bool
 ) -> dict[str, Any]:
-    """``citation_fix`` on a converted tree: author the cards' citation rows into resolved sidecar
-    references (:mod:`...memory.conversion.card_authoring`), then re-record the mechanically moved
-    anchors (MIK-R24 rule 5); a stale anchor is left to the curator. With one document named, both
-    steps touch that card and its sidecar only. A refused card is written by neither stage:
-    its sidecar stays out of the mechanical re-recording as well (MIK-R45 failure behavior).
+    """Delegate converted ``citation_fix`` to :func:`converted_citation_fix`."""
 
-    With ``documents`` (MIK-R110 rule 2) each named card is handled exactly as a call naming
-    it alone handles it -- author then re-record, one card at a time -- so the bytes on
-    disk are the same either way. A name that matches no card is a refusal of that card
-    and does not stop the others. A call with ``document`` behaves as today, including
-    its refusal of a name that matches nothing.
-    """
-
-    if scope.documents is None:
-        return _converted_single_citation_fix(memory_root, code_root, scope.document, dry_run)
-    merged_authoring: dict[str, Any] | None = None
-    merged_fixed: dict[str, Any] | None = None
-    for name in dict.fromkeys(scope.documents):
-        try:
-            authoring = card_authoring.author_card_references(
-                memory_root, code_root, only=name, dry_run=dry_run
-            )
-        except ValueError as error:
-            authoring = {
-                "dryRun": dry_run,
-                "authoredReferences": 0,
-                "reauthoredReferences": 0,
-                "removedReferences": 0,
-                "authoredCards": [],
-                "createdSidecars": [],
-                "unresolvedTargets": [],
-                "refused": [{"card": f"{ONBOARDING_ROOT}/{name}", "reason": str(error)}],
-            }
-            fixed = {
-                "ok": False,
-                "status": "converted",
-                "dryRun": dry_run,
-                "refreshedAnchors": 0,
-                "rewrittenSidecars": [],
-                "unreadableSidecars": [],
-                "stale": [],
-            }
-        else:
-            sidecar = card_sidecar_path(f"{ONBOARDING_ROOT}/{name}")
-            refused_sidecars = {
-                card_sidecar_path(entry["card"])
-                for entry in authoring["refused"]
-                if isinstance(entry, dict) and isinstance(entry.get("card"), str)
-            }
-            fixed = reference_state.fix_references(
-                memory_root,
-                code_root,
-                dry_run=dry_run,
-                only=sidecar,
-                exclude=refused_sidecars,
-            )
-        merged_authoring = (
-            authoring if merged_authoring is None else _merge_authoring(merged_authoring, authoring)
-        )
-        merged_fixed = fixed if merged_fixed is None else _merge_converted_fix(merged_fixed, fixed)
-    assert merged_authoring is not None and merged_fixed is not None
-    return {
-        **merged_fixed,
-        "ok": merged_fixed["ok"] and not merged_authoring["refused"],
-        "authoring": merged_authoring,
-    }
-
-
-def _merge_authoring(first: dict[str, Any], second: dict[str, Any]) -> dict[str, Any]:
-    """Two per-card authoring reports as one call's report: summed counts, joined lists."""
-
-    merged = dict(first)
-    for key in ("authoredReferences", "reauthoredReferences", "removedReferences"):
-        merged[key] = int(first.get(key, 0)) + int(second.get(key, 0))
-    for key in ("authoredCards", "createdSidecars", "unresolvedTargets", "refused"):
-        merged[key] = list(first.get(key, [])) + list(second.get(key, []))
-    return merged
-
-
-def _merge_converted_fix(first: dict[str, Any], second: dict[str, Any]) -> dict[str, Any]:
-    """Two per-card re-record reports as one call's report."""
-
-    return {
-        "ok": bool(first.get("ok")) and bool(second.get("ok")),
-        "status": "converted",
-        "dryRun": bool(first.get("dryRun")) and bool(second.get("dryRun")),
-        "refreshedAnchors": int(first.get("refreshedAnchors", 0))
-        + int(second.get("refreshedAnchors", 0)),
-        "rewrittenSidecars": list(first.get("rewrittenSidecars", []))
-        + list(second.get("rewrittenSidecars", [])),
-        "unreadableSidecars": list(first.get("unreadableSidecars", []))
-        + list(second.get("unreadableSidecars", [])),
-        "stale": list(first.get("stale", [])) + list(second.get("stale", [])),
-    }
-
-
-def _converted_single_citation_fix(
-    memory_root: Path, code_root: Path, document: str | None, dry_run: bool
-) -> dict[str, Any]:
-    authoring = card_authoring.author_card_references(
-        memory_root, code_root, only=document, dry_run=dry_run
+    return converted_citation_fix(
+        memory_root,
+        code_root,
+        document=scope.document,
+        documents=scope.documents,
+        dry_run=dry_run,
     )
-    sidecar = None if document is None else card_sidecar_path(f"{ONBOARDING_ROOT}/{document}")
-    refused_sidecars = {
-        card_sidecar_path(entry["card"])
-        for entry in authoring["refused"]
-        if isinstance(entry, dict) and isinstance(entry.get("card"), str)
-    }
-    fixed = reference_state.fix_references(
-        memory_root, code_root, dry_run=dry_run, only=sidecar, exclude=refused_sidecars
-    )
-    return {**fixed, "ok": fixed["ok"] and not authoring["refused"], "authoring": authoring}
 
 
 def route_index_refresh_tool(

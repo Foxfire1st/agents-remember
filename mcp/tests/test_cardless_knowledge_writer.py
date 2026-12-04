@@ -172,10 +172,52 @@ def test_references_still_require_the_markdown_card(tmp_path: Path) -> None:
     assert tree_bytes(memory) == before
 
 
-def test_a_cardless_leaf_still_requires_its_persisted_worklist(tmp_path: Path) -> None:
+def test_a_cardless_leaf_recomputes_absent_worklist_on_demand(tmp_path: Path) -> None:
     world = _world(tmp_path, worklist=False)
-    refused = _write(world, _handoff(), commit=True)
-    assert refused["state"] == "refused", refused
-    assert "memory_quality_check" in refused["refusalDetail"]
+    worklist_file = world.contract.contract_path.parent / "knowledge-worklist.json"
+    assert not worklist_file.exists()
+    planned = _write(world, _handoff(), commit=False)
+    assert planned["state"] == "planned", planned
+    assert not worklist_file.exists()
+    written = _write(world, _handoff(), commit=True)
+    assert written["state"] == "written", written
+    assert not worklist_file.exists()
     assert world.contract.memory_worktree is not None
-    assert not (world.contract.memory_worktree / "onboarding").exists()
+    assert (world.contract.memory_worktree / "onboarding").exists()
+
+
+def test_unchanged_replayed_row_skips_fill_items_while_edited_row_refreshes_items(
+    tmp_path: Path,
+) -> None:
+    """Unchanged replayed history rows skip _fill_items for exact byte idempotency."""
+    world = _world(tmp_path)
+    handoff = _handoff()
+    first = _write(world, handoff, commit=True)
+    assert first["state"] == "written", first
+    memory = world.contract.memory_worktree
+    assert memory is not None
+
+    history_files = list((memory / "knowledge/history").glob("*.json"))
+    assert len(history_files) == 1
+    history_path = history_files[0]
+    first_bytes = history_path.read_bytes()
+    first_doc = json.loads(first_bytes.decode("utf-8"))
+    membership_row = next(r for r in first_doc["rows"] if r["subject"].startswith("membership:"))
+    assert membership_row["items"] == []
+
+    # Replaying the exact same handoff after worklist refresh adds unassigned_invariant must NOT
+    # mutate the unchanged membership row's items or history file bytes.
+    replay = _write(world, handoff, commit=True)
+    assert replay["state"] == "written", replay
+    assert history_path.read_bytes() == first_bytes
+
+    # Changing the row's reason makes it modified, so _fill_items DOES populate its matching item.
+    edited = json.loads(json.dumps(handoff))
+    for row in edited["history"]:
+        if row["subject"] == "handoff:FIRST":
+            row["reason"] = "Explicitly updated standalone rationale."
+    updated = _write(world, edited, commit=True)
+    assert updated["state"] == "written", updated
+    updated_doc = json.loads(history_path.read_text(encoding="utf-8"))
+    updated_row = next(r for r in updated_doc["rows"] if r["subject"].startswith("membership:"))
+    assert updated_row["items"], "edited membership row should populate matched worklist item IDs"

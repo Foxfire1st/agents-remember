@@ -52,7 +52,12 @@ def check_reference_anchors(context: ValidationContext) -> Iterator[Finding]:
         return
     where = f"measured at {code.label} for {context.candidate.label}"
     reporting = merge_reports_at(context)
-    for observation in observations_of(context.parsed.sidecars, code):
+    observations = (
+        context.artifacts.reference_observations
+        if context.artifacts is not None and context.artifacts.reference_observations is not None
+        else observations_of(context.parsed.sidecars, code)
+    )
+    for observation in observations:
         if observation.current:
             continue
         message = _message(observation.state, observation.reason, where)

@@ -20,12 +20,12 @@ refuses them, so a leaf may break a route rule mid-way and repair it before clos
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
 
 from agents_remember.memory_quality.knowledge_validator.family_routes import (
     RoutedFamily as _Family,
 )
 from agents_remember.memory_quality.knowledge_validator.registry import (
+    AbsentFamilyRoute,
     Finding,
     ValidationContext,
     ValidationRule,
@@ -86,26 +86,25 @@ def _base_routeless_family_ids(bases: Iterable[KnowledgeTree]) -> frozenset[str]
     )
 
 
-@dataclass(frozen=True)
-class _AbsentRoute:
-    family: _Family
-    index: int
-    route: str
-    carried: bool
-    code: str
-
-
-def _absent_routes(context: ValidationContext) -> Iterator[_AbsentRoute]:
+def _absent_routes(context: ValidationContext) -> Iterator[AbsentFamilyRoute]:
+    if context.artifacts is not None and context.artifacts.absent_routes is not None:
+        yield from context.artifacts.absent_routes
+        return
     code = context.code
     if context.conversion or code is None:
         return
+    raw_absent = [
+        (family, index, route)
+        for family in _families(context)
+        if not family.state.retired
+        for index, route in enumerate(family.state.family.routes)
+        if not code.has_directory(route)
+    ]
+    if not raw_absent:
+        return
     carried = _base_family_routes(context.bases)
-    for family in _families(context):
-        if family.state.retired:
-            continue
-        for index, route in enumerate(family.state.family.routes):
-            if not code.has_directory(route):
-                yield _AbsentRoute(family, index, route, (family.id, route) in carried, code.label)
+    for family, index, route in raw_absent:
+        yield AbsentFamilyRoute(family, index, route, (family.id, route) in carried, code.label)
 
 
 def check_nested_routes(context: ValidationContext) -> Iterator[Finding]:
@@ -208,23 +207,32 @@ def check_unrealized_family(context: ValidationContext) -> Iterator[Finding]:
 
 
 def check_route_unassigned(context: ValidationContext) -> Iterator[Finding]:
-    carried_ids = _base_routeless_family_ids(context.bases)
+    unassigned = [
+        family
+        for family in _families(context)
+        if family.state.unassigned and not family.state.retired
+    ]
+    if not unassigned:
+        return
+    if context.artifacts is not None and context.artifacts.base_routeless_family_ids is not None:
+        carried_ids = context.artifacts.base_routeless_family_ids
+    else:
+        carried_ids = _base_routeless_family_ids(context.bases)
     migration = context.migration
-    for family in _families(context):
-        if family.state.unassigned and not family.state.retired:
-            carried = family.id in carried_ids
-            message = (
-                f"family {family.id} is route_unassigned: an exported family with no routes; "
-                "Coverage is waived until a leaf or the migration assigns them (MIK-R06, MIK-R19)"
-            )
-            if debt_reports_at(context, carried=carried):
-                message += f"; {debt_report_note(migration)}"
-            yield Finding(
-                family.path,
-                "routes",
-                message,
-                carried=carried,
-            )
+    for family in unassigned:
+        carried = family.id in carried_ids
+        message = (
+            f"family {family.id} is route_unassigned: an exported family with no routes; "
+            "Coverage is waived until a leaf or the migration assigns them (MIK-R06, MIK-R19)"
+        )
+        if debt_reports_at(context, carried=carried):
+            message += f"; {debt_report_note(migration)}"
+        yield Finding(
+            family.path,
+            "routes",
+            message,
+            carried=carried,
+        )
 
 
 ROUTE_RULES = (

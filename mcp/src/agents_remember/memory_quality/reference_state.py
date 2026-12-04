@@ -21,8 +21,10 @@ from __future__ import annotations
 import hashlib
 from collections import Counter
 from collections.abc import Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Final
 
 from agents_remember.memory_quality.style.citations import extents, grammars
@@ -99,6 +101,34 @@ class _WorkingFiles:
         if kind == "line_range":
             return self.lines(path, data), None
         return None, None
+
+
+_working_files_in_call: ContextVar[_WorkingFiles | None] = ContextVar(
+    "reference_state_working_files", default=None
+)
+
+
+@contextmanager
+def working_files_scope(code_root: Path) -> Iterator[_WorkingFiles]:
+    """Share one :class:`_WorkingFiles` cache across calls inside one tool invocation."""
+
+    files = _WorkingFiles(code_root)
+    token = _working_files_in_call.set(files)
+    try:
+        yield files
+    finally:
+        _working_files_in_call.reset(token)
+        files._cache.clear()
+        files._blobs.clear()
+        files._lines.clear()
+        files._definitions.clear()
+
+
+def _active_working_files(code_root: Path) -> _WorkingFiles:
+    active = _working_files_in_call.get()
+    if active is not None and active.root == code_root:
+        return active
+    return _WorkingFiles(code_root)
 
 
 @dataclass(frozen=True)
@@ -184,6 +214,38 @@ _MALFORMED: Final = (AttributeError, KeyError, TypeError, ValueError)
 """What reading a sidecar that is not valid JSON, or not shaped as a sidecar, raises."""
 
 
+def _is_valid_onboarding_sidecar_path(only: str) -> bool:
+    if "\\" in only:
+        return False
+    pure = PurePosixPath(only)
+    return not (
+        pure.is_absolute()
+        or only != pure.as_posix()
+        or len(pure.parts) < 2
+        or pure.parts[0] != "onboarding"
+        or any(part in {".", ".."} for part in pure.parts)
+        or not only.endswith(".json")
+        or only.endswith(".index.json")
+    )
+
+
+def _single_sidecar(
+    memory_root: Path, unreadable: list[str], only: str
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    if not _is_valid_onboarding_sidecar_path(only):
+        return
+    sidecar = memory_root / only
+    if not sidecar.is_file():
+        return
+    try:
+        document = parse_json(sidecar.read_text(encoding="utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        unreadable.append(only)
+        return
+    if isinstance(document, dict) and "references" in document:
+        yield only, document
+
+
 def _sidecars(
     memory_root: Path, unreadable: list[str], only: str | None = None
 ) -> Iterator[tuple[str, dict[str, Any]]]:
@@ -195,12 +257,14 @@ def _sidecars(
     to author references, while counting consumers decide what counts (L44-C1-08).
     """
 
+    if only is not None:
+        yield from _single_sidecar(memory_root, unreadable, only)
+        return
+
     onboarding = memory_root / "onboarding"
     for sidecar in sorted(onboarding.rglob("*.json")):
         relative = sidecar.relative_to(memory_root).as_posix()
         if relative.endswith(".index.json") or not sidecar.is_file():
-            continue
-        if only is not None and relative != only:
             continue
         try:
             document = parse_json(sidecar.read_text(encoding="utf-8"))
@@ -237,7 +301,7 @@ def check_references(
     """
 
     with grammars.repository_language_set_scope(code_root), extents.definition_scope():
-        files = _WorkingFiles(code_root)
+        files = _active_working_files(code_root)
         states: Counter[str] = Counter()
         reports: list[dict[str, Any]] = []
         unreadable: list[str] = []
@@ -349,7 +413,9 @@ def refreshed_anchor(
     return _refresh_resolved(path, anchor, _ResolvedSource(data, git_blob_id(data), lines, bound))
 
 
-def _refresh_target(target: dict[str, Any], own: str | None, files: _WorkingFiles) -> bool:
+def _refresh_target(
+    target: dict[str, Any], own: str | None, files: _WorkingFiles, *, mutate: bool = True
+) -> bool:
     if target.get("kind") not in _ANCHOR_KINDS:
         return False
     anchor = target["anchor"]
@@ -368,11 +434,14 @@ def _refresh_target(target: dict[str, Any], own: str | None, files: _WorkingFile
     )
     if updated is None:
         return False
-    target["anchor"] = updated
+    if mutate:
+        target["anchor"] = updated
     return True
 
 
-def _refresh_document(document: dict[str, Any], files: _WorkingFiles) -> int:
+def _refresh_document(
+    document: dict[str, Any], files: _WorkingFiles, *, mutate: bool = True
+) -> int:
     """Re-record the mechanically moved anchors of one sidecar in place; return how many."""
 
     own = document.get("path") if document.get("schema") == "ar-onboarding-file/v1" else None
@@ -380,8 +449,27 @@ def _refresh_document(document: dict[str, Any], files: _WorkingFiles) -> int:
         1
         for reference in document.get("references", {}).values()
         for target in reference.get("targets", [])
-        if _refresh_target(target, own, files)
+        if _refresh_target(target, own, files, mutate=mutate)
     )
+
+
+def _observe_stale(
+    relative: str, document: dict[str, Any], files: _WorkingFiles
+) -> list[dict[str, Any]]:
+    if not document.get("references"):
+        return []
+    try:
+        observed = [
+            (field_name, anchor, anchor_state(anchor["path"], anchor, files))
+            for field_name, _, anchor in _anchor_targets(document)
+        ]
+    except _MALFORMED:
+        return []
+    return [
+        _reference_report(relative, field_name, anchor, state)
+        for field_name, anchor, state in observed
+        if state != "current"
+    ]
 
 
 def fix_references(
@@ -408,15 +496,17 @@ def fix_references(
 
     excluded = set(exclude)
     with grammars.repository_language_set_scope(code_root), extents.definition_scope():
-        files = _WorkingFiles(code_root)
+        files = _active_working_files(code_root)
         rewritten: list[str] = []
         unreadable: list[str] = []
+        stale: list[dict[str, Any]] = []
         refreshed = 0
         for relative, document in _sidecars(memory_root, unreadable, only):
             if relative in excluded:
+                stale.extend(_observe_stale(relative, document, files))
                 continue
             try:
-                count = _refresh_document(document, files)
+                count = _refresh_document(document, files, mutate=not dry_run)
             except _MALFORMED:
                 unreadable.append(relative)
                 continue
@@ -425,6 +515,7 @@ def fix_references(
                 rewritten.append(relative)
                 if not dry_run:
                     (memory_root / relative).write_text(canonical_text(document), encoding="utf-8")
+            stale.extend(_observe_stale(relative, document, files))
     return {
         "ok": not unreadable,
         "status": "converted",
@@ -432,5 +523,5 @@ def fix_references(
         "refreshedAnchors": refreshed,
         "rewrittenSidecars": rewritten,
         "unreadableSidecars": unreadable,
-        "stale": check_references(memory_root, code_root, only=only)["reportOnlyFindings"],
+        "stale": stale,
     }

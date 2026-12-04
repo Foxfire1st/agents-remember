@@ -67,7 +67,7 @@ def test_leaf_without_worklist_is_told_to_compute_it(tmp_path: Path) -> None:
         WriteRequest(world.memory, world.code, OWNER, "handoff.json", [], commit=True)
     )
     assert report.refused
-    assert "memory_quality_check" in report.render()
+    assert "knowledge-worklist --contract" in report.render()
 
 
 @pytest.mark.parametrize("alternative", [False, True])

@@ -129,7 +129,8 @@ and use the returned judgment and each finding's declared treatment.
   directories that hold the realizations and collapses sibling directories into their parent only
   when that parent holds nothing but family code. It proposes `.` only when a realization file lies
   directly at the root. It is a starting point, and the command never writes a route.
-  `agents-remember knowledge-validate` runs the rules.
+  `knowledge_integrity_check` and `memory_quality_check` run the rules during curation;
+  `agents-remember knowledge-validate` runs them standalone.
 
 ## The writer's input sections
 
@@ -141,7 +142,10 @@ the user-started Architect's regular task under [the repository foundation detai
 in the memory tree. The producer's thirteen fields do not
 change: everything below is the **curator's**.
 
-Before a leaf run, compute and supply its persisted worklist. The writer refuses a row that
+For a leaf run, `knowledge_write` and `knowledge-ingest` resolve `<enclosure>/knowledge-worklist.json`
+on demand in memory when it is absent or stale without persisting the file (`memory_quality_check`
+and `agents-remember knowledge-worklist` own persistence); an unreadable or malformed worklist file
+refuses until recomputed with `agents-remember knowledge-worklist --contract <contract>`. The writer refuses a row that
 cannot govern a changed invariant revision or family guarantee and says to name the `changed`
 row again. It refuses an itemless `still_rejected`, `planned:` or `hunk:` subject; a record
 first authored in this leaf needs no row unless an item names it. A `raise` needs no item;
@@ -225,7 +229,9 @@ record or keeps it task-local and leaves it out of the list. `proofs` on such an
   written as `support`.
 
 - `proofs` is `[{ "test": "<path>::<name>", "facet": "<what this test demonstrates>" }]`, and each
-  item becomes a `proves` entry in the test file's sidecar. `test` may also be `{path, symbol}`.
+  item becomes a `proves` entry in the test file's sidecar. For Python class methods, write pytest
+  node-id spelling `<path>::<Class>::<method>` (never `<path>::<Class>.<method>`). `test` may also
+  be `{"path": "<path>", "symbol": "<Class>.<method>"}` or a line-range locator object below.
   In JavaScript/TypeScript `.test.` or `.spec.` files, a plain-string `it` or `test` case
   has the enclosing `describe` titles and its own joined by ` > `; a unique bare title also
   resolves. Hand-off evidence names it as `<path>::"<title>"`.
@@ -286,6 +292,59 @@ A record item is:
 
 - A link target may be `{path, locator}`, and the writer resolves the anchor.
 
+#### Dependent records and deferrals
+
+A `kind: "dependent"` record tracks a repository document that stands on code or records.
+**All four deferral keys (`defer`, `redefer`, `lift`, `resolveDeferrals`) live inside `fields`** —
+never at the top level of the record object, and never write raw `deferrals` directly in `fields`.
+
+Each write is either a **confirmation write** or a **deferral-only write**:
+
+- **Confirmation write** (create or update): supply `fields` with `document` (tracked path at C),
+  `stands_on` (non-empty list of link objects), and `confirmed: {task, role, statement}` (this task's
+  own confirmation; the writer stamps the commit and resolves each link's value at C). Each entry in
+  `stands_on` is one of:
+  - `{"kind": "anchor", "anchor": {"path": "<file>", "locator": {"kind": "symbol", "value": "<name>"} | {"kind": "line_range", "start": <S>, "end": <E>} | {"kind": "file"}}, "heading"?: "..."}`
+  - `{"kind": "file", "path": "<file>", "heading"?: "..."}`
+  - `{"kind": "record", "id": "<INV-... or FAM-...>", "heading"?: "..."}`
+  - **Handoff input vs. stored record shape:** never copy writer-owned `blob`, `content`, or
+    `revision` fields from an existing `DPD-*.json` file, and pass flat `path`/`id` fields without
+    extra sub-object wrappers.
+- **Single atomic confirmation + deferral write (edited document):** after editing the tracked
+  `document`, submit **one** confirmation write combining `document`, `stands_on`, `confirmed`, and
+  any needed `resolveDeferrals`, `redefer`, or `defer` inside `fields` — no separate deferral-only
+  write is needed beforehand. Pair it with one `history` row on `DPD-...` using
+  `disposition: "changed"` (the writer auto-populates `deferralIds`):
+
+  ```json
+  {
+    "key": "dep-1", "kind": "dependent", "id": "DPD-...",
+    "fields": {
+      "document": "docs/guide.md", "stands_on": [...],
+      "confirmed": {"task": "<leaf-id>", "role": "curator", "statement": "..."},
+      "resolveDeferrals": ["DFR-1"],
+      "redefer": [{"targetId": "DFR-2", "reason": "...", "condition": {"file": "src/a.py"}}]
+    }
+  }
+  ```
+
+- **Deferral operations inside `fields`:**
+  - `defer`: object or list of `{passage, reason, owner, condition: {task?, file?, note?}}` (requires
+    an open non-master leaf `task` and/or a tracked `file` at C).
+  - `redefer`: object or list of `{targetId: "DFR-...", reason, condition, passage?, owner?}`.
+  - `lift`: object or list of `{targetId: "DFR-...", reason}`. Cannot combine with `confirmed`; run
+    `lift` as a separate deferral-only write (omitting `confirmed`, `stands_on`, and `document` from
+    `fields`), paired in the same write with a `history` row on `DPD-...` using
+    `disposition: "deferral_lifted"`.
+  - `resolveDeferrals`: list of open `"DFR-..."` IDs, allowed only on a confirmation write after
+    editing the tracked `document`.
+- **Unedited document guard:** confirming an unedited tracked document refuses while open deferrals
+  remain on the dependent.
+- **Deferral-only write:** omit `confirmed`, `stands_on`, and `document` from `fields` (supports
+  `defer`, `redefer`, and `lift`; never `resolveDeferrals`). It updates `deferrals` and advances
+  `revision` without touching `stands_on` or `confirmed`, and pairs with a `history` row using
+  `disposition: "deferred"` (`defer`), `"re_deferred"` (`redefer`), or `"deferral_lifted"` (`lift`).
+
 ### History rows
 
 A history item is `{subject, disposition, reason, items?, …}`:
@@ -293,6 +352,16 @@ A history item is `{subject, disposition, reason, items?, …}`:
 - `items` names the worklist item IDs the row answers. Leave it out: the writer then lists the
   items of the leaf's persisted worklist that the row answers. Name an item only where a row kind
   below asks for it.
+
+Minimal valid `history[]` entry (`because` is always a JSON list, never a bare string):
+
+```json
+{
+  "subject": "INV-...", "disposition": "changed", "effect": "clarify",
+  "reason": "Clarified invariant wording after code edit.",
+  "covers": [{"id": "RLZ-..."}], "because": ["DEC-..."]
+}
+```
 
 #### Invariant cover fields
 

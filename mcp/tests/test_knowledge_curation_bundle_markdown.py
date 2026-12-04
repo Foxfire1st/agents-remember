@@ -108,7 +108,7 @@ def test_markdown_supports_generic_status_badges_legacy_bundles_and_incomplete_s
     assert "### INV-CUSTOM r3 — touched_invariant (0 hunks) [deprecated]" in md
     assert "- conditions: Only legacy callers." in md
     assert "- exclusions: New callers." in md
-    assert "`INV-CUSTOM` r3 — Custom status invariant [deprecated]" in md
+    assert "### Invariants" not in md
     assert (
         "`FAM-LEGACY` r1 — Legacy family; reached by: touched:INV-LEGACY; "
         "guarantee: Legacy guarantee."
@@ -253,7 +253,8 @@ def test_pure_unique_match_classification_and_compact_moved_section() -> None:
     assert "- statement: Moved cleanly." in moved_part
     assert "[base 1,3 -> candidate 5,7]" in moved_part
     assert "- other anchors: 1 carried, 0 untouched" in moved_part
-    assert "- hunk `hunk:pkg/a.py@sha256:111..sha256:222` base 10,2 -> candidate 12,2" in moved_part
+    assert "- hunk `pkg/a.py` base 10,2 -> candidate 12,2" in moved_part
+    assert "hunk:pkg/a.py@sha256:111..sha256:222" not in md
     assert "```diff" not in moved_part
     assert "[H1]" not in moved_part
 
@@ -265,10 +266,7 @@ def test_pure_unique_match_classification_and_compact_moved_section() -> None:
         "INV-STALE-KIND",
     ):
         assert inv_id in linked_part
-    assert (
-        "- hunk [H1] `hunk:pkg/a.py@sha256:111..sha256:222` base 10,2 -> candidate 12,2"
-        in linked_part
-    )
+    assert "- hunk [H1] `pkg/a.py` base 10,2 -> candidate 12,2" in linked_part
     assert linked_part.count("```diff") == 1
 
 
@@ -373,13 +371,11 @@ def test_render_order_hunk_dedup_span_wording_and_passive_anchor_collapse() -> N
     assert md.count("- other anchors:") == 1
     assert "(+1 more spans)" in md
     assert md.count("```diff") == 2
+    assert subj not in md
+    assert "- hunk [H1] `pkg/x.py` base 10,2 -> candidate 10,3 (same diff as [H1] above)" in md
     assert (
-        f"- hunk [H1] `{subj}` (same diff as [H1] above; pkg/x.py base 10,2 -> candidate 10,3)"
-        in md
-    )
-    assert (
-        f"- hunk [H1] `{subj}` (same changed lines as [H1]; full per-span context in JSON; "
-        "pkg/x.py base 42,2 -> candidate 44,3)"
+        "- hunk [H1] `pkg/x.py` base 42,2 -> candidate 44,3 "
+        "(same changed lines as [H1]; full per-span context in JSON)"
     ) in md
 
 
@@ -512,7 +508,7 @@ def test_unexplained_sections_identifier_completeness_and_markdown_clamping() ->
     md = render_curation_bundle_markdown(bundle)
     assert md == render_curation_bundle_markdown(bundle)
 
-    # Uncovered table: escaped pipes, +7/-3 counts, binary "—", all IDs/subjects, no diff fence.
+    # Uncovered table: escaped pipes, +7/-3 counts, binary "—", JSON pointer, no diff fence.
     uncovered_sec = md.split("## Uncovered changes (onboarding trace answers)")[1].split("\n## ")[0]
     assert r"`pkg/u\|pipe.py`" in uncovered_sec
     assert r"pkg\|route" in uncovered_sec
@@ -521,57 +517,57 @@ def test_unexplained_sections_identifier_completeness_and_markdown_clamping() ->
     assert "curation-bundle.json" in uncovered_sec
     assert "```diff" not in uncovered_sec
 
-    # Compact no_invariant and delete-only checklists: 1 line each, no diff fences.
+    # Compact no_invariant and delete-only checklists: 1 line each with rowSubject, no diff fences.
     noinv_sec = md.split("## Covered changes admitting only no_invariant")[1].split("\n## ")[0]
-    assert (
-        "`wl-noinv` | `hunk:pkg/n.py@sha256:n1` | `pkg/n.py` (base 2,1 -> candidate 2,1)"
-        in noinv_sec
-    )
+    assert "`pkg/n.py` (base 2,1 -> candidate 2,1) | rowSubject: `hunk:wl-noinv`" in noinv_sec
+    assert "hunk:pkg/n.py@sha256:n1" not in noinv_sec
     assert "```diff" not in noinv_sec
     del_sec = md.split("## Delete-only changes")[1].split("\n## ")[0]
-    assert (
-        "`wl-del` | `hunk:pkg/d.py@sha256:d1` | `pkg/d.py` (base 3,2 -> candidate 3,0)" in del_sec
-    )
+    assert "`pkg/d.py` (base 3,2 -> candidate 3,0) | rowSubject: `hunk:wl-del`" in del_sec
+    assert "hunk:pkg/d.py@sha256:d1" not in del_sec
     assert "```diff" not in del_sec
 
-    # Identical-change cluster: both members' IDs/subjects, 1 clamped representative diff fence.
+    # Identical-change cluster: compact summary + 1 clamped representative diff fence.
     cl_sec = md.split("## Identical-change clusters")[1].split("\n## ")[0]
     assert "- records: 2" in cl_sec
-    assert "- worklistItemIds: `wl-cl-1`, `wl-cl-2`" in cl_sec
-    assert "- subjects: `hunk:pkg/c1.py@sha256:c1`, `hunk:pkg/c2.py@sha256:c1`" in cl_sec
-    assert "- hunk `hunk:pkg/c1.py@sha256:c1` base 1,1 -> candidate 1,90" in cl_sec
+    assert "- worklistItemIds:" not in cl_sec
+    assert "- subjects:" not in cl_sec
+    assert "- hunk [H1] `pkg/c1.py` base 1,1 -> candidate 1,90" in cl_sec
     assert cl_sec.count("```diff") == 1
     assert (
         f"[diff preview clamped at {DEFAULT_MAX_MD_HUNK_BYTES}/{len(giant_diff.encode('utf-8'))} "
-        "B for hunk:pkg/c1.py@sha256:c1; full diff in JSON]"
+        "B for pkg/c1.py (base 1,1 -> candidate 1,90); full diff in JSON]"
     ) in cl_sec
 
-    # Remaining unexplained hunks keep diff fence and clamp single >4096B UTF-8 line cleanly.
+    # Remaining unexplained hunks keep diff fence, exact rowSubject, and clamp UTF-8 safely.
     rem_sec = md.split("## Remaining unexplained hunks and non-text changes")[1]
+    assert "- rowSubject: `hunk:wl-rem`" in rem_sec
     assert rem_sec.count("```diff") == 1
     assert (
         f"[diff preview clamped at {DEFAULT_MAX_MD_HUNK_BYTES}/{len(single_long_line.encode('utf-8'))} "
-        "B for hunk:pkg/rem.py@sha256:r1; full diff in JSON]"
+        "B for pkg/rem.py (base 1,0 -> candidate 1,1); full diff in JSON]"
     ) in rem_sec
     assert "€" not in rem_sec
 
     # Linked giant hunk clamped on whole-line boundary with exact marker and <= 4096B fence body.
     assert (
         f"[diff preview clamped at {DEFAULT_MAX_MD_HUNK_BYTES}/{len(giant_diff.encode('utf-8'))} "
-        "B for hunk:pkg/g.py@sha256:g1..sha256:g2; full diff in JSON]"
+        "B for pkg/g.py (base 1,1 -> candidate 1,90); full diff in JSON]"
     ) in md
     for segment in md.split("```diff\n")[1:]:
         fence_body = segment.split("\n```", 1)[0]
         assert len(fence_body.encode("utf-8")) <= DEFAULT_MAX_MD_HUNK_BYTES
 
-    # Complete identifier and subject preservation across every section (JSON vs Markdown).
-    expected_ids = {one["worklistItemId"] for one in bundle["linkedItems"]} | {
-        one["worklistItemId"] for one in bundle["unexplainedHunks"]
-    }
-    observed_ids = {item_id for item_id in expected_ids if item_id in md}
-    assert observed_ids == expected_ids
-    expected_subjects = {
-        hunk["hunkSubject"] for one in bundle["linkedItems"] for hunk in one["hunks"]
-    } | {one["subject"] for one in bundle["unexplainedHunks"]}
-    for subject in expected_subjects:
-        assert subject.replace("|", r"\|") in md or subject in md
+    # Writer-actionable IDs preserved in Markdown; raw hunkSubject hashes stripped from Markdown.
+    for linked_item in bundle["linkedItems"]:
+        assert linked_item["worklistItemId"] in md
+    for covered_id in ("hunk:wl-noinv", "hunk:wl-del", "hunk:wl-rem"):
+        assert covered_id in md
+    for subject in (
+        "hunk:pkg/g.py@sha256:g1..sha256:g2",
+        "hunk:pkg/u|pipe.py@sha256:u1",
+        "hunk:pkg/u|pipe.py@sha256:u2",
+        "hunk:pkg/c1.py@sha256:c1",
+        "hunk:pkg/rem.py@sha256:r1",
+    ):
+        assert subject not in md and subject.replace("|", r"\|") not in md

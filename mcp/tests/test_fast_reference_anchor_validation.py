@@ -411,3 +411,90 @@ def test_repeated_calls_stay_independent_across_mutations_and_reuse_within_call(
     assert refreshed_anchor(SOURCE, stale_anchor, mutated) == refreshed_anchor(
         SOURCE, stale_anchor, mutated, lines=lines, bound=bound
     )
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_fix_references_single_pass_parity_and_o1_only_lookup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, dry_run: bool
+) -> None:
+    code_root = tmp_path / "code"
+    memory_root = tmp_path / "memory"
+    src_file = code_root / SOURCE
+    src_file.parent.mkdir(parents=True)
+    src_file.write_bytes(b"# shifted header\n" + SOURCE_BYTES.replace(b"return 2", b"return 99"))
+
+    (memory_root / "knowledge").mkdir(parents=True)
+    (memory_root / "knowledge" / "layout.json").write_text('{"schema":"ar-memory-layout/v2"}\n')
+    sidecar_rel = f"onboarding/{SOURCE}.json"
+    excl_rel = "onboarding/pkg/excluded.py.json"
+    malformed_excl = "onboarding/pkg/malformed_excl.py.json"
+    for p in (memory_root / sidecar_rel, memory_root / excl_rel, memory_root / malformed_excl):
+        p.parent.mkdir(parents=True, exist_ok=True)
+    doc = {
+        "schema": "ar-onboarding-file/v1",
+        "path": SOURCE,
+        "references": {
+            "1": {
+                "targets": [
+                    {"kind": "code", "anchor": _anchor({"kind": "symbol", "name": "alpha"})}
+                ]
+            },
+            "2": {
+                "targets": [{"kind": "code", "anchor": _anchor({"kind": "symbol", "name": "beta"})}]
+            },
+            "3": {
+                "targets": [
+                    {
+                        "kind": "code",
+                        "anchor": _anchor({"kind": "line_range", "start": 1, "end": 2}),
+                    }
+                ]
+            },
+        },
+        "realizes": [],
+    }
+    (memory_root / sidecar_rel).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    (memory_root / excl_rel).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    (memory_root / malformed_excl).write_text(
+        json.dumps({"schema": "ar-onboarding-file/v1", "path": "pkg/m.py", "references": "bad"}),
+        encoding="utf-8",
+    )
+
+    def _forbid_check_refs(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("fix_references must compute stale in a single pass")
+
+    defs_calls = 0
+    real_defs = extents.definitions
+
+    def _spy_defs(path: str, lines: Any) -> dict[str, list[extents.Extent]]:
+        nonlocal defs_calls
+        defs_calls += 1
+        return real_defs(path, lines)
+
+    monkeypatch.setattr(reference_state, "check_references", _forbid_check_refs)
+    monkeypatch.setattr(extents, "definitions", _spy_defs)
+
+    fixed = fix_references(
+        memory_root, code_root, dry_run=dry_run, exclude=(excl_rel, malformed_excl)
+    )
+    assert defs_calls == 1
+    assert reference_state._working_files_in_call.get() is None
+    assert extents._definitions_in_call.get() is None
+    assert fixed["unreadableSidecars"] == []
+
+    # Compare stale list against a real check_references pass on the post-call disk state
+    monkeypatch.undo()
+    expected_stale = check_references(memory_root, code_root)["reportOnlyFindings"]
+    assert fixed["stale"] == expected_stale
+
+    # O(1) `only` path avoids onboarding.rglob
+    def _forbid_rglob(self: Path, pattern: str) -> Any:
+        raise AssertionError(f"rglob({pattern!r}) forbidden when only= is supplied")
+
+    monkeypatch.setattr(Path, "rglob", _forbid_rglob)
+    single = fix_references(memory_root, code_root, dry_run=True, only=sidecar_rel)
+    assert single["ok"] is True
+    assert (
+        single["stale"]
+        == check_references(memory_root, code_root, only=sidecar_rel)["reportOnlyFindings"]
+    )

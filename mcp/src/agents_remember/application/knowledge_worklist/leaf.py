@@ -29,6 +29,9 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -124,6 +127,22 @@ __all__ = [
 ]
 
 WORKLIST_FILE_NAME: Final = "knowledge-worklist.json"
+
+_captured_candidate_side: ContextVar[list[KnowledgeSide] | None] = ContextVar(
+    "leaf_worklist_captured_candidate_side", default=None
+)
+
+
+@contextmanager
+def capture_candidate_side() -> Iterator[list[KnowledgeSide]]:
+    """Strictly per-call scope capturing the parsed ``K_C`` side produced by ``leaf_worklist``."""
+
+    holder: list[KnowledgeSide] = []
+    token = _captured_candidate_side.set(holder)
+    try:
+        yield holder
+    finally:
+        _captured_candidate_side.reset(token)
 
 
 class _Unreadable(Exception):
@@ -239,6 +258,7 @@ class _Resolved:
     candidate: KnowledgeSide
     pairing: dict[str, Any]
     coverage: RouteCoverage
+    converted_base: bool = False
 
 
 _CENSUS_PREFIX: Final = f"{KNOWLEDGE_ROOT}/census/"
@@ -322,7 +342,10 @@ def _sides(
         },
     }
     code = CodeTrees.open(sides.code_repository, base_tree, candidate_tree)
-    return _Resolved(code, base, candidate, pairing, coverage)
+    holder = _captured_candidate_side.get()
+    if holder is not None:
+        holder.append(candidate)
+    return _Resolved(code, base, candidate, pairing, coverage, converted_base=converted_base)
 
 
 def _converted_base_side(
@@ -356,8 +379,10 @@ def _converted_base_side(
     return side, _files_coverage(dict(files))
 
 
-def worklist_for_sides(sides: ExplicitSides) -> dict[str, Any] | None:
-    """The worklist over explicitly named sides; ``None`` when both memory sides are unconverted."""
+def _worklist_for_sides_resolved(
+    sides: ExplicitSides,
+) -> tuple[dict[str, Any] | None, _Resolved | None]:
+    """Compute the base worklist and also return the resolved sides for same-call trace reuse."""
 
     try:
         candidate = _memory_snapshot(sides.memory_repository, sides.memory_candidate, "K_C")
@@ -365,14 +390,16 @@ def worklist_for_sides(sides: ExplicitSides) -> dict[str, Any] | None:
             sides, _commit(sides.memory_repository, sides.memory_base, "K_B"), candidate
         )
     except _Unreadable as error:
-        return incomplete_worklist(error.missing, owner=sides.owner, pairing=None)
+        return incomplete_worklist(error.missing, owner=sides.owner, pairing=None), None
     except CodeReadError as error:
-        return incomplete_worklist(Incomplete("C", str(error)), owner=sides.owner, pairing=None)
+        return incomplete_worklist(
+            Incomplete("C", str(error)), owner=sides.owner, pairing=None
+        ), None
     except subprocess.SubprocessError as error:
-        return incomplete_worklist(git_failure(error), owner=sides.owner, pairing=None)
+        return incomplete_worklist(git_failure(error), owner=sides.owner, pairing=None), None
     if resolved is None:
-        return None
-    return compute_worklist(
+        return None, None
+    document = compute_worklist(
         WorklistInputs(
             code=resolved.code,
             base=resolved.base,
@@ -386,6 +413,14 @@ def worklist_for_sides(sides: ExplicitSides) -> dict[str, Any] | None:
             consolidation=sides.consolidation,
         )
     )
+    return document, resolved
+
+
+def worklist_for_sides(sides: ExplicitSides) -> dict[str, Any] | None:
+    """The worklist over explicitly named sides; ``None`` when both memory sides are unconverted."""
+
+    document, _ = _worklist_for_sides_resolved(sides)
+    return document
 
 
 def _leaf_converted(

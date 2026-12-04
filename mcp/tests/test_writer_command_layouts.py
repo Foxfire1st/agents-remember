@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from agents_remember.application import knowledge_write_command
+from agents_remember.application.knowledge_worklist.leaf import leaf_worklist
 from agents_remember.application.knowledge_write_command import CHECKOUT_GUARD_CLAUSE
 from agents_remember.application.knowledge_write_route import WriteSubmission, leaf_write_report
 from agents_remember.kernel.primitives.checkout_coordination import (
@@ -211,11 +212,11 @@ def _settings(root: Path, coordination_root: Path) -> Path:
 def _prepare(world: World) -> None:
     """The leaf state the command needs, written before anything is measured."""
 
-    (world.task_root / "knowledge-worklist.json").write_text('{"items": []}', encoding="utf-8")
     (world.memory / "knowledge/decisions").mkdir(parents=True, exist_ok=True)
     (world.memory / f"knowledge/decisions/{DECISION_ID}-choice.json").write_text(
         _decision_document(), encoding="utf-8"
     )
+    assert leaf_worklist(load_contract(world.contract)) is not None
 
 
 def _handoff(root: Path) -> Path:
@@ -371,9 +372,9 @@ def test_the_real_command_writes_from_a_linked_checkout(tmp_path: Path) -> None:
     git(world.code, "worktree", "add", "-q", "-b", "leaf", str(linked))
     contract = world.contract.read_text(encoding="utf-8")
     world.contract.write_text(contract.replace(str(world.code), str(linked)), encoding="utf-8")
-    _prepare(world)
     settings = _settings(tmp_path, world.root)
     environment = _source_environment(linked, settings)
+    _prepare(world)
     probe = _probe(linked, environment)
     disposable = tmp_path / "provider-runtime/dev-ar-coordination"
     assert probe["kind"] == "linked" and (linked / ".git").is_file()

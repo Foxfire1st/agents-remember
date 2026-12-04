@@ -25,7 +25,7 @@ The classes are the requirement's own:
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
@@ -37,7 +37,7 @@ from agents_remember.errors import SourceFileUnavailableError
 # validator. The three runtime helpers are therefore imported where they are used, and the tree
 # types are typing-only.
 if TYPE_CHECKING:
-    from agents_remember.memory_quality.knowledge_validator.parsed import SidecarFile
+    from agents_remember.memory_quality.knowledge_validator.parsed import ParsedTree, SidecarFile
     from agents_remember.memory_quality.knowledge_validator.trees import CodeTree, KnowledgeTree
 from agents_remember.memory_quality.reference_state import (
     _refresh_resolved,
@@ -185,9 +185,11 @@ class _ObservedFile:
 class _ObservedFileCache:
     """Strictly per-call local cache for one reference-anchor traversal."""
 
-    def __init__(self, source: CodeTree) -> None:
+    def __init__(
+        self, source: CodeTree, *, preloaded: Mapping[str, _ObservedFile] | None = None
+    ) -> None:
         self._source = source
-        self._files: dict[str, _ObservedFile] = {}
+        self._files: dict[str, _ObservedFile] = dict(preloaded) if preloaded else {}
 
     def entry(self, path: str) -> _ObservedFile:
         cached = self._files.get(path)
@@ -411,6 +413,49 @@ def observations(tree: KnowledgeTree, source: CodeTree) -> tuple[AnchorObservati
     return observations_of(_sidecars(tree), source)
 
 
+def _anchor_sites(sidecars: Iterable[SidecarFile]) -> list[_AnchorSite]:
+    sites: list[_AnchorSite] = []
+    for sidecar in sidecars:
+        own = sidecar.sidecar.path
+        for field, target in reference_targets(sidecar):
+            sites.append(_AnchorSite(sidecar.path, field, target, target.anchor.path or own))
+    return sites
+
+
+def observations_with_bytes(
+    sidecars: Iterable[SidecarFile], source: CodeTree
+) -> tuple[tuple[AnchorObservation, ...], dict[str, bytes | None], str]:
+    """Resolve every anchor of ``sidecars`` against ``source`` and return bytes + extractor version."""
+
+    sites = _anchor_sites(sidecars)
+    prefetch = getattr(source, "prefetch", None)
+    if prefetch is not None:
+        prefetch({site.path for site in sites})
+    cache = _ObservedFileCache(source)
+    with (
+        grammars.repository_language_set_scope(_repo_root_of(source)) as language_set,
+        extents.definition_scope(),
+    ):
+        observed = tuple(_observe_entry(site, cache.entry(site.path), cache) for site in sites)
+        extractor_version = grammars.extractor_version(language_set)
+    observed_bytes = {
+        path: entry.data for path, entry in cache._files.items() if entry.unavailable_reason is None
+    }
+    return observed, observed_bytes, extractor_version
+
+
+def observe_sites_with_entries(
+    sites: Sequence[_AnchorSite],
+    preloaded: Mapping[str, _ObservedFile],
+    source: CodeTree,
+) -> list[AnchorObservation]:
+    """Observe a subset of anchor sites using already-read ``_ObservedFile`` entries."""
+
+    cache = _ObservedFileCache(source, preloaded=preloaded)
+    with extents.definition_scope():
+        return [_observe_entry(site, cache.entry(site.path), cache) for site in sites]
+
+
 def observations_of(
     sidecars: Iterable[SidecarFile], source: CodeTree
 ) -> tuple[AnchorObservation, ...]:
@@ -420,17 +465,8 @@ def observations_of(
     knowledge tree once instead of once per rule.
     """
 
-    sites: list[_AnchorSite] = []
-    for sidecar in sidecars:
-        own = sidecar.sidecar.path
-        for field, target in reference_targets(sidecar):
-            sites.append(_AnchorSite(sidecar.path, field, target, target.anchor.path or own))
-    prefetch = getattr(source, "prefetch", None)
-    if prefetch is not None:
-        prefetch({site.path for site in sites})
-    cache = _ObservedFileCache(source)
-    with grammars.repository_language_set_scope(_repo_root_of(source)), extents.definition_scope():
-        return tuple(_observe_entry(site, cache.entry(site.path), cache) for site in sites)
+    observed, _, _ = observations_with_bytes(sidecars, source)
+    return observed
 
 
 def _sidecars(tree: KnowledgeTree) -> tuple[SidecarFile, ...]:
@@ -441,14 +477,17 @@ def _sidecars(tree: KnowledgeTree) -> tuple[SidecarFile, ...]:
     )
 
 
-def unreadable_sidecars(tree: KnowledgeTree) -> tuple[str, ...]:
+def unreadable_sidecars(
+    tree: KnowledgeTree, *, parsed: ParsedTree | None = None
+) -> tuple[str, ...]:
     """Every onboarding sidecar the product parser cannot read as one (rule 1 names them)."""
 
+    accepted = {sidecar.path for sidecar in parsed.sidecars} if parsed is not None else frozenset()
     unreadable: list[str] = []
     for path in sorted(tree.files):
         if not (path.startswith("onboarding/") and path.endswith(".json")):
             continue
-        if path.endswith(".index.json"):
+        if path.endswith(".index.json") or path in accepted:
             continue
         try:
             document = parse_json(tree.files[path].decode("utf-8"))
@@ -459,16 +498,16 @@ def unreadable_sidecars(tree: KnowledgeTree) -> tuple[str, ...]:
             unreadable.append(path)
             continue
         try:
-            parsed = _parse_document(document)
+            model = _parse_document(document)
         except ValueError:
             unreadable.append(path)
             continue
-        if not isinstance(parsed, FileSidecar | RouteSidecar):
+        if not isinstance(model, FileSidecar | RouteSidecar):
             unreadable.append(path)
     return tuple(unreadable)
 
 
-def rejected_sidecars(tree: KnowledgeTree) -> tuple[str, ...]:
+def rejected_sidecars(tree: KnowledgeTree, *, parsed: ParsedTree | None = None) -> tuple[str, ...]:
     """Every readable onboarding sidecar the tree parser refused as a sidecar of this tree.
 
     A sidecar can parse as JSON, hold a well-formed document, and still be no sidecar of this tree:
@@ -479,15 +518,15 @@ def rejected_sidecars(tree: KnowledgeTree) -> tuple[str, ...]:
     rejected is named as an incomplete input rather than dropped.
     """
 
-    parsed = _parse_tree(tree)
+    parsed_tree = _parse_tree(tree) if parsed is None else parsed
     # Physical paths: a file is an accepted sidecar because it *lives* at an accepted sidecar's path.
     # Comparing the parser's problems against the sidecars' *declared* paths let an accepted sidecar
     # whose declaration aliases the rejected file's physical path suppress that rejection, and a
     # readable-but-mislocated input disappeared from the accounting again (L191-A3-02).
-    named = {sidecar.path for sidecar in parsed.sidecars}
+    named = {sidecar.path for sidecar in parsed_tree.sidecars}
     rejected = {
         problem.path
-        for problem in parsed.problems
+        for problem in parsed_tree.problems
         if problem.path.startswith("onboarding/")
         and problem.path.endswith(".json")
         and not problem.path.endswith(".index.json")
@@ -503,12 +542,28 @@ def _source_route(path: str) -> str:
     return parts[0] if parts else "(none)"
 
 
-def census(tree: KnowledgeTree, source: CodeTree, *, memory: str | None = None) -> dict[str, Any]:
+def census(
+    tree: KnowledgeTree,
+    source: CodeTree,
+    *,
+    memory: str | None = None,
+    parsed: ParsedTree | None = None,
+    observed: tuple[AnchorObservation, ...] | None = None,
+) -> dict[str, Any]:
     """The rule-1 census of one tree at one paired code tree: states, classes and worklist."""
 
-    observed = observations(tree, source)
-    unreadable = unreadable_sidecars(tree)
-    rejected = rejected_sidecars(tree)
+    if observed is None:
+        if parsed is not None:
+            sidecars = tuple(
+                sidecar
+                for sidecar in parsed.sidecars
+                if isinstance(sidecar.sidecar, FileSidecar | RouteSidecar)
+            )
+            observed = observations_of(sidecars, source)
+        else:
+            observed = observations(tree, source)
+    unreadable = unreadable_sidecars(tree, parsed=parsed)
+    rejected = rejected_sidecars(tree, parsed=parsed)
     invalid = tuple(sorted({*unreadable, *rejected}))
     states = Counter(item.state for item in observed)
     repairs = Counter(item.repair for item in observed)

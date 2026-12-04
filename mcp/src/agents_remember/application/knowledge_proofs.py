@@ -44,12 +44,18 @@ from agents_remember.memory.knowledge_index import (
     default_cache_directory,
     directory_snapshot,
 )
+from agents_remember.memory.knowledge_index.tree import is_indexed_path
+from agents_remember.memory_quality.knowledge_validator.parsed import ParsedTree, RecordFile
+from agents_remember.memory_quality.knowledge_validator.trees import KnowledgeTree
 from agents_remember.models.knowledge_files.documents import LAYOUT_MARKER_PATH
+from agents_remember.models.knowledge_files.records import InvariantRecord, record_status
+from agents_remember.models.knowledge_files.sidecars import FileSidecar
 
 __all__ = [
     "ProofCoverage",
     "UnprovenInvariant",
     "invariants_without_proof",
+    "invariants_without_proof_from_parsed",
     "tree_view_proofs",
     "view_proofs",
 ]
@@ -211,3 +217,100 @@ def _evidence_tests(document: Mapping[str, Any]) -> tuple[str, ...]:
         return ()
     texts = [text for text in evidence if isinstance(text, str)]
     return tuple(test.spelling for test in tests_named_in(texts))
+
+
+def _evidence_tests_from_record(record: InvariantRecord) -> tuple[str, ...]:
+    handoff = record.origin.handoff
+    evidence = None if handoff is None else handoff.evidence
+    if not evidence:
+        return ()
+    return tuple(test.spelling for test in tests_named_in(list(evidence)))
+
+
+def _accepted_invariants(
+    parsed: ParsedTree, identity_mismatch: set[str], problem_paths: set[str]
+) -> list[RecordFile]:
+    seen_record_ids: set[str] = set()
+    accepted: list[RecordFile] = []
+    for rf in parsed.records:
+        if rf.path in identity_mismatch:
+            continue
+        if rf.record.id in seen_record_ids:
+            problem_paths.add(rf.path)
+            continue
+        seen_record_ids.add(rf.record.id)
+        if isinstance(rf.record, InvariantRecord):
+            accepted.append(rf)
+    return accepted
+
+
+def _proven_invariants(parsed: ParsedTree, problem_paths: set[str]) -> set[str]:
+    seen_entry_ids: set[str] = set()
+    proven: set[str] = set()
+    for sf in parsed.sidecars:
+        if not isinstance(sf.sidecar, FileSidecar):
+            continue
+        entries = (*sf.sidecar.realizes, *(sf.sidecar.proves or ()))
+        entry_ids = {entry.id for entry in entries}
+        if len(entry_ids) != len(entries) or not entry_ids.isdisjoint(seen_entry_ids):
+            problem_paths.add(sf.path)
+            continue
+        seen_entry_ids.update(entry_ids)
+        proven.update(entry.invariant for entry in (sf.sidecar.proves or ()))
+    return proven
+
+
+def invariants_without_proof_from_parsed(
+    tree: KnowledgeTree, parsed: ParsedTree
+) -> ProofCoverage | None:
+    """Compute :class:`ProofCoverage` in memory from an already-parsed converted tree.
+
+    Matches :func:`invariants_without_proof` (the SQLite index projection) across partial-index
+    problem paths, filename-ID mismatches, duplicate record/entry IDs, legacy status normalization,
+    and evidence-test extraction without building or opening a SQLite cache.
+
+    **Tree-view scope:** Projects the exact ``tree`` / ``parsed`` view handed to it (in
+    ``memory_quality_check``, the validator's working-directory walk from
+    :func:`knowledge_tree_from_directory`), rather than capturing a Git index snapshot via
+    :func:`directory_snapshot`. Both views include dirty uncommitted edits and untracked
+    non-ignored files; they intentionally differ when ``.gitignore`` hides files under
+    ``knowledge/`` or ``onboarding/`` (visible to the directory walk and validator, omitted by
+    Git capture) or when ``memory_root`` is outside a Git repository (still projected here,
+    ``index_state="unreadable"`` in SQLite).
+    """
+
+    if not tree.converted:
+        return None
+    problem_paths: set[str] = {
+        problem.path
+        for problem in parsed.problems
+        if problem.category != "canonical" and is_indexed_path(problem.path)
+    }
+    identity_mismatch = {
+        problem.path
+        for problem in parsed.problems
+        if problem.category == "identity" and problem.field == "id"
+    }
+    accepted = _accepted_invariants(parsed, identity_mismatch, problem_paths)
+    proven = _proven_invariants(parsed, problem_paths)
+    unproven = tuple(
+        UnprovenInvariant(
+            id=rf.record.id,
+            status=status,
+            path=rf.path,
+            evidence_tests=_evidence_tests_from_record(rf.record),
+        )
+        for rf in sorted(accepted, key=lambda item: item.record.id)
+        if isinstance(rf.record, InvariantRecord)
+        and (status := record_status(rf.record)) != "retired"
+        and rf.record.id not in proven
+    )
+    return ProofCoverage(
+        unproven=unproven,
+        index_state="partial" if problem_paths else "complete",
+        problem=(
+            None
+            if not problem_paths
+            else "the index is partial: " + "; ".join(sorted(problem_paths))
+        ),
+    )

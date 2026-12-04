@@ -84,6 +84,7 @@ from agents_remember.kernel.recorded_reads import recorded_reads, replay_reads
 from agents_remember.memory.conversion.base import pinned_version
 from agents_remember.memory.knowledge_index import MemoryTreeError, git_tree_snapshot
 from agents_remember.memory_quality.knowledge_validator import (
+    CallParsePool,
     KnowledgeTree,
     validate_tree,
     validation_applies,
@@ -185,6 +186,7 @@ class _MemoryLines:
 
     parent_tip: str | None
     leaf_head: str | None
+    unreadable: tuple[GateFinding, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -279,6 +281,7 @@ def evaluate_leaf_gate(
     *,
     parent_memory_tip: str | None = None,
     persist_worklist: bool = True,
+    shared_parses: CallParsePool | None = None,
 ) -> GateResult | None:
     """The gate over a leaf's exact closeout candidate; ``None`` when neither side is converted.
 
@@ -296,7 +299,7 @@ def evaluate_leaf_gate(
     if parent_memory_tip is None:
         parent_memory_tip, unreadable = _resolved_tip(contract)
     head = _leaf_memory_head(contract)
-    lines = _MemoryLines(parent_memory_tip, head)
+    lines = _MemoryLines(parent_memory_tip, head, tuple(unreadable))
     key = None if unreadable else memo.memo_key(contract, candidate, parent_memory_tip, head)
     kept = None if key is None else memo.remembered(key)
     if kept is not None:
@@ -308,7 +311,11 @@ def evaluate_leaf_gate(
     # Every requirement file the evaluation reads for approval state is recorded with the verdict.
     with recorded_reads() as reads:
         result = _evaluate(
-            contract, candidate, lines, unreadable, persist_worklist=persist_worklist
+            contract,
+            candidate,
+            lines,
+            persist_worklist=persist_worklist,
+            shared_parses=shared_parses,
         )
     replay_reads(reads)
     if key is not None and result is not None:
@@ -367,9 +374,9 @@ def _evaluate(
     contract: WorktreeContract,
     candidate: CandidateTrees,
     lines: _MemoryLines,
-    unreadable: list[GateFinding],
     *,
     persist_worklist: bool = True,
+    shared_parses: CallParsePool | None = None,
 ) -> GateResult | None:
     memory_repository = contract.memory_repo_path or contract.memory_worktree
     worklist_candidate = (
@@ -394,11 +401,20 @@ def _evaluate(
         coordination_root=contract.coordination_root,
         repo_name=contract.repo_name,
     )
-    result = judge(document, path, trees, contract.leaf_id or None)
-    return replace(result, findings=(*unreadable, *result.findings)) if unreadable else result
+    result = judge(document, path, trees, contract.leaf_id or None, shared_parses=shared_parses)
+    return (
+        replace(result, findings=(*lines.unreadable, *result.findings))
+        if lines.unreadable
+        else result
+    )
 
 
-def _entry_currentness(trees: GateTrees, owner: str | None) -> list[GateFinding]:
+def _entry_currentness(
+    trees: GateTrees,
+    owner: str | None,
+    *,
+    context: GateContext | None = None,
+) -> list[GateFinding]:
     """Run the same stale-entry check for a task's closeout and its master's landing.
 
     The candidate is a tree, so compare the contract's recorded code base to that tree without
@@ -425,11 +441,18 @@ def _entry_currentness(trees: GateTrees, owner: str | None) -> list[GateFinding]
             leaf_owner=owner,
         ),
         merge=False,
+        candidate=None if context is None else context.candidate,
+        code=None if context is None else context.code,
     )
 
 
 def judge(
-    document: Mapping[str, Any], path: str | None, trees: GateTrees, owner: str | None
+    document: Mapping[str, Any],
+    path: str | None,
+    trees: GateTrees,
+    owner: str | None,
+    *,
+    shared_parses: CallParsePool | None = None,
 ) -> GateResult:
     """The gate's findings over one recomputed worklist and its exact candidate trees."""
 
@@ -452,11 +475,16 @@ def judge(
             document.get("items") or (), trees, owner, context=context
         )
         findings += item_findings
-    refusing, reports = validation_findings(trees)
+    refusing, reports = validation_findings(trees, shared_parses=shared_parses)
     if document.get("state") == "complete":
         # Entry currentness is judged only for a complete worklist; an incomplete run has
         # already refused with its own findings.
-        refusing = [*refusing, *_entry_currentness(trees, owner)]
+        refusing = [
+            *refusing,
+            *_entry_currentness(
+                trees, owner, context=context if isinstance(context, GateContext) else None
+            ),
+        ]
         if isinstance(context, GateContext):
             # Deferred: ``deferrals`` imports this module's types, so a module-scope import cycles.
             from agents_remember.application.knowledge_gate.deferrals import (  # noqa: PLC0415
@@ -712,7 +740,11 @@ def _unreadable(name: str, error: BaseException) -> GateFinding:
     )
 
 
-def validation_findings(trees: GateTrees) -> tuple[list[GateFinding], list[GateFinding]]:
+def validation_findings(
+    trees: GateTrees,
+    *,
+    shared_parses: CallParsePool | None = None,
+) -> tuple[list[GateFinding], list[GateFinding]]:
     """The validator (MIK-R22) over K_C against the parent line's tip: refusing and report-only.
 
     Every judged candidate publishes a leaf (closeout or direct landing), so the history-row rule
@@ -734,7 +766,11 @@ def validation_findings(trees: GateTrees) -> tuple[list[GateFinding], list[GateF
             history_tree_from_git(trees.memory_repository, commit) for commit in trees.frozen
         )
         report = validate_tree(
-            candidate, bases=bases, code=code, leaf_publication=LeafCommit(frozen)
+            candidate,
+            bases=bases,
+            code=code,
+            leaf_publication=LeafCommit(frozen),
+            shared_parses=shared_parses,
         )
     except subprocess.SubprocessError as error:  # a failed or timed-out Git call: incomplete
         return [_unreadable("git", error)], []

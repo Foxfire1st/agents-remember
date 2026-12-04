@@ -288,6 +288,7 @@ def check_censuses(
     *,
     bases: Sequence[Mapping[str, bytes]] = (),
     record_ids: Collection[str] | None = None,
+    candidate_tree: CensusTree | None = None,
 ) -> list[CensusFinding]:
     """Return every census finding of ``candidate`` against its comparison ``bases``.
 
@@ -295,7 +296,7 @@ def check_censuses(
     its record filenames.
     """
 
-    tree = read_censuses(candidate)
+    tree = read_censuses(candidate) if candidate_tree is None else candidate_tree
     known = record_ids_in(candidate) if record_ids is None else record_ids
     base_trees = [read_censuses(base) for base in bases]
     findings = [

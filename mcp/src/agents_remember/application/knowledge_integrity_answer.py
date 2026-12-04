@@ -11,6 +11,10 @@ from collections import Counter
 from collections.abc import Mapping
 from typing import Any
 
+from agents_remember.application.tool_inline_summaries import (
+    compact_validation_violation,
+    enrich_validation_by_rule,
+)
 from agents_remember.models.tools.tool_answer import (
     ENVELOPE_STRIPPED_FIELDS,
     TOOL_ANSWER_STATUS_ENTRY_MAX,
@@ -61,29 +65,54 @@ def summarize_worklist(worklist: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _bounded_validation(validation: Mapping[str, Any]) -> dict[str, Any]:
+    out = dict(validation)
     violations = validation.get("violations")
-    if isinstance(violations, list) and len(violations) > TOOL_ANSWER_STATUS_ENTRY_MAX:
-        return {
-            **validation,
-            "violations": {
+    raw_items: list[Any] = []
+    if isinstance(violations, list):
+        raw_items = violations
+    elif isinstance(violations, Mapping) and isinstance(violations.get("items"), list):
+        raw_items = violations["items"]
+
+    by_rule = validation.get("byRule")
+    if isinstance(by_rule, list) and by_rule:
+        enriched, rule_count, by_rule_truncated = enrich_validation_by_rule(by_rule, raw_items)
+        out["byRule"] = enriched
+        out["ruleCount"] = rule_count
+        if by_rule_truncated:
+            out["byRuleTruncated"] = True
+
+    if isinstance(violations, list):
+        if len(violations) > TOOL_ANSWER_STATUS_ENTRY_MAX:
+            out["violations"] = {
                 "count": len(violations),
-                "items": violations[:TOOL_ANSWER_STATUS_ENTRY_MAX],
+                "items": [
+                    compact_validation_violation(item)
+                    for item in violations[:TOOL_ANSWER_STATUS_ENTRY_MAX]
+                ],
                 "truncated": True,
-            },
-        }
-    if isinstance(violations, Mapping) and isinstance(violations.get("items"), list):
-        items = violations["items"]
-        count = violations.get("count", len(items))
-        if len(items) > TOOL_ANSWER_STATUS_ENTRY_MAX or bool(count > TOOL_ANSWER_STATUS_ENTRY_MAX):
-            return {
-                **validation,
-                "violations": {
-                    **violations,
-                    "items": items[:TOOL_ANSWER_STATUS_ENTRY_MAX],
-                    "truncated": True,
-                },
             }
-    return dict(validation)
+        else:
+            out["violations"] = [compact_validation_violation(item) for item in violations]
+    elif isinstance(violations, Mapping) and isinstance(violations.get("items"), list):
+        items = violations["items"]
+        raw_count = violations.get("count")
+        count = (
+            raw_count
+            if isinstance(raw_count, int) and not isinstance(raw_count, bool)
+            else len(items)
+        )
+        compact_items = [
+            compact_validation_violation(item) for item in items[:TOOL_ANSWER_STATUS_ENTRY_MAX]
+        ]
+        if len(items) > TOOL_ANSWER_STATUS_ENTRY_MAX or count > TOOL_ANSWER_STATUS_ENTRY_MAX:
+            out["violations"] = {
+                **violations,
+                "items": compact_items,
+                "truncated": True,
+            }
+        else:
+            out["violations"] = {**violations, "items": compact_items}
+    return out
 
 
 def integrity_answer(full: Mapping[str, Any]) -> dict[str, Any]:

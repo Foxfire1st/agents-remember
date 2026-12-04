@@ -6,6 +6,9 @@ from collections.abc import Mapping
 from importlib import import_module
 from typing import Any, Literal
 
+from agents_remember.application.citation_fix_answer import (
+    citation_fix_answer as _citation_fix_answer,
+)
 from agents_remember.application.memory_quality.answer import (
     quality_poll_answer,
     quality_result_answer,
@@ -281,101 +284,6 @@ _NOTE_REVISION_ANSWER_KEYS = (
     "detail",
     "nextAction",
 )
-
-
-_CITATION_STATUS_KEYS = (
-    "ok",
-    "dryRun",
-    "repoId",
-    "onboardingRoot",
-    "documentCount",
-    "rewrittenCount",
-    "staleCount",
-    "unreadableCount",
-    "refusedCount",
-    "briefsProblem",
-)
-_CITATION_CONVERTED_ENTRY_KEYS = ("stale", "unreadableSidecars", "refused")
-
-
-def _carry_legacy_refusal(full: Mapping[str, Any], answer: dict[str, Any]) -> None:
-    """MIK-R46 rule 2: the legacy refusal's central code and conversion message.
-
-    The public answer itself carries both -- the logged whole result alone
-    does not satisfy the rule, because the caller never learns how it
-    converts from the log.
-    """
-
-    if (
-        full.get("code")
-        == import_module("agents_remember.worktrees.cutover_lock").LEGACY_FORMAT_CODE
-    ):
-        answer["code"] = full["code"]
-        if full.get("detail") is not None:
-            answer["detail"] = full["detail"]
-
-
-def _citation_fix_answer(full: Mapping[str, Any]) -> dict[str, Any]:
-    """MIK-R110 rules 1-2: one ``citation_fix`` whole result answered as a status.
-
-    Successes carry the outcome, document and repair counts, and any brief refresh advisory.
-    The root paths stay in the whole result. Failures additionally carry the bounded
-    actionable entries -- the stale, unreadable, refused, declined, or
-    refused-document rows the curator must work, first entries up to the
-    status entry cap -- beside the root context the recovery is read against. The
-    rewritten sidecars, the authoring report, the source index, and the repair
-    rows stay in the whole result the log records. Failure entries are slim
-    work orders -- the document, the place, the machine code, and the
-    message -- capped at the status entry cap with the total counts beside
-    them.
-    """
-
-    answer: dict[str, Any] = {}
-    succeeded = bool(full.get("ok", False))
-    for key in _CITATION_STATUS_KEYS:
-        if succeeded and key == "onboardingRoot":
-            continue
-        if full.get(key) is not None:
-            answer[key] = full[key]
-    _carry_legacy_refusal(full, answer)
-    if bool(answer.get("ok", False)):
-        return answer
-    # A failed run is recovered by working the entries below, then running the
-    # tool again.
-    answer["nextAction"] = "citation_fix"
-    if full.get("status") in ("converted", "completed"):
-        authoring = full.get("authoring")
-        refused = authoring.get("refused") if isinstance(authoring, dict) else None
-        entries: dict[str, Any] = {
-            "stale": full.get("stale"),
-            "unreadableSidecars": full.get("unreadableSidecars"),
-            "refused": refused,
-        }
-    else:
-        entries = {}
-    for key in _CITATION_CONVERTED_ENTRY_KEYS:
-        rows = entries.get(key)
-        if isinstance(rows, list) and rows:
-            answer[key] = [_slim_citation_entry(row) for row in rows[:TOOL_ANSWER_STATUS_ENTRY_MAX]]
-    return answer
-
-
-_CITATION_ENTRY_KEYS = ("path", "document", "line", "code", "message", "reason")
-
-
-def _slim_citation_entry(row: Any) -> Any:
-    """One failure entry as a slim work order: document, place, code, message.
-
-    The status-answer ruling caps the answer at the default bound, and an
-    entry holds only what MIK-R110 names for it: what the curator opens
-    (path/document), the place within it (line), the machine-readable code,
-    and the message. Anchors ride in the message; elaboration stays in the
-    whole result the log records. Non-mapping rows pass through unchanged.
-    """
-
-    if not isinstance(row, dict):
-        return row
-    return {key: row[key] for key in _CITATION_ENTRY_KEYS if row.get(key) is not None}
 
 
 def _citation_authority_refusal(

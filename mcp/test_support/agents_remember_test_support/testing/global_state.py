@@ -365,11 +365,6 @@ PROCESS_MUTABLE_STATES = (
         treatment="restored",
     ),
     _row(
-        "memory_quality.knowledge_validator.rules_census",
-        "_FINDINGS",
-        "Forget weak validation-context findings between test modules.",
-    ),
-    _row(
         "memory_quality.style.citations.grammars",
         "_process_typescript_anchor_identifier",
         "Forget process-owned TypeScript anchor memoization between test modules.",

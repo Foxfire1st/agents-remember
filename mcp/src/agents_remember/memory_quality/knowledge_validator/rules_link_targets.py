@@ -22,17 +22,13 @@ def _key(target: Anchor | str) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
-def check_link_target_paths(context: ValidationContext) -> Iterator[Finding]:
+def _absent_link_targets(
+    context: ValidationContext,
+) -> list[tuple[str, str, int, Anchor | str, str, str]]:
     code = context.code
     if code is None:
-        return
-    carried = {
-        (record.record.id, _key(link.target))
-        for base in context.bases
-        for record in parse_tree(base).records
-        for link in getattr(record.record, "links", ())
-        if isinstance(link.target, (Anchor, str))
-    }
+        return []
+    absent: list[tuple[str, str, int, Anchor | str, str, str]] = []
     for record in context.parsed.records:
         for index, link in enumerate(getattr(record.record, "links", ())):
             target = link.target
@@ -48,14 +44,41 @@ def check_link_target_paths(context: ValidationContext) -> Iterator[Finding]:
                 kind = "directory"
             else:
                 continue
-            equal_base = (record.record.id, _key(target)) in carried
-            message = (
-                f"record {record.record.id}: link {index} target {path!r} names no {kind} "
-                f"in paired code tree {code.label}; restate or remove the link"
-            )
-            if equal_base and merge_reports_at(context):
-                message += f"; {merge_report_note(context)}"
-            yield Finding(record.path, f"links.{index}.target", message, carried=equal_base)
+            absent.append((record.path, record.record.id, index, target, path, kind))
+    return absent
+
+
+def check_link_target_paths(context: ValidationContext) -> Iterator[Finding]:
+    code = context.code
+    if code is None:
+        return
+    absent = _absent_link_targets(context)
+    if not absent:
+        return
+    absent_ids = {record_id for _, record_id, *_ in absent}
+    parsed_bases = (
+        context.artifacts.parsed_bases
+        if context.artifacts is not None and context.artifacts.parsed_bases is not None
+        else tuple(parse_tree(base) for base in context.bases)
+    )
+    carried = {
+        (record.record.id, _key(link.target))
+        for parsed_base in parsed_bases
+        for record in parsed_base.records
+        if record.record.id in absent_ids
+        for link in getattr(record.record, "links", ())
+        if isinstance(link.target, (Anchor, str))
+    }
+    reporting = merge_reports_at(context)
+    for record_path, record_id, index, target, path, kind in absent:
+        equal_base = (record_id, _key(target)) in carried
+        message = (
+            f"record {record_id}: link {index} target {path!r} names no {kind} "
+            f"in paired code tree {code.label}; restate or remove the link"
+        )
+        if equal_base and reporting:
+            message += f"; {merge_report_note(context)}"
+        yield Finding(record_path, f"links.{index}.target", message, carried=equal_base)
 
 
 LINK_TARGET_RULE = register_rule(

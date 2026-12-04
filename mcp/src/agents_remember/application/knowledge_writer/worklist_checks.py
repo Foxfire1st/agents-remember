@@ -28,7 +28,8 @@ from .handoff import HandoffDocument, Problem
 if TYPE_CHECKING:
     from .authoring import Authoring
 
-RECOMPUTE = "recompute the worklist with `memory_quality_check`, or correct the subject"
+WORKLIST_COMMAND = "agents-remember knowledge-worklist --contract <contract>"
+RECOMPUTE = f"recompute the worklist with `{WORKLIST_COMMAND}`, or correct the subject"
 
 
 def worklist_shape_problem(worklist: Any) -> Problem | None:
@@ -36,17 +37,19 @@ def worklist_shape_problem(worklist: Any) -> Problem | None:
     if worklist is None:
         return Problem(
             "worklist",
-            "this leaf has no persisted worklist; compute it with `memory_quality_check`",
+            f"this leaf has no persisted worklist; compute it with `{WORKLIST_COMMAND}`",
         )
     if not isinstance(worklist, Mapping) or not isinstance(worklist.get("items"), list):
         return Problem(
             "worklist",
-            "the persisted worklist is unreadable: items must be a list of objects; compute it with `memory_quality_check`",
+            "the persisted worklist is unreadable: items must be a list of objects; "
+            f"compute it with `{WORKLIST_COMMAND}`",
         )
     if any(_unreadable_item(item) for item in worklist["items"]):
         return Problem(
             "worklist",
-            "the persisted worklist is unreadable: malformed item fields; compute it with `memory_quality_check`",
+            "the persisted worklist is unreadable: malformed item fields; "
+            f"compute it with `{WORKLIST_COMMAND}`",
         )
     return None
 
@@ -94,7 +97,7 @@ def worklist_problems(
         return [
             Problem(
                 "worklist",
-                "this leaf has no persisted worklist; compute it with `memory_quality_check`",
+                f"this leaf has no persisted worklist; compute it with `{WORKLIST_COMMAND}`",
             )
         ]
     items = worklist.get("items")
@@ -102,7 +105,8 @@ def worklist_problems(
         return [
             Problem(
                 "worklist",
-                "the persisted worklist is unreadable: items must be a list of objects; compute it with `memory_quality_check`",
+                "the persisted worklist is unreadable: items must be a list of objects; "
+                f"compute it with `{WORKLIST_COMMAND}`",
             )
         ]
     subjects = {item.get("subject") for item in items if isinstance(item.get("subject"), str)}

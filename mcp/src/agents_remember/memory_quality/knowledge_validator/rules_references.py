@@ -135,13 +135,23 @@ def _base_sidecars_without_markdown(
 
 
 def check_sidecar_without_markdown(context: ValidationContext) -> Iterator[Finding]:
-    carried_paths, reference_carried_paths = _base_sidecars_without_markdown(context.bases)
+    missing = [
+        sidecar
+        for sidecar in context.parsed.sidecars
+        if isinstance(sidecar.sidecar, FileSidecar)
+        and sidecar.markdown_path not in context.parsed.markdown
+    ]
+    if not missing:
+        return
+    if (
+        context.artifacts is not None
+        and context.artifacts.base_sidecars_without_markdown is not None
+    ):
+        carried_paths, reference_carried_paths = context.artifacts.base_sidecars_without_markdown
+    else:
+        carried_paths, reference_carried_paths = _base_sidecars_without_markdown(context.bases)
     migration = context.migration
-    for sidecar in context.parsed.sidecars:
-        if not isinstance(sidecar.sidecar, FileSidecar):
-            continue
-        if sidecar.markdown_path in context.parsed.markdown:
-            continue
+    for sidecar in missing:
         if sidecar.sidecar.references:
             carried = sidecar.path in reference_carried_paths
             message = "file sidecar references need their Markdown card (MIK-R21 rule 5)"
@@ -208,12 +218,21 @@ def check_relations(context: ValidationContext) -> Iterator[Finding]:
             yield Finding(problem.path, problem.field, problem.message)
 
 
-def _base_unresolved_targets(bases: Iterable[KnowledgeTree]) -> frozenset[tuple[str, str]]:
+def _base_unresolved_targets(
+    bases: Iterable[KnowledgeTree],
+    *,
+    lenient_base_sidecars: Iterable[Iterable[SidecarFile]] | None = None,
+) -> frozenset[tuple[str, str]]:
     """``(sidecar path, target text)`` of every unresolved target a comparison base holds."""
 
     found: set[tuple[str, str]] = set()
-    for base in bases:
-        for sidecar in parse_sidecars_leniently(base):
+    groups = (
+        (parse_sidecars_leniently(base) for base in bases)
+        if lenient_base_sidecars is None
+        else lenient_base_sidecars
+    )
+    for sidecars in groups:
+        for sidecar in sidecars:
             for reference in sidecar.sidecar.references.values():
                 for target in reference.targets:
                     if isinstance(target, UnresolvedTarget):
@@ -222,22 +241,29 @@ def _base_unresolved_targets(bases: Iterable[KnowledgeTree]) -> frozenset[tuple[
 
 
 def check_unresolved_targets(context: ValidationContext) -> Iterator[Finding]:
-    carried_targets = _base_unresolved_targets(context.bases)
+    unresolved = [
+        (sidecar.path, number, index, target.text)
+        for sidecar in context.parsed.sidecars
+        for number, reference in sidecar.sidecar.references.items()
+        for index, target in enumerate(reference.targets)
+        if isinstance(target, UnresolvedTarget)
+    ]
+    if not unresolved:
+        return
+    lenient_bases = None if context.artifacts is None else context.artifacts.lenient_base_sidecars
+    carried_targets = _base_unresolved_targets(context.bases, lenient_base_sidecars=lenient_bases)
     migration = context.migration
-    for sidecar in context.parsed.sidecars:
-        for number, reference in sidecar.sidecar.references.items():
-            for index, target in enumerate(reference.targets):
-                if isinstance(target, UnresolvedTarget):
-                    carried = (sidecar.path, target.text) in carried_targets
-                    message = f"unresolved reference target: {target.text}"
-                    if debt_reports_at(context, carried=carried):
-                        message += f"; {debt_report_note(migration)}"
-                    yield Finding(
-                        sidecar.path,
-                        f"references.{number}.targets.{index}",
-                        message,
-                        carried=carried,
-                    )
+    for sidecar_path, number, index, text in unresolved:
+        carried = (sidecar_path, text) in carried_targets
+        message = f"unresolved reference target: {text}"
+        if debt_reports_at(context, carried=carried):
+            message += f"; {debt_report_note(migration)}"
+        yield Finding(
+            sidecar_path,
+            f"references.{number}.targets.{index}",
+            message,
+            carried=carried,
+        )
 
 
 def check_family_members(context: ValidationContext) -> Iterator[Finding]:
@@ -283,6 +309,15 @@ def check_anchor_paths(context: ValidationContext) -> Iterator[Finding]:
     code = context.code
     if context.conversion or code is None:
         return
+    if context.artifacts is not None and context.artifacts.absent_sidecar_anchors is not None:
+        for anchor in context.artifacts.absent_sidecar_anchors:
+            if not anchor.carried:
+                yield Finding(
+                    anchor.sidecar,
+                    anchor.field,
+                    f"{anchor.path} does not exist in the paired code tree {code.label}",
+                )
+        return
     for anchor in _sidecar_anchors(context):
         if not anchor.carried and not code.has_file(anchor.path):
             yield Finding(
@@ -297,6 +332,17 @@ def check_carried_stale(context: ValidationContext) -> Iterator[Finding]:
     if code is None:
         return
     reporting = merge_reports_at(context)
+    if context.artifacts is not None and context.artifacts.absent_sidecar_anchors is not None:
+        for anchor in context.artifacts.absent_sidecar_anchors:
+            if anchor.carried:
+                message = (
+                    f"carried anchor names {anchor.path}, absent from {code.label}: a stale entry "
+                    "(MIK-R03) or stale reference (MIK-R24 rule 5), for the maintenance pass"
+                )
+                if reporting:
+                    message += f"; {merge_report_note(context)}"
+                yield Finding(anchor.sidecar, anchor.field, message)
+        return
     for anchor in _sidecar_anchors(context):
         if anchor.carried and not code.has_file(anchor.path):
             message = (

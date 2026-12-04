@@ -21,12 +21,13 @@ Markdown.
 from __future__ import annotations
 
 import json
-import re
+import subprocess
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Final
 
-from agents_remember.application.knowledge_worklist.code import BLOB_DIFF_ARGS, CodeTrees, Hunk
+from agents_remember.application.knowledge_worklist.code import CodeTrees, Hunk
 from agents_remember.application.knowledge_worklist.compute import WorklistRun
 from agents_remember.application.knowledge_worklist.knowledge import KnowledgeSide
 from agents_remember.application.knowledge_worklist.linkage import LinkedHunk
@@ -34,19 +35,26 @@ from agents_remember.kernel.canonical_json import (
     canonical_json_bytes,
     prefixed_sha256_digest,
 )
-from agents_remember.kernel.git_command import (
-    GIT_METADATA_TIMEOUT_SECONDS,
-    GitRunnerOptions,
-    run_git,
+from agents_remember.models.knowledge_files.records import (
+    FamilyRecord,
+    InvariantRecord,
+    record_status,
 )
-from agents_remember.models.knowledge_files.anchor_content import (
-    content_identity,
-    range_bytes,
-)
-from agents_remember.models.knowledge_files.records import record_status
 from agents_remember.models.knowledge_files.sidecars import ProofEntry, RealizationEntry
 from agents_remember.models.knowledge_files.unexplained import ABSENT, hunk_subject
 
+from .diff_reader import (
+    DEFAULT_CONTEXT_LINES,
+    CurationBundleUnreadable,
+    DiffReader,
+)
+from .obligations import (
+    ObligationContext,
+    build_obligations,
+    degraded_obligations,
+    empty_obligations,
+    obligation_summary_counts,
+)
 from .render_md import render_curation_bundle_markdown
 
 __all__ = [
@@ -62,22 +70,11 @@ __all__ = [
 ]
 
 BUNDLE_SCHEMA: Final = "ar-curation-bundle/v1"
-DEFAULT_CONTEXT_LINES: Final = 3
 DEFAULT_MAX_HUNK_BYTES: Final = 64 * 1024
 DEFAULT_MAX_BUNDLE_BYTES: Final = 4 * 1024 * 1024
 _DIGEST_PREFIX: Final = "sha256:"
 _CLAMPED: Final = "[diff clamped]"
 _METADATA_CAP: Final = "the bundle metadata alone exceeds the byte cap"
-_HUNK_HEADER: Final = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
-
-
-class CurationBundleUnreadable(ValueError):
-    """A comparison input the bundle needs cannot be read: which one, and why."""
-
-    def __init__(self, input_name: str, detail: str) -> None:
-        super().__init__(detail)
-        self.input = input_name
-        self.detail = detail
 
 
 @dataclass(frozen=True)
@@ -92,6 +89,7 @@ class BundleInputs:
     context_lines: int = DEFAULT_CONTEXT_LINES
     max_hunk_bytes: int = DEFAULT_MAX_HUNK_BYTES
     max_bundle_bytes: int = DEFAULT_MAX_BUNDLE_BYTES
+    obligations_context: ObligationContext | None = None
 
 
 @dataclass(frozen=True)
@@ -153,6 +151,7 @@ def build_incomplete_bundle(
         "familyCatalog": {},
         "linkedItems": [],
         "unexplainedHunks": [],
+        "obligations": empty_obligations(),
     }
     body = render_curation_bundle_markdown(payload)
     digest = prefixed_sha256_digest({"json": payload, "markdown": body})
@@ -185,6 +184,15 @@ def _empty_summary() -> dict[str, int]:
         "staleInvariants": 0,
         "reachedFamilies": 0,
         "linkedItemCount": 0,
+        "otherWorklistItems": 0,
+        "advisoryWorklistItems": 0,
+        "staleReferenceAnchors": 0,
+        "repairableReferenceAnchors": 0,
+        "judgmentReferenceAnchors": 0,
+        "blockingDeferrals": 0,
+        "warningDeferrals": 0,
+        "touchedStaleDependents": 0,
+        "unrelatedStaleDependents": 0,
     }
 
 
@@ -200,14 +208,30 @@ def _mapping(value: Any) -> Mapping[str, Any]:
 
 
 def _payload(inputs: BundleInputs, worklist: Mapping[str, Any]) -> dict[str, Any]:
-    """The pre-digest payload: summary counts, normalized catalogs, items and hunks."""
+    """The pre-digest payload: summary counts, normalized catalogs, items, hunks and obligations."""
 
-    reader = _DiffReader(inputs.code, inputs.context_lines)
+    reader = DiffReader(inputs.code, inputs.context_lines)
     items = [one for one in worklist.get("items") or () if isinstance(one, Mapping)]
     linked = _linked_items(inputs, items, reader)
     unexplained = _unexplained_records(inputs, items, reader)
     invariants = {one["invariantId"] for one in linked}
     families = _reached_families(items, invariants, inputs)
+    try:
+        obligations = build_obligations(
+            worklist,
+            inputs.base,
+            inputs.candidate,
+            inputs.code,
+            _obligation_context(inputs),
+        )
+    except (
+        CurationBundleUnreadable,
+        OSError,
+        RuntimeError,
+        ValueError,
+        subprocess.SubprocessError,
+    ) as error:
+        obligations = degraded_obligations(str(error))
     return {
         "schema": BUNDLE_SCHEMA,
         "state": "complete",
@@ -215,18 +239,40 @@ def _payload(inputs: BundleInputs, worklist: Mapping[str, Any]) -> dict[str, Any
         "truncated": False,
         "truncationReason": None,
         "gitMeta": dict(inputs.git_meta),
-        "summary": _summary(worklist, linked, unexplained),
+        "summary": _summary(worklist, linked, unexplained, obligations),
         "invariantCatalog": _invariant_catalog(inputs, invariants),
         "familyCatalog": _family_catalog(inputs, families),
         "linkedItems": linked,
         "unexplainedHunks": unexplained,
+        "obligations": obligations,
     }
+
+
+def _obligation_context(inputs: BundleInputs) -> ObligationContext:
+    if inputs.obligations_context is not None:
+        return inputs.obligations_context
+    meta = inputs.git_meta
+    raw_owner = meta.get("owner")
+    owner = str(raw_owner) if isinstance(raw_owner, str) and raw_owner else None
+    raw_mem_repo = meta.get("memoryRepository")
+    mem_repo = Path(str(raw_mem_repo)) if raw_mem_repo else Path(".")
+    raw_mem_tree = meta.get("memoryCandidateTree")
+    mem_tree = str(raw_mem_tree) if raw_mem_tree else inputs.candidate.key
+    return ObligationContext(
+        owner=owner,
+        coordination_root=None,
+        repo_name=None,
+        base_code_commit=str(meta.get("baseCommit") or ""),
+        memory_repository=mem_repo,
+        memory_tree=mem_tree,
+    )
 
 
 def _summary(
     worklist: Mapping[str, Any],
     linked: Sequence[Mapping[str, Any]],
     unexplained: Sequence[Mapping[str, Any]],
+    obligations: Mapping[str, Any],
 ) -> dict[str, int]:
     changes = [one for one in worklist.get("changes") or () if isinstance(one, Mapping)]
     hunks = [hunk for change in changes for hunk in change.get("hunks") or ()]
@@ -249,13 +295,14 @@ def _summary(
         "staleInvariants": stale,
         "reachedFamilies": reached,
         "linkedItemCount": len(linked),
+        **obligation_summary_counts(obligations),
     }
 
 
 def _linked_items(
     inputs: BundleInputs,
     items: Sequence[Mapping[str, Any]],
-    reader: _DiffReader,
+    reader: DiffReader,
 ) -> list[dict[str, Any]]:
     """One record per touched/stale item, with the hunks its anchors intersect."""
 
@@ -298,7 +345,7 @@ def _hunks_by_entry(hunks: Sequence[LinkedHunk]) -> dict[str, list[LinkedHunk]]:
 def _item_hunks(
     entry_ids: Sequence[str],
     by_entry: Mapping[str, list[LinkedHunk]],
-    reader: _DiffReader,
+    reader: DiffReader,
     max_hunk_bytes: int,
 ) -> list[dict[str, Any]]:
     unique: dict[tuple[str, Hunk], LinkedHunk] = {}
@@ -309,10 +356,11 @@ def _item_hunks(
     return [_hunk_document(reader, max_hunk_bytes, one) for one in ordered]
 
 
-def _hunk_document(reader: _DiffReader, max_hunk_bytes: int, one: LinkedHunk) -> dict[str, Any]:
+def _hunk_document(reader: DiffReader, max_hunk_bytes: int, one: LinkedHunk) -> dict[str, Any]:
     base_identity = reader.changed_identity(one.path, "base", one.hunk)
     candidate_identity = reader.changed_identity(one.path, "candidate", one.hunk)
-    text, truncated = _clamp(reader.text(one.path, one.hunk), max_hunk_bytes)
+    resolved = reader.resolve(one.path, one.hunk)
+    text, truncated = _clamp(resolved.text, max_hunk_bytes)
     return {
         "path": one.path,
         "status": one.status,
@@ -322,6 +370,7 @@ def _hunk_document(reader: _DiffReader, max_hunk_bytes: int, one: LinkedHunk) ->
         "baseSha256": base_identity,
         "candidateSha256": candidate_identity,
         "deleteOnly": one.hunk.new_count == 0,
+        "diffBlockHeader": resolved.block_header,
         "diffText": text,
         "contextLines": reader.context_lines,
         "diffTruncated": truncated,
@@ -378,7 +427,7 @@ def _span(side: Mapping[str, Any]) -> list[int] | None:
 def _unexplained_records(
     inputs: BundleInputs,
     items: Sequence[Mapping[str, Any]],
-    reader: _DiffReader,
+    reader: DiffReader,
 ) -> list[dict[str, Any]]:
     """One record per unlinked hunk position, and one per unlinked non-text change."""
 
@@ -424,8 +473,9 @@ def _unexplained_records(
                 continue
             hunk = _hunk_of(span)
             linked = by_subject.get((str(facts.get("path")), hunk))
+            resolved = None if linked is None else reader.resolve(linked.path, linked.hunk)
             text, truncated = _clamp(
-                "" if linked is None else reader.text(linked.path, linked.hunk),
+                "" if resolved is None else resolved.text,
                 inputs.max_hunk_bytes,
             )
             records.append(
@@ -438,6 +488,7 @@ def _unexplained_records(
                     "candidateSpan": [hunk.new_start, hunk.new_count],
                     "baseSha256": changes.get("base", ABSENT),
                     "candidateSha256": changes.get("candidate", ABSENT),
+                    "diffBlockHeader": None if resolved is None else resolved.block_header,
                     "diffText": text,
                     "contextLines": reader.context_lines,
                     "diffTruncated": truncated,
@@ -492,14 +543,28 @@ def _reached_families(
     return {family: sorted(why) for family, why in sorted(families.items())}
 
 
+def _catalog_record[RecordT: (InvariantRecord, FamilyRecord)](
+    inputs: BundleInputs, record_id: str, model_type: type[RecordT]
+) -> tuple[RecordT, str] | None:
+    """Candidate-first selection of both a catalog record and its exact memory file path."""
+
+    for side in (inputs.candidate, inputs.base):
+        indexed = side.parsed.records.get(record_id)
+        if indexed is not None and isinstance(indexed.record, model_type):
+            return indexed.record, indexed.path
+    return None
+
+
 def _invariant_catalog(inputs: BundleInputs, invariants: set[str]) -> dict[str, Any]:
     catalog: dict[str, Any] = {}
     for invariant in sorted(invariants):
-        record = inputs.candidate.invariants.get(invariant) or inputs.base.invariants.get(invariant)
-        if record is None:
+        found = _catalog_record(inputs, invariant, InvariantRecord)
+        if found is None:
             continue
+        record, record_path = found
         catalog[invariant] = {
             "id": record.id,
+            "recordPath": record_path,
             "revision": record.revision,
             "status": record_status(record) or None,
             "title": record.title,
@@ -520,11 +585,13 @@ def _invariant_catalog(inputs: BundleInputs, invariants: set[str]) -> dict[str, 
 def _family_catalog(inputs: BundleInputs, families: Mapping[str, list[str]]) -> dict[str, Any]:
     catalog: dict[str, Any] = {}
     for family, reached_by in families.items():
-        record = inputs.candidate.families.get(family) or inputs.base.families.get(family)
-        if record is None:
+        found = _catalog_record(inputs, family, FamilyRecord)
+        if found is None:
             continue
+        record, record_path = found
         catalog[family] = {
             "id": record.id,
+            "recordPath": record_path,
             "revision": record.revision,
             "status": record_status(record) or None,
             "title": record.title,
@@ -602,170 +669,3 @@ def _clamp(text: str, allowance: int) -> tuple[str, bool]:
     if not newline:
         head = cut
     return (head + "\n" if head else "") + _CLAMPED + "\n", True
-
-
-# --------------------------------------------------------------------------------------------------
-# Diff text
-# --------------------------------------------------------------------------------------------------
-
-
-@dataclass
-class _DiffReader:
-    """Reads one changed hunk's unified diff text with context, from the same code trees."""
-
-    code: CodeTrees
-    context_lines: int = DEFAULT_CONTEXT_LINES
-    _blocks: dict[tuple[str, str | None, str | None], tuple[_Block, ...]] = field(
-        default_factory=dict
-    )
-
-    def changed_identity(self, path: str, side: str, hunk: Hunk) -> str:
-        """The changed lines' ``sha256`` identity on one side, the worklist's own formula."""
-
-        blob = _blob_at(self.code, path, side)
-        start, count = (
-            (hunk.old_start, hunk.old_count) if side == "base" else (hunk.new_start, hunk.new_count)
-        )
-        if blob is None or count == 0:
-            return ABSENT
-        try:
-            data = self.code.objects.blob(blob)
-            return content_identity(range_bytes(data, start, start + count - 1))
-        except Exception as error:  # a blob the store does not hold: the run cannot be complete
-            raise CurationBundleUnreadable(
-                "C", f"the changed lines of {path} cannot be read: {error}"
-            ) from error
-
-    def text(self, path: str, hunk: Hunk) -> str:
-        """The exact unified diff of ``hunk``, with this reader's context lines."""
-
-        blocks = self._path_blocks(path)
-        for block in blocks:
-            if block.covers(hunk):
-                return block.text
-        return self._fallback(path, hunk)
-
-    def _path_blocks(self, path: str) -> tuple[_Block, ...]:
-        base_blob = _blob_at(self.code, path, "base")
-        candidate_blob = _blob_at(self.code, path, "candidate")
-        key = (path, base_blob, candidate_blob)
-        if key not in self._blocks:
-            self._blocks[key] = self._read(path, base_blob, candidate_blob)
-        return self._blocks[key]
-
-    def _read(
-        self, path: str, base_blob: str | None, candidate_blob: str | None
-    ) -> tuple[_Block, ...]:
-        if base_blob is None or candidate_blob is None:
-            return ()
-        try:
-            # The worklist's own pinned diff flags, with this reader's context width. Deriving
-            # them from BLOB_DIFF_ARGS keeps the prefix options (and every other pinned choice)
-            # in one place, so a context read can never drift from the hunks it explains.
-            flags = [flag for flag in BLOB_DIFF_ARGS if not flag.startswith("--unified=")]
-            result = run_git(
-                self.code.repository,
-                [*flags, f"--unified={self.context_lines}", base_blob, candidate_blob],
-                GitRunnerOptions(
-                    timeout=GIT_METADATA_TIMEOUT_SECONDS,
-                    identity={"GIT_DIFF_OPTS": ""},
-                    object_inputs=self.code.objects.object_inputs,
-                ),
-            )
-        except Exception as error:
-            raise CurationBundleUnreadable(
-                "C", f"the diff of {path} cannot be read: {error}"
-            ) from error
-        if result.returncode != 0:
-            raise CurationBundleUnreadable(
-                "C",
-                f"the diff of {path} cannot be read: {result.stderr.strip() or 'git diff failed'}",
-            )
-        return _parse_blocks(result.stdout)
-
-    def _fallback(self, path: str, hunk: Hunk) -> str:
-        """The zero-context text of ``hunk`` when no context block covers it."""
-
-        base_blob = _blob_at(self.code, path, "base")
-        candidate_blob = _blob_at(self.code, path, "candidate")
-        old = _lines(self.code, base_blob)
-        new = _lines(self.code, candidate_blob)
-        removed = old[hunk.old_start - 1 : hunk.old_start - 1 + hunk.old_count]
-        added = new[hunk.new_start - 1 : hunk.new_start - 1 + hunk.new_count]
-        header = f"@@ -{hunk.old_start},{hunk.old_count} +{hunk.new_start},{hunk.new_count} @@"
-        return (
-            "\n".join([header, *(f"-{line}" for line in removed), *(f"+{line}" for line in added)])
-            + "\n"
-        )
-
-
-@dataclass(frozen=True)
-class _Block:
-    """One context diff hunk: both sides' spans and the exact text Git printed for it."""
-
-    old_start: int
-    old_count: int
-    new_start: int
-    new_count: int
-    text: str
-
-    def covers(self, hunk: Hunk) -> bool:
-        return _contains(self.old_start, self.old_count, hunk.old_start, hunk.old_count) and (
-            _contains(self.new_start, self.new_count, hunk.new_start, hunk.new_count)
-        )
-
-
-def _contains(start: int, count: int, inner_start: int, inner_count: int) -> bool:
-    if inner_count == 0:
-        # A pure insertion sits *between* lines, so its position is the boundary before
-        # ``inner_start``: an insertion before line 1 (old_start=0) is the block's left edge.
-        return start - 1 <= inner_start <= start + count
-    return start <= inner_start and inner_start + inner_count - 1 <= start + count - 1
-
-
-def _parse_blocks(output: str) -> tuple[_Block, ...]:
-    blocks: list[_Block] = []
-    current: list[str] | None = None
-    header: tuple[int, int, int, int] | None = None
-    for line in output.splitlines():
-        matched = _HUNK_HEADER.match(line)
-        if matched is not None:
-            if current is not None and header is not None:
-                blocks.append(_Block(*header, "\n".join(current) + "\n"))
-            old_start, old_count, new_start, new_count = matched.groups()
-            header = (
-                int(old_start),
-                _count(old_count),
-                int(new_start),
-                _count(new_count),
-            )
-            current = [line]
-            continue
-        if current is not None:
-            current.append(line)
-    if current is not None and header is not None:
-        blocks.append(_Block(*header, "\n".join(current) + "\n"))
-    return tuple(blocks)
-
-
-def _count(value: str | None) -> int:
-    return 1 if value is None else int(value)
-
-
-def _blob_at(code: CodeTrees, path: str, side: str) -> str | None:
-    tree = code.base() if side == "base" else code.candidate()
-    return tree.get(path)
-
-
-def _lines(code: CodeTrees, blob: str | None) -> list[str]:
-    if blob is None:
-        return []
-    try:
-        return [
-            line.decode("utf-8", "surrogateescape").removesuffix("\n").removesuffix("\r")
-            for line in code.objects.blob_lines(blob)
-        ]
-    except Exception as error:
-        raise CurationBundleUnreadable(
-            "C", f"the code blob {blob} cannot be read: {error}"
-        ) from error

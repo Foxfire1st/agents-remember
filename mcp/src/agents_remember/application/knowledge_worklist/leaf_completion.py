@@ -20,6 +20,7 @@ from agents_remember.application.knowledge_worklist.compute import (
     worklist_digest,
 )
 from agents_remember.application.knowledge_worklist.onboarding_trace import (
+    PreloadedTraceFiles,
     TraceSideRequest,
     onboarding_trace_sides,
     worklist_onboarding,
@@ -53,7 +54,7 @@ def worklist_over(contract: WorktreeContract, sides: ExplicitSides) -> dict[str,
     # Runtime leaf ownership preserves the composition seam without an import cycle.
     from agents_remember.application.knowledge_worklist import leaf  # noqa: PLC0415
 
-    document = leaf.worklist_for_sides(sides)
+    document, resolved = leaf._worklist_for_sides_resolved(sides)
     if document is None:
         return None
     if document.get("state") != "complete":
@@ -77,8 +78,19 @@ def worklist_over(contract: WorktreeContract, sides: ExplicitSides) -> dict[str,
         cache_directory=sides.cache_directory,
         held_base_tree=sides.held_base_tree,
     )
+    preloaded = (
+        None
+        if resolved is None
+        else PreloadedTraceFiles(
+            base_files=resolved.base.files,
+            candidate_files=resolved.candidate.files,
+            converted_base=resolved.converted_base,
+        )
+    )
     # MIK-R30's items join the one list (ruling Q2), over the worklist's own B..C paths.
-    document = worklist_onboarding(document, contract, request, code_blobs=code_blobs)
+    document = worklist_onboarding(
+        document, contract, request, code_blobs=code_blobs, preloaded=preloaded
+    )
     return settled_unexplained(document)
 
 

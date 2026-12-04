@@ -57,9 +57,15 @@ class TaskDocumentRef(BaseModel):
             )
         path = PurePosixPath(cleaned)
         if not cleaned or path.is_absolute() or any(part in {"", ".", ".."} for part in path.parts):
-            raise ValueError("task document path must be a confined relative path")
+            raise ValueError(
+                "task document path must be a confined task-root-relative path "
+                "(<task-slug>/<leaf>.json)"
+            )
         if path.suffix.lower() != ".json":
-            raise ValueError("task document path must name the JSON-primary task document")
+            raise ValueError(
+                "task document path must name the JSON-primary task document "
+                "(<task-slug>/<leaf>.json)"
+            )
         return path.as_posix()
 
     @property

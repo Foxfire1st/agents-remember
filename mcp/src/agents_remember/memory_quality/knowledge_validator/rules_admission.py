@@ -52,8 +52,13 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Final
 
-from agents_remember.memory_quality.knowledge_validator.parsed import parse_tree
+from agents_remember.memory_quality.knowledge_validator.parsed import (
+    ParsedTree,
+    SidecarFile,
+    parse_tree,
+)
 from agents_remember.memory_quality.knowledge_validator.registry import (
+    EntryFacts,
     Finding,
     ValidationContext,
     ValidationRule,
@@ -180,8 +185,14 @@ def _base_record_ids(bases: Iterable[KnowledgeTree]) -> frozenset[str]:
     return frozenset(ids)
 
 
+def _base_record_ids_for(context: ValidationContext) -> frozenset[str]:
+    if context.artifacts is not None:
+        return context.artifacts.base_record_ids
+    return _base_record_ids(context.bases)
+
+
 def _admitted_records(context: ValidationContext) -> Iterator[_Admitted]:
-    base_ids = _base_record_ids(context.bases)
+    base_ids = _base_record_ids_for(context)
     for record_file in context.parsed.records:
         record = record_file.record
         if not isinstance(record, InvariantRecord | FamilyRecord | DecisionRecord):
@@ -205,7 +216,11 @@ def _exported(record: AdmittedRecord) -> bool:
     return bool(legacy_id) and derived_record_id(type(record).record_kind, legacy_id) == record.id
 
 
-def _base_live_unassessed_ids(bases: Iterable[KnowledgeTree]) -> frozenset[str]:
+def _base_live_unassessed_ids(
+    bases: Iterable[KnowledgeTree],
+    *,
+    parsed_bases: Iterable[ParsedTree] | None = None,
+) -> frozenset[str]:
     """The IDs of the records a comparison base holds as a live unassessed finding (rule 10).
 
     Carried debt is the actual base finding -- a record the base holds assessed or retired does
@@ -214,8 +229,9 @@ def _base_live_unassessed_ids(bases: Iterable[KnowledgeTree]) -> frozenset[str]:
     """
 
     found: set[str] = set()
-    for base in bases:
-        for record_file in parse_tree(base).records:
+    trees = (parse_tree(base) for base in bases) if parsed_bases is None else parsed_bases
+    for parsed in trees:
+        for record_file in parsed.records:
             record = record_file.record
             if (
                 isinstance(record, InvariantRecord | FamilyRecord | DecisionRecord)
@@ -230,18 +246,10 @@ def _retired(record: AdmittedRecord) -> bool:
     return not isinstance(record, DecisionRecord) and record.status == "retired"
 
 
-@dataclass(frozen=True)
-class _EntryFacts:
-    """Per invariant: the files its realization entries sit in, and whether any proof names it."""
-
-    realized_in: dict[str, frozenset[str]]
-    proven: frozenset[str]
-
-
-def _entry_facts(context: ValidationContext) -> _EntryFacts:
+def _entry_facts_from_sidecars(sidecars: Iterable[SidecarFile]) -> EntryFacts:
     realized: dict[str, set[str]] = {}
     proven: set[str] = set()
-    for sidecar in context.parsed.sidecars:
+    for sidecar in sidecars:
         if not isinstance(sidecar.sidecar, FileSidecar):
             continue
         for entry in sidecar_entries(sidecar):
@@ -249,13 +257,19 @@ def _entry_facts(context: ValidationContext) -> _EntryFacts:
                 proven.add(entry.invariant)
             else:
                 realized.setdefault(entry.invariant, set()).add(sidecar.sidecar.path)
-    return _EntryFacts(
+    return EntryFacts(
         {invariant: frozenset(paths) for invariant, paths in realized.items()},
         frozenset(proven),
     )
 
 
-def _unsupported(admitted: _Admitted, facts: _EntryFacts) -> Iterator[tuple[str, str]]:
+def _entry_facts(context: ValidationContext) -> EntryFacts:
+    if context.artifacts is not None:
+        return context.artifacts.admission_entry_facts
+    return _entry_facts_from_sidecars(context.parsed.sidecars)
+
+
+def _unsupported(admitted: _Admitted, facts: EntryFacts) -> Iterator[tuple[str, str]]:
     """``(criterion, why)`` for each claimed checkable criterion the tree does not support."""
 
     admission = admitted.record.admission
@@ -328,13 +342,16 @@ def check_existing_record_admission(context: ValidationContext) -> Iterator[Find
 
 
 def check_legacy_unassessed(context: ValidationContext) -> Iterator[Finding]:
-    migration = context.migration
-    base_ids = _base_live_unassessed_ids(context.bases)
     unassessed = [
         admitted
         for admitted in _admitted_records(context)
         if admitted.record.admission == LEGACY_UNASSESSED and not _retired(admitted.record)
     ]
+    if not unassessed:
+        return
+    migration = context.migration
+    parsed_bases = None if context.artifacts is None else context.artifacts.parsed_bases
+    base_ids = _base_live_unassessed_ids(context.bases, parsed_bases=parsed_bases)
     carried = [admitted for admitted in unassessed if admitted.id in base_ids]
     new = [admitted for admitted in unassessed if admitted.id not in base_ids]
     if carried and debt_reports_at(context, carried=True):
@@ -377,6 +394,8 @@ def _retired_row_answers(context: ValidationContext, record_id: str) -> bool:
     says ``retired``, which is what this reads.
     """
 
+    if context.artifacts is not None:
+        return record_id in context.artifacts.retired_record_ids
     for _owner, history in context.parsed.histories:
         for row in history.rows:
             if (
@@ -398,7 +417,7 @@ def check_record_kept(context: ValidationContext) -> Iterator[Finding]:
     that removal. Every other kind keeps this rule whole.
     """
 
-    base_ids = _base_record_ids(context.bases)
+    base_ids = _base_record_ids_for(context)
     if not base_ids:
         return
     candidate_ids = _base_record_ids((context.candidate,)) | {

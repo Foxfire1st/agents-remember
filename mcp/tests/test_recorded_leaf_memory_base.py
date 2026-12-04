@@ -8,7 +8,13 @@ from typing import Any
 
 import pytest
 import test_knowledge_gate_routes
+from agents_remember.application.knowledge_worklist.compute import (
+    WORKLIST_SCHEMA,
+    worklist_digest,
+)
 from agents_remember.application.knowledge_worklist.leaf import (
+    leaf_expected_effects,
+    leaf_maintenance_scope,
     leaf_onboarding_trace_sides,
     leaf_worklist,
     persist_worklist,
@@ -19,9 +25,11 @@ from agents_remember.application.knowledge_worklist.onboarding_trace import (
     worktree_code_blobs,
 )
 from agents_remember.application.knowledge_write_route import WriteSubmission, leaf_write_report
+from agents_remember.application.knowledge_writer.code_anchors import CodeSnapshot
 from agents_remember.application.knowledge_writer.writer import WriteReport
 from agents_remember.application.review_tree_comparison import ReviewTrees, live_review_trees
 from agents_remember.cli.__main__ import main as cli_main
+from agents_remember.memory.knowledge_index.tree import directory_key
 from agents_remember.models.knowledge.review_refusal import ReviewRefusal
 from agents_remember.worktrees.knowledge_gate import leaf_gate_refusal
 from agents_remember.worktrees.modules.closeout_external import leaf_pair_refusal
@@ -112,7 +120,52 @@ def _plan_row(
 def _persist(contract: WorktreeContract, items: list[dict[str, Any]]) -> None:
     path = worklist_path(contract)
     assert path is not None
-    persist_worklist(path, {"items": items})
+    assert contract.memory_worktree is not None
+    code_base_commit = git(
+        contract.code_repo_path, "rev-parse", f"{contract.code_base_commit}^{{commit}}"
+    )
+    code_base_tree = git(
+        contract.code_repo_path, "rev-parse", f"{contract.code_base_commit}^{{tree}}"
+    )
+    expected = leaf_expected_effects(contract)
+    planned_effects: dict[str, Any] = (
+        {"declared": False}
+        if expected is None
+        else {
+            "declared": True,
+            "entries": [
+                {
+                    "subject": d.subject,
+                    "effect": d.effect,
+                    "requirementRef": d.requirement_ref,
+                }
+                for d in expected
+            ],
+        }
+    )
+    persist_worklist(
+        path,
+        {
+            "schema": WORKLIST_SCHEMA,
+            "state": "complete",
+            "incomplete": [],
+            "owner": contract.leaf_id or None,
+            "scope": {"knowledgeMaintenanceScope": leaf_maintenance_scope(contract)},
+            "plannedEffects": planned_effects,
+            "pairing": {
+                "codeRepository": str(contract.code_repo_path),
+                "base": {"commit": code_base_commit, "tree": code_base_tree},
+                "candidate": {"tree": CodeSnapshot.capture(contract.code_worktree).tree},
+                "memoryRepository": str(contract.memory_repo_path or contract.memory_worktree),
+                "memoryCandidate": {
+                    "tree": directory_key(contract.memory_worktree),
+                    "location": str(contract.memory_worktree.resolve()),
+                },
+            },
+            "items": items,
+            "digest": worklist_digest("complete", items, []),
+        },
+    )
 
 
 @pytest.fixture(params=["own_trailer", "code_base"])
