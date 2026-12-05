@@ -52,7 +52,9 @@ class _BuildComparisons:
         self._digests: dict[str, _DigestReading] = {}
         self._first_seen: dict[tuple[str, str | None, str], str] = {}
 
-    def inspect(self, build: ServingBuild, role: str) -> BuildCurrentnessPayload:
+    def inspect(
+        self, build: ServingBuild, role: str, *, refresh: bool = False
+    ) -> BuildCurrentnessPayload:
         mode = build_mode(build)
         root = build.package_root
         if root is None:
@@ -63,7 +65,7 @@ class _BuildComparisons:
                 reason="The loaded package root is unknown; its Python digest cannot be compared.",
             )
         with self._lock:
-            installed = self._digest(root)
+            installed = self._digest(root, refresh=refresh)
             identity = (root, build.source_digest, build.booted_at)
             if build.source_digest is None or installed is None:
                 return BuildCurrentnessPayload(
@@ -92,10 +94,10 @@ class _BuildComparisons:
                 remedy=_REMEDIES.get(role, _REMEDY),
             )
 
-    def _digest(self, root: str) -> str | None:
+    def _digest(self, root: str, *, refresh: bool = False) -> str | None:
         now = time.monotonic()
         cached = self._digests.get(root)
-        if cached is not None and now - cached.checked_at < DIGEST_CACHE_SECONDS:
+        if not refresh and cached is not None and now - cached.checked_at < DIGEST_CACHE_SECONDS:
             return cached.digest
         digest = build_info.runtime_source_digest(Path(root))
         self._digests[root] = _DigestReading(now, digest)
@@ -136,9 +138,15 @@ def build_mode(build: ServingBuild) -> Literal["installed", "checkout"]:
     return "installed"
 
 
-def inspect_build(build: ServingBuild, *, role: str = ROLE_OWN_SERVER) -> BuildCurrentnessPayload:
-    """Inspect a known boot identity, including checkouts explicitly requested by status."""
-    return _COMPARISONS.inspect(build, role)
+def inspect_build(
+    build: ServingBuild, *, role: str = ROLE_OWN_SERVER, refresh: bool = False
+) -> BuildCurrentnessPayload:
+    """Inspect a known boot identity, including checkouts explicitly requested by status.
+
+    ``refresh`` compares the files as they are now, bypassing the digest cache so a recovery
+    path cannot be answered from a reading taken before the change it is recovering from.
+    """
+    return _COMPARISONS.inspect(build, role, refresh=refresh)
 
 
 def retain_live_builds(builds: Iterable[ServingBuild]) -> None:

@@ -7,6 +7,15 @@ from pathlib import Path
 from typing import Any
 
 
+class LazyToolLookupError(AttributeError):
+    """A payload-builder name that neither the package nor one of its submodules carries.
+
+    Subclasses ``AttributeError`` so every existing ``getattr`` default and ``hasattr`` check
+    keeps its meaning, while dispatch can tell a lazy lookup miss from an unrelated attribute
+    failure raised inside a handler.
+    """
+
+
 class _Tools:
     """Attribute access imports the payload-builder package on first use, once."""
 
@@ -33,7 +42,9 @@ class _Tools:
                     found = getattr(module, name, None)
                     if found is not None:
                         return found
-            raise
+            raise LazyToolLookupError(
+                f"{name!r} is not exported by agents_remember.mcp.tools or any of its submodules"
+            ) from None
 
 
 tools = _Tools()

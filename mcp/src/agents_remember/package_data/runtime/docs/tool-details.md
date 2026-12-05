@@ -84,6 +84,15 @@ seat server, `currentness.remedy` of its entry in the full inventory says "Recon
 server in this seat's threads, or reload the seat. This server ends by itself when its last thread
 has left."
 
+A call can also fail while a tool's Python module is being loaded, when Python source files
+changed on disk after the server loaded its build and the files it imports no longer match the
+modules it already has. Any call that fails that way — a read or a `dry_run=true` call included,
+from an installed package or a source checkout — is answered with the same `server-build-stale`
+code, both digests and the restart or reconnect advice above, and says that nothing was published
+or changed; `error` names the module load that failed. The files are compared as they are at that
+moment, not from the 30-second digest cache an ordinary call reads, so a change made since the
+last comparison is still seen.
+
 Refusals: none in the ordinary path — the call cannot fail on arguments
 (it takes none). A tool server that cannot read its own configuration refuses at
 startup, before any tool is served. When a launched server receives a malformed or
