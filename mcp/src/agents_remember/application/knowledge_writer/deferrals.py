@@ -78,10 +78,15 @@ class _DeferralBatch:
             self.authoring._deferral_ops[record_id] = self.ops
 
 
+_CONFIRMATION_FIELD_KEYS: Final[frozenset[str]] = frozenset(
+    {"confirmed", "stands_on", "stands_on_patch", "document"}
+)
+
+
 def is_deferral_only_fields(fields: Mapping[str, Any]) -> bool:
     """Whether ``fields`` carries only deferral operations without confirming the dependent."""
 
-    if "confirmed" in fields or "stands_on" in fields or "document" in fields:
+    if _CONFIRMATION_FIELD_KEYS & set(fields):
         return False
     return bool(DEFERRAL_OP_KEYS & set(fields))
 
@@ -110,7 +115,7 @@ def author_dependent(
     where: str,
     before: Mapping[str, Any] | None,
     authored: Mapping[str, Any],
-) -> None:
+) -> bool:
     """Author a dependent confirmation or deferral-only update (L52-R1..R3)."""
 
     for key in DEFERRAL_OP_KEYS:
@@ -121,11 +126,11 @@ def author_dependent(
             "the writer manages 'deferrals' through deferral operations; use 'defer', 'redefer', "
             "'lift', or 'resolveDeferrals' instead of setting 'deferrals' directly",
         )
-        return
+        return False
     if before is not None and is_deferral_only_fields(authored):
         _author_deferral_only(authoring, document, where, before, authored)
-        return
-    _author_confirmation(authoring, document, where, before, authored)
+        return True
+    return _author_confirmation(authoring, document, where, before, authored)
 
 
 def _author_deferral_only(
@@ -161,29 +166,30 @@ def _author_confirmation(
     where: str,
     before: Mapping[str, Any] | None,
     authored: Mapping[str, Any],
-) -> None:
+) -> bool:
     """Confirm a dependent, refusing leaf unedited confirmations while open deferrals remain."""
 
     record_id = str(document["id"])
     batch = _start_batch(authoring, before, authored, where)
     if batch is None:
         document.pop("deferrals", None)
-        return
+        return False
     doc_path = document.get("document")
     require_edit = authoring.owner.kind != "crossing" and not _document_edited(authoring, doc_path)
     if before is not None and _refuse_unedited_deferred(batch, record_id, doc_path, require_edit):
-        return
+        return False
     if _refuse_confirmation_lift(authoring, authored, where):
-        return
-    authoring._confirm_dependent(document, record_id, where, authored)
+        return False
+    confirmed_ok = authoring._confirm_dependent(document, record_id, where, authored)
     if "resolveDeferrals" in authored:
         _apply_resolves(batch, authored.get("resolveDeferrals"))
     _apply_redefers(batch, authored.get("redefer"))
     _apply_defers(batch, authored.get("defer"))
-    if _refuse_unedited_deferred(batch, record_id, doc_path, require_edit):
-        return
+    if _refuse_unedited_deferred(batch, record_id, doc_path, require_edit) or not confirmed_ok:
+        return False
     batch.ops.confirmed = True
     batch.finish(document, record_id)
+    return True
 
 
 def _refuse_unedited_deferred(

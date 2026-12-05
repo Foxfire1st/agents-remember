@@ -23,18 +23,42 @@ The remedy is always the same: name the row again in ``history`` so the writer r
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
+from typing import Any, Final
 
 from pydantic import ValidationError
 
-from agents_remember.application.knowledge_writer.handoff import Problem
+from agents_remember.application.knowledge_currentness.observe import open_code_tree
+from agents_remember.application.knowledge_gate.predicates import (
+    GateContext,
+    expected_record_disposition,
+    record_row_open,
+)
+from agents_remember.application.knowledge_worklist.knowledge import (
+    KnowledgeSide,
+    KnowledgeSideUnreadable,
+)
+from agents_remember.application.knowledge_worklist.touched_records import (
+    TOUCHED_RECORD_PREFIXES,
+    touched_record_items,
+)
+from agents_remember.application.knowledge_writer.handoff import Problem, RecordRequest
 from agents_remember.application.knowledge_writer.memory_state import (
     MemoryState,
     MergeStageError,
     Owner,
 )
+from agents_remember.memory_quality.knowledge_validator.trees import KnowledgeTree
 from agents_remember.models.knowledge_files.canonical import CanonicalFormatError
-from agents_remember.models.knowledge_files.documents import history_path, parse_history_document
+from agents_remember.models.knowledge_files.documents import (
+    KNOWLEDGE_ROOT,
+    LAYOUT_MARKER_PATH,
+    RECORD_DIRECTORIES,
+    history_path,
+    owner_history_attempt,
+    parse_history_document,
+    split_record_filename,
+)
 from agents_remember.models.knowledge_files.history import (
     FamilyRow,
     HistoryFile,
@@ -49,8 +73,14 @@ from agents_remember.models.knowledge_files.history_writer_checks import (
     stale_examined_members,
     unknown_subjects,
 )
+from agents_remember.models.knowledge_files.ids import RECORD_PREFIXES
 from agents_remember.models.knowledge_files.shapes import Anchor
 from agents_remember.models.knowledge_files.sidecars import ProofEntry, RealizationEntry
+
+_SCOPED_TOUCHED_PREFIXES: Final[frozenset[str]] = frozenset(TOUCHED_RECORD_PREFIXES) - {
+    RECORD_PREFIXES["dependent"]
+}
+_RECORD_DIRS: Final[frozenset[str]] = frozenset(RECORD_DIRECTORIES.values())
 
 _REMEDY = "name this row again in 'history' so the writer rewrites it"
 REOPEN_STEP = (
@@ -219,3 +249,175 @@ def _candidate_anchors(state: MemoryState, history: HistoryFile) -> dict[str, An
         if entries:
             anchors.update(sidecar_entry_anchors(str(sidecar.get("path")), entries))
     return anchors
+
+
+def _missing_touched_record_problem(item: Mapping[str, Any]) -> Problem:
+    subject = str(item["subject"])
+    facts = item.get("facts")
+    disposition = expected_record_disposition(facts if isinstance(facts, Mapping) else {})
+    if disposition == "retired":
+        remedy = (
+            f"{{subject: '{subject}', disposition: 'retired', effect: 'retire', reason: '...'}}"
+        )
+    elif disposition == "changed":
+        remedy = f"{{subject: '{subject}', disposition: 'changed', effect: '...', reason: '...'}}"
+    else:
+        remedy = f"{{subject: '{subject}', disposition: 'no_impact', reason: '...'}}"
+    return Problem(
+        subject,
+        f"updated base record {subject} has no satisfying history[] row "
+        f"(would open touched_record in memory_quality_check): add {remedy}",
+    )
+
+
+def _authored_existing_ids(records: Sequence[RecordRequest]) -> frozenset[str]:
+    return frozenset(r.record_id for r in records if r.record_id is not None)
+
+
+def _history_render_failed(state: MemoryState, owner: Owner, rendered: Mapping[str, bytes]) -> bool:
+    target_history, _ = state.history_target(owner)
+    return target_history in state.touched and target_history not in rendered
+
+
+def touched_record_history_problems(
+    state: MemoryState,
+    owner: Owner,
+    rendered: Mapping[str, bytes],
+    records: Sequence[RecordRequest],
+) -> tuple[list[Problem], list[str]]:
+    """Refuse leaf mutations of base decision/facet records lacking a satisfying history row."""
+
+    authored_ids = _authored_existing_ids(records)
+    if (
+        owner.kind != "leaf"
+        or state.base is None
+        or not authored_ids
+        or _history_render_failed(state, owner, rendered)
+    ):
+        return [], []
+    scoped = _scoped_mutated_records(state, rendered, authored_ids)
+    if not scoped:
+        return [], []
+    try:
+        base_side, cand_side = _scoped_sides(state, owner, rendered, scoped)
+    except KnowledgeSideUnreadable as error:
+        return [], [
+            "touched_record history pre-check skipped because scoped memory side was unreadable "
+            f"({error}); memory_quality_check will still enforce touched_record rows"
+        ]
+    items = touched_record_items(base_side, cand_side, owner.id)
+    context = GateContext(
+        owner=owner.id,
+        history=cand_side.history(owner.id),
+        candidate=cand_side,
+        code=open_code_tree(None),
+    )
+    problems = [
+        _missing_touched_record_problem(item)
+        for item in items
+        if record_row_open(item, context) is not None
+    ]
+    return problems, []
+
+
+def _record_id_from_path(path: str) -> str | None:
+    parts = path.split("/")
+    if (
+        len(parts) != 3
+        or parts[0] != KNOWLEDGE_ROOT
+        or parts[1] not in _RECORD_DIRS
+        or not parts[2].endswith(".json")
+    ):
+        return None
+    try:
+        record_id, _slug, _ext = split_record_filename(parts[2])
+    except ValueError:
+        return None
+    return record_id
+
+
+def _base_paths_by_id(base_files: Mapping[str, bytes], wanted: set[str]) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for path in base_files:
+        record_id = _record_id_from_path(path)
+        if record_id is not None and record_id in wanted:
+            found[record_id] = path
+    return found
+
+
+def _scoped_mutated_records(
+    state: MemoryState, rendered: Mapping[str, bytes], authored_ids: frozenset[str]
+) -> dict[str, tuple[str, str]]:
+    if state.base is None:
+        return {}
+    cand_by_id: dict[str, str] = {}
+    for path in rendered:
+        record_id = _record_id_from_path(path)
+        if (
+            record_id is not None
+            and record_id in authored_ids
+            and record_id.split("-", 1)[0] in _SCOPED_TOUCHED_PREFIXES
+        ):
+            cand_by_id[record_id] = path
+    if not cand_by_id:
+        return {}
+    base_by_id = _base_paths_by_id(state.base.files, set(cand_by_id))
+    return {
+        record_id: (base_by_id[record_id], cand_path)
+        for record_id, cand_path in cand_by_id.items()
+        if record_id in base_by_id
+    }
+
+
+def _cand_markdown_bytes(state: MemoryState, cand_path: str) -> bytes | None:
+    md_path = f"{cand_path.removesuffix('.json')}.md"
+    for old_md, new_md in state.moved_markdown.items():
+        if new_md == md_path:
+            return state.files.get(old_md)
+    return None if md_path in state.removed else state.files.get(md_path)
+
+
+def _owner_history_files(
+    state: MemoryState, owner: Owner, rendered: Mapping[str, bytes]
+) -> dict[str, bytes]:
+    files: dict[str, bytes] = {}
+    for path in (set(state.files) | set(rendered)) - state.removed:
+        if owner_history_attempt(path, owner.id) is not None:
+            raw = rendered.get(path, state.files.get(path))
+            if raw is not None:
+                files[path] = raw
+    return files
+
+
+def _scoped_sides(
+    state: MemoryState,
+    owner: Owner,
+    rendered: Mapping[str, bytes],
+    scoped: Mapping[str, tuple[str, str]],
+) -> tuple[KnowledgeSide, KnowledgeSide]:
+    assert state.base is not None
+    base_files: dict[str, bytes] = {}
+    cand_files: dict[str, bytes] = _owner_history_files(state, owner, rendered)
+    if LAYOUT_MARKER_PATH in state.base.files:
+        base_files[LAYOUT_MARKER_PATH] = state.base.files[LAYOUT_MARKER_PATH]
+    cand_layout = rendered.get(LAYOUT_MARKER_PATH) or state.files.get(LAYOUT_MARKER_PATH)
+    if cand_layout is not None:
+        cand_files[LAYOUT_MARKER_PATH] = cand_layout
+    for base_path, cand_path in scoped.values():
+        base_files[base_path] = state.base.files[base_path]
+        base_md = f"{base_path.removesuffix('.json')}.md"
+        if base_md in state.base.files:
+            base_files[base_md] = state.base.files[base_md]
+        cand_files[cand_path] = rendered[cand_path]
+        cand_md = _cand_markdown_bytes(state, cand_path)
+        if cand_md is not None:
+            cand_files[f"{cand_path.removesuffix('.json')}.md"] = cand_md
+    base_side = KnowledgeSide.from_tree(
+        "scoped base", "scoped-base", KnowledgeTree(label="scoped base", files=base_files)
+    )
+    cand_side = KnowledgeSide.from_tree(
+        "scoped candidate",
+        "scoped-candidate",
+        KnowledgeTree(label="scoped candidate", files=cand_files),
+    )
+    return base_side, cand_side

@@ -45,7 +45,8 @@ from agents_remember.application.curator_realization_authoring import (
     EntryRealization,
     realization_refusal,
 )
-from agents_remember.application.curator_scope import CuratorScope, read_curator_scope
+from agents_remember.application.curator_scope import CuratorScope
+from agents_remember.application.knowledge_writer import record_keep, stands_on_patch
 from agents_remember.application.knowledge_writer.handoff_test_names import (
     CASE_PROOF,
     TEST_ID,
@@ -70,6 +71,7 @@ DEPENDENT_DEFERRAL_OP_KEYS: Final[frozenset[str]] = frozenset(
     {"defer", "redefer", "lift", "resolveDeferrals"}
 )
 SECTIONS: Final = ("entries", "records", "history")
+_RECORD_KEYS: Final = frozenset({"key", "kind", "entry", "id", "slug", "fields", "remove", "keep"})
 _ROW_KEYS: Final = frozenset(
     {
         "subject",
@@ -179,6 +181,8 @@ class EntryRequest:
     targets: tuple[TargetRequest, ...] = ()
     proofs: tuple[ProofRequest, ...] = ()
     scope: CuratorScope | None = None
+    scope_updates: Mapping[str, Any] = field(default_factory=dict)
+    keep: tuple[str, ...] = ()
     admission: Any = None
     status: str | None = None
     title: str | None = None
@@ -211,6 +215,7 @@ class RecordRequest:
     record_id: str | None = None
     slug: str | None = None
     remove: bool = False
+    keep: tuple[str, ...] = ()
 
     @property
     def handoff_entry(self) -> str:
@@ -606,7 +611,7 @@ def read_producer_entry(position: int, raw: Any, problems: list[Problem]) -> Ent
         ruling=not raw.get("target") and invariant_id is None and admission is None,
         entry_id=entry_id,
         kind=str(raw.get("kind", "")),
-        statement=str(raw.get("statement", "")),
+        statement="" if raw.get("statement") is None else str(raw.get("statement")),
         evidence=_evidence(raw.get("evidence"), where, problems),
         targets=targets,
         proofs=_proofs(raw, where, problems),
@@ -619,34 +624,26 @@ def read_producer_entry(position: int, raw: Any, problems: list[Problem]) -> Ent
     return entry
 
 
+def _add_problems(problems: list[Problem], issues: Sequence[tuple[str, str]]) -> None:
+    problems.extend(Problem(where, message) for where, message in issues)
+
+
 def _entry(position: int, raw: Any, problems: list[Problem]) -> EntryRequest | None:
     entry = read_producer_entry(position, raw, problems)
-    if entry is None or entry.ruling:
-        return entry
+    if entry is None:
+        return None
     where = f"entries[{position}] ({entry.entry_id})"
-    invariant_id = entry.invariant_id
-    admission = entry.admission
-    scope = raw.get("scope")
-    if scope is not None or invariant_id is None:
-        read = read_curator_scope(scope)
-        if isinstance(read, str):
-            problems.append(Problem(where, f"[unfilled_curation_scope] {read}"))
-        else:
-            entry = replace(entry, scope=read)
-    if invariant_id is None and admission is None:
-        problems.append(
-            Problem(
-                where, "a new invariant carries the curator's 'admission' {criteria, justification}"
-            )
-        )
-    if not entry.statement.strip():
-        problems.append(
-            Problem(where, "an invariant's 'statement' is the producer's verbatim text")
-        )
-    title, title_problem = read_title(raw, new_rule=invariant_id is None)
+    keep, scope, scope_updates, issues = record_keep.read_entry_keep_and_scope(raw, entry, where)
+    _add_problems(problems, issues)
+    if entry.ruling:
+        return entry
+    if entry.invariant_id is None and entry.admission is None:
+        msg = "a new invariant carries the curator's 'admission' {criteria, justification}"
+        problems.append(Problem(where, msg))
+    title, title_problem = read_title(raw, new_rule=entry.invariant_id is None)
     if title_problem is not None:
         problems.append(Problem(where, title_problem))
-    return replace(entry, title=title)
+    return replace(entry, scope=scope, scope_updates=scope_updates, keep=keep, title=title)
 
 
 def _record_kind(value: Any) -> RecordKind | None:
@@ -671,14 +668,33 @@ def _misplaced_dependent_deferral_keys(
     return set(misplaced)
 
 
+def _check_record_fields(
+    spec: record_keep.RecordKeepInput, misplaced: set[str], problems: list[Problem]
+) -> tuple[bool, tuple[str, ...]]:
+    owned = sorted(WRITER_OWNED_FIELDS & set(spec.fields))
+    if owned:
+        problems.append(Problem(spec.where, f"the writer owns {owned}; remove them from 'fields'"))
+    if refusal := typed_state_refusal(spec.fields.get("status")):
+        problems.append(Problem(f"{spec.where}.fields.status", refusal))
+    if unknown := sorted(set(spec.raw) - _RECORD_KEYS - misplaced):
+        problems.append(Problem(spec.where, f"unknown record key(s) {unknown}"))
+    if spec.record_id is None and _text(spec.raw.get("slug")) is None:
+        problems.append(Problem(spec.where, "a new record names its display 'slug'"))
+    keep, issues = record_keep.read_record_keep_and_scope(spec)
+    patch_issues = stands_on_patch.stands_on_patch_problems(
+        spec.raw, spec.kind, spec.record_id, spec.where, read_locator
+    )
+    _add_problems(problems, (*issues, *patch_issues))
+    return bool(owned), keep
+
+
 def _record(position: int, raw: Any, problems: list[Problem]) -> RecordRequest | None:
     where = f"records[{position}]"
     if not isinstance(raw, Mapping):
         problems.append(Problem(where, "a record is a JSON object"))
         return None
-    key = _text(raw.get("key"))
-    kind = _record_kind(raw.get("kind"))
-    misplaced_deferrals = _misplaced_dependent_deferral_keys(kind, raw, where, problems)
+    key, kind = _text(raw.get("key")), _record_kind(raw.get("kind"))
+    misplaced = _misplaced_dependent_deferral_keys(kind, raw, where, problems)
     fields = raw.get("fields")
     if key is None:
         problems.append(Problem(where, "a record carries its local 'key'"))
@@ -687,32 +703,23 @@ def _record(position: int, raw: Any, problems: list[Problem]) -> RecordRequest |
     if not isinstance(fields, Mapping):
         problems.append(Problem(where, "'fields' holds the record's own fields"))
         return None
-    owned = sorted(WRITER_OWNED_FIELDS & set(fields))
-    if owned:
-        problems.append(Problem(where, f"the writer owns {owned}; remove them from 'fields'"))
-    if refusal := typed_state_refusal(fields.get("status")):
-        problems.append(Problem(f"{where}.fields.status", refusal))
-    unknown = sorted(
-        set(raw) - {"key", "kind", "entry", "id", "slug", "fields", "remove"} - misplaced_deferrals
-    )
-    if unknown:
-        problems.append(Problem(where, f"unknown record key(s) {unknown}"))
-    record_id, slug = _text(raw.get("id")), _text(raw.get("slug"))
-    if record_id is None and slug is None:
-        problems.append(Problem(where, "a new record names its display 'slug'"))
-    if key is None or kind is None or owned:
+    spec = record_keep.RecordKeepInput(raw, kind, _text(raw.get("id")), fields, where)
+    has_owned, keep = _check_record_fields(spec, misplaced, problems)
+    if key is None or kind is None or has_owned:
         return None
-    problems += [
-        Problem(f"{where}.fields", one) for one in record_title_problems(kind, record_id, fields)
+    title_issues = [
+        (f"{where}.fields", one) for one in record_title_problems(kind, spec.record_id, fields)
     ]
+    _add_problems(problems, title_issues)
     return RecordRequest(
         key=key,
         kind=kind,
         fields=dict(fields),
         entry=_text(raw.get("entry")),
-        record_id=record_id,
-        slug=slug,
+        record_id=spec.record_id,
+        slug=_text(raw.get("slug")),
         remove=bool(raw.get("remove")),
+        keep=keep,
     )
 
 

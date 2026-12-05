@@ -204,7 +204,10 @@ def test_publish_with_every_publication_member_validates() -> None:
     request = CuratorCoherenceRequest.model_validate(_publication_request())
     declared = tuple(member.name for member in PUBLICATION_MEMBERS)
     content_members = {JUDGMENTS_MEMBER, REVIEW_ASSESSMENTS_MEMBER}
-    content_members |= {coherence_models.JUDGMENTS_FILE_MEMBER}
+    content_members |= {
+        coherence_models.JUDGMENTS_FILE_MEMBER,
+        coherence_models.EXPECTED_PREPARED_BINDING_DIGEST_MEMBER,
+    }
     excluded = {"action", "contract_path", "freeze_snapshot"} | content_members
     assert content_members.isdisjoint(declared)
     model_order = tuple(

@@ -285,12 +285,21 @@ task folder. A Markdown report beside the record is generated from it for readin
 never reads it back.
 `prepare` writes the candidates to the enclosure's
 `reports/curator-coherence-candidates.json` (with a `.md` rendering beside it for reading),
-together with the six `expected_…` values that `publish` needs under `expected`, and answers with
-the count of candidates by kind, the set's digest, the locations, and an inline schema cue naming
+together with the six `expected_…` values under `expected`, `candidateSetDigest`, and
+`preparedBindingDigest` (which binds all six `expected` values together with the canonical candidate
+list), and answers with the count of candidates by kind, both `candidateSetDigest` and
+`preparedBindingDigest`, the locations, and an inline schema cue naming
 every `judgments[]` item field (`sourceFile`, `onboardingFile`, `classification`, `disposition`,
 `rationale`, `evidenceRef` with `code:<path>`, `memory:<path>`, or `task:<path>`) and `caller`
-(`{role, task_document_ref: {repository, path}}` where `path` is `<task-slug>/<leaf>.json`); the Curator reads the candidates from the file. `status` and `validate` answer with the state, the counts and what
-blocks. `publish` requires the unchanged candidates plus one `disposition`, `rationale` and
+(`{role, task_document_ref: {repository, path}}` where `path` is `<task-slug>/<leaf>.json`); the
+Curator reads the candidates from the file. `status` and `validate` answer with the state, the
+counts and what blocks; live pre-closeout `validate` (`state="valid"`) and `status`
+(`state="current"`) also return `closeoutReady: true` directly (`closeoutReady` is omitted on
+`published`, `prepared`, `stale`, `absent`, `closed-out`, and refused responses), so the caller
+stops after `validate` without re-running `memory_quality_check` unless code or memory changed (or
+coherence assessments were recorded to render into
+`<enclosure>/reports/curator-memory-quality.md`). `publish` requires the unchanged candidates plus
+one `disposition`, `rationale` and
 `evidenceRef` for every candidate, written by the caller; the tool fills in none of them, and the
 [Curator's guidance on coherence judgments](https://github.com/Foxfire1st/agents-remember/blob/main/skills/l-01-agent-lifecycles/reference/curator/coherence-judgments.md)
 explains the eight dispositions. It answers the outcome with the count of published judgments;
@@ -299,11 +308,17 @@ each candidate) and `review_assessments` (the Curator's assessments of knowledge
 `concern_found`, `no_concern_found` or `unresolved`) inline, or from one JSON file
 (`judgments_file`, an absolute path) holding the two lists; the file is read once and its SHA-256
 is answered, and a call that supplies a list both ways is refused.
-`publish` also requires every one of `semantic_requirement_revision`, `delivery_attempt`,
-`expected_predecessor_digest`, `expected_code_candidate_tree`,
+`publish` also requires `semantic_requirement_revision`, `delivery_attempt`, `caller`, and either
+`expected_prepared_binding_digest` (the `preparedBindingDigest` returned by `prepare`) or all six
+explicit headers (`expected_predecessor_digest`, `expected_code_candidate_tree`,
 `expected_memory_candidate_tree`, `expected_task_topology_fingerprint`,
-`expected_task_intent`, `expected_attestation_sha256` and `caller` to be supplied and
-non-null. `semantic_requirement_revision` names the task's requirement packet as `<ID>@v<N>`, and
+`expected_task_intent`, and `expected_attestation_sha256`) to be supplied and non-null.
+When `expected_prepared_binding_digest` is supplied, the server loads and verifies the prepared
+candidate artifact (`reports/curator-coherence-candidates.json`) fail-closed against the contract,
+its internal digests, the supplied binding digest, any explicit `expected_…` headers also passed
+(requiring exact agreement), and the live workspace observation across all six bindings and the
+candidate set; explicit `judgments` remains unchanged. `semantic_requirement_revision` names the
+task's requirement packet as `<ID>@v<N>`, and
 `delivery_attempt` names the Worker's delivery attempt. The six `expected_…` values hold what
 `prepare` saw: the digest of the record that the publication replaces (empty for the first), the
 code tree and the memory tree, a digest of the task's place in its master (and in its sprint, when
@@ -314,7 +329,8 @@ intent, and the SHA-256 of the attestation of the [Curator's checklist](concepts
 `caller` names the caller's role and a task document: the task's own document for a Curator or a
 Consolidator; for any other role the sprint's document when one commands the master, otherwise the
 master's document. Each action takes only its own arguments, so `status`,
-`prepare` and `validate` refuse a call that supplies any of these nine. `publish` rejects missing,
+`prepare` and `validate` refuse a call that supplies `expected_prepared_binding_digest` or any of
+the other `publish`-only fields. `publish` rejects missing,
 extra, duplicate, malformed, or stale judgments and publishes atomically; with
 `freeze_snapshot=true` it also writes an unchangeable snapshot that ties the delivery attempt to
 the record. An `evidenceRef` names one file in one of three namespaces, `code:`, `memory:` or
@@ -403,7 +419,11 @@ drift), not that the tool failed. `curatorActionableCount` and
 reach `0` and the status must read `ready-for-closeout`. Once the checklist is
 `ready-for-closeout`, the combined `checklistStatus=coherence-required` means the caller must
 prepare, publish and validate the [coherence record](concepts.md#coherence-record) with `curator_coherence`;
-`closeoutReady=true` is impossible until that same validator accepts the record. A rerun on the
+`closeoutReady=true` is impossible until that same validator accepts the record, at which point
+`curator_coherence(validate)` (`state="valid"`) and live `curator_coherence(status)`
+(`state="current"`) return `closeoutReady: true` directly so the caller does not need to re-run
+`memory_quality_check` unless code or memory changed (or coherence assessments were recorded to
+render into `<enclosure>/reports/curator-memory-quality.md`). A rerun on the
 unchanged pair keeps the published coherence record current, including when publication adds
 assessments to the checklist's `knowledgeReview` section. The measured result outside that section
 stays bound, as do the other inputs of the record: a changed measured finding, count, status or

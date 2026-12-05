@@ -70,6 +70,8 @@ PRODUCT_VERSION_FILE = "mcp/pyproject.toml"
 
 __all__ = [
     "DEPENDENT_VIEW",
+    "FILE_GONE_REASON",
+    "MISSING_RECORD_PREFIX",
     "WEAKNESS_VIEW",
     "DependentRead",
     "WeaknessRead",
@@ -85,6 +87,8 @@ __all__ = [
 
 WEAKNESS_VIEW: Final = "weakness"
 DEPENDENT_VIEW: Final = "dependent"
+FILE_GONE_REASON: Final = "the file is gone"
+MISSING_RECORD_PREFIX: Final = "the tree holds no record "
 
 _MOVED: Final = frozenset({"stale", "moved_or_absent"})
 
@@ -591,7 +595,7 @@ def _record_link_moved(
 
     revision = revision_of(link.id)
     if revision is None:
-        return {**where, "state": "stale", "reason": f"the tree holds no record {link.id}"}
+        return {**where, "state": "stale", "reason": f"{MISSING_RECORD_PREFIX}{link.id}"}
     if revision != link.revision:
         return {
             **where,
@@ -710,7 +714,7 @@ def _file_link_moved(
 
     observed = code.files.get(link.path)
     if observed is None:
-        return {**where, "path": link.path, "state": "stale", "reason": "the file is gone"}
+        return {**where, "path": link.path, "state": "stale", "reason": FILE_GONE_REASON}
     if observed == link.blob:
         return None
     if _differs_only_by_the_product_version(

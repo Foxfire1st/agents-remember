@@ -32,7 +32,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
-from agents_remember.application.knowledge_writer import case_proof
 from agents_remember.application.knowledge_writer.code_anchors import (
     AnchorResolutionError,
     CodeSnapshot,
@@ -103,6 +102,8 @@ from agents_remember.models.knowledge_files.ids import (
 from agents_remember.models.knowledge_files.records import schema_name
 from agents_remember.models.knowledge_files.writer_stamp import WriterStamp
 from agents_remember.tasks.task_facts import TaskFact
+
+from . import case_proof, record_keep, stands_on_patch
 
 DecisionResolver = Callable[[str], str | None]
 """The task owner's answer about one decision entry of the leaf's task document: ``None`` when it
@@ -341,22 +342,11 @@ class Authoring(RepointRowAuthoring):
         if kind == "invariant" and action == "updated" and (note := untitled_note(document)):
             self.notes.append(note)
 
-    def _write_entry(self, entry: EntryRequest) -> tuple[CitedTest, ...]:
-        invariant_id = self.handles.get(entry.entry_id)
-        if invariant_id is None:
-            return ()
-        found = self.state.record(invariant_id)
-        before = deep_copy(found[2]) if found is not None else None
-        document = self._invariant_document(entry, invariant_id, before)
-        if self._attaches_to_retired(entry, invariant_id, document):
-            return ()
-        self._place_record(
-            "invariant",
-            document,
-            slug=None if before is not None else slug_of(entry.statement, "invariant"),
-            before=before,
-            handoff_entry=entry.entry_id,
-        )
+    def _stored_before(self, record_id: str) -> dict[str, Any] | None:
+        found = self.state.record(record_id)
+        return deep_copy(found[2]) if found is not None else None
+
+    def _write_targets(self, entry: EntryRequest, invariant_id: str) -> None:
         seen: set[str] = set()
         for target in entry.targets:
             key = json.dumps([target.path, dict(target.locator.document)], sort_keys=True)
@@ -367,11 +357,29 @@ class Authoring(RepointRowAuthoring):
                 continue
             seen.add(key)
             self._write_realization(entry, invariant_id, target)
+
+    def _write_entry(self, entry: EntryRequest) -> tuple[CitedTest, ...]:
+        invariant_id = self.handles.get(entry.entry_id)
+        if invariant_id is None:
+            return ()
+        before = self._stored_before(invariant_id)
+        document = self._invariant_document(entry, invariant_id, before)
+        if document is None or self._attaches_to_retired(entry, invariant_id, document):
+            return ()
+        self._place_record(
+            "invariant",
+            document,
+            slug=None if before is not None else slug_of(entry.statement, "invariant"),
+            before=before,
+            handoff_entry=entry.entry_id,
+        )
+        self._write_targets(entry, invariant_id)
         proven = case_proof.proven_tests(
             entry.proofs, lambda proof: self._write_proof(entry, invariant_id, proof)
         )
         self._remove_unnamed_entries(entry.entry_id, invariant_id)
-        return tuple(self._cited_test(entry, test, proven) for test in entry.cited_tests())
+        cited = (self._cited_test(entry, test, proven) for test in entry.cited_tests())
+        return tuple(one for one in cited if one is not None)
 
     def _attaches_to_retired(
         self, entry: EntryRequest, invariant_id: str, document: Mapping[str, Any]
@@ -389,7 +397,7 @@ class Authoring(RepointRowAuthoring):
 
     def _invariant_document(
         self, entry: EntryRequest, invariant_id: str, before: Mapping[str, Any] | None
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | None:
         """The invariant an entry authors: its verbatim statement and the curator's scope."""
 
         document: dict[str, Any] = (
@@ -403,20 +411,8 @@ class Authoring(RepointRowAuthoring):
                 "supersedes": [],
             }
         )
-        document["statement"] = entry.statement
-        if entry.title is not None:
-            document["title"] = entry.title
-        if entry.scope is not None:
-            document["applicability"] = entry.scope.applicability
-            document["conditions"] = list(entry.scope.conditions)
-            document["exclusions"] = list(entry.scope.exclusions)
-        if entry.admission is not None:
-            document["admission"] = entry.admission
-        if entry.status is not None:
-            document["status"] = entry.status
-        if entry.supersedes:
-            resolved = [self.resolve_id(one, f"entry {entry.entry_id}") for one in entry.supersedes]
-            document["supersedes"] = list(dict.fromkeys(one for one in resolved if one))
+        if not record_keep.apply_entry_fields(self, document, entry, invariant_id, before):
+            return None
         document["origin"], stored = self._origin(
             before, entry.entry_id, entry.evidence, entry.replace_evidence
         )
@@ -424,36 +420,58 @@ class Authoring(RepointRowAuthoring):
             self._stored_in.setdefault(entry.entry_id, []).append(invariant_id)
         return document
 
-    def _write_record(self, request: RecordRequest, entry: EntryRequest | None) -> None:
-        where = f"record {request.key}"
-        record_id = self.handles.get(request.key)
-        if record_id is None:
-            return
-        found = self.state.record(record_id)
-        before = deep_copy(found[2]) if found is not None else None
-        if request.remove:
-            self._remove_record(request, record_id, before, where)
-            return
+    def _resolved_record_fields(
+        self, request: RecordRequest, before: Mapping[str, Any] | None, where: str
+    ) -> dict[str, Any]:
         fields = self.resolve(dict(request.fields), where)
         if request.kind == "decision":
             remap_links(self, before, fields, where)
         if isinstance(fields.get("links"), list):
             fields["links"] = [self._link(link, f"{where}.links") for link in fields["links"]]
-        document: dict[str, Any] = (
-            deep_copy(before)
-            if before is not None
-            else {"schema": schema_name(request.kind), "id": record_id}
-        )
-        document.update(fields)
-        if request.kind == "decision" and "status" not in document:
+        return fields
+
+    def _author_record_kind(
+        self,
+        kind: RecordKind,
+        document: dict[str, Any],
+        before: Mapping[str, Any] | None,
+        fields: Mapping[str, Any],
+        where: str,
+    ) -> bool:
+        if kind == "decision" and "status" not in document:
             document["status"] = "active"
-        if request.kind == "weakness":
+        elif kind == "weakness":
             author_weakness(self, document, where, before)
-        elif request.kind == "dependent":
-            author_dependent(self, document, where, before, fields)
+        elif kind == "dependent":
+            if "stands_on_patch" in fields:
+                base = self.state.base_record(str(document["id"]))
+                req = stands_on_patch.StandsOnPatchRequest(
+                    document, before, fields["stands_on_patch"], where, base
+                )
+                if not stands_on_patch.expand_stands_on_patch(self, req, read_locator):
+                    return False
+            return author_dependent(self, document, where, before, fields)
+        return True
+
+    def _write_record(self, request: RecordRequest, entry: EntryRequest | None) -> None:
+        where = f"record {request.key}"
+        record_id = self.handles.get(request.key)
+        if record_id is None:
+            return
+        before = self._stored_before(record_id)
+        if request.remove:
+            self._remove_record(request, record_id, before, where)
+            return
+        fields = self._resolved_record_fields(request, before, where)
+        document = record_keep.assemble_record_document(self, request, record_id, before, fields)
+        if document is None or not self._author_record_kind(
+            request.kind, document, before, fields, where
+        ):
+            return
         evidence = entry.evidence if entry is not None else ()
+        replace_ev = entry.replace_evidence if entry is not None else False
         document["origin"], stored = self._origin(
-            before, request.handoff_entry, evidence, entry.replace_evidence if entry else False
+            before, request.handoff_entry, evidence, replace_ev
         )
         self._place_record(
             request.kind,
@@ -516,7 +534,7 @@ class Authoring(RepointRowAuthoring):
         record_id: str,
         where: str,
         authored: Mapping[str, Any],
-    ) -> None:
+    ) -> bool:
         """MIK-R124 rules 2 and 5: record what stands at every link at the task's tip.
 
         Every write of a dependent record is a confirmation: no recorded value is typed in.
@@ -533,35 +551,35 @@ class Authoring(RepointRowAuthoring):
         document_path = document.get("document")
         if not isinstance(document_path, str) or not document_path:
             self.problem(f"{where}.document", "a dependent names the document it describes")
-            return
+            return False
         if not self.code.has_file(document_path):
             self.problem(
                 f"{where}.document",
                 f"{document_path!r} is not a tracked file at the code candidate; a dependent "
                 "names a tracked file of the code repository",
             )
-            return
+            return False
         other = self._dependent_naming(document_path, record_id)
         if other is not None:
             self.problem(
                 f"{where}.document",
                 f"{other} already names {document_path!r}: a document has at most one dependent record",
             )
-            return
+            return False
         links = document.get("stands_on")
         if not isinstance(links, list) or not links:
             self.problem(f"{where}.stands_on", "a dependent has at least one link")
-            return
+            return False
         confirmed: list[dict[str, Any]] = []
         for position, link in enumerate(links, start=1):
-            at = f"{where}.stands_on[{position}]"
-            recorded = self._dependent_link(link, at)
+            recorded = self._dependent_link(link, f"{where}.stands_on[{position}]")
             if recorded is not None:
                 confirmed.append(recorded)
         if len(confirmed) != len(links):
-            return
+            return False
         document["stands_on"] = confirmed
         document["confirmed"] = self._confirmation(authored.get("confirmed"), where)
+        return True
 
     def _dependent_link(self, link: Any, where: str) -> dict[str, Any] | None:
         """One link with its recorded value filled from the task's tip, or a named problem."""
@@ -875,25 +893,7 @@ class Authoring(RepointRowAuthoring):
         entry: EntryRequest,
         test: TestReference | TestFileMention,
         proven: Mapping[Any, str],
-    ) -> CitedTest:
+    ) -> CitedTest | None:
         """What became of one test the evidence names: proved, awaiting a facet, or unresolvable."""
 
-        if isinstance(test, TestFileMention):
-            return CitedTest(
-                test.spelling,
-                "unresolvable",
-                "the evidence names this test file but no test in it; write "
-                f"'{test.path}::<name>' (or '{test.path} -k <name>') to prepare a proof",
-            )
-        if test in proven:
-            return CitedTest(test.spelling, "proof_written", proven[test])
-        try:
-            self.code.resolve(test.path, {"kind": "symbol", "name": test.name})
-        except AnchorResolutionError as error:
-            return CitedTest(test.spelling, "unresolvable", str(error))
-        return CitedTest(
-            test.spelling,
-            "needs_facet",
-            "the test resolves at C; the curator authors its facet in 'proofs' to record it "
-            f"(draft from the statement: {entry.statement[:200]!r})",
-        )
+        return case_proof.cited_test(self.code, entry, test, proven)

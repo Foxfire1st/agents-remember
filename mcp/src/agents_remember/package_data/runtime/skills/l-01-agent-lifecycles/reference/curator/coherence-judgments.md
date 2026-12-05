@@ -10,7 +10,7 @@ Carry a judgment from an earlier record only after checking the current evidence
 
 Use `prepare` as the read-only planning step for the `curator_coherence` record. It writes the candidate report for verification. Before publishing, verify the code and memory trees and the candidate-set digest against `prepare`. If either tree or the digest has changed, withhold publication. Once the binding matches, call `publish` directly. The tool has no preview action or `dry_run` field.
 
-When publishing `curator_coherence`, set `semantic_requirement_revision` to the leaf's primary requirement as `<ID>@v<N>`, `delivery_attempt` to the Worker's delivery-attempt identifier from its attempt journal, and `caller.task_document_ref` to `{"repository": "<repo-id>", "path": "<task-slug>/<leaf>.json"}` (task-root-relative JSON document). Each judgment's `evidenceRef` names one existing file with an explicit `code:<path>`, `memory:<path>`, or `task:<path>` prefix (such as `code:src/example.py`). Because `curator_coherence` writes only task and enclosure artifacts (never `memoryRoot`), follow `publish` and `validate` directly with the closing `memory_quality_check` without an extra `knowledge_integrity_check`.
+When publishing `curator_coherence`, set `semantic_requirement_revision` to the leaf's primary requirement as `<ID>@v<N>`, `delivery_attempt` to the Worker's delivery-attempt identifier from its attempt journal, and `caller.task_document_ref` to `{"repository": "<repo-id>", "path": "<task-slug>/<leaf>.json"}` (task-root-relative JSON document). Each judgment's `evidenceRef` names one existing file with an explicit `code:<path>`, `memory:<path>`, or `task:<path>` prefix (such as `code:src/example.py`). Run `memory_quality_check` after `knowledge_write` (`commit: true`) first (skipping standalone `knowledge_integrity_check`); when it returns `qualityChecklistStatus="ready-for-closeout"` and `checklistStatus="coherence-required"`, run `curator_coherence` `prepare` -> `publish` -> `validate`. Once `validate` returns `state="valid"` and `closeoutReady: true`, stop without re-running `memory_quality_check` or `knowledge_integrity_check` unless code or memory changed (or you recorded coherence assessments to render into `<enclosure>/reports/curator-memory-quality.md`).
 
 Use the disposition that describes what happened to the artifact:
 
@@ -54,5 +54,24 @@ Copy the six `expected_*` values from the `expected` block of the JSON file at `
       "evidenceRef": "code:src/example.py"
     }
   ]
+}
+```
+
+### Binding shorthand (`expected_prepared_binding_digest`)
+
+Instead of copying all six `expected_*` headers from `candidatesPath`, `publish` accepts `"expected_prepared_binding_digest"` set to the `preparedBindingDigest` returned by `prepare` (covering all six live bindings plus the candidate set; useful on zero-candidate leaves where `judgments` is `[]`). The server loads the prepared candidate artifact matching that digest, recomputes `preparedBindingDigest` against both the artifact and live workspace state (all six bindings and the candidate set), and refuses on any drift or mismatch with any explicit `expected_*` field you also pass. Keep `semantic_requirement_revision`, `delivery_attempt`, `caller`, and explicit `judgments` (or `judgments_file`) unchanged; `expected_prepared_binding_digest` is accepted only on `publish`:
+
+```json
+{
+  "action": "publish",
+  "contract_path": "<enclosure-contract-path>",
+  "semantic_requirement_revision": "<ID>@v<N>",
+  "delivery_attempt": "<worker-delivery-attempt>",
+  "expected_prepared_binding_digest": "<prepare preparedBindingDigest>",
+  "caller": {
+    "role": "curator",
+    "task_document_ref": {"repository": "<repo-id>", "path": "<task-slug>/<leaf>.json"}
+  },
+  "judgments": []
 }
 ```

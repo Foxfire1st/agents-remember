@@ -8,6 +8,7 @@ from typing import Any
 from agents_remember.application.citation_fix_answer import citation_fix_answer
 from agents_remember.application.knowledge_integrity_answer import integrity_answer
 from agents_remember.application.knowledge_write_answer import compact_write_answer, write_answer
+from agents_remember.application.knowledge_writer.case_proof import CLASS_TEST_DETAIL
 from agents_remember.application.memory_quality.answer import (
     project_quality_finding,
     quality_result_answer,
@@ -25,6 +26,24 @@ from agents_remember.models.tools.tool_answer import (
     short_form,
 )
 from agents_remember.models.tools.tool_answer_short_fields import declared_short_fields
+
+
+def _write_document(**overrides: Any) -> dict[str, Any]:
+    groups = (
+        ("records", "entries", "historyRows", "evidence", "carried", "requirementEndpoints"),
+        ("problems", "violations", "notes", "written", "removed"),
+    )
+    return {
+        "state": "refused",
+        "owner": "260101-DEMO-L1",
+        "memoryRoot": "/tmp/memory",
+        "codeTree": "a" * 40,
+        "authorization": "260101-DEMO-L1",
+        "provisionalIds": True,
+        "plannedBeforeRefusal": 0,
+        **{key: [] for group in groups for key in group},
+        **overrides,
+    }
 
 
 def test_citation_fix_answer_attaches_judgment_by_file_on_ok_and_failure() -> None:
@@ -123,26 +142,7 @@ def test_knowledge_write_answer_groups_problems_caps_inline_and_validates_strict
         for idx in range(12)
     ]
     notes = [f"note {idx}" for idx in range(7)]
-    document = {
-        "state": "refused",
-        "owner": "260101-DEMO-L1",
-        "memoryRoot": "/tmp/memory",
-        "codeTree": "a" * 40,
-        "authorization": "260101-DEMO-L1",
-        "records": [],
-        "entries": [],
-        "historyRows": [],
-        "evidence": [],
-        "carried": [],
-        "requirementEndpoints": [],
-        "problems": problems,
-        "violations": violations,
-        "notes": notes,
-        "provisionalIds": True,
-        "plannedBeforeRefusal": 0,
-        "written": [],
-        "removed": [],
-    }
+    document = _write_document(problems=problems, violations=violations, notes=notes)
     whole = write_answer(document, "/tmp/report.json", None)
     # Full answer validates strict KnowledgeWriteResponse
     KnowledgeWriteResponse.model_validate(whole)
@@ -189,29 +189,15 @@ def test_knowledge_write_combined_8_problem_and_8_violation_groups_fits_budget()
         }
         for i in range(64)
     ]
-    document = {
-        "state": "refused",
-        "owner": "260101-DEMO-L1",
-        "memoryRoot": "/tmp/worktrees/agents-remember/01_demo-ar/memory-01_demo",
-        "codeTree": "a" * 40,
-        "authorization": "260101-DEMO-L1",
-        "records": [],
-        "entries": [],
-        "historyRows": [],
-        "evidence": [],
-        "carried": [],
-        "requirementEndpoints": [],
-        "problems": problems,
-        "violations": violations,
-        "notes": [
+    document = _write_document(
+        memoryRoot="/tmp/worktrees/agents-remember/01_demo-ar/memory-01_demo",
+        problems=problems,
+        violations=violations,
+        notes=[
             f"note {i}: revised invariant has no title and should be checked before landing"
             for i in range(7)
         ],
-        "provisionalIds": True,
-        "plannedBeforeRefusal": 0,
-        "written": [],
-        "removed": [],
-    }
+    )
     whole = write_answer(
         document,
         "/tmp/worktrees/agents-remember/01_demo-ar/reports/handoff-report-1234567890abcdef.json",
@@ -545,28 +531,11 @@ def test_knowledge_write_unclipped_refusal_records_and_evidence_summaries_fit_bo
         "omit writer-owned blob/content."
     )
     assert 120 < len(msg_195) <= 220
-    single_doc = {
-        "state": "refused",
-        "owner": "260101-DEMO-L1",
-        "memoryRoot": "/tmp/memory",
-        "codeTree": "a" * 40,
-        "authorization": "260101-DEMO-L1",
-        "records": [],
-        "entries": [],
-        "historyRows": [],
-        "evidence": [],
-        "carried": [],
-        "requirementEndpoints": [],
-        "problems": [
+    single_doc = _write_document(
+        problems=[
             {"where": f"records[{i}].fields.stands_on[0]", "message": msg_195} for i in range(1, 9)
         ],
-        "violations": [],
-        "notes": [],
-        "provisionalIds": True,
-        "plannedBeforeRefusal": 0,
-        "written": [],
-        "removed": [],
-    }
+    )
     refused_whole = write_answer(single_doc, "/tmp/report.json", None)
     KnowledgeWriteResponse.model_validate(refused_whole)
     refused_compact = compact_write_answer(refused_whole)
@@ -664,6 +633,13 @@ def test_knowledge_write_unclipped_refusal_records_and_evidence_summaries_fit_bo
         3,
     )
     assert len(ev["missingSamples"]) == 5
+    assert ev["missingSamples"][0] == {
+        "entryId": "INV-AAA001",
+        "test": "mcp/tests/test_missing_suite_0.py::Suite::test_behavior_case_0",
+        "state": "needs_facet",
+    }
+    assert "INV-AAA001" in ev["nextAction"]
+    assert "mcp/tests/test_missing_suite_0.py::Suite::test_behavior_case_0" in ev["nextAction"]
     log_path = "/tmp/worktrees/agents-remember/01_demo-ar/logs/ar-tools-2026-12-04/100332-knowledge_write-ab12.json"
     delivered_written = {**written_compact, "log": log_path}
     assert count_response_tokens(delivered_written) <= bound_for("knowledge_write")
@@ -866,3 +842,57 @@ def test_memory_quality_check_overflow_short_form_keeps_declared_fields(tmp_path
         {"closeoutReady": "yes", "curatorActionableCount": True},
     )
     assert bad_types == ()
+
+
+def test_knowledge_write_mik_r110_worst_case_200_char_evidence_and_problems_fits_bound() -> None:
+    """5x 200-char missing samples (incl. class-level) + violations + problems fits MIK-R110."""
+    stem = (
+        "mcp/tests/integration/knowledge_writer/proof_accounting/scenario_long_path/"
+        "test_curation_handoff_evidence_verification_and_facet_resolution_case_long_module_name_pad"
+    )
+    specs = (
+        ("TestClassLevelEvidenceProofSuite", "needs_facet", f"'{CLASS_TEST_DETAIL}'; add proofs"),
+        ("ProofSuiteOne::test_facet_missing_one", "needs_facet", "resolves at C"),
+        ("ProofSuiteTwo::test_unresolvable_two", "unresolvable", "symbol not found"),
+        ("ProofSuiteThree::test_facet_three", "needs_facet", "resolves at C"),
+        ("ProofSuiteFour::test_unresolvable_4", "unresolvable", "symbol not found"),
+    )
+    spellings = [f"{stem[: 193 - len(suf)]}_{i}.py::{suf}" for i, (suf, _, _) in enumerate(specs)]
+    assert all(len(name) == 200 for name in spellings)
+    tests = [{"test": spellings[i], "state": s, "detail": d} for i, (_, s, d) in enumerate(specs)]
+    p_msg = "not a test reference; use path::Class::method or {path, symbol} " + "context " * 10
+    v_msg = "report-only drift finding " + "detail " * 14
+    root = "/tmp/worktrees/agents-remember/01_demo-ar"
+    probs = [{"where": f"entries[{i}].f{i % 3}.proofs[1]", "message": p_msg} for i in range(1, 6)]
+    viols = [
+        {"rule": f"R22.{i}", "path": f"knowledge/INV-A00{i}.json", "message": v_msg}
+        for i in range(1, 6)
+    ]
+    ev_row = {"entry": "E-001", "evidence": spellings, "storedIn": ["INV-AAA001"], "tests": tests}
+    doc = _write_document(
+        state="planned",
+        memoryRoot=f"{root}/memory-01_demo",
+        records=[
+            {"id": f"INV-AAA00{i}", "kind": "invariant", "action": "updated", "revision": i}
+            for i in range(1, 5)
+        ],
+        evidence=[ev_row],
+        problems=probs,
+        violations=viols,
+        notes=["note 1: revised invariant carries no explicit title yet"],
+    )
+    whole = write_answer(doc, f"{root}/reports/handoff.json", None)
+    compact = compact_write_answer(whole)
+    for payload in (whole, compact):
+        KnowledgeWriteResponse.model_validate(payload)
+    assert compact["state"] == "planned"
+    assert len(compact["problems"]) == 3 and compact["problemCount"] == 5
+    ev = compact["evidenceSummary"]
+    assert (ev["needsFacet"], ev["unresolvable"]) == (3, 2)
+    assert [sample["test"] for sample in ev["missingSamples"]] == spellings
+    assert all(sample["entryId"] == "E-001" for sample in ev["missingSamples"])
+    assert ev["missingSamples"][0]["detail"] == CLASS_TEST_DETAIL
+    assert all(tok in ev["nextAction"] for tok in ("E-001", spellings[0], CLASS_TEST_DETAIL))
+    log_path = f"{root}/logs/ar-tools-2026-12-04/100332-knowledge_write-ab12.json"
+    assert count_response_tokens(compact) <= bound_for("knowledge_write")
+    assert count_response_tokens({**compact, "log": log_path}) <= bound_for("knowledge_write")

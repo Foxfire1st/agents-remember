@@ -394,6 +394,26 @@ REVIEW_ASSESSMENTS_MEMBER = "review_assessments"
 # one input shape each.
 JUDGMENTS_FILE_MEMBER = "judgments_file"
 
+# Digest-bound publication input: binds ``publish`` to the prepared candidate set and all six
+# ``expected_*`` headers written by ``prepare`` via ``preparedBindingDigest``, re-verified
+# fail-closed against both the prepared artifact and the live workspace observation before
+# publication proceeds. Kept outside ``PUBLICATION_MEMBERS`` so callers omitting it keep the
+# exact nine-member refusal contract.
+EXPECTED_PREPARED_BINDING_DIGEST_MEMBER = "expected_prepared_binding_digest"
+
+# The six observation-derived headers that ``expected_prepared_binding_digest`` resolves from the
+# prepared candidate artifact when omitted on ``publish``.
+PREPARED_EXPECTED_MEMBERS: frozenset[str] = frozenset(
+    {
+        "expected_predecessor_digest",
+        "expected_code_candidate_tree",
+        "expected_memory_candidate_tree",
+        "expected_task_topology_fingerprint",
+        "expected_task_intent",
+        "expected_attestation_sha256",
+    }
+)
+
 
 def _declared_publication_members(
     members: tuple[PublicationMember, ...] | None,
@@ -468,6 +488,8 @@ def publication_input_statement(
             " does not derive from the observation it returns"
         )
     statement += (
+        "; or supply expected_prepared_binding_digest from prepare instead of repeating the six "
+        "expected_* headers"
         "; judgments and review assessments may be supplied inline or from one JSON file "
         "(judgments_file) holding both lists, whose SHA-256 the publish answer carries"
         "; each judgments[] item carries {sourceFile, onboardingFile, classification, "
@@ -506,6 +528,7 @@ class CuratorCoherenceRequest(_StrictModel):
     # one JSON file holding ``judgments`` and ``review_assessments``; read once at publish, its
     # SHA-256 answered. Supplying either list both inline and by file is refused at publish.
     judgments_file: str | None = Field(default=None, max_length=8192)
+    expected_prepared_binding_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     expected_predecessor_digest: str | None = Field(default=None, pattern=r"^$|^[0-9a-f]{64}$")
     expected_code_candidate_tree: str | None = Field(default=None, pattern=r"^[0-9a-f]{40,64}$")
     expected_memory_candidate_tree: str | None = Field(default=None, pattern=r"^[0-9a-f]{40,64}$")
@@ -546,12 +569,15 @@ class CuratorCoherenceRequest(_StrictModel):
     def _publication_inputs_supplied(self) -> tuple[str, ...]:
         """The publication-only request fields this request actually supplied, in model order.
 
-        ``judgments``, ``review_assessments`` and ``judgments_file`` are included when non-empty
-        so the sibling refusal can name them too; none is one of the nine members ``publish``
-        requires to be non-``None``.
+        ``judgments``, ``review_assessments``, ``judgments_file`` and
+        ``expected_prepared_binding_digest`` are included when supplied so the sibling refusal can
+        name them too; none is one of the nine members ``publish`` always requires to be
+        non-``None``.
         """
 
-        declared = {member.name for member in PUBLICATION_MEMBERS}
+        declared = {member.name for member in PUBLICATION_MEMBERS} | {
+            EXPECTED_PREPARED_BINDING_DIGEST_MEMBER
+        }
         content = (JUDGMENTS_MEMBER, REVIEW_ASSESSMENTS_MEMBER, JUDGMENTS_FILE_MEMBER)
         return tuple(
             name
@@ -560,12 +586,21 @@ class CuratorCoherenceRequest(_StrictModel):
             or (name in content and bool(getattr(self, name)))
         )
 
+    def _required_publish_members(self) -> tuple[str, ...]:
+        if self.expected_prepared_binding_digest is None:
+            return tuple(member.name for member in PUBLICATION_MEMBERS)
+        return tuple(
+            member.name
+            for member in PUBLICATION_MEMBERS
+            if member.name not in PREPARED_EXPECTED_MEMBERS
+        )
+
     @model_validator(mode="after")
     def _action_has_one_input_shape(self) -> Self:
         supplied = self._publication_inputs_supplied()
         if self.action == "publish":
             missing = tuple(
-                member.name for member in PUBLICATION_MEMBERS if member.name not in supplied
+                name for name in self._required_publish_members() if name not in supplied
             )
             if missing:
                 raise ValueError(publication_refusal(missing))
@@ -618,6 +653,7 @@ class CuratorCoherenceResponse(ToolResponse):
     # list stays in that file, not in the answer.
     candidatesByKind: dict[str, int] | None = Field(default=None, max_length=512)
     candidateSetDigest: Digest | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    preparedBindingDigest: Digest | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     candidatesPath: str | None = Field(default=None, max_length=8192)
     candidatesRenderingPath: str | None = Field(default=None, max_length=8192)
     # MIK-R110 rule 3: the published counts. ``publish`` answers the outcome with the count of
@@ -630,6 +666,7 @@ class CuratorCoherenceResponse(ToolResponse):
         default=None, max_length=MAX_CURATOR_REVIEW_ASSESSMENTS
     )
     validationResult: CuratorCoherenceValidationResult | None = None
+    closeoutReady: bool | None = None
     status: str | None = Field(default=None, max_length=256)
     detail: str | None = Field(default=None, max_length=8192)
     pairField: str | None = Field(default=None, max_length=256)
@@ -645,6 +682,14 @@ class CuratorCoherenceResponse(ToolResponse):
                 raise ValueError("successful coherence response cannot carry refusal fields")
         elif not self.status or not self.detail or self.state != "refused":
             raise ValueError("failed coherence response requires typed refusal fields")
+        return self
+
+    @model_validator(mode="after")
+    def _closeout_ready_requires_live_validation(self) -> Self:
+        if self.closeoutReady is True and (not self.ok or self.state not in ("valid", "current")):
+            raise ValueError(
+                "closeoutReady=True is only permitted on live validated or current responses"
+            )
         return self
 
 

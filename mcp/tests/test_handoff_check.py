@@ -10,6 +10,10 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from agents_remember.application.knowledge_write_answer import (
+    compact_write_answer,
+    write_answer,
+)
 from agents_remember.application.knowledge_writer.handoff import (
     DEPENDENT_DEFERRAL_OP_KEYS,
     read_handoff,
@@ -17,6 +21,9 @@ from agents_remember.application.knowledge_writer.handoff import (
 )
 from agents_remember.cli.__main__ import main
 from agents_remember.models.knowledge.effect import ADMITTED_EFFECT_LABELS, EffectLabel
+from agents_remember.models.tokens import count_response_tokens
+from agents_remember.models.tools.knowledge_responses import KnowledgeWriteResponse
+from agents_remember.models.tools.tool_answer import bound_for
 from knowledge_writer_test_support import (
     BASE_INVARIANT,
     CODE_FILE,
@@ -400,3 +407,316 @@ def test_curator_handoff_ingestion_doc_history_example_parses_cleanly() -> None:
     assert parsed is not None
     assert len(parsed.rows) == 1
     assert parsed.rows[0].effect == row["effect"]
+
+
+def test_curator_handoff_ingestion_single_read_budget_skeleton_and_commit_guidance() -> None:
+    repo = Path(__file__).resolve().parents[2]
+    canonical = repo / "skills/l-01-agent-lifecycles/templates/curator-handoff-ingestion.md"
+    packaged = (
+        repo / "mcp/src/agents_remember/package_data/runtime/skills/l-01-agent-lifecycles/"
+        "templates/curator-handoff-ingestion.md"
+    )
+    raw_bytes = canonical.read_bytes()
+    assert raw_bytes == packaged.read_bytes()
+    assert len(raw_bytes) <= 36 * 1024, f"raw size {len(raw_bytes)} exceeds 36 KiB"
+    text = raw_bytes.decode("utf-8")
+    formatted = "".join(
+        f"{idx}: {line}" for idx, line in enumerate(text.splitlines(keepends=True), 1)
+    )
+    assert len(formatted.encode("utf-8")) <= 42 * 1024, (
+        f"formatted size {len(formatted.encode('utf-8'))} exceeds 42 KiB single-read cap"
+    )
+
+    # Top-of-file quick-reference skeleton stays above Minimal valid history[] and parses cleanly.
+    assert text.index("## Quick-reference handoff skeleton") < text.index(
+        "Minimal valid `history[]` entry"
+    )
+    skeleton_sec = text.split("## Quick-reference handoff skeleton", 1)[1].split(
+        "## Curator-authored semantic scope", 1
+    )[0]
+    match = re.search(r"```json\s*(\{.*?\})\s*```", skeleton_sec, re.DOTALL)
+    assert match is not None
+    sample = (
+        match.group(1)
+        .replace("DPD-...", "DPD-AAA111")
+        .replace("INV-...", "INV-AAA111")
+        .replace("RLZ-...", "RLZ-AAA111")
+        .replace("DEC-...", "DEC-AAA111")
+    )
+    parsed, problems = read_handoff(json.loads(sample))
+    assert problems == [], problems
+    assert len(parsed.entries) == 1 and len(parsed.records) == 2 and len(parsed.rows) == 2
+    assert "stands_on_patch" in parsed.records[0].fields
+    assert parsed.records[1].keep == (
+        "title",
+        "applicability",
+        "conditions",
+        "exclusions",
+        "admission",
+    )
+
+    # Direct atomic commit: true default and refusal precision across curation/ingest/ingestion docs.
+    curation = (repo / "skills/l-01-agent-lifecycles/operations/curation.md").read_text(
+        encoding="utf-8"
+    )
+    ingest = (
+        repo / "skills/l-01-agent-lifecycles/reference/curator/knowledge-ingest.md"
+    ).read_text(encoding="utf-8")
+    assert "`commit: true` directly when ready" in curation
+    assert "directly with `commit: true` when your handoff is ready" in ingest
+    assert "Plan with `commit: false` until the plan returns without refusals" not in ingest
+    assert "writes no memory file on refusal" in ingest
+    assert "writes nothing on refusal" not in ingest
+    assert "directly with `commit: true` when your handoff is ready" in text
+    assert "writes no memory file on refusal" in text
+    assert "writes nothing on refusal" not in text
+    assert (
+        "Updating any existing base `DEC-*`/facet record in `records[]` requires a matching "
+        "`history[]` row (`changed`/`retired`) in the same handoff." in skeleton_sec
+    )
+
+
+def _assert_in_order(text: str, markers: tuple[str, ...]) -> None:
+    pos = -1
+    for marker in markers:
+        idx = text.find(marker, pos + 1)
+        assert idx != -1, f"missing or out-of-order marker: {marker!r}"
+        pos = idx
+
+
+def _load_synced_doc(rel: str) -> str:
+    repo = Path(__file__).resolve().parents[2]
+    canonical = repo / "skills/l-01-agent-lifecycles" / rel
+    packaged = (
+        repo / "mcp/src/agents_remember/package_data/runtime/skills/l-01-agent-lifecycles" / rel
+    )
+    raw = canonical.read_bytes()
+    assert raw == packaged.read_bytes(), f"stale packaged copy: {rel}"
+    return raw.decode("utf-8")
+
+
+def test_coherence_ordering_pins_closeout_ready_sequence() -> None:
+    curation = _load_synced_doc("operations/curation.md")
+    ingestion = _load_synced_doc("templates/curator-handoff-ingestion.md")
+    coherence = _load_synced_doc("reference/curator/coherence-judgments.md")
+    _load_synced_doc("reference/curator/knowledge-ingest.md")
+
+    # Retired prepare-before-MQC and unconditional post-validate MQC traps stay absent.
+    assert "publish coherence before closing MQC" not in curation
+    assert "publish coherence before closing MQC" not in ingestion
+    assert "publish coherence before closing MQC" not in coherence
+    assert "before running the closing `memory_quality_check`" not in ingestion
+    assert (
+        "follow `publish` and `validate` directly with the closing `memory_quality_check`"
+        not in coherence
+    )
+
+    # Exact MQC -> coherence -> validate(closeoutReady: true) sequence across all three docs.
+    _assert_in_order(
+        curation,
+        (
+            "rerun until `curatorActionableCount=0` + `qualityChecklistStatus=ready-for-closeout`",
+            "On `checklistStatus=coherence-required`, run `curator_coherence` `prepare`->`publish` (1/candidate or empty)->`validate` before closeout",
+            "write -> `memory_quality_check` -> coherence; stop at `validate` `closeoutReady: true` unless changed.",
+        ),
+    )
+    _assert_in_order(
+        ingestion,
+        (
+            "After `knowledge_write` (`commit: true`), run `memory_quality_check`",
+            "skip redundant standalone `knowledge_integrity_check`",
+            '`qualityChecklistStatus="ready-for-closeout"`',
+            '`checklistStatus="coherence-required"`',
+            "`curator_coherence` `prepare` -> `publish` -> `validate`",
+            'Once `validate` returns `state="valid"` and `closeoutReady: true`, stop without re-running `memory_quality_check`',
+        ),
+    )
+    _assert_in_order(
+        coherence,
+        (
+            "Run `memory_quality_check` after `knowledge_write` (`commit: true`) first",
+            '`qualityChecklistStatus="ready-for-closeout"`',
+            '`checklistStatus="coherence-required"`',
+            "`curator_coherence` `prepare` -> `publish` -> `validate`",
+            'Once `validate` returns `state="valid"` and `closeoutReady: true`, stop without re-running `memory_quality_check` or `knowledge_integrity_check`',
+        ),
+    )
+
+
+def test_shorthand_docs_pin_stands_on_patch_keep_and_digest() -> None:
+    ingestion = _load_synced_doc("templates/curator-handoff-ingestion.md")
+    coherence = _load_synced_doc("reference/curator/coherence-judgments.md")
+
+    retired_digest_key = "expected_" + "candidate_set_digest"
+    assert retired_digest_key not in ingestion
+    assert retired_digest_key not in coherence
+
+    for token in (
+        "stands_on_patch",
+        '"keep_unchanged": true',
+        "mutually exclusive",
+        "standsOnTargets",
+        "DPD-*.json",
+        "re-captures every kept, added, and updated target live at C",
+        '"keep": [...]',
+        "`invariant` allowlist:",
+        "`family` allowlist:",
+        "unkeepable identity/lifecycle/status fields",
+        "every non-empty keepable base field",
+        "unfilled_curation_scope",
+    ):
+        assert token in ingestion, token
+
+    shorthand_sec = coherence.split(
+        "### Binding shorthand (`expected_prepared_binding_digest`)", 1
+    )[1]
+    for token in (
+        "expected_prepared_binding_digest",
+        "preparedBindingDigest",
+        "recomputes `preparedBindingDigest` against both the artifact and live workspace state",
+        "accepted only on `publish`",
+    ):
+        assert token in shorthand_sec, token
+    shorthand_match = re.search(r"```json\s*(\{.*?\})\s*```", shorthand_sec, re.DOTALL)
+    assert shorthand_match is not None
+    shorthand_payload = json.loads(shorthand_match.group(1))
+    assert shorthand_payload["action"] == "publish"
+    assert "expected_prepared_binding_digest" in shorthand_payload
+    assert shorthand_payload["judgments"] == []
+
+
+@pytest.mark.parametrize(
+    "rel",
+    [
+        "templates/curator-brief.md",
+        "reference/curator/worklist.md",
+        "reference/knowledge/use.md",
+    ],
+)
+def test_brief_worklist_and_use_pin_post_validate_stop_without_closing_mqc(rel: str) -> None:
+    body = _load_synced_doc(rel)
+    assert "publish coherence before closing MQC" not in body
+    assert "run only the closing `memory_quality_check`" not in body
+    assert (
+        "follow `publish`/`validate` directly with the closing `memory_quality_check`" not in body
+    )
+    _assert_in_order(
+        body,
+        (
+            "after `knowledge_write(commit: true)`"
+            if rel != "reference/curator/worklist.md"
+            else "After `knowledge_write(commit: true)`",
+            "`memory_quality_check`",
+            '`qualityChecklistStatus="ready-for-closeout"`',
+            '`checklistStatus="coherence-required"`',
+            "`curator_coherence` `prepare` -> `publish` -> `validate`",
+            'once `validate` returns `state="valid"` and `closeoutReady: true`, stop without re-running `memory_quality_check` or `knowledge_integrity_check`',
+        ),
+    )
+
+
+def test_evidence_summary_preserves_entry_id_full_long_spelling_class_detail_and_next_action() -> (
+    None
+):
+    long_test = (
+        "mcp/tests/test_detached_external_spawner.py::TestDetachedExternalSpawnerConfirmation::"
+        "test_confirmation_requires_detached_session_without_truncating_this_long_symbol_name"
+    )
+    class_test = (
+        "mcp/tests/test_detached_external_spawner.py::TestDetachedExternalSpawnerConfirmation"
+    )
+    base = {
+        "state": "written",
+        "owner": "260101-DEMO-L1",
+        "memoryRoot": "/tmp/memory",
+        "codeTree": "a" * 40,
+        "authorization": "260101-DEMO-L1",
+        "records": [],
+        "entries": [],
+        "historyRows": [],
+        "carried": [],
+        "requirementEndpoints": [],
+        "problems": [],
+        "violations": [],
+        "notes": [],
+        "provisionalIds": False,
+        "plannedBeforeRefusal": 0,
+        "written": [],
+        "removed": [],
+    }
+    doc = {
+        **base,
+        "evidence": [
+            {
+                "entry": "E-CLS",
+                "evidence": [class_test],
+                "storedIn": ["INV-AAA001"],
+                "tests": [
+                    {
+                        "test": class_test,
+                        "state": "needs_facet",
+                        "detail": "names a class, not a test method",
+                    },
+                    {"test": long_test, "state": "needs_facet", "detail": "the test resolves at C"},
+                ],
+            }
+        ],
+    }
+    whole = write_answer(doc, "/tmp/report.json", None)
+    KnowledgeWriteResponse.model_validate(whole)
+    compact = compact_write_answer(whole)
+    ev = compact["evidenceSummary"]
+    assert ev["missingSamples"] == [
+        {
+            "entryId": "E-CLS",
+            "test": class_test,
+            "state": "needs_facet",
+            "detail": "names a class, not a test method",
+        },
+        {"entryId": "E-CLS", "test": long_test, "state": "needs_facet"},
+    ]
+    assert "names a class, not a test method" in ev["nextAction"] and "E-CLS" in ev["nextAction"]
+    assert count_response_tokens(compact) <= bound_for("knowledge_write")
+
+    unres = write_answer(
+        {
+            **base,
+            "evidence": [
+                {
+                    "entry": "E-UNR",
+                    "evidence": ["tests/test_missing.py"],
+                    "storedIn": ["INV-AAA001"],
+                    "tests": [
+                        {
+                            "test": "tests/test_missing.py",
+                            "state": "unresolvable",
+                            "detail": "no test",
+                        }
+                    ],
+                }
+            ],
+        },
+        "/tmp/report.json",
+        None,
+    )["evidenceSummary"]
+    assert unres["missingSamples"] == [
+        {"entryId": "E-UNR", "test": "tests/test_missing.py", "state": "unresolvable"}
+    ]
+    assert "unresolvable:" in unres["nextAction"] and "E-UNR" in unres["nextAction"]
+
+    clean = write_answer(
+        {
+            **base,
+            "evidence": [
+                {
+                    "entry": "E-OK",
+                    "evidence": [long_test],
+                    "storedIn": ["INV-AAA001"],
+                    "tests": [{"test": long_test, "state": "proof_written", "detail": "proof"}],
+                }
+            ],
+        },
+        "/tmp/report.json",
+        None,
+    )["evidenceSummary"]
+    assert "missingSamples" not in clean and "nextAction" not in clean

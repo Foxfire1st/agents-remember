@@ -13,6 +13,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from agents_remember.application.knowledge_writer.case_proof import (
+    CLASS_TEST_DETAIL as _CLASS_TEST_DETAIL,
+)
+
 CITATION_JUDGMENT_OK_MAX_FILES = 12
 CITATION_JUDGMENT_FAIL_MAX_FILES = 8
 CITATION_JUDGMENT_MAX_REFS = 8
@@ -30,7 +34,7 @@ WRITE_SAMPLE_WHERE_MAX_CHARS = 50
 WRITE_VIOLATION_PATHS_MAX = 1
 WRITE_RECORDS_SUMMARY_MAX = 15
 WRITE_EVIDENCE_MISSING_SAMPLES_MAX = 5
-WRITE_EVIDENCE_TEST_MAX_CHARS = 80
+WRITE_EVIDENCE_TEST_MAX_CHARS = 200
 
 _REF_FIELD_RE = re.compile(r"^references\.(\d+)\b")
 _PAREN_RE = re.compile(r"\s*\([^)]*\)")
@@ -324,13 +328,50 @@ def summarize_write_records(
     return items, len(rows) > max_items
 
 
-def _evidence_test_rows(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    collected: list[Mapping[str, Any]] = []
+def _evidence_test_rows(
+    rows: Sequence[Mapping[str, Any]],
+) -> list[tuple[str, Mapping[str, Any]]]:
+    collected: list[tuple[str, Mapping[str, Any]]] = []
     for row in rows:
+        entry_id = str(row.get("entry") or "").strip()
         tests = row.get("tests")
         if isinstance(tests, Sequence) and not isinstance(tests, (str, bytes)):
-            collected.extend(item for item in tests if isinstance(item, Mapping))
+            collected.extend((entry_id, item) for item in tests if isinstance(item, Mapping))
     return collected
+
+
+def _evidence_next_action(missing_samples: Sequence[Mapping[str, str]]) -> str:
+    first_nf = next(
+        (sample for sample in missing_samples if sample.get("state") == "needs_facet"), None
+    )
+    if first_nf is not None:
+        test = first_nf["test"]
+        where = f" in {first_nf['entryId']}" if first_nf.get("entryId") else ""
+        if first_nf.get("detail") == _CLASS_TEST_DETAIL:
+            return (
+                f"needs_facet: {test}{where} {_CLASS_TEST_DETAIL}; "
+                "add proofs naming '<path>::<Class>::<method>', or remove it from evidence; then commit"
+            )
+        return (
+            f"needs_facet: add a proofs item with a facet for {test}{where}, "
+            "or remove the unproved test from evidence; then commit"
+        )
+    first_un = missing_samples[0]
+    test = first_un["test"]
+    where = f" in {first_un['entryId']}" if first_un.get("entryId") else ""
+    return (
+        f"unresolvable: fix or remove {test}{where}, "
+        "or add a resolvable proof in proofs; then commit"
+    )
+
+
+def _missing_evidence_sample(entry_id: str, item: Mapping[str, Any], state: str) -> dict[str, str]:
+    test_name = shorten_inline(str(item.get("test") or "").strip(), WRITE_EVIDENCE_TEST_MAX_CHARS)
+    sample: dict[str, str] = {"entryId": entry_id, "test": test_name, "state": state}
+    detail = str(item.get("detail") or "").strip()
+    if _CLASS_TEST_DETAIL in detail:
+        sample["detail"] = _CLASS_TEST_DETAIL
+    return sample
 
 
 def summarize_write_evidence(
@@ -343,15 +384,12 @@ def summarize_write_evidence(
     tests = _evidence_test_rows(rows)
     counts = {"proof_written": 0, "needs_facet": 0, "unresolvable": 0}
     missing_samples: list[dict[str, str]] = []
-    for item in tests:
+    for entry_id, item in tests:
         state = str(item.get("state") or "").strip()
         if state in counts:
             counts[state] += 1
         if state in ("needs_facet", "unresolvable") and len(missing_samples) < max_samples:
-            test_name = shorten_inline(
-                str(item.get("test") or "").strip(), WRITE_EVIDENCE_TEST_MAX_CHARS
-            )
-            missing_samples.append({"test": test_name, "state": state})
+            missing_samples.append(_missing_evidence_sample(entry_id, item, state))
     summary: dict[str, Any] = {
         "entries": len(rows),
         "totalTests": len(tests),
@@ -361,6 +399,7 @@ def summarize_write_evidence(
     }
     if missing_samples:
         summary["missingSamples"] = missing_samples
+        summary["nextAction"] = _evidence_next_action(missing_samples)
     return summary
 
 

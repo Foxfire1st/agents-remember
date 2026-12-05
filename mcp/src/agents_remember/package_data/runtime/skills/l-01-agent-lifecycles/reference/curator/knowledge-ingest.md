@@ -12,8 +12,8 @@ Every target needs its own authored `rationale`, explaining why that place carri
 
 Use the writer for sidecar JavaScript Object Notation (JSON). The writer writes records under `knowledge/`, `realizes` and `proves` entries in file sidecars, and the leaf's history file. Before a command-line run that decides or writes, read [serving-build binding](../knowledge/serving-build.md) for the admitted interpreter, package selection and identity comparison. Before interpreting the ingest result, read [the ingest report](publication-report.md) for its state, written paths and refusals.
 
-The worklist command computes and persists the leaf's worklist beside its contract. The writer reads that worklist and the contract's code and memory roots.
+`knowledge_write` and `knowledge-ingest` resolve `<enclosure>/knowledge-worklist.json` on demand in memory without persisting it; `memory_quality_check` and `agents-remember knowledge-worklist` persist the file beside the contract.
 
-Plan with `commit: false` until the plan returns without refusals, then write once with `commit: true`.
+Call `knowledge_write` directly with `commit: true` when your handoff is ready (`commit: true` validates shape, worklist, and the full resulting tree atomically before writing and writes no memory file on refusal); reserve `commit: false` for exploratory checks.
 
 For an entry of an existing invariant whose meaning is unchanged, quote the record's current statement exactly.

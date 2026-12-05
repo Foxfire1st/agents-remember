@@ -239,6 +239,77 @@ def test_a_proof_waits_for_the_curator_facet_and_is_offered_the_statement_as_a_d
     assert not (world.memory / f"onboarding/{TEST_FILE}.json").exists()
 
 
+def test_bare_file_mention_suppressed_when_file_has_proof_and_class_id_names_class(
+    tmp_path: Path,
+) -> None:
+    world = build_world(tmp_path)
+    # Bare test-file mention is suppressed once the same entry wrote a proof in that file.
+    covered = _write(
+        world,
+        [
+            entry(
+                "P-BARE-1",
+                target=[target("land_pair")],
+                evidence=f"verified in {TEST_FILE}",
+                scope=SCOPE,
+                admission=ADMISSION,
+                proofs=[{"test": f"{TEST_FILE}::test_plain", "facet": "plain lands"}],
+            )
+        ],
+    )
+    assert covered.state == "written", covered.render()
+    assert covered.evidence[0].tests == ()
+
+    # Bare mention in a file with 0 written proofs and broken path::symbol stay unresolvable.
+    mixed = _write(
+        world,
+        [
+            entry(
+                "P-BARE-2",
+                target=[target("land_pair")],
+                evidence=[
+                    "verified in tests/test_other.py",
+                    f"pytest {TEST_FILE}::test_missing",
+                ],
+                scope=SCOPE,
+                admission=ADMISSION,
+                proofs=[{"test": f"{TEST_FILE}::test_plain", "facet": "plain lands"}],
+            )
+        ],
+    )
+    assert mixed.state == "written", mixed.render()
+    assert {t.test: t.state for t in mixed.evidence[0].tests} == {
+        "tests/test_other.py": "unresolvable",
+        f"{TEST_FILE}::test_missing": "unresolvable",
+    }
+
+    # Class-level Python test ID stays needs_facet with an explicit class-vs-method detail.
+    cls_report = _write(
+        world,
+        [
+            entry(
+                "P-CLS-1",
+                target=[target("land_pair")],
+                evidence=[
+                    f"pytest {TEST_FILE}::LandingTests",
+                    f"pytest {TEST_FILE}::LandingTests::test_pair_lands_together",
+                ],
+                scope=SCOPE,
+                admission=ADMISSION,
+            )
+        ],
+    )
+    assert cls_report.state == "written", cls_report.render()
+    by_test = {t.test: t for t in cls_report.evidence[0].tests}
+    assert by_test[f"{TEST_FILE}::LandingTests"].state == "needs_facet"
+    assert "names a class, not a test method" in by_test[f"{TEST_FILE}::LandingTests"].detail
+    assert by_test[f"{TEST_FILE}::LandingTests::test_pair_lands_together"].state == "needs_facet"
+    assert (
+        "names a class, not a test method"
+        not in by_test[f"{TEST_FILE}::LandingTests::test_pair_lands_together"].detail
+    )
+
+
 # --- rule 4: views ------------------------------------------------------------------------------
 
 

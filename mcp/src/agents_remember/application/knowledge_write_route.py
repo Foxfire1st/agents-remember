@@ -55,6 +55,7 @@ from agents_remember.application.knowledge_writer.code_anchors import (
     AnchorResolutionError,
     CodeSnapshot,
 )
+from agents_remember.application.knowledge_writer.handoff import read_handoff
 from agents_remember.application.knowledge_writer.leaf_worklist_resolver import (
     resolve_leaf_worklist,
 )
@@ -343,6 +344,24 @@ def _preparsed_models_from_side(side: KnowledgeSide) -> dict[str, tuple[bytes, A
     return models
 
 
+def _handoff_refusal(
+    owner: Owner, memory_root: Path, authorization: str, document: object
+) -> WriteReport | None:
+    """Fail fast on handoff shape/vocabulary problems before worklist or index work."""
+
+    _, problems = read_handoff(document)
+    if not problems:
+        return None
+    return WriteReport(
+        state="refused",
+        owner=owner.id,
+        memory_root=str(memory_root),
+        code_tree="",
+        problems=tuple(problems),
+        authorization=authorization,
+    )
+
+
 def leaf_write_report(
     contract: WorktreeContract,
     submission: WriteSubmission,
@@ -363,10 +382,14 @@ def leaf_write_report(
     if not authorization:
         return BLANK_AUTHORIZATION
     assert contract.memory_worktree is not None  # a converted contract has one
+    owner = leaf_owner(contract)
+    if refusal := _handoff_refusal(
+        owner, contract.memory_worktree, authorization, submission.document
+    ):
+        return refusal
     resolved = resolve_leaf_worklist(contract)
     if isinstance(resolved, str):
         return resolved
-    owner = leaf_owner(contract)
     before = (
         index_before_write(contract.memory_worktree, contract.coordination_root)
         if submission.commit

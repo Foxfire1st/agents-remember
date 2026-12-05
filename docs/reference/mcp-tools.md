@@ -164,8 +164,11 @@ Only a full task-scoped sync/start `memory_quality_check` request writes the
 Curator reruns it until the actionable count is zero and the raw status reads `ready-for-closeout`. The
 combined field is rewritten to `coherence-required` only when the
 [coherence record](../concepts.md#coherence-record) is then missing or stale. `curator_coherence`
-renews the record with the actions `prepare`, `publish` and `validate`, in this order, and
-`closeoutReady` becomes true only once that validation passes;
+renews the record with the actions `prepare`, `publish` and `validate`, in this order; `validate`
+(`state="valid"`) and live pre-closeout `status` (`state="current"`) return `closeoutReady: true`
+directly once validation passes, so the caller stops after `validate` without re-running
+`memory_quality_check` unless code or memory changed (or coherence assessments were recorded to
+render into `<enclosure>/reports/curator-memory-quality.md`);
 [Tool details](../tool-details.md#curator_coherence) names the fields of each action's `request`.
 Subset checks and unscoped checks do not create that artifact. The checklist is
 outside both Git worktrees, replaces its predecessor instead of accumulating timestamped files,
@@ -303,10 +306,12 @@ leaf:
 - The lossless JSON holds `invariantCatalog` and `familyCatalog` (each record's prose,
   `recordPath` and candidate-first lifecycle `status` once), one `linkedItems[]` record per
   touched/stale worklist item with its anchors and ordered `hunks[]`, `unexplainedHunks[]`, and a
-  separate `obligations` projection covering non-invariant worklist kinds with `recordPath` and
-  action cues, stale sidecar reference anchors (`repairableDocuments` vs `judgmentDocuments`, with
+  separate `obligations` projection covering non-invariant worklist kinds with `recordPath`,
+  action cues, and JSON-only `standsOnTargets` on non-stale `changed_document` dependent items,
+  stale sidecar reference anchors (`repairableDocuments` vs `judgmentDocuments`, with
   `bySidecar[].judgmentAnchors` bounded at `20` per sidecar and `200` total), due or orphaned
-  deferrals, and `touchedStaleDependents` (with `unrelatedStaleDependentCount`); if computing
+  deferrals, and `touchedStaleDependents` (with JSON-only `standsOnTargets` and
+  `unresolvableLinks` alongside `unrelatedStaleDependentCount`); if computing
   `obligations` hits an unreadable input, `obligations` degrades with `incomplete: true` and
   `incompleteReason` while keeping core `state: "complete"`, `linkedItems` and `unexplainedHunks`
   intact. `bundleDigest` never covers itself. The bundle byte cap clamps only `diffText`
@@ -318,12 +323,13 @@ leaf:
   guarantees, exact `recordPath` lines, and `[<status>]` / `[whole-file anchor]` badges, collapses
   passive anchors and mechanical-only diff sections, deduplicates repeated hunk diffs upstream,
   places `## Obligations` (with `worklistItemId` on non-invariant items, `judgment refs` numbers
-  plus per-anchor target/locator details, and 25-row section caps) after the core diff sections
-  while keeping whole-population counts in `## Summary` at the top, and adaptively clamps
-  non-whole-file Markdown diff previews from `4096 B` down to a `1200 B` floor under the `45 KB`
-  formatted single-read target (including `NNN: ` line-number prefixes, printing a `Single-read
-  budget` summary notice when even the `1200 B` floor exceeds the target; `600 B` fixed for
-  whole-file-anchor items) on whole-line boundaries while retaining `worklistItemId` on linked,
+  plus per-anchor target/locator details, `Unresolvable at C (remove or update):` lines plus a
+  pointer to JSON `standsOnTargets` on `touchedStaleDependents`, and 25-row section caps) after the
+  core diff sections while keeping whole-population counts in `## Summary` at the top, and
+  adaptively clamps non-whole-file Markdown diff previews from `4096 B` down to a `1200 B` floor
+  under the `45 KB` formatted single-read target (including `NNN: ` line-number prefixes, printing a
+  `Single-read budget` summary notice when even the `1200 B` floor exceeds the target; `600 B` fixed
+  for whole-file-anchor items) on whole-line boundaries while retaining `worklistItemId` on linked,
   moved, non-invariant and covered file items and exact writer `rowSubject` on covered unexplained
   items (leaving raw SHA-256 hashes and every `hunkSubject` in the lossless JSON).
 - The answer carries `bundleDigest`, `gitMeta`, `summary`, `obligationsSummary`, `formattedBytes`,
@@ -333,11 +339,32 @@ leaf:
 
 `knowledge_write` takes `status` only as `retired`, to retire a record, and as a decision's own
 status words. It refuses an entry, or the fields of a record, whose `status` is `proposed`,
-`accepted`, `reviewed` or `consolidated`, and says that the product sets the state. For a leaf
-contract, `knowledge_write` resolves `<enclosure>/knowledge-worklist.json` on demand in memory when
-absent or stale without persisting the file (`memory_quality_check` and
-`agents-remember knowledge-worklist` persist it) while refusing unreadable worklist files. Its compact inline answer carries `recordsSummary` (capped at 15, with `recordsSummaryTruncated` when capped) and `evidenceSummary` on planned/written runs, whole-population `problemCount`, `problemsByField` and `violationsByRule` summaries alongside capped `problems`, `violations`, `notes`, `written` and `removed` lists (keeping up to 220 characters per single-side refusal message and tightening to 120/80 characters when problems and violations appear together or alongside `recordsSummary`/`evidenceSummary` so inline answers stay within their token bound). It stamps each
-revision it writes with its caller from the caller's launch, never from its input
+`accepted`, `reviewed` or `consolidated`, and says that the product sets the state. Before resolving
+the worklist or reading the derived index, a leaf write validates the hand-off's shape and
+vocabulary fail-fast so malformed inputs refuse without incurring worklist or index work. For valid
+hand-offs on a leaf contract, `knowledge_write` resolves `<enclosure>/knowledge-worklist.json` on
+demand in memory when absent or stale without persisting the file (`memory_quality_check` and
+`agents-remember knowledge-worklist` persist it) while refusing unreadable worklist files. On
+updates to existing records, dependent records accept `fields.stands_on_patch`
+(`{"keep_unchanged": true, "add"?, "remove"?, "update"?}`, mutually exclusive with `stands_on`) to
+re-capture every kept, added, and updated target live at candidate code `C` with base-validated
+idempotent reruns, and existing `invariant` and `family` records accept explicit `"keep": [...]` in
+`records[]` and `entries[]` (mutually exclusive with re-supplying a kept field; refusing unkeepable
+identity, lifecycle, or writer-owned fields, silent omission of stored non-empty base fields, and
+retired records without explicit `status`). When a leaf updates an existing base decision or facet
+record (excluding `weakness` records, new records, `handoff:` handles, and `raise` marks), a scoped
+fail-fast pre-check refuses the write unless `history[]` includes a satisfying `touched_record` row.
+
+Its compact inline answer carries `recordsSummary` (capped at 15, with `recordsSummaryTruncated`
+when capped) and actionable `evidenceSummary` on planned/written runs (including `missingSamples`
+and `nextAction` for `needs_facet` — including class-level test references — and `unresolvable`
+entries, while suppressing bare test-file prose mentions once `proofs[]` records a proof in that
+file), whole-population `problemCount`, `problemsByField` and `violationsByRule` summaries alongside
+capped `problems`, `violations`, `notes`, `written` and `removed` lists (keeping up to 220
+characters per single-side refusal message and tightening to 120/80 characters when problems and
+violations appear together or alongside `recordsSummary`/`evidenceSummary` so inline answers stay
+within their token bound). It stamps each revision it writes with its caller from the caller's
+launch, never from its input
 ([State, writer and review](knowledge-system.md#state-writer-and-review)).
 
 A task closes its own weakness with the task and a reason, and the reader supplies the code commit from the closing memory commit's `Code-Commit` trailer after closeout or says that the commit comes with the task's closeout beforehand; a closure by another task names a real commit of the code repository.
@@ -513,7 +540,7 @@ successor's contract are accepted again, and any other bytes refuse.
 | `task_reopen` | Reopen a fully landed task under the same id so new work can be declared explicitly. A task that is cleaned up and stands behind the tip of its master starts again from that tip when its recorded landing is an ancestor of the tip; otherwise the call refuses. | `contract_path`, `dry_run=false` |
 | `lifecycle_finalize_task` | Prove the landed edge, resolve the exact contract-bound task, refuse before cleanup unless every parent/nested step is done, then complete that task and, when it declares an existing immediate parent (or names none and its folder's `task.json` master lists it), automatically derive and reconcile that exact row; a task naming none whose folder `task.json` is not a master is refused. A dry run reports the row that it would complete. The parent document's own task status and higher ancestors are not completed. The call writes the status `Completed` and the time `completedAt` into the task document. Finalizing a master marks it `Completed` and never archives it: the answer says that the archive was skipped and names the `task_doc` operation `retire_master`. | `contract_path`; optional `task_doc_path`, `master_doc_path`, and `subtask_number` are independent identity assertions; `dry_run=false` |
 | `closeout_queue` | Inspect or rebuild the [closeout queue](../concepts.md#closeout-queue) of one sprint, a list that may be deleted and that holds only the tasks whose closeout door waits. It is either `valid-built`, current to the task documents, or `invalid-empty`, which lists no task; a rebuild reads only the current task documents and the waiting closeout doors. No tool of the tool server creates a closeout door, so the queue holds no task. A request without `caller` is refused with `closeout-queue-caller-required`; only the sprint's Architect or Orchestrator, or the Manager of a master that the sprint commands, may call it. Each `task_doc` write rebuilds the queue of every sprint that governs the written task, and so does `rebuild`; after that, `status` answers `valid-built` with no member, and its `summary` says that the queue "contains 0 waiting door generations"; a door generation is one version of the record of a [closeout door](../concepts.md#closeout-door). `invalid-empty` is the state of a sprint for which no queue file exists yet. | `request` with `action` (`status` or `rebuild`), `sprint_task_document_ref`, declared `caller` (`role` and `task_document_ref`) |
-| `curator_coherence` | Author, publish, inspect or validate the coherence record of one task, which the tool's description calls its "curator-coherence authority" (`prepare` → `publish` → `validate`). | `request`: `action` (`status`, `prepare`, `publish` or `validate`) and `contract_path`, plus the fields of `publish` that [Tool details](../tool-details.md#curator_coherence) lists; one action's request shape at a time |
+| `curator_coherence` | Author, publish, inspect or validate the coherence record of one task, which the tool's description calls its "curator-coherence authority" (`prepare` → `publish` → `validate`). `prepare` returns `preparedBindingDigest` for the `expected_prepared_binding_digest` publish shorthand; `validate` (`state="valid"`) and live `status` (`state="current"`) return `closeoutReady: true`. | `request`: `action` (`status`, `prepare`, `publish` or `validate`) and `contract_path`, plus the fields of `publish` (either `expected_prepared_binding_digest` or the six `expected_…` headers, with explicit `judgments`) that [Tool details](../tool-details.md#curator_coherence) lists; one action's request shape at a time |
 
 `worktree_closeout_apply` reads no closeout door and writes nothing
 into the operation journal of the enclosure. The closeout's state stands in the worktree contract,

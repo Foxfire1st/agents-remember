@@ -440,10 +440,13 @@ and `source_context`, `invariant`, `family`, `record`, `weakness`, `writers`,
 `curation_bundle` is the pre-curation pair: a lossless JSON bundle holding the leaf contract's
 worklist, candidate-first catalog prose, `recordPath` and lifecycle status, linked items with their
 exact hunks, unexplained hunks, and a separate `obligations` projection (non-invariant worklist
-kinds, stale sidecar reference anchors, due or orphaned deferrals, and `B..C`-touched stale
-dependents), alongside a compact, self-contained Markdown reading companion that retains linked
-worklist item IDs, covered unexplained row subjects, and `## Obligations` while deduplicating or
-clamping diff previews, published content-addressed under the enclosure's `reports/` directory (see
+kinds with JSON-only `standsOnTargets` on non-stale `changed_document` dependent items, stale
+sidecar reference anchors, due or orphaned deferrals, and `B..C`-touched stale dependents with
+JSON-only `standsOnTargets` and `unresolvableLinks`), alongside a compact, self-contained Markdown
+reading companion that retains linked worklist item IDs, covered unexplained row subjects, and
+`## Obligations` (including `Unresolvable at C (remove or update):` lines and a pointer to JSON
+`standsOnTargets` on `touchedStaleDependents`) while deduplicating or clamping diff previews,
+published content-addressed under the enclosure's `reports/` directory (see
 the [MCP reference](mcp-tools.md#knowledge-operations)). Auto-pairing
 resolves the code tree from `repo_id`, `contractPath`, or `memoryRoot` (overridden by
 `repositoryRoot`/`codeTreeId`); reserve native file opens for source code, tests,
@@ -506,10 +509,14 @@ which `knowledge-ingest` reaches only through settings it trusts. When the comma
 task document, its refusal names the cause and the call that can: `knowledge_write` with the same
 hand-off list, given as `contractPath`, `handoffPath`, `handoffName` and `authorizationRef`.
 
-The writer refuses, in the same run, each row that the gate would refuse and that the writer can
-know. A refused run writes nothing and reports `<n> outcomes planned before refusal; nothing was
-written`. The writer undoes a write that fails part-way; when it cannot undo it completely, its
-refusal says `write failed; rollback incomplete or unverifiable`.
+The writer validates the hand-off's shape and vocabulary fail-fast before resolving a leaf's
+worklist or reading the derived index, and refuses, in the same run, each row that the gate would
+refuse and that the writer can know — including a scoped fail-fast `touched_record` pre-check on
+leaf updates to existing base decision and facet records (excluding `weakness` records, new
+records, `handoff:` handles, and `raise` marks). A refused run writes no memory file and reports
+`<n> outcomes planned before refusal; nothing was written`. The writer undoes a write that fails
+part-way; when it cannot undo it completely, its refusal says
+`write failed; rollback incomplete or unverifiable`.
 
 The [hand-off list reference](https://github.com/Foxfire1st/agents-remember/blob/main/skills/l-01-agent-lifecycles/templates/curator-handoff-ingestion.md)
 gives every key of a hand-off list. Universal symbol anchoring resolves definitions across any
@@ -524,9 +531,19 @@ case marked `.skip`, `.todo`, `.skipIf`, `.runIf` or `.fails`, on the case or on
 suite, and names the modifier. An entry attaches to a
 record that the same list authors by writing `handoff:<entry id>` where an ID is expected.
 `replace_evidence: true` replaces the stored hand-off evidence of a record that the task authored;
-without it, new evidence is added to the old. A `still_rejected` row can carry `repoint` to move a
-`reconsider_on` link that raised the item, and whose code the task removed, to the place where
-that code lives. The writer records the target before and after and refuses `repoint` on a `raise` row.
+without it, new evidence is added to the old. On planned and written runs, the inline
+`evidenceSummary` carries actionable `missingSamples` and `nextAction` cues for `needs_facet`
+(including class-level test references) and `unresolvable` entries, while bare test-file prose
+mentions are suppressed once `proofs[]` records a proof in that file. Existing dependent updates
+accept `fields.stands_on_patch` (`{"keep_unchanged": true, "add"?, "remove"?, "update"?}`, mutually
+exclusive with `stands_on`) to re-capture every kept, added, and updated target live at candidate
+code `C` with base-validated idempotent reruns. Existing `invariant` and `family` updates accept
+explicit `"keep": [...]` in `records[]` and `entries[]` (mutually exclusive with re-supplying a
+kept field; refusing unkeepable identity, lifecycle, or writer-owned fields, silent omission of
+stored non-empty base fields, and retired records without explicit `status`). A `still_rejected`
+row can carry `repoint` to move a `reconsider_on` link that raised the item, and whose code the
+task removed, to the place where that code lives. The writer records the target before and after
+and refuses `repoint` on a `raise` row.
 
 Before a producer, the Worker or the Reviewer who writes a hand-off list, sends the list to the
 Curator, `agents-remember handoff-check` checks its shape and

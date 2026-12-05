@@ -18,6 +18,7 @@ _MAX_INLINE_SIDECAR_ROWS: Final = 25
 _MAX_INLINE_OBLIGATION_ROWS: Final = 25
 _MAX_INLINE_JUDGMENT_REFS: Final = 12
 _MAX_INLINE_JUDGMENT_ANCHORS: Final = 25
+_MAX_INLINE_UNRESOLVABLE_LINKS: Final = 8
 
 
 def render_obligations_markdown(bundle: Mapping[str, Any]) -> list[str]:
@@ -412,31 +413,70 @@ def _deferral_bullet(severity: str, one: Mapping[str, Any]) -> str:
     return "- " + " | ".join(parts)
 
 
-def _dependents_section(
-    touched: Sequence[Mapping[str, Any]],
-    unrelated_stale: int,
-    unverifiable: int,
-) -> list[str]:
-    if not touched and unrelated_stale == 0 and unverifiable == 0:
-        return []
-    lines = ["### Touched stale dependents", ""]
-    for one in touched[:_MAX_INLINE_OBLIGATION_ROWS]:
-        by_str = ",".join(str(x) for x in one.get("touchedBy") or ()) or "stands_on"
-        moved_names = [
-            f"`{m.get('path') or m.get('id') or '(unknown)'}`"
-            for m in _records(one.get("touchedMovedLinks"))
-        ]
-        moved_str = ", ".join(moved_names) if moved_names else "(own document changed)"
-        other_cnt = int(one.get("otherMovedLinkCount", 0) or 0)
-        other_part = f" (+{other_cnt} other moved links)" if other_cnt > 0 else ""
-        dfr_ids = [str(x) for x in one.get("deferralIds") or ()]
-        dfr_part = f" [deferred: {', '.join(dfr_ids)}]" if dfr_ids else ""
-        lines.append(
-            f"- `{one.get('recordId')}` r{one.get('revision')} (`{one.get('document')}`) "
-            f"[{by_str}]{dfr_part} | record `{one.get('recordPath')}` | "
-            f"moved: {moved_str}{other_part}"
-        )
-    extra = len(touched) - _MAX_INLINE_OBLIGATION_ROWS
+def _format_locator(locator: Any) -> str:
+    loc = _mapping(locator)
+    if not loc:
+        return locator.strip() if isinstance(locator, str) and locator.strip() else "unknown"
+    kind = str(loc.get("kind") or "")
+    if kind == "symbol":
+        return f"symbol:{loc.get('name') or ''}"
+    if kind == "line_range":
+        return f"line_range:{loc.get('start')}-{loc.get('end')}"
+    return kind or "unknown"
+
+
+def _format_unresolvable_target(link: Mapping[str, Any]) -> str:
+    kind = str(link.get("kind") or "")
+    target = str(link.get("path") or link.get("id") or "(unknown)")
+    if kind == "anchor":
+        return f"anchor:{target}@{_format_locator(link.get('locator'))}"
+    prefix = kind if kind else "link"
+    return f"{prefix}:{target}"
+
+
+def _format_unresolvable_link(link: Mapping[str, Any]) -> str:
+    label = _format_unresolvable_target(link)
+    raw_reason = link.get("reason") or link.get("state") or "unresolvable"
+    reason = " ".join(str(raw_reason).split())
+    return f"`{label}` ({reason})"
+
+
+def _unresolvable_links_line(one: Mapping[str, Any]) -> str | None:
+    links = _records(one.get("unresolvableLinks"))
+    if not links:
+        return None
+    shown = ", ".join(
+        _format_unresolvable_link(link) for link in links[:_MAX_INLINE_UNRESOLVABLE_LINKS]
+    )
+    extra = len(links) - _MAX_INLINE_UNRESOLVABLE_LINKS
+    suffix = f" (+{extra} more in JSON)" if extra > 0 else ""
+    return f"  - Unresolvable at C (remove or update): {shown}{suffix}"
+
+
+def _dependent_moved_label(one: Mapping[str, Any]) -> str:
+    moved_names = [
+        f"`{m.get('path') or m.get('id') or '(unknown)'}`"
+        for m in _records(one.get("touchedMovedLinks"))
+    ]
+    return ", ".join(moved_names) if moved_names else "(own document changed)"
+
+
+def _dependent_bullet(one: Mapping[str, Any]) -> str:
+    by_str = ",".join(str(x) for x in one.get("touchedBy") or ()) or "stands_on"
+    moved_str = _dependent_moved_label(one)
+    other_cnt = int(one.get("otherMovedLinkCount", 0) or 0)
+    other_part = f" (+{other_cnt} other moved links)" if other_cnt > 0 else ""
+    dfr_ids = [str(x) for x in one.get("deferralIds") or ()]
+    dfr_part = f" [deferred: {', '.join(dfr_ids)}]" if dfr_ids else ""
+    return (
+        f"- `{one.get('recordId')}` r{one.get('revision')} (`{one.get('document')}`) "
+        f"[{by_str}]{dfr_part} | record `{one.get('recordPath')}` | "
+        f"moved: {moved_str}{other_part}"
+    )
+
+
+def _dependents_footer_lines(extra: int, unrelated_stale: int, unverifiable: int) -> list[str]:
+    lines: list[str] = []
     if extra > 0:
         lines.append(f"- (+{extra} more in `curation-bundle.json`)")
     if unrelated_stale > 0:
@@ -446,6 +486,34 @@ def _dependents_section(
         )
     if unverifiable > 0:
         lines.append(f"- Unverifiable dependents: {unverifiable}.")
+    return lines
+
+
+def _dependents_section(
+    touched: Sequence[Mapping[str, Any]],
+    unrelated_stale: int,
+    unverifiable: int,
+) -> list[str]:
+    if not touched and unrelated_stale == 0 and unverifiable == 0:
+        return []
+    lines = ["### Touched stale dependents", ""]
+    if touched:
+        lines.extend(
+            [
+                "Full `standsOnTargets` for `stands_on_patch` live in the bundle `report` JSON "
+                "(`obligations.touchedStaleDependents`).",
+                "",
+            ]
+        )
+    for one in touched[:_MAX_INLINE_OBLIGATION_ROWS]:
+        lines.append(_dependent_bullet(one))
+        if unresolvable_line := _unresolvable_links_line(one):
+            lines.append(unresolvable_line)
+    lines.extend(
+        _dependents_footer_lines(
+            len(touched) - _MAX_INLINE_OBLIGATION_ROWS, unrelated_stale, unverifiable
+        )
+    )
     return [*lines, ""]
 
 

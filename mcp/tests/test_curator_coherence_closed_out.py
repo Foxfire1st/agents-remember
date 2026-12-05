@@ -165,6 +165,7 @@ def test_status_and_validate_answer_closed_out_after_the_closeout(
     )
     answer = _action(contract, action)
     assert answer["state"] == "closed-out"
+    assert "closeoutReady" not in answer
     assert answer["codeCommit"] == contract.code_commit
     assert answer["memoryContentCommit"] == contract.memory_content_commit
     assert answer["recordDigest"] == digest
@@ -180,6 +181,7 @@ def test_status_before_the_closeout_is_not_closed_out(
     contract = _published(open_external_contract_fixture(tmp_path))
     answer = _action(contract, action)
     assert answer["state"] in {"current", "valid"}
+    assert answer["closeoutReady"] is True
     assert "codeCommit" not in answer
     assert "memoryContentCommit" not in answer
 
@@ -189,4 +191,6 @@ def test_a_completed_closeout_without_a_record_answers_absent(tmp_path: Path) ->
 
     contract = _closed(_published(open_external_contract_fixture(tmp_path)))
     curator_coherence_paths(contract).canonical.unlink()
-    assert _action(contract, "status")["state"] == "absent"
+    answer = _action(contract, "status")
+    assert answer["state"] == "absent"
+    assert "closeoutReady" not in answer

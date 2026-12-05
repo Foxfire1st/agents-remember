@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import subprocess
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
@@ -41,11 +41,21 @@ from agents_remember.application.knowledge_gate.gate import (
     GateTrees,
 )
 from agents_remember.application.knowledge_gate.predicates import GateContext
-from agents_remember.application.knowledge_reader.marks import DependentRead, dependent_movement
+from agents_remember.application.knowledge_reader.marks import (
+    FILE_GONE_REASON,
+    MISSING_RECORD_PREFIX,
+    DependentRead,
+    dependent_movement,
+)
 from agents_remember.application.knowledge_worklist.code import CodeReadError, CodeTrees
 from agents_remember.application.knowledge_worklist.knowledge import KnowledgeSide
 from agents_remember.application.knowledge_worklist.registry import ITEM_KINDS
-from agents_remember.models.knowledge_files.records import DependentDeferral, DependentRecord
+from agents_remember.models.knowledge_files.records import (
+    DependentDeferral,
+    DependentLink,
+    DependentRecord,
+    KnowledgeRecord,
+)
 
 from .diff_reader import CurationBundleUnreadable
 from .obligations_references import (
@@ -265,43 +275,53 @@ def _non_core_worklist_items(
         kind = str(raw.get("kind") or "")
         if not kind or kind in CORE_PROJECTED_KINDS:
             continue
-        facts = _mapping(raw.get("facts"))
-        subject = str(raw.get("subject") or "")
-        record_path = _record_path_for_item(kind, subject, facts, base, candidate)
         counts[kind] += 1
-        kind_spec = ITEM_KINDS.get(kind)
-        default_advisory = kind_spec.advisory if kind_spec is not None else False
-        projected.append(
-            {
-                "worklistItemId": raw.get("id"),
-                "kind": kind,
-                "subject": subject,
-                "advisory": bool(raw.get("advisory", default_advisory)),
-                "planning": raw.get("planning"),
-                "satisfiedBy": raw.get("satisfiedBy"),
-                "recordPath": record_path,
-                "action": _WORKLIST_ACTION_CUES.get(kind, _DEFAULT_ACTION_CUE),
-                "facts": dict(facts),
-            }
-        )
+        projected.append(_project_worklist_item(raw, kind, base, candidate))
     return projected, {kind: counts[kind] for kind in sorted(counts)}
 
 
-def _record_path_for_item(
+def _project_worklist_item(
+    raw: Mapping[str, Any],
+    kind: str,
+    base: KnowledgeSide,
+    candidate: KnowledgeSide,
+) -> dict[str, Any]:
+    facts = _mapping(raw.get("facts"))
+    subject = str(raw.get("subject") or "")
+    record_path, record = _record_for_item(kind, subject, facts, base, candidate)
+    kind_spec = ITEM_KINDS.get(kind)
+    default_advisory = kind_spec.advisory if kind_spec is not None else False
+    item: dict[str, Any] = {
+        "worklistItemId": raw.get("id"),
+        "kind": kind,
+        "subject": subject,
+        "advisory": bool(raw.get("advisory", default_advisory)),
+        "planning": raw.get("planning"),
+        "satisfiedBy": raw.get("satisfiedBy"),
+        "recordPath": record_path,
+        "action": _WORKLIST_ACTION_CUES.get(kind, _DEFAULT_ACTION_CUE),
+        "facts": dict(facts),
+    }
+    if kind == "changed_document" and isinstance(record, DependentRecord):
+        item["standsOnTargets"] = _stands_on_targets(record)
+    return item
+
+
+def _record_for_item(
     kind: str,
     subject: str,
     facts: Mapping[str, Any],
     base: KnowledgeSide,
     candidate: KnowledgeSide,
-) -> str | None:
+) -> tuple[str | None, KnowledgeRecord | None]:
     record_id = _record_id_for_item(kind, subject, facts)
     if not record_id:
-        return None
+        return None, None
     for side in (candidate, base):
         indexed = side.parsed.records.get(record_id)
         if indexed is not None:
-            return indexed.path
-    return None
+            return indexed.path, indexed.record
+    return None, None
 
 
 _FACT_RECORD_KEYS: Final[Mapping[str, str]] = {
@@ -458,17 +478,61 @@ def _worklist_change_sets(
     return _WorklistChangeSets(changed_paths, changed_record_ids, changed_doc_subjects)
 
 
+def _stands_on_target(link: DependentLink) -> dict[str, Any]:
+    if link.kind == "file":
+        target: dict[str, Any] = {"kind": "file", "path": link.path}
+    elif link.kind == "anchor":
+        target = {
+            "kind": "anchor",
+            "anchor": {
+                "path": link.anchor.path,
+                "locator": link.anchor.locator.to_document(),
+            },
+        }
+    else:
+        target = {"kind": "record", "id": link.id}
+    if link.heading is not None:
+        target["heading"] = link.heading
+    return target
+
+
+def _stands_on_targets(record: DependentRecord) -> list[dict[str, Any]]:
+    """Compact target identities for ``stands_on_patch`` without blobs, content, or revisions."""
+
+    return [_stands_on_target(link) for link in record.stands_on]
+
+
+def _partition_moved_links(
+    record: DependentRecord,
+    moved_links: Sequence[Mapping[str, Any]],
+    changes: _WorklistChangeSets,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    touched: list[dict[str, Any]] = []
+    unresolvable: list[dict[str, Any]] = []
+    other_count = 0
+    for moved in moved_links:
+        is_touched = _is_touched_moved_link(
+            moved, record, changes.changed_paths, changes.changed_record_ids
+        )
+        is_unresolvable = _is_unresolvable_moved_link(moved, record)
+        if is_touched:
+            touched.append(_compact_moved_link(moved, record))
+        if is_unresolvable:
+            unresolvable.append(_compact_unresolvable_link(moved, record))
+        if not is_touched and not is_unresolvable:
+            other_count += 1
+    return touched, unresolvable, other_count
+
+
 def _touched_dependent_entry(
     record: DependentRecord,
     record_path: str,
     moved_links: list[dict[str, Any]],
     changes: _WorklistChangeSets,
 ) -> dict[str, Any] | None:
-    touched_links = [
-        _compact_moved_link(moved, record)
-        for moved in moved_links
-        if _is_touched_moved_link(moved, record, changes.changed_paths, changes.changed_record_ids)
-    ]
+    touched_links, unresolvable_links, other_moved_count = _partition_moved_links(
+        record, moved_links, changes
+    )
     doc_touched = record.document in changes.changed_paths
     if not touched_links and not doc_touched:
         return None
@@ -490,7 +554,9 @@ def _touched_dependent_entry(
         "touchedBy": touched_by,
         "inChangedDocumentWorklist": record.id in changes.changed_doc_subjects,
         "touchedMovedLinks": touched_links,
-        "otherMovedLinkCount": len(moved_links) - len(touched_links),
+        "unresolvableLinks": unresolvable_links,
+        "otherMovedLinkCount": other_moved_count,
+        "standsOnTargets": _stands_on_targets(record),
     }
 
 
@@ -532,6 +598,53 @@ def _dependents(
     return touched, unrelated_stale, unverifiable
 
 
+def _valid_moved_position(moved: Mapping[str, Any], record: DependentRecord) -> int | None:
+    position = moved.get("position")
+    if (
+        isinstance(position, int)
+        and not isinstance(position, bool)
+        and 1 <= position <= len(record.stands_on)
+    ):
+        return position
+    return None
+
+
+def _is_unresolvable_moved_link(moved: Mapping[str, Any], record: DependentRecord) -> bool:
+    if _valid_moved_position(moved, record) is None:
+        return False
+    if moved.get("state") == "unverifiable":
+        return True
+    kind = moved.get("kind")
+    if kind == "anchor":
+        return moved.get("observedContent") is None
+    if kind == "file":
+        return moved.get("reason") == FILE_GONE_REASON
+    if kind == "record":
+        return str(moved.get("reason") or "").startswith(MISSING_RECORD_PREFIX)
+    return False
+
+
+def _compact_unresolvable_link(moved: Mapping[str, Any], record: DependentRecord) -> dict[str, Any]:
+    position = int(moved["position"])
+    link = record.stands_on[position - 1]
+    entry: dict[str, Any] = {
+        "position": position,
+        "kind": link.kind,
+        "state": moved.get("state"),
+    }
+    if link.kind == "file":
+        entry["path"] = link.path
+    elif link.kind == "anchor":
+        entry["path"] = link.anchor.path
+        entry["locator"] = link.anchor.locator.to_document()
+    else:
+        entry["id"] = link.id
+    entry["heading"] = link.heading
+    if moved.get("reason") is not None:
+        entry["reason"] = moved["reason"]
+    return entry
+
+
 def _is_touched_moved_link(
     moved: Mapping[str, Any],
     record: DependentRecord,
@@ -540,8 +653,8 @@ def _is_touched_moved_link(
 ) -> bool:
     if moved.get("state") != "stale":
         return False
-    position = moved.get("position")
-    if not isinstance(position, int) or not (1 <= position <= len(record.stands_on)):
+    position = _valid_moved_position(moved, record)
+    if position is None:
         return False
     link = record.stands_on[position - 1]
     if link.kind == "file":
