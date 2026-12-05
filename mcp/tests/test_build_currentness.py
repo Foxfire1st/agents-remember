@@ -106,6 +106,27 @@ def test_changed_python_is_stale_after_the_cache_expires_with_immutable_loaded_i
     assert build.source_digest == original.loadedDigest
 
 
+def test_a_refreshed_reading_sees_a_change_inside_the_digest_cache_window(world):
+    """A recovery path cannot wait out the 30-second cache while the files already differ.
+
+    An ordinary call keeps answering from its cached reading, so the reading that must decide
+    a mixed-version import failure asks for a fresh comparison and sees the change at once.
+    """
+    config, package, build = world
+    current = currentness.build_currentness(config)
+    assert current is not None and current.state == "current"
+    (package / "__init__.py").write_text("value = 'B'\n")
+    cached = currentness.build_currentness(config)
+    assert cached is not None and cached.state == "current"
+    refreshed = currentness.inspect_build(build, refresh=True)
+    assert refreshed.state == "stale"
+    assert refreshed.loadedDigest == build.source_digest
+    assert refreshed.installedDigest == runtime_source_digest(package)
+    # The fresh comparison replaces the cached reading rather than only bypassing it.
+    repeated = currentness.build_currentness(config)
+    assert repeated is not None and repeated.state == "stale"
+
+
 def test_markdown_does_not_change_python_digest_but_python_addition_and_removal_do(world):
     config, package, build = world
     (package / "role.md").write_text("new operation\n")

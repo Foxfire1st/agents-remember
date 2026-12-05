@@ -28,7 +28,12 @@ from agents_remember.application.tool_progress import (
     report_tool_progress,
 )
 
-from .build_staleness import is_stale_build_write, stale_build_refusal
+from .build_staleness import (
+    is_stale_build_write,
+    stale_build_import_refusal_if_stale,
+    stale_build_refusal,
+)
+from .registration.lazy import LazyToolLookupError
 from .thread_workers import run_in_detached_request_thread, run_in_request_thread
 from .tool_results import (
     StructuredOutputSpec,
@@ -90,17 +95,29 @@ def wrap_registered_tool(
     @functools.wraps(fn)
     async def wrapper(*args: Any, **kwargs: Any) -> CallToolResult | InputRequiredResult:
         admitted = admitted_arguments(kwargs)
-        if (reading := current_tool_build_currentness()) is not None and is_stale_build_write(
-            policy.tool_name, admitted
-        ):
+        try:
+            if (reading := current_tool_build_currentness()) is not None and is_stale_build_write(
+                policy.tool_name, admitted
+            ):
+                refused = await run_in_detached_request_thread(
+                    stale_build_refusal, policy.tool_name, reading
+                )
+                return build_early_refusal_result(refused)
+            if fn_is_async:
+                raw = await fn(*args, **kwargs)
+            else:
+                raw = await _run_sync_call(policy, admitted, partial(fn, *args, **kwargs))
+        except (ImportError, LazyToolLookupError) as error:
+            # Lazy loading against newer files on disk fails here rather than in the handler:
+            # the publication check loads its owner, and a handler imports its own payload
+            # builders. Answer as a stale build only when the files now prove it stale, and
+            # re-raise any other import or lookup failure unmodified.
             refused = await run_in_detached_request_thread(
-                stale_build_refusal, policy.tool_name, reading
+                stale_build_import_refusal_if_stale, policy.tool_name, error
             )
+            if refused is None:
+                raise
             return build_early_refusal_result(refused)
-        if fn_is_async:
-            raw = await fn(*args, **kwargs)
-        else:
-            raw = await _run_sync_call(policy, admitted, partial(fn, *args, **kwargs))
         return build_call_tool_result(policy.output_spec, raw)
 
     return wrapper

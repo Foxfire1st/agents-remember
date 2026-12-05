@@ -225,10 +225,14 @@ class AgentsRememberMCP(MCPServer[Any]):
                         name, arguments, context, progress=progress
                     )
         finally:
-            from agents_remember.serving import heap_diag  # noqa: PLC0415
+            # The arena trim is post-call cleanup: a tree whose heap module moved or changed
+            # must not fail the call that has already been answered.
+            with suppress(ImportError):
+                from agents_remember.serving import heap_diag  # noqa: PLC0415
 
-            # The arena walk can block, so run it off the event loop after the call scopes unwind.
-            await run_in_request_thread(heap_diag.trim_malloc)
+                # The arena walk can block, so run it off the event loop after the call scopes
+                # unwind.
+                await run_in_request_thread(heap_diag.trim_malloc)
 
     async def _execute_tool_call(
         self,
