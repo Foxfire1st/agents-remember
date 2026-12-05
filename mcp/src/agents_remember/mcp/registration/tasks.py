@@ -25,7 +25,7 @@ def _register_closeout_queue_tools(server: MCPServer[Any], config: McpRuntimeCon
 def _register_curator_coherence_tools(server: MCPServer[Any], config: McpRuntimeConfig) -> None:
     @server.tool()
     def curator_coherence(request: CuratorCoherenceRequest) -> dict[str, Any]:
-        """Prepare, publish, inspect, or validate one leaf's curator-coherence authority. Publish requires semantic_requirement_revision, delivery_attempt, expected_predecessor_digest, expected_code_candidate_tree, expected_memory_candidate_tree, expected_task_topology_fingerprint, expected_task_intent, expected_attestation_sha256, caller, and judgments or judgments_file. Docs: docs/tool-details.md."""
+        """Prepare, publish, inspect, or validate one leaf's curator-coherence authority. Publish requires semantic_requirement_revision, delivery_attempt, caller, judgments or judgments_file, and either expected_prepared_binding_digest (from prepare) or expected_predecessor_digest, expected_code_candidate_tree, expected_memory_candidate_tree, expected_task_topology_fingerprint, expected_task_intent, expected_attestation_sha256. Docs: docs/tool-details.md."""
         return tools.curator_coherence_payload(config, request)
 
 

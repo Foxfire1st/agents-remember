@@ -40,7 +40,10 @@ from agents_remember.application.knowledge_writer.code_anchors import (
 from agents_remember.application.knowledge_writer.family_rows import reached_family_facts
 from agents_remember.application.knowledge_writer.file_publication import PublicationError
 from agents_remember.application.knowledge_writer.handoff import Problem, read_handoff
-from agents_remember.application.knowledge_writer.history_check import owner_history_problems
+from agents_remember.application.knowledge_writer.history_check import (
+    owner_history_problems,
+    touched_record_history_problems,
+)
 from agents_remember.application.knowledge_writer.memory_state import MemoryState, Owner
 from agents_remember.application.knowledge_writer.reconsideration import (
     OpenQuestions,
@@ -179,11 +182,15 @@ def write_knowledge(request: WriteRequest, *, code: CodeSnapshot | None = None) 
     carried = carry_entries(state, snapshot, request.owner)
     history_problems = owner_history_problems(state, request.owner)
     rendered, render_problems = _render(state.changed_documents())
+    touched_problems, touched_notes = touched_record_history_problems(
+        state, request.owner, rendered, document.records
+    )
     problems = [
         *problems,
         *authoring.problems,
         *history_problems,
         *render_problems,
+        *touched_problems,
         *worklist_problems(authoring, document, request.worklist),
     ]
     report = replace(
@@ -195,7 +202,7 @@ def write_knowledge(request: WriteRequest, *, code: CodeSnapshot | None = None) 
         rows=tuple(authoring.rows),
         evidence=tuple(authoring.evidence),
         rulings=tuple(entry.entry_id for entry in document.rulings),
-        notes=tuple(authoring.notes),
+        notes=(*authoring.notes, *touched_notes),
         carried=carried,
         requirements=requirement_endpoints(
             state, authoring.records, request.coordination_root, previous_links

@@ -10,16 +10,25 @@ whose OWN title is computed pairs with nothing.
 
 from __future__ import annotations
 
+import ast
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from agents_remember.application.knowledge_writer.code_anchors import AnchorResolutionError
-from agents_remember.application.knowledge_writer.handoff import TestRangeReference
+from agents_remember.application.knowledge_writer.handoff import (
+    EntryRequest,
+    TestFileMention,
+    TestRangeReference,
+    TestReference,
+)
+from agents_remember.application.knowledge_writer.report import CitedTest
 from agents_remember.errors import GrammarUnavailableError
 from agents_remember.memory_quality.style.citations import grammars
 
-__all__ = ["CaseProof", "proven_tests", "range_proof"]
+CLASS_TEST_DETAIL = "names a class, not a test method"
+
+__all__ = ["CLASS_TEST_DETAIL", "CaseProof", "cited_test", "proven_tests", "range_proof"]
 
 
 @dataclass(frozen=True)
@@ -97,3 +106,72 @@ def proven_tests(
         for test in paired:
             proven.setdefault(test, outcome)
     return proven
+
+
+def _python_class_names(code: Any, path: str) -> frozenset[str]:
+    """Qualified names of ``class`` definitions in a Python source blob at C."""
+
+    if not path.endswith(".py"):
+        return frozenset()
+    try:
+        tree = ast.parse(code.blob_bytes(path))
+    except (AnchorResolutionError, SyntaxError, UnicodeDecodeError, ValueError):
+        return frozenset()
+    names: set[str] = set()
+
+    def walk(node: ast.AST, prefix: tuple[str, ...]) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.ClassDef):
+                qual = (*prefix, child.name)
+                names.add(".".join(qual))
+                walk(child, qual)
+            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                walk(child, (*prefix, child.name))
+            else:
+                walk(child, prefix)
+
+    walk(tree, ())
+    return frozenset(names)
+
+
+def cited_test(
+    code: Any,
+    entry: EntryRequest,
+    test: TestReference | TestFileMention,
+    proven: Mapping[Any, str],
+) -> CitedTest | None:
+    """What became of one test the evidence names: proved, awaiting a facet, or unresolvable."""
+
+    if isinstance(test, TestFileMention):
+        # A bare test-file prose mention is covered once this entry wrote a proof in that file.
+        if any(
+            getattr(proven_ref, "path", None) == test.path and outcome.startswith("proof ")
+            for proven_ref, outcome in proven.items()
+        ):
+            return None
+        return CitedTest(
+            test.spelling,
+            "unresolvable",
+            "the evidence names this test file but no test in it; write "
+            f"'{test.path}::<name>' (or '{test.path} -k <name>') to prepare a proof",
+        )
+    if test in proven:
+        return CitedTest(test.spelling, "proof_written", proven[test])
+    try:
+        code.resolve(test.path, {"kind": "symbol", "name": test.name})
+    except AnchorResolutionError as error:
+        return CitedTest(test.spelling, "unresolvable", str(error))
+    if test.name in _python_class_names(code, test.path):
+        return CitedTest(
+            test.spelling,
+            "needs_facet",
+            f"'{test.spelling}' {CLASS_TEST_DETAIL}; add a 'proofs' item naming "
+            f"'{test.spelling}::<method>' for each proving test method "
+            f"(draft from the statement: {entry.statement[:200]!r})",
+        )
+    return CitedTest(
+        test.spelling,
+        "needs_facet",
+        "the test resolves at C; the curator authors its facet in 'proofs' to record it "
+        f"(draft from the statement: {entry.statement[:200]!r})",
+    )

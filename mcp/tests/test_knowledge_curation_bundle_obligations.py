@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 from typing import Any
 
 import pytest
-from agents_remember.application.knowledge_curation_bundle import builder as bundle_builder
+from agents_remember.application.knowledge_curation_bundle import (
+    builder as bundle_builder,
+)
+from agents_remember.application.knowledge_curation_bundle import (
+    obligations as bundle_obligations,
+)
 from agents_remember.application.knowledge_curation_bundle.diff_reader import (
     CurationBundleUnreadable,
 )
@@ -18,12 +24,18 @@ from agents_remember.application.knowledge_curation_bundle.obligations import (
     obligation_mcp_summary,
 )
 from agents_remember.application.knowledge_curation_bundle.render_md import (
+    TARGET_SINGLE_READ_MD_BYTES,
+    formatted_read_bytes,
     render_curation_bundle_markdown,
+)
+from agents_remember.application.knowledge_curation_bundle.render_obligations_md import (
+    render_obligations_markdown,
 )
 from agents_remember.application.knowledge_curation_bundle.view import (
     BundleRequest,
     build_for_request,
 )
+from agents_remember.application.knowledge_currentness.observe import OpenedCodeTree
 from agents_remember.application.knowledge_reader import marks
 from agents_remember.kernel.canonical_json import prefixed_sha256_digest
 from agents_remember.kernel.git_command import run_git
@@ -35,6 +47,7 @@ from agents_remember.memory_quality.reference_anchors import (
 from agents_remember.models.knowledge_files import canonical_text
 from agents_remember.models.knowledge_files.anchor_content import content_identity, range_bytes
 from agents_remember.models.knowledge_files.documents import LAYOUT_MARKER_PATH
+from agents_remember.models.knowledge_files.records import DependentRecord
 from test_knowledge_curation_bundle import World
 from test_knowledge_worklist import ORIGIN
 from test_knowledge_worklist import _init as init_repository
@@ -53,6 +66,48 @@ def _blob(repo: Path, rev: str, path: str) -> str:
     return run_git(repo, ["rev-parse", f"{rev}:{path}"]).stdout.strip()
 
 
+def _dependent_json(
+    record_id: str,
+    document: str,
+    stands_on: list[dict[str, Any]],
+    commit: str,
+    **extra: Any,
+) -> str:
+    statement = extra.pop("statement", "Confirmed at base.")
+    payload: dict[str, Any] = {
+        "schema": "ar-dependent/v1",
+        "id": record_id,
+        "revision": extra.pop("revision", 1),
+        "document": document,
+        "stands_on": stands_on,
+        "confirmed": {
+            "task": "260101-OLD-L1",
+            "role": "curator",
+            "commit": commit,
+            "statement": statement,
+        },
+        "origin": ORIGIN,
+        **extra,
+    }
+    return canonical_text(payload)
+
+
+def _anchor_link(
+    path: str,
+    locator: dict[str, Any],
+    blob: str,
+    content: str,
+    heading: str | None = None,
+) -> dict[str, Any]:
+    link: dict[str, Any] = {
+        "kind": "anchor",
+        "anchor": {"path": path, "locator": locator, "blob": blob, "content": content},
+    }
+    if heading is not None:
+        link["heading"] = heading
+    return link
+
+
 def test_obligations_surfaces_all_10_non_core_worklist_kinds_and_preserves_1_to_1(
     tmp_path: Path,
 ) -> None:
@@ -67,21 +122,11 @@ def test_obligations_surfaces_all_10_non_core_worklist_kinds_and_preserves_1_to_
     mem_base = world.memory_commit(
         {
             LAYOUT_MARKER_PATH: _LAYOUT,
-            "knowledge/dependents/DPD-AAAAAA-doc.json": canonical_text(
-                {
-                    "schema": "ar-dependent/v1",
-                    "id": "DPD-AAAAAA",
-                    "revision": 1,
-                    "document": "docs/d.md",
-                    "stands_on": [{"kind": "file", "path": "pkg/a.py", "blob": a_blob}],
-                    "confirmed": {
-                        "task": "260101-OLD-L1",
-                        "role": "curator",
-                        "commit": base_commit,
-                        "statement": "Confirmed at base.",
-                    },
-                    "origin": ORIGIN,
-                }
+            "knowledge/dependents/DPD-AAAAAA-doc.json": _dependent_json(
+                "DPD-AAAAAA",
+                "docs/d.md",
+                [{"kind": "file", "path": "pkg/a.py", "blob": a_blob}],
+                base_commit,
             ),
         },
         base_commit,
@@ -302,37 +347,20 @@ def _dirty_r198_1_fixture(tmp_path: Path) -> tuple[World, str, str]:
             f"onboarding/{src_a}.md": b"# a.py\n- keep [1]\n- change [2]\n",
             f"onboarding/{src_b}.json": sidecar_b,
             f"onboarding/{src_b}.md": b"# b.py\n- shifted [1]\n",
-            "knowledge/dependents/DPD-AAA111-touched.json": canonical_text(
-                {
-                    "schema": "ar-dependent/v1",
-                    "id": "DPD-AAA111",
-                    "revision": 2,
-                    "document": "docs/touched.md",
-                    "stands_on": [{"kind": "file", "path": src_a, "blob": a_blob}],
-                    "confirmed": {
-                        "task": "260101-OLD-L1",
-                        "role": "curator",
-                        "commit": base_commit_2,
-                        "statement": "Confirmed.",
-                    },
-                    "origin": ORIGIN,
-                }
+            "knowledge/dependents/DPD-AAA111-touched.json": _dependent_json(
+                "DPD-AAA111",
+                "docs/touched.md",
+                [{"kind": "file", "path": src_a, "blob": a_blob}],
+                base_commit_2,
+                revision=2,
+                statement="Confirmed.",
             ),
-            "knowledge/dependents/DPD-BBB222-unrelated.json": canonical_text(
-                {
-                    "schema": "ar-dependent/v1",
-                    "id": "DPD-BBB222",
-                    "revision": 1,
-                    "document": "docs/unrelated.md",
-                    "stands_on": [{"kind": "file", "path": src_u, "blob": u_old_blob}],
-                    "confirmed": {
-                        "task": "260101-OLD-L1",
-                        "role": "curator",
-                        "commit": base_commit,
-                        "statement": "Confirmed earlier.",
-                    },
-                    "origin": ORIGIN,
-                }
+            "knowledge/dependents/DPD-BBB222-unrelated.json": _dependent_json(
+                "DPD-BBB222",
+                "docs/unrelated.md",
+                [{"kind": "file", "path": src_u, "blob": u_old_blob}],
+                base_commit,
+                statement="Confirmed earlier.",
             ),
         },
         base_commit_2,
@@ -447,33 +475,24 @@ def test_obligations_surfaces_due_file_deferral_on_dirty_worktree(tmp_path: Path
     mem_base = world.memory_commit(
         {
             LAYOUT_MARKER_PATH: _LAYOUT,
-            "knowledge/dependents/DPD-DFR001-doc.json": canonical_text(
-                {
-                    "schema": "ar-dependent/v1",
-                    "id": "DPD-DFR001",
-                    "revision": 1,
-                    "document": "docs/d.md",
-                    "stands_on": [{"kind": "file", "path": watched, "blob": watched_blob}],
-                    "confirmed": {
-                        "task": "260101-OLD-L1",
-                        "role": "curator",
-                        "commit": base_commit,
-                        "statement": "Confirmed.",
-                    },
-                    "origin": ORIGIN,
-                    "deferrals": [
-                        {
-                            "id": "DFR-AAA111",
-                            "owner": "curator",
-                            "passage": "Watched file section",
-                            "reason": "Wait until watched.py updates",
-                            "createdAt": "2026-11-20T10:00:00Z",
-                            "createdByLeaf": "260101-OLD-L1",
-                            "condition": {"file": watched},
-                            "fileBlob": watched_blob,
-                        }
-                    ],
-                }
+            "knowledge/dependents/DPD-DFR001-doc.json": _dependent_json(
+                "DPD-DFR001",
+                "docs/d.md",
+                [{"kind": "file", "path": watched, "blob": watched_blob}],
+                base_commit,
+                statement="Confirmed.",
+                deferrals=[
+                    {
+                        "id": "DFR-AAA111",
+                        "owner": "curator",
+                        "passage": "Watched file section",
+                        "reason": "Wait until watched.py updates",
+                        "createdAt": "2026-11-20T10:00:00Z",
+                        "createdByLeaf": "260101-OLD-L1",
+                        "condition": {"file": watched},
+                        "fileBlob": watched_blob,
+                    }
+                ],
             ),
         },
         base_commit,
@@ -615,3 +634,440 @@ def test_obligations_failure_degrades_cleanly_while_preserving_core_bundle(
         assert str(exc) in mcp_sum["incompleteReason"]
         assert "## Obligations" in degraded.markdown
         assert "**Obligations projection incomplete:**" in degraded.markdown
+
+
+_FORBIDDEN_TARGET_KEYS = frozenset({"blob", "content", "revision", "recordedBlob", "observedBlob"})
+
+
+def _collect_dict_keys(value: Any) -> set[str]:
+    if isinstance(value, dict):
+        keys = set(value)
+        for nested in value.values():
+            keys.update(_collect_dict_keys(nested))
+        return keys
+    if isinstance(value, list):
+        keys: set[str] = set()
+        for item in value:
+            keys.update(_collect_dict_keys(item))
+        return keys
+    return set()
+
+
+def _strip_stands_on_targets(bundle: dict[str, Any]) -> dict[str, Any]:
+    stripped = copy.deepcopy(bundle)
+    ob = stripped["obligations"]
+    for entry in ob["touchedStaleDependents"]:
+        entry.pop("standsOnTargets", None)
+    for item in ob["worklistItems"]:
+        item.pop("standsOnTargets", None)
+    return stripped
+
+
+def test_obligations_emits_compact_stands_on_targets_in_json_only(tmp_path: Path) -> None:
+    """Stale and non-stale changed_document dependents emit compact standsOnTargets in JSON only."""
+    world = _fresh_world(tmp_path)
+    a_v1 = "def keep():\n    return 1\n"
+    b_v1 = "def stable():\n    return 2\n"
+    base_commit = world.code_commit(
+        {
+            "pkg/a.py": a_v1,
+            "pkg/b.py": b_v1,
+            "docs/stale.md": "# Stale doc\n",
+            "docs/fresh.md": "# Fresh doc\n",
+        }
+    )
+    a_blob = _blob(world.code, base_commit, "pkg/a.py")
+    b_blob = _blob(world.code, base_commit, "pkg/b.py")
+    a_content = content_identity(range_bytes(a_v1.encode("utf-8"), 1, 2))
+    b_content = content_identity(range_bytes(b_v1.encode("utf-8"), 1, 2))
+    cand_commit = world.code_commit(
+        {"pkg/a.py": "def keep():\n    return 99\n", "docs/fresh.md": "# Fresh doc v2\n"}
+    )
+    mem_base = world.memory_commit(
+        {
+            LAYOUT_MARKER_PATH: _LAYOUT,
+            "knowledge/invariants/INV-AAA001-sample.json": canonical_text(
+                {
+                    "schema": "ar-invariant/v1",
+                    "id": "INV-AAA001",
+                    "revision": 1,
+                    "title": "Sample invariant",
+                    "statement": "Sample guarantee.",
+                    "applicability": "Applies to pkg.",
+                    "conditions": [],
+                    "exclusions": [],
+                    "supersedes": [],
+                    "admission": {
+                        "criteria": ["prevents_costly_mistake"],
+                        "justification": "Test fixture.",
+                    },
+                    "origin": ORIGIN,
+                }
+            ),
+            "knowledge/families/FAM-AAA001-sample.json": canonical_text(
+                {
+                    "schema": "ar-family/v1",
+                    "id": "FAM-AAA001",
+                    "revision": 1,
+                    "title": "Sample family",
+                    "guarantee": "Joint guarantee.",
+                    "members": ["INV-AAA001"],
+                    "routes": ["pkg"],
+                    "admission": {
+                        "criteria": ["joint_guarantee"],
+                        "justification": "Test fixture.",
+                    },
+                    "origin": ORIGIN,
+                }
+            ),
+            "knowledge/dependents/DPD-ST0001-stale.json": _dependent_json(
+                "DPD-ST0001",
+                "docs/stale.md",
+                [
+                    {"kind": "file", "path": "pkg/a.py", "blob": a_blob, "heading": "API Surface"},
+                    {"kind": "file", "path": "pkg/b.py", "blob": b_blob},
+                    _anchor_link(
+                        "pkg/a.py",
+                        {"kind": "symbol", "name": "keep"},
+                        a_blob,
+                        a_content,
+                        "Helper Behavior",
+                    ),
+                    _anchor_link(
+                        "pkg/b.py", {"kind": "line_range", "start": 1, "end": 2}, b_blob, b_content
+                    ),
+                    _anchor_link("pkg/b.py", {"kind": "file"}, b_blob, b_content),
+                    {"kind": "record", "id": "INV-AAA001", "revision": 1, "heading": "Guarantees"},
+                    {"kind": "record", "id": "FAM-AAA001", "revision": 1},
+                ],
+                base_commit,
+            ),
+            "knowledge/dependents/DPD-FR0001-fresh.json": _dependent_json(
+                "DPD-FR0001",
+                "docs/fresh.md",
+                [
+                    {
+                        "kind": "file",
+                        "path": "pkg/b.py",
+                        "blob": b_blob,
+                        "heading": "Unchanged Module",
+                    },
+                    {"kind": "record", "id": "INV-AAA001", "revision": 1},
+                ],
+                base_commit,
+            ),
+        },
+        base_commit,
+    )
+
+    built, _ = build_for_request(
+        BundleRequest(
+            code_repository=world.code,
+            base=base_commit,
+            candidate=cand_commit,
+            memory_repository=world.memory,
+            memory_base=mem_base,
+            memory_candidate=mem_base,
+            owner="261204-CUR-TEST",
+        )
+    )
+    assert built.document["state"] == "complete", built.document["incomplete"]
+    ob = built.document["obligations"]
+
+    # 1. Stale dependent carries compact standsOnTargets for file, anchor, and record links.
+    touched = ob["touchedStaleDependents"]
+    assert [entry["recordId"] for entry in touched] == ["DPD-ST0001"]
+    stale_targets = touched[0]["standsOnTargets"]
+    assert stale_targets == [
+        {"kind": "file", "path": "pkg/a.py", "heading": "API Surface"},
+        {"kind": "file", "path": "pkg/b.py"},
+        {
+            "kind": "anchor",
+            "anchor": {"path": "pkg/a.py", "locator": {"kind": "symbol", "name": "keep"}},
+            "heading": "Helper Behavior",
+        },
+        {
+            "kind": "anchor",
+            "anchor": {
+                "path": "pkg/b.py",
+                "locator": {"kind": "line_range", "start": 1, "end": 2},
+            },
+        },
+        {"kind": "anchor", "anchor": {"path": "pkg/b.py", "locator": {"kind": "file"}}},
+        {"kind": "record", "id": "INV-AAA001", "heading": "Guarantees"},
+        {"kind": "record", "id": "FAM-AAA001"},
+    ]
+    assert _collect_dict_keys(stale_targets).isdisjoint(_FORBIDDEN_TARGET_KEYS)
+
+    # 2. Non-stale changed_document DPD-* worklist item ALSO carries standsOnTargets in JSON.
+    changed_docs = [item for item in ob["worklistItems"] if item["kind"] == "changed_document"]
+    assert [item["subject"] for item in changed_docs] == ["DPD-FR0001"]
+    fresh_targets = changed_docs[0]["standsOnTargets"]
+    assert fresh_targets == [
+        {"kind": "file", "path": "pkg/b.py", "heading": "Unchanged Module"},
+        {"kind": "record", "id": "INV-AAA001"},
+    ]
+    assert _collect_dict_keys(fresh_targets).isdisjoint(_FORBIDDEN_TARGET_KEYS)
+    for item in ob["worklistItems"]:
+        if item["kind"] != "changed_document":
+            assert "standsOnTargets" not in item
+
+    # 3. Markdown renders the concise standsOnTargets JSON pointer without payload bloat.
+    assert touched[0]["unresolvableLinks"] == []
+    stripped = _strip_stands_on_targets(built.document)
+    ob_md = "\n".join(render_obligations_markdown(built.document))
+    assert render_obligations_markdown(built.document) == render_obligations_markdown(stripped)
+    assert render_curation_bundle_markdown(built.document) == render_curation_bundle_markdown(
+        stripped
+    )
+    pointer = (
+        "Full `standsOnTargets` for `stands_on_patch` live in the bundle `report` JSON "
+        "(`obligations.touchedStaleDependents`)."
+    )
+    assert pointer in ob_md
+    assert pointer in built.markdown
+    for forbidden in ("API Surface", "Helper Behavior", "Unchanged Module", "FAM-AAA001"):
+        assert forbidden not in ob_md
+        assert forbidden not in built.markdown
+    assert formatted_read_bytes(built.markdown) <= TARGET_SINGLE_READ_MD_BYTES
+
+    mcp_summary = obligation_mcp_summary(ob)
+    assert mcp_summary == obligation_mcp_summary(stripped["obligations"])
+    assert "standsOnTargets" not in _collect_dict_keys(mcp_summary)
+
+
+def test_obligations_surfaces_unresolvable_links_without_double_subtracting(tmp_path: Path) -> None:
+    """Unresolvable links surface in JSON and Markdown while resolvable moves stay counted."""
+    world = _fresh_world(tmp_path)
+    touched_v0 = "def keep_t():\n    return 1\n\ndef drop_in_bc():\n    return 2\n"
+    existing_v0 = "def gone_sym():\n    return 1\n"
+    unrel_content_v0 = "def edit_fn():\n    return 1\n"
+    base_0 = world.code_commit(
+        {
+            "pkg/touched.py": touched_v0,
+            "pkg/existing.py": existing_v0,
+            "pkg/unrel_blob.py": "X = 1\n",
+            "pkg/unrel_content.py": unrel_content_v0,
+            "pkg/deleted_pre.py": "GONE = 1\n",
+            "pkg/notes.txt": "plain text v0\n",
+            "docs/guide.md": "# Guide\n",
+        }
+    )
+    t_blob = _blob(world.code, base_0, "pkg/touched.py")
+    e_blob = _blob(world.code, base_0, "pkg/existing.py")
+    ub_blob = _blob(world.code, base_0, "pkg/unrel_blob.py")
+    uc_blob = _blob(world.code, base_0, "pkg/unrel_content.py")
+    del_blob = _blob(world.code, base_0, "pkg/deleted_pre.py")
+    txt_blob = _blob(world.code, base_0, "pkg/notes.txt")
+    drop_content = content_identity(range_bytes(touched_v0.encode("utf-8"), 4, 5))
+    gone_content = content_identity(range_bytes(existing_v0.encode("utf-8"), 1, 2))
+    edit_content = content_identity(range_bytes(unrel_content_v0.encode("utf-8"), 1, 2))
+    txt_content = content_identity(b"plain text v0\n")
+
+    # Pre-leaf drift BEFORE B..C: none of these files are in B..C changed paths.
+    base = world.code_commit(
+        {
+            "pkg/existing.py": "def renamed_sym():\n    return 1\n",
+            "pkg/unrel_blob.py": "X = 2\n",
+            "pkg/unrel_content.py": "def edit_fn():\n    return 2\n",
+            "pkg/deleted_pre.py": None,
+            "pkg/notes.txt": "plain text v1\n",
+        }
+    )
+    # Leaf B..C change: touches pkg/touched.py and removes drop_in_bc (touched + unresolvable).
+    cand = world.code_commit({"pkg/touched.py": "def keep_t():\n    return 99\n"})
+    mem_base = world.memory_commit(
+        {
+            LAYOUT_MARKER_PATH: _LAYOUT,
+            "knowledge/dependents/DPD-NR0001-guide.json": _dependent_json(
+                "DPD-NR0001",
+                "docs/guide.md",
+                [
+                    {"kind": "file", "path": "pkg/touched.py", "blob": t_blob},
+                    _anchor_link(
+                        "pkg/touched.py",
+                        {"kind": "symbol", "name": "drop_in_bc"},
+                        t_blob,
+                        drop_content,
+                    ),
+                    _anchor_link(
+                        "pkg/existing.py",
+                        {"kind": "symbol", "name": "gone_sym"},
+                        e_blob,
+                        gone_content,
+                        "Legacy Hook",
+                    ),
+                    {"kind": "file", "path": "pkg/deleted_pre.py", "blob": del_blob},
+                    {"kind": "record", "id": "INV-999999", "revision": 1},
+                    _anchor_link(
+                        "pkg/notes.txt", {"kind": "symbol", "name": "sec"}, txt_blob, txt_content
+                    ),
+                    {"kind": "file", "path": "pkg/unrel_blob.py", "blob": ub_blob},
+                    _anchor_link(
+                        "pkg/unrel_content.py",
+                        {"kind": "symbol", "name": "edit_fn"},
+                        uc_blob,
+                        edit_content,
+                    ),
+                ],
+                base_0,
+            ),
+        },
+        base_0,
+    )
+    built, _ = build_for_request(
+        BundleRequest(
+            code_repository=world.code,
+            base=base,
+            candidate=cand,
+            memory_repository=world.memory,
+            memory_base=mem_base,
+            memory_candidate=mem_base,
+            owner="261204-CUR-TEST",
+        )
+    )
+    assert built.document["state"] == "complete", built.document["incomplete"]
+    entry = built.document["obligations"]["touchedStaleDependents"][0]
+    assert [m["position"] for m in entry["touchedMovedLinks"]] == [1, 2]
+    assert entry["unresolvableLinks"] == [
+        {
+            "position": 2,
+            "kind": "anchor",
+            "state": "stale",
+            "path": "pkg/touched.py",
+            "locator": {"kind": "symbol", "name": "drop_in_bc"},
+            "heading": None,
+            "reason": "the symbol does not resolve uniquely at the code tree",
+        },
+        {
+            "position": 3,
+            "kind": "anchor",
+            "state": "stale",
+            "path": "pkg/existing.py",
+            "locator": {"kind": "symbol", "name": "gone_sym"},
+            "heading": "Legacy Hook",
+            "reason": "the symbol does not resolve uniquely at the code tree",
+        },
+        {
+            "position": 4,
+            "kind": "file",
+            "state": "stale",
+            "path": "pkg/deleted_pre.py",
+            "heading": None,
+            "reason": "the file is gone",
+        },
+        {
+            "position": 5,
+            "kind": "record",
+            "state": "stale",
+            "id": "INV-999999",
+            "heading": None,
+            "reason": "the tree holds no record INV-999999",
+        },
+        {
+            "position": 6,
+            "kind": "anchor",
+            "state": "unverifiable",
+            "path": "pkg/notes.txt",
+            "locator": {"kind": "symbol", "name": "sec"},
+            "heading": None,
+            "reason": "the locator kind 'symbol' is unsupported for 'pkg/notes.txt': no shipped grammar reads it",
+        },
+    ]
+    # Unrelated resolvable blob (7) + content-changed anchor (8) remain counted; link 2 not double-subtracted.
+    assert entry["otherMovedLinkCount"] == 2
+    assert "(+2 other moved links)" in built.markdown
+    expected_line = (
+        "  - Unresolvable at C (remove or update): "
+        "`anchor:pkg/touched.py@symbol:drop_in_bc` (the symbol does not resolve uniquely at the code tree), "
+        "`anchor:pkg/existing.py@symbol:gone_sym` (the symbol does not resolve uniquely at the code tree), "
+        "`file:pkg/deleted_pre.py` (the file is gone), "
+        "`record:INV-999999` (the tree holds no record INV-999999), "
+        "`anchor:pkg/notes.txt@symbol:sec` (the locator kind 'symbol' is unsupported for 'pkg/notes.txt': no shipped grammar reads it)"
+    )
+    assert expected_line in built.markdown
+    assert formatted_read_bytes(built.markdown) <= TARGET_SINGLE_READ_MD_BYTES
+
+    # Bounding: >8 unresolvableLinks caps inline rendering at 8 with (+N more in JSON).
+    ten_links = [
+        {
+            "kind": "anchor",
+            "path": f"p{i}.py",
+            "locator": {"kind": "line_range", "start": i, "end": i + 1},
+            "reason": "unmapped",
+        }
+        if i % 2 == 0
+        else {"kind": "file", "path": f"f{i}.py", "reason": "the file is gone"}
+        for i in range(1, 11)
+    ]
+    bounded_md = "\n".join(
+        render_obligations_markdown(
+            {
+                "obligations": {
+                    "touchedStaleDependents": [
+                        {
+                            "recordId": "DPD-CAP001",
+                            "revision": 1,
+                            "document": "docs/cap.md",
+                            "recordPath": "knowledge/dependents/DPD-CAP001.json",
+                            "touchedBy": ["document"],
+                            "touchedMovedLinks": [],
+                            "unresolvableLinks": ten_links,
+                            "otherMovedLinkCount": 0,
+                        }
+                    ]
+                }
+            }
+        )
+    )
+    assert "`anchor:p2.py@line_range:2-3` (unmapped)" in bounded_md
+    assert " (+2 more in JSON)" in bounded_md
+    assert "f9.py" not in bounded_md and "p10.py" not in bounded_md
+
+
+def test_unresolvable_reason_constants_shared_between_marks_and_obligations() -> None:
+    """Marks and bundle obligations share exact FILE_GONE_REASON and MISSING_RECORD_PREFIX."""
+    assert "FILE_GONE_REASON" in marks.__all__
+    assert "MISSING_RECORD_PREFIX" in marks.__all__
+    assert bundle_obligations.FILE_GONE_REASON is marks.FILE_GONE_REASON
+    assert bundle_obligations.MISSING_RECORD_PREFIX is marks.MISSING_RECORD_PREFIX
+    assert marks.FILE_GONE_REASON == "the file is gone"
+    assert marks.MISSING_RECORD_PREFIX == "the tree holds no record "
+
+    record = DependentRecord.model_validate(
+        {
+            "schema": "ar-dependent/v1",
+            "id": "DPD-SH0001",
+            "revision": 1,
+            "document": "docs/shared.md",
+            "stands_on": [
+                {"kind": "file", "path": "pkg/gone.py", "blob": "a" * 40},
+                {"kind": "file", "path": "pkg/moved.py", "blob": "a" * 40},
+                {"kind": "record", "id": "INV-999999", "revision": 1},
+                {"kind": "record", "id": "INV-AAA001", "revision": 1},
+            ],
+            "confirmed": {
+                "task": "260101-OLD-L1",
+                "role": "curator",
+                "commit": "c" * 40,
+                "statement": "Confirmed.",
+            },
+            "origin": ORIGIN,
+        }
+    )
+    opened = OpenedCodeTree(tree=None, trees=None, files={"pkg/moved.py": "b" * 40}, problem=None)
+    revisions = {"INV-AAA001": 2}
+    state, moved = marks.dependent_movement(
+        record,
+        revision_of=revisions.get,
+        code=opened,
+        read=marks.DependentRead(include_moving_commit=False, cache={}),
+    )
+    assert state == "stale"
+    by_pos = {item["position"]: item for item in moved}
+    assert by_pos[1]["reason"] == marks.FILE_GONE_REASON
+    assert by_pos[3]["reason"] == f"{marks.MISSING_RECORD_PREFIX}INV-999999"
+    assert bundle_obligations._is_unresolvable_moved_link(by_pos[1], record) is True
+    assert bundle_obligations._is_unresolvable_moved_link(by_pos[2], record) is False
+    assert bundle_obligations._is_unresolvable_moved_link(by_pos[3], record) is True
+    assert bundle_obligations._is_unresolvable_moved_link(by_pos[4], record) is False

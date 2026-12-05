@@ -466,6 +466,9 @@ consumers = [
   "mcp/tests/test_l192_retired_start_progress.py",
   "mcp/tests/test_l192_root_advice_has_no_removed_parameter.py",
   "mcp/tests/test_l192_root_instruction_parameter.py",
+  "mcp/tests/test_l2_it2_coherence.py",
+  "mcp/tests/test_l2_it2_writer_shorthand.py",
+  "mcp/tests/test_l2_it3_authoring_fixes.py",
   "mcp/tests/test_l61_remaining_findings.py",
   "mcp/tests/test_l84_capsule_delivery_proofs.py",
   "mcp/tests/test_l84_link_integrity.py",
@@ -1372,6 +1375,7 @@ consumers = [
   "mcp/tests/test_knowledge_correction_guidance.py",
   "mcp/tests/test_knowledge_read_boundary.py",
   "mcp/tests/test_knowledge_route_chain.py",
+  "mcp/tests/test_l2_it2_coherence.py",
   "mcp/tests/test_l84_capsule_delivery_proofs.py",
   "mcp/tests/test_l84_reviewer_criterion_delivery.py",
   "mcp/tests/test_l84_unique_detail_pointers.py",
@@ -1491,6 +1495,8 @@ consumer_scope = "exact"
 consumers = [
   "mcp/tests/test_dependent_deferrals.py",
   "mcp/tests/test_dependent_deferrals_gate_and_replay.py",
+  "mcp/tests/test_l2_it2_writer_shorthand.py",
+  "mcp/tests/test_l2_it3_authoring_fixes.py",
 ]
 
 [[artifact]]
@@ -3088,6 +3094,9 @@ consumers = [
   "mcp/tests/test_l192_retired_start_progress.py",
   "mcp/tests/test_l192_root_advice_has_no_removed_parameter.py",
   "mcp/tests/test_l192_root_instruction_parameter.py",
+  "mcp/tests/test_l2_it2_coherence.py",
+  "mcp/tests/test_l2_it2_writer_shorthand.py",
+  "mcp/tests/test_l2_it3_authoring_fixes.py",
   "mcp/tests/test_l61_remaining_findings.py",
   "mcp/tests/test_l84_capsule_delivery_proofs.py",
   "mcp/tests/test_l84_link_integrity.py",
@@ -4284,6 +4293,8 @@ consumers = [
   "mcp/tests/test_knowledge_writer.py",
   "mcp/tests/test_knowledge_writer_revision_stamps.py",
   "mcp/tests/test_knowledge_writer_typed_state.py",
+  "mcp/tests/test_l2_it2_writer_shorthand.py",
+  "mcp/tests/test_l2_it3_authoring_fixes.py",
   "mcp/tests/test_landing_state_refusals.py",
   "mcp/tests/test_leaf_worklist_on_demand.py",
   "mcp/tests/test_lean_symbol_anchors.py",

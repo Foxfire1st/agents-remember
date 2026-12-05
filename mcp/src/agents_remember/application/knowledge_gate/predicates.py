@@ -116,6 +116,7 @@ __all__ = [
     "GateContext",
     "GitReadFailed",
     "ItemPredicate",
+    "expected_record_disposition",
     "item_open_reason",
     "item_verdict",
     "register_gate_predicate",
@@ -577,7 +578,7 @@ def record_row_open(item: Mapping[str, Any], context: GateContext) -> str | None
                 "deferral disposition through the writer"
             )
         return None
-    expected = _expected_record_disposition(facts)
+    expected = expected_record_disposition(facts)
     if row.disposition != expected:
         return (
             f"row {row.id} is a {row.disposition} row, but {subject} takes a {expected} row "
@@ -588,7 +589,7 @@ def record_row_open(item: Mapping[str, Any], context: GateContext) -> str | None
     return None
 
 
-def _expected_record_disposition(facts: Mapping[str, Any]) -> str:
+def expected_record_disposition(facts: Mapping[str, Any]) -> str:
     """The disposition a ``touched_record`` item takes (MIK-R53 rule 8).
 
     Newly retired wins at any revision; ``changed`` applies to a higher revision that is
@@ -601,6 +602,9 @@ def _expected_record_disposition(facts: Mapping[str, Any]) -> str:
     if isinstance(base_revision, int) and isinstance(revision, int) and revision > base_revision:
         return "changed"
     return "no_impact"
+
+
+_expected_record_disposition = expected_record_disposition
 
 
 register_gate_predicate("touched_invariant", invariant_row_open)

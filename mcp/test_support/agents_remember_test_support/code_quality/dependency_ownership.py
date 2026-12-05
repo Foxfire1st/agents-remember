@@ -152,6 +152,7 @@ REPOSITORY_TEST_INPUT_CONSUMERS: dict[Path, frozenset[Path]] = {
             Path("mcp/tests/test_knowledge_read_boundary.py"),
             Path("mcp/tests/test_knowledge_read_boundary_controls.py"),
             Path("mcp/tests/test_knowledge_route_chain.py"),
+            Path("mcp/tests/test_l2_it2_coherence.py"),
             Path("mcp/tests/test_l84_capsule_delivery_proofs.py"),
             Path("mcp/tests/test_l84_reviewer_criterion_delivery.py"),
             Path("mcp/tests/test_l84_unique_detail_pointers.py"),

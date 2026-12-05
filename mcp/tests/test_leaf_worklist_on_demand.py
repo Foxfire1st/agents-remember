@@ -14,23 +14,34 @@ from agents_remember.application.knowledge_worklist.planned_effects import Decla
 from agents_remember.application.knowledge_writer import (
     handoff_test_names,
     leaf_worklist_resolver,
+    open_questions,
 )
 from agents_remember.application.knowledge_writer.code_anchors import CodeSnapshot
 from agents_remember.application.knowledge_writer.handoff import (
     read_handoff,
     read_test_reference,
 )
+from agents_remember.application.knowledge_writer.open_questions import (
+    UnavailableOpenQuestions,
+)
+from agents_remember.application.knowledge_writer.reconsideration import append_questions
 from agents_remember.cli.__main__ import main as cli_main
-from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig, RepositoryScope
 from agents_remember.mcp.tools.knowledge import WriteToolRequest, knowledge_write_payload
 from agents_remember.memory_quality.knowledge_validator import parsed as parsed_mod
 from agents_remember.memory_quality.knowledge_validator.trees import knowledge_tree_from_directory
+from agents_remember.tasks import TaskDocument, write_task_doc
 from agents_remember.worktrees.worktree_contract import load_contract
 from knowledge_writer_test_support import (
     BASE_INVARIANT,
     CODE_FILE,
+    LEAF_ID,
+    SCOPE,
     World,
     build_world,
+    contract_text,
+    entry,
+    target,
     tree_bytes,
 )
 
@@ -534,3 +545,224 @@ def test_deferred_capture_and_preparsed_models_parity(
     assert any(p.path == rel_inv and p.category == "canonical" for p in with_preparsed.problems)
     inv_path.write_bytes(orig_bytes)
     extra.unlink()
+
+
+def test_parse_refused_commit_skips_worklist_and_index_and_validate_refusal_skips_questions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = build_world(tmp_path)
+    wl_path = world.contract.parent / WORKLIST_FILE_NAME
+    wl_path.unlink(missing_ok=True)
+    mem_before = tree_bytes(world.memory)
+    worklist_calls = 0
+    index_calls = 0
+
+    def _forbid_worklist(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal worklist_calls
+        worklist_calls += 1
+        raise AssertionError("parse-refused commit must not resolve leaf worklist")
+
+    def _forbid_index(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal index_calls
+        index_calls += 1
+        raise AssertionError("parse-refused commit must not call index_before_write")
+
+    monkeypatch.setattr(knowledge_write_route, "resolve_leaf_worklist", _forbid_worklist)
+    monkeypatch.setattr(knowledge_write_route, "index_before_write", _forbid_index)
+    bad_handoff = {
+        "unknown_section": [],
+        "entries": [{"id": "E1", "proofs": [{"test": "t.py::C.m", "facet": "f"}]}],
+    }
+    refused = _write_mcp(world, tmp_path, bad_handoff, commit=True)
+    assert refused["state"] == "refused", refused
+    assert worklist_calls == 0 and index_calls == 0
+    bad_file = tmp_path / "bad-handoff.json"
+    bad_file.write_text(json.dumps(bad_handoff), encoding="utf-8")
+    rc = cli_main(
+        [
+            "knowledge-ingest",
+            "--contract",
+            str(world.contract),
+            "--list",
+            str(bad_file),
+            "--authorization-ref",
+            "260928-MIK-L99",
+            "--commit",
+        ]
+    )
+    assert rc == 1 and worklist_calls == 0 and index_calls == 0
+    assert not wl_path.exists() and tree_bytes(world.memory) == mem_before
+
+    # validate_tree-refused commit=True writes 0 memory files and appends 0 task-doc questions.
+    monkeypatch.undo()
+    dec = {
+        "schema": "ar-decision/v1",
+        "id": "DEC-CA5E01",
+        "revision": 1,
+        "status": "active",
+        "context": "Choice.",
+        "consequences": ["Follows."],
+        "decider": "developer",
+        "supersedes": [],
+        "alternatives": [
+            {"option": "A", "status": "chosen", "reason": "Chosen."},
+            {"option": "B", "status": "rejected", "reason": "Cost.", "reconsider_when": "Cheaper."},
+        ],
+        "links": [{"relation": "reconsider_on", "target": BASE_INVARIANT, "alternative": 1}],
+        "admission": {"criteria": ["real_alternatives"], "justification": "Weighed."},
+        "origin": {"task": "260928-MIK", "leaf": "260928-MIK-L13"},
+    }
+    (world.memory / "knowledge/decisions").mkdir(parents=True, exist_ok=True)
+    (world.memory / "knowledge/decisions/DEC-CA5E01-choice.json").write_text(
+        json.dumps(dec, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    mem_before_validate = tree_bytes(world.memory)
+    checked: list[tuple[str, str]] = []
+    appended: list[tuple[str, str]] = []
+
+    class _SpyQuestions:
+        destination = str(world.task_root)
+
+        def check(self, k: str, q: str) -> None:
+            checked.append((k, q))
+
+        def append(self, k: str, q: str) -> None:
+            appended.append((k, q))
+
+        def append_many(self, items: list[tuple[str, str]]) -> None:
+            appended.extend(items)
+
+    monkeypatch.setattr(
+        knowledge_write_route, "TaskDocOpenQuestions", lambda **_kw: _SpyQuestions()
+    )
+    val_refused = _write_mcp(
+        world,
+        tmp_path,
+        {
+            "entries": [
+                entry(
+                    "E-VAL-FAIL",
+                    target=[target("land_pair")],
+                    scope=SCOPE,
+                    admission={
+                        "criteria": ["spans_locations"],
+                        "justification": "Claims two files while realizing only one.",
+                    },
+                )
+            ],
+            "history": [
+                {"subject": "reconsider:DEC-CA5E01#1", "disposition": "raise", "reason": "Revisit."}
+            ],
+        },
+        commit=True,
+    )
+    assert val_refused["state"] == "refused", val_refused
+    assert val_refused.get("violationsByRule"), val_refused
+    assert len(checked) == 1 and appended == []
+    assert tree_bytes(world.memory) == mem_before_validate
+
+
+def test_append_questions_all_or_nothing_single_call_across_implementations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    batch = [("[k1]", "[k1] First question?"), ("[k2]", "[k2] Second question?")]
+
+    # 1. None and UnavailableOpenQuestions refuse the whole batch with 0 appended.
+    assert append_questions(None, batch) == (
+        [],
+        ["[k1], [k2]: no task owner to append the question to"],
+    )
+    assert append_questions(UnavailableOpenQuestions("owner unavailable"), batch) == (
+        [],
+        ["[k1], [k2]: owner unavailable"],
+    )
+
+    # 2. Protocol contract: append_questions invokes append_many once, never per-item append.
+    class _Port:
+        def __init__(self, refusal: str | None = None) -> None:
+            self.refusal = refusal
+            self.single_calls = 0
+            self.batches: list[list[tuple[str, str]]] = []
+
+        def check(self, key: str, question: str) -> str | None:
+            del key, question
+            return None
+
+        def append(self, key: str, question: str) -> str | None:
+            del key, question
+            self.single_calls += 1
+            return None
+
+        def append_many(self, raised: list[tuple[str, str]]) -> str | None:
+            self.batches.append(list(raised))
+            return self.refusal
+
+    ok_port = _Port()
+    assert append_questions(ok_port, batch) == (["[k1]", "[k2]"], [])
+    assert ok_port.single_calls == 0 and ok_port.batches == [batch]
+    bad_port = _Port("batch refused")
+    assert append_questions(bad_port, batch) == ([], ["[k1], [k2]: batch refused"])
+    assert bad_port.single_calls == 0 and bad_port.batches == [batch]
+
+    # 3. LeafQuestions -> TaskDocOpenQuestions publishes all-or-nothing in one task_doc_tool call.
+    world = build_world(tmp_path / "leaf_q")
+    task_root = world.root / "tasks/agents-remember/writer_case"
+    task_root.mkdir(parents=True)
+    leaf_doc = TaskDocument.model_validate(
+        {
+            "id": LEAF_ID,
+            "slug": "99_leaf",
+            "title": "Leaf",
+            "kind": "subTask",
+            "repo": "agents-remember",
+            "createdAt": "2026-12-04T00:00+01:00",
+            "objective": "Verify single-call batch openQuestions.",
+            "openQuestions": ["Existing question?"],
+        }
+    )
+    leaf_path = task_root / "99_leaf.json"
+    leaf_path.write_text(
+        leaf_doc.model_dump_json(by_alias=True, exclude_none=True), encoding="utf-8"
+    )
+    master_fields = leaf_doc.model_dump(by_alias=True)
+    master_fields.update(
+        id="260928-MIK", slug="task", kind="master", openQuestions=[], decisions=[]
+    )
+    write_task_doc(task_root, TaskDocument.model_validate(master_fields))
+    contract_path = task_root / "series-contract.md"
+    contract_path.write_text(
+        contract_text(world.root, world.code, world.memory, task_root), encoding="utf-8"
+    )
+    cfg = McpRuntimeConfig(
+        config_path=tmp_path / "settings.json",
+        coordination_root=world.root,
+        workspace_root=tmp_path,
+        transcript_root=tmp_path / "logs",
+        repositories={
+            "agents-remember": RepositoryScope(repo_id="agents-remember", path=world.code)
+        },
+    )
+    leaf_port = knowledge_write_route.LeafQuestions(load_contract(contract_path), config=cfg)
+    native = open_questions.task_doc_tool
+    calls: list[dict[str, Any]] = []
+
+    def spy_task_doc(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        calls.append(dict(kwargs["edit"].fields))
+        return native(*args, **kwargs)
+
+    monkeypatch.setattr(open_questions, "task_doc_tool", spy_task_doc)
+    before_bytes = leaf_path.read_bytes()
+    bad_appended, bad_refusals = append_questions(
+        leaf_port, [("[k1]", "[k1] Valid?"), ("[k2]", "unkeyed")]
+    )
+    assert bad_appended == [] and len(bad_refusals) == 1 and len(calls) == 1
+    assert leaf_path.read_bytes() == before_bytes
+
+    ok_appended, ok_refusals = append_questions(leaf_port, batch)
+    assert ok_appended == ["[k1]", "[k2]"] and ok_refusals == [] and len(calls) == 2
+    assert len(calls[-1]["questions"]) == 2
+    assert json.loads(leaf_path.read_text(encoding="utf-8"))["openQuestions"] == [
+        "Existing question?",
+        "[k1] First question?",
+        "[k2] Second question?",
+    ]

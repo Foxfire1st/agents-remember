@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
 import shutil
@@ -24,7 +23,6 @@ from agents_remember.models.lifecycles.curator_coherence import (
     CuratorCoherenceRecordedJudgment,
     CuratorCoherenceRequest,
     CuratorCoherenceSnapshot,
-    CuratorSourceCandidate,
     ValidatedCuratorCoherenceGeneration,
     publication_input_statement,
 )
@@ -62,6 +60,19 @@ from .curator_coherence_judgments import (
     require_recorded_judgments_current,
     retain_judgment_evidence,
 )
+from .curator_coherence_prepared import (
+    CANDIDATES_FILE_NAME,
+    CANDIDATES_FILE_SCHEMA,
+    CANDIDATES_RENDERING_NAME,
+    PreparedCandidateSummary,
+    candidate_set_digest,
+    candidates_by_kind,
+    canonical_json_bytes,
+    prepared_binding_digest,
+    prepared_expected_dict,
+    require_live_prepared_binding_digest,
+    resolve_prepared_publish_request,
+)
 from .curator_coherence_record_builder import RecordPublication, build_curator_coherence_record
 from .curator_judgments_file import (
     _parse_judgments_payload,
@@ -74,14 +85,6 @@ from .curator_judgments_file import (
 # to this module's own contract, and so a stored assessment's declared resolver version is greppable.
 ASSESSMENT_RESOLVER_VERSION = "curator-evidence-resolver/v1"
 ASSESSMENT_POLICY_VERSION = "review-assessment-policy/v1"
-
-# MIK-R110 rule 3: the prepared candidate set lives in the enclosure's reports directory under
-# these names, with a reading rendering beside the machine set. The curator reads the
-# candidates from the file; the prepare answer carries only the counts, the digest and these
-# locations.
-CANDIDATES_FILE_NAME = "curator-coherence-candidates.json"
-CANDIDATES_RENDERING_NAME = "curator-coherence-candidates.md"
-CANDIDATES_FILE_SCHEMA = "ar-curator-coherence-candidates/v1"
 
 
 @dataclass(frozen=True)
@@ -156,9 +159,7 @@ def _status(contract: WorktreeContract, request: CuratorCoherenceRequest) -> dic
 def _prepare(contract: WorktreeContract, request: CuratorCoherenceRequest) -> dict[str, object]:
     observation = observe_curator_coherence_source(contract)
     predecessor = current_curator_coherence_predecessor(contract)
-    json_path, md_path, set_digest, by_kind = _write_candidate_set(
-        contract, observation, predecessor
-    )
+    json_path, md_path, summary = _write_candidate_set(contract, observation, predecessor)
     paths = curator_coherence_paths(contract)
     return _success(
         request,
@@ -172,57 +173,45 @@ def _prepare(contract: WorktreeContract, request: CuratorCoherenceRequest) -> di
         ),
         canonicalPath=paths.canonical.as_posix(),
         candidateCount=len(observation.source_candidates),
-        candidatesByKind=by_kind,
-        candidateSetDigest=set_digest,
+        candidatesByKind=summary.by_kind,
+        candidateSetDigest=summary.set_digest,
+        preparedBindingDigest=summary.binding_digest,
         candidatesPath=json_path.as_posix(),
         candidatesRenderingPath=md_path.as_posix(),
     )
-
-
-def _candidates_by_kind(
-    candidates: list[CuratorSourceCandidate],
-) -> dict[str, int]:
-    """Count one candidate set by classification, in first-seen order (rule 3)."""
-
-    by_kind: dict[str, int] = {}
-    for candidate in candidates:
-        by_kind[candidate.classification] = by_kind.get(candidate.classification, 0) + 1
-    return by_kind
 
 
 def _write_candidate_set(
     contract: WorktreeContract,
     observation: CuratorCoherenceObservation,
     predecessor: str,
-) -> tuple[Path, Path, str, dict[str, int]]:
-    """Write the prepared candidate set and its reading rendering; answer their digest.
+) -> tuple[Path, Path, PreparedCandidateSummary]:
+    """Write the prepared candidate set and its reading rendering; answer their digests.
 
-    Returns the JSON path, the rendering path, the set digest and the by-kind counts. The
-    digest covers the canonical bytes of the candidate list alone, so it is stable whatever
-    envelope surrounds it. A set that cannot be written refuses ``prepare``: no judgment can
-    be published against a set that was not written.
+    Returns the JSON path, the rendering path, and the prepared summary carrying both
+    ``candidateSetDigest`` (canonical candidate list alone) and ``preparedBindingDigest``
+    (all six expected bindings together with the candidate list). A set that cannot be
+    written refuses ``prepare``: no judgment can be published against an unwritten set.
     """
 
     candidate_dicts = [
         candidate.model_dump(mode="json") for candidate in observation.source_candidates
     ]
-    set_digest = _digest(_json_bytes(candidate_dicts))
-    by_kind = _candidates_by_kind(observation.source_candidates)
+    expected = prepared_expected_dict(observation, predecessor)
+    summary = PreparedCandidateSummary(
+        set_digest=candidate_set_digest(observation.source_candidates),
+        binding_digest=prepared_binding_digest(expected, observation.source_candidates),
+        by_kind=candidates_by_kind(observation.source_candidates),
+    )
     envelope = {
         "schema": CANDIDATES_FILE_SCHEMA,
         "leafId": contract.leaf_id,
         "contractPath": contract.contract_path.as_posix(),
         "candidateCount": len(candidate_dicts),
-        "candidatesByKind": by_kind,
-        "candidateSetDigest": set_digest,
-        "expected": {
-            "predecessorAuthorityDigest": predecessor,
-            "codeCandidateTree": observation.code_candidate_tree,
-            "memoryCandidateTree": observation.memory_candidate_tree,
-            "taskTopologyFingerprint": observation.task_topology_fingerprint,
-            "taskIntent": observation.task_intent.model_dump(mode="json", by_alias=True),
-            "attestationSha256": observation.attestation_sha256,
-        },
+        "candidatesByKind": summary.by_kind,
+        "candidateSetDigest": summary.set_digest,
+        "preparedBindingDigest": summary.binding_digest,
+        "expected": expected,
         "candidates": candidate_dicts,
     }
     reports = contract.worktree_group / "reports"
@@ -233,7 +222,7 @@ def _write_candidate_set(
         atomic_write_text(json_path, _json_bytes(envelope).decode("utf-8"))
         atomic_write_text(
             md_path,
-            _render_candidate_set(contract, observation, predecessor, set_digest, by_kind),
+            _render_candidate_set(contract, observation, predecessor, summary),
         )
     except OSError as exc:
         raise CuratorCoherenceError(
@@ -241,26 +230,26 @@ def _write_candidate_set(
             f"the prepared candidate set could not be written: {exc}",
             next_action="prepare",
         ) from exc
-    return json_path, md_path, set_digest, by_kind
+    return json_path, md_path, summary
 
 
 def _render_candidate_set(
     contract: WorktreeContract,
     observation: CuratorCoherenceObservation,
     predecessor: str,
-    set_digest: str,
-    by_kind: dict[str, int],
+    summary: PreparedCandidateSummary,
 ) -> str:
     """Render the prepared set for reading beside the machine file (rule 3)."""
 
-    kinds = ", ".join(f"{kind}: {count}" for kind, count in by_kind.items())
+    kinds = ", ".join(f"{kind}: {count}" for kind, count in summary.by_kind.items())
     lines = [
         f"# {contract.leaf_id} Curator Coherence — prepared candidates",
         "",
         "> Generated projection. The JSON set beside this file is canonical; this Markdown is",
         "> never parsed as input. Read either in parts: one line names one candidate.",
         "",
-        f"- Candidate set digest: `{set_digest}`",
+        f"- Candidate set digest: `{summary.set_digest}`",
+        f"- Prepared binding digest: `{summary.binding_digest}`",
         f"- Candidates: {len(observation.source_candidates)}" + (f" ({kinds})" if kinds else ""),
         f"- Predecessor authority digest: `{predecessor or '(none)'}`",
         f"- Code candidate tree: `{observation.code_candidate_tree}`",
@@ -355,29 +344,33 @@ def _require_payload_bounds(judgments: Sequence[object], assessments: Sequence[o
         )
 
 
+def _resolve_judgments_input(
+    request: CuratorCoherenceRequest,
+) -> tuple[CuratorCoherenceRequest, str | None]:
+    if request.judgments_file is None:
+        return request, None
+    # Both-ways transport is refused on explicit supply, not on truthiness:
+    # an explicitly passed empty list is still a second source for that
+    # list, while an omitted field (the default) leaves the file the sole
+    # source.
+    if "judgments" in request.model_fields_set or "review_assessments" in request.model_fields_set:
+        raise CuratorCoherenceError(
+            "curator-coherence-input-both-inline-and-file",
+            "judgments and review assessments were supplied both inline and in "
+            "judgments_file; supply each list once",
+            next_action="publish",
+        )
+    judgments, assessments, judgments_file_sha256 = _read_judgments_file(request)
+    updated = request.model_copy(update={"judgments": judgments, "review_assessments": assessments})
+    return updated, judgments_file_sha256
+
+
 def _publish(contract: WorktreeContract, request: CuratorCoherenceRequest) -> dict[str, object]:
     observation = observe_curator_coherence_source(contract)
-    judgments_file_sha256: str | None = None
-    if request.judgments_file is not None:
-        # Both-ways transport is refused on explicit supply, not on truthiness:
-        # an explicitly passed empty list is still a second source for that
-        # list, while an omitted field (the default) leaves the file the sole
-        # source.
-        if (
-            "judgments" in request.model_fields_set
-            or "review_assessments" in request.model_fields_set
-        ):
-            raise CuratorCoherenceError(
-                "curator-coherence-input-both-inline-and-file",
-                "judgments and review assessments were supplied both inline and in "
-                "judgments_file; supply each list once",
-                next_action="publish",
-            )
-        judgments, assessments, judgments_file_sha256 = _read_judgments_file(request)
-        request = request.model_copy(
-            update={"judgments": judgments, "review_assessments": assessments}
-        )
+    request = resolve_prepared_publish_request(contract, request, observation)
+    request, judgments_file_sha256 = _resolve_judgments_input(request)
     _require_expected_observation(request, observation)
+    require_live_prepared_binding_digest(request, observation)
     # MIK-R52 rule 12: the payload bound is checked on the submission before assessment evidence
     # bytes are published or judgment evidence retained — a refusal past this point must find no
     # new file. The bound counts are preserved one-to-one by the exact-coverage steps below.
@@ -985,7 +978,7 @@ def _observation_payload(
         summary=view.summary,
         canonicalPath=paths.canonical.as_posix(),
         candidateCount=len(candidates),
-        candidatesByKind=_candidates_by_kind(candidates),
+        candidatesByKind=candidates_by_kind(candidates),
         **(
             {"currentnessStatus": view.currentness_status}
             if view.currentness_status is not None
@@ -1025,6 +1018,7 @@ def _validated_payload(
         assessmentCount=len(record.assessments),
         recordDigest=validated.record_digest,
         reportDigest=record.reportSha256,
+        **({"closeoutReady": True} if state in ("valid", "current") else {}),
         **(
             {"judgmentsFileSha256": judgments_file_sha256}
             if judgments_file_sha256 is not None
@@ -1064,9 +1058,7 @@ def _write_fsynced(path: Path, payload: bytes) -> None:
 
 
 def _json_bytes(payload: object) -> bytes:
-    return (
-        json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n"
-    ).encode("utf-8")
+    return canonical_json_bytes(payload)
 
 
 def _digest(payload: bytes) -> str:
