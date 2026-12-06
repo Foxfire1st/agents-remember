@@ -192,7 +192,16 @@ def _assert_delivered_landing_fields(answer: dict[str, Any], whole: dict[str, An
         assert answer["next"]["summary"] == step["summary"]
         assert answer["next"]["tool"] == step["nextTool"]
         if "args" in answer["next"]:
-            assert answer["next"]["args"] == step["nextArgs"]
+            expected_args = step["nextArgs"]
+            enclosure = expected_args.get("enclosure_path")
+            if isinstance(enclosure, str) and enclosure == expected_args.get("contract_path"):
+                # The delivered next step drops an enclosure_path that repeats
+                # contract_path; the whole result keeps both.
+                expected_args = {
+                    key: value for key, value in expected_args.items() if key != "enclosure_path"
+                }
+                assert "enclosure_path" not in answer["next"]["args"]
+            assert answer["next"]["args"] == expected_args
     expected_debt = whole["staleEntries"]
     for field, observed in answer.get("staleEntries", {}).items():
         expected = expected_debt[field]
