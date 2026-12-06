@@ -168,8 +168,8 @@ def _prepare(contract: WorktreeContract, request: CuratorCoherenceRequest) -> di
         summary=(
             "Exact source candidates and optimistic-concurrency identities are prepared; "
             + publication_input_statement()
-            + f" The candidate set is written to {json_path.as_posix()}, with a reading "
-            "rendering beside it; read the candidates from the file."
+            + " The candidate set is written to the file named by candidatesPath, with a reading "
+            "rendering beside it; read the candidates from that file."
         ),
         canonicalPath=paths.canonical.as_posix(),
         candidateCount=len(observation.source_candidates),

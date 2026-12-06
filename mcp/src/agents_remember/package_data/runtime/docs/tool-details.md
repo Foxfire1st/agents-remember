@@ -88,10 +88,18 @@ A call can also fail while a tool's Python module is being loaded, when Python s
 changed on disk after the server loaded its build and the files it imports no longer match the
 modules it already has. Any call that fails that way — a read or a `dry_run=true` call included,
 from an installed package or a source checkout — is answered with the same `server-build-stale`
-code, both digests and the restart or reconnect advice above, and says that nothing was published
-or changed; `error` names the module load that failed. The files are compared as they are at that
-moment, not from the 30-second digest cache an ordinary call reads, so a change made since the
-last comparison is still seen.
+code, both digests and the restart or reconnect advice above; `error` names the module load that
+failed. The files are compared as they are at that moment, not from the 30-second digest cache an
+ordinary call reads, so a change made since the last comparison is still seen.
+
+That answer states what the failed call could have changed. When the failure happened before a
+mutating handler ran — while the publication check loaded its owner, on a read-only or otherwise
+non-writing call, or on a lazy payload-builder lookup — the answer says that nothing was published
+or changed, and the caller may call the tool again once the process serves the installed build.
+When a mutating handler had already started before the module load failed, the answer instead says
+that partial side effects may have occurred, and the caller verifies and reconciles the tool's
+state before retrying after the restart or reconnect above, so the retry is served by the
+installed build.
 
 Refusals: none in the ordinary path — the call cannot fail on arguments
 (it takes none). A tool server that cannot read its own configuration refuses at

@@ -212,6 +212,9 @@ def assert_detail_holds_whole_result(
                         args = {
                             key: value for key, value in args.items() if key != "enclosure_path"
                         }
+                    # The delivered next step carries the stripped mapping; keep the
+                    # expected copy aligned so retained args compare exactly.
+                    expected["args"] = args
                     if answer.get("nextArgs") == args:
                         del expected["args"]
             case.assertEqual(

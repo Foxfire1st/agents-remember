@@ -27,6 +27,8 @@ from agents_remember.application.memory_tools import (
     memory_init_tool,
     route_index_refresh_tool,
 )
+from agents_remember.application.tool_answer_log import tool_call_context
+from agents_remember.application.tool_response import complete_tool_response
 from agents_remember.kernel.primitives.runtime_config import (
     McpRuntimeConfig,
     RepositoryScope,
@@ -51,7 +53,14 @@ from agents_remember.models.lifecycles.curator_coherence import (
     CuratorCoherenceJudgment,
     CuratorCoherenceRequest,
 )
-from agents_remember.models.tools.tool_answer import bound_for
+from agents_remember.models.tokens import count_response_tokens
+from agents_remember.models.tools.tool_answer import (
+    TOOL_ANSWER_OVERFLOW_MAX_TOKENS,
+    ShortFormLocation,
+    bound_for,
+    short_form,
+)
+from agents_remember.models.tools.tool_answer_short_fields import declared_short_fields
 from agents_remember.worktrees.integration.closeout.curator_coherence_publication import (
     curator_coherence_action,
 )
@@ -65,6 +74,7 @@ from review_curator_fixture_support import build_recorded_fixture
 from test_converted_carryover import _converted_world
 from test_worktree_support import git, init_repo, open_external_contract_fixture
 from tool_answer_l110_rows import (
+    _stub_config,
     assert_answer_survives_the_guard,
     assert_production_answer,
 )
@@ -434,3 +444,69 @@ def test_coherence_paths_derive_the_row_cases() -> None:
             ),
         )
         assert_production_answer(None, "curator_coherence", validated)
+
+
+@pytest.mark.evidence_unit
+@pytest.mark.usefixtures("worktree_services")
+def test_a_deep_root_prepare_keeps_candidates_and_binding() -> None:
+    """A ~220-char root: prepare fits its bound and its short form keeps the file binding.
+
+    The candidate set and the prepared binding digest are what a Curator's
+    publish needs next, so the answer's own guard must keep them when the
+    summary plus a deep coordination path would otherwise crowd the answer
+    over the 850-token bound. The forced short form proves the declared
+    field order keeps both even when the delivered answer is cut.
+    """
+
+    stem = "coherence-deep-root-prepare-"
+    with fixed_width_row_case_root(prefix=stem, width=220) as root:
+        recorded = build_recorded_fixture(root)
+        prepared = curator_coherence_action(
+            recorded.contract,
+            CuratorCoherenceRequest(
+                action="prepare", contract_path=recorded.contract.contract_path.as_posix()
+            ),
+        )
+        config = _stub_config(root, transcript_root=root / "logs" / "mcp")
+        with tool_call_context(
+            "curator_coherence",
+            {
+                "action": "prepare",
+                "contract_path": recorded.contract.contract_path.as_posix(),
+            },
+            config=config,
+        ):
+            delivered = complete_tool_response("curator_coherence", dict(prepared), config=config)
+        log = delivered.get("log")
+        assert isinstance(log, str)
+        short, _dropped, _error_cut = short_form(
+            prepared,
+            answer_tokens=count_response_tokens(prepared),
+            location=ShortFormLocation(log=log),
+            count=count_response_tokens,
+            declared_fields=declared_short_fields("curator_coherence", prepared, prepared),
+        )
+
+        # The boundary's own guard must not have cut the prepare answer: the
+        # 850-token bound is the proof that the deep root fits uncut.
+        assert "overflow" not in delivered
+        assert "cut" not in delivered
+        assert count_response_tokens(delivered) <= bound_for("curator_coherence")
+        assert delivered.get("candidatesPath") == prepared["candidatesPath"]
+        assert delivered.get("preparedBindingDigest") == prepared["preparedBindingDigest"]
+        # The summary names the location by field instead of repeating the path.
+        summary = delivered["summary"]
+        assert isinstance(summary, str)
+        candidates_path = prepared["candidatesPath"]
+        assert isinstance(candidates_path, str)
+        assert "candidatesPath" in summary
+        assert candidates_path not in summary
+        # The derived next step names the contract once and keeps the repo id.
+        next_args = delivered["next"]["args"]
+        assert "enclosure_path" not in next_args
+        assert next_args["contract_path"] == recorded.contract.contract_path.as_posix()
+        assert next_args["repo_id"] == "agents-remember"
+        # The forced short form keeps the binding under the real deep-root log path.
+        assert short.get("candidatesPath") == prepared["candidatesPath"]
+        assert short.get("preparedBindingDigest") == prepared["preparedBindingDigest"]
+        assert count_response_tokens(short) <= TOOL_ANSWER_OVERFLOW_MAX_TOKENS

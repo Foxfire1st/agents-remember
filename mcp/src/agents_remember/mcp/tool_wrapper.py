@@ -14,7 +14,6 @@ import functools
 import inspect
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import partial
 from typing import Any
 
 from mcp.server.mcpserver import Context
@@ -95,6 +94,14 @@ def wrap_registered_tool(
     @functools.wraps(fn)
     async def wrapper(*args: Any, **kwargs: Any) -> CallToolResult | InputRequiredResult:
         admitted = admitted_arguments(kwargs)
+        handler_entered = False
+
+        def enter_handler() -> Any:
+            """Mark the handler boundary, after any publication check and write-lock wait."""
+            nonlocal handler_entered
+            handler_entered = True
+            return fn(*args, **kwargs)
+
         try:
             if (reading := current_tool_build_currentness()) is not None and is_stale_build_write(
                 policy.tool_name, admitted
@@ -104,16 +111,25 @@ def wrap_registered_tool(
                 )
                 return build_early_refusal_result(refused)
             if fn_is_async:
+                handler_entered = True
                 raw = await fn(*args, **kwargs)
             else:
-                raw = await _run_sync_call(policy, admitted, partial(fn, *args, **kwargs))
+                raw = await _run_sync_call(policy, admitted, enter_handler)
         except (ImportError, LazyToolLookupError) as error:
             # Lazy loading against newer files on disk fails here rather than in the handler:
             # the publication check loads its owner, and a handler imports its own payload
             # builders. Answer as a stale build only when the files now prove it stale, and
             # re-raise any other import or lookup failure unmodified.
+            no_side_effects = (
+                not handler_entered
+                or isinstance(error, LazyToolLookupError)
+                or nonwriting_call(policy.tool_name, policy.annotations, admitted)
+            )
             refused = await run_in_detached_request_thread(
-                stale_build_import_refusal_if_stale, policy.tool_name, error
+                stale_build_import_refusal_if_stale,
+                policy.tool_name,
+                error,
+                no_side_effects=no_side_effects,
             )
             if refused is None:
                 raise
