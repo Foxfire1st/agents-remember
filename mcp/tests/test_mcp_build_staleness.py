@@ -21,7 +21,7 @@ from agents_remember.application.tool_build_currentness import tool_build_curren
 from agents_remember.application.tool_response import complete_tool_response
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.mcp import serving_way
-from agents_remember.mcp.build_staleness import is_stale_build_write
+from agents_remember.mcp.build_staleness import is_stale_build_write, stale_build_import_refusal
 from agents_remember.mcp.registration import lazy
 from agents_remember.mcp.server import AgentsRememberMCP
 from agents_remember.mcp.tools.core import runtime_install_payload
@@ -269,10 +269,20 @@ class MCPBuildStalenessTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(real["dashboard"]["pid"], 123)
                 self.assertEqual(real["runningServers"], [])
 
+    def test_an_import_refusal_without_a_cause_is_punctuated_and_warns_by_default(self) -> None:
+        """No failure detail leaves no dangling colon, and the safe warning is the default."""
+        answer = stale_build_import_refusal("role_start", _STALE)
+        self.assertFalse(answer["ok"])
+        self.assertEqual(answer["code"], "server-build-stale")
+        self.assertIn("loaded its build.", answer["error"])
+        self.assertNotIn("loaded its build:", answer["error"])
+        self.assertIn("partial side effects may have occurred", answer["error"])
+        self.assertNotIn("Nothing was published or changed", answer["error"])
+
 
 def _server(root: Path) -> AgentsRememberMCP:
-    """A server on a disposable settings root; its once-only post-discovery start is stubbed."""
-    server = AgentsRememberMCP("stale-import-test")
+    """A server on a disposable settings root whose tools carry the production read-only marks."""
+    server = AgentsRememberMCP("stale-import-test", enforce_read_only_marks=True)
     server._agents_remember_config = McpRuntimeConfig(
         config_path=root / "settings.json",
         coordination_root=root / "coordination",
@@ -340,8 +350,77 @@ def _assert_import_refusal(
     # A module that never loaded published nothing: the refusal says so and never asks the
     # caller to restart before publishing.
     test.assertIn("Nothing was published or changed", answer["error"])
+    test.assertIn("call the tool again", answer["error"])
     test.assertNotIn("before publishing changes", answer["error"])
     test.assertEqual(answer["buildCurrentness"]["state"], "stale")
+
+
+def _assert_mutating_import_refusal(
+    test: unittest.TestCase,
+    answer: dict[str, Any],
+    *,
+    loaded: str,
+    installed: str,
+    reason: str,
+) -> None:
+    """The stale-build refusal for a mutating handler that had already started."""
+    test.assertFalse(answer["ok"])
+    test.assertEqual(answer["code"], "server-build-stale")
+    test.assertIn(str(loaded), answer["error"])
+    test.assertIn(str(installed), answer["error"])
+    test.assertIn(reason, answer["error"])
+    # A started mutating call may have landed part of its work: the answer never claims it did
+    # not, and it never offers the blind retry that only the pre-handler case may advise.
+    test.assertNotIn("Nothing was published or changed", answer["error"])
+    test.assertNotIn("before publishing changes", answer["error"])
+    test.assertNotIn("call the tool again", answer["error"])
+    test.assertIn("partial side effects may have occurred", answer["error"])
+    test.assertIn("Verify and reconcile the tool's state before retrying", answer["error"])
+    test.assertEqual(answer["buildCurrentness"]["state"], "stale")
+
+
+def _add_failing_role_start(
+    server: AgentsRememberMCP, handler_kind: str, entered: list[str]
+) -> None:
+    """A sync or async mutating handler that records its entry, then fails its lazy import."""
+    if handler_kind == "sync":
+
+        def role_start() -> dict[str, Any]:
+            entered.append("entered")
+            raise ImportError(_IMPORT_FAILURE)
+
+        server.add_tool(role_start, name="role_start")
+        return
+
+    async def role_start_async() -> dict[str, Any]:
+        entered.append("entered")
+        raise ImportError(_IMPORT_FAILURE)
+
+    server.add_tool(role_start_async, name="role_start")
+
+
+@contextmanager
+def _checkout_after_a_source_change(root: Path) -> Iterator[tuple[ServingBuild, str]]:
+    """An editable checkout whose cached current reading predates a source change on disk."""
+    checkout = root / "checkout"
+    package = checkout / "mcp" / "src" / "agents_remember"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("VALUE = 'A'\n")
+    (checkout / "mcp" / "pyproject.toml").touch()
+    (checkout / ".git").mkdir()
+    build = ServingBuild(
+        version="0",
+        commit=None,
+        booted_at="2026-12-05T00:00:00Z",
+        source_digest=runtime_source_digest(package),
+        package_root=str(package),
+    )
+    # The process read this root as current before the change, as a status call would; that
+    # reading stays cached for its 30 seconds.
+    assert currentness.inspect_build(build).state == "current"
+    (package / "__init__.py").write_text("VALUE = 'B'\n")
+    assert currentness.inspect_build(build).state == "current"
+    yield build, str(runtime_source_digest(package))
 
 
 def _direct_answer(result: Any) -> CallToolResult:
@@ -463,47 +542,29 @@ class StaleImportRecoveryTests(unittest.IsolatedAsyncioTestCase):
         """An editable checkout carries no dispatch reading, and its cache still says current."""
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            checkout = root / "checkout"
-            package = checkout / "mcp" / "src" / "agents_remember"
-            package.mkdir(parents=True)
-            (package / "__init__.py").write_text("VALUE = 'A'\n")
-            (checkout / "mcp" / "pyproject.toml").touch()
-            (checkout / ".git").mkdir()
-            checkout_build = ServingBuild(
-                version="0",
-                commit=None,
-                booted_at="2026-12-05T00:00:00Z",
-                source_digest=runtime_source_digest(package),
-                package_root=str(package),
-            )
-            # The process read this root as current before the change, as a status call would;
-            # that reading stays cached for its 30 seconds.
-            self.assertEqual(currentness.inspect_build(checkout_build).state, "current")
-            (package / "__init__.py").write_text("VALUE = 'B'\n")
-            self.assertEqual(currentness.inspect_build(checkout_build).state, "current")
-            server = _server(root)
+            with _checkout_after_a_source_change(root) as (checkout_build, installed):
+                server = _server(root)
 
-            def reader() -> dict[str, Any]:
-                raise ImportError(_IMPORT_FAILURE)
+                def reader() -> dict[str, Any]:
+                    raise ImportError(_IMPORT_FAILURE)
 
-            server.add_tool(reader, name="knowledge_read")
-            before = runtime_source_digest(package)
-            with (
-                patch("agents_remember.mcp.server.build_currentness", return_value=None),
-                patch(
-                    "agents_remember.serving.build_info.process_serving_build",
-                    return_value=checkout_build,
-                ),
-                patch("agents_remember.mcp.server.server_startup.start_after_discovery"),
-            ):
-                result = await server.call_tool("knowledge_read", {})
+                server.add_tool(reader, name="knowledge_read")
+                with (
+                    patch("agents_remember.mcp.server.build_currentness", return_value=None),
+                    patch(
+                        "agents_remember.serving.build_info.process_serving_build",
+                        return_value=checkout_build,
+                    ),
+                    patch("agents_remember.mcp.server.server_startup.start_after_discovery"),
+                ):
+                    result = await server.call_tool("knowledge_read", {})
         self.assertFalse(_direct_answer(result).is_error)
         answer = _answer(result)
         _assert_import_refusal(
             self,
             answer,
             loaded=str(checkout_build.source_digest),
-            installed=str(before),
+            installed=installed,
             reason="FILE_GONE_REASON",
         )
         self.assertEqual(answer["buildCurrentness"]["mode"], "checkout")
@@ -584,3 +645,100 @@ class StaleImportRecoveryTests(unittest.IsolatedAsyncioTestCase):
         answer = _answer(result)
         self.assertTrue(answer["ok"])
         self.assertEqual(answer["answer"], "kept")
+
+    async def test_a_mutating_handler_that_started_on_a_stale_build_warns_before_retrying(
+        self,
+    ) -> None:
+        """A mutating handler imports builders after side effects, so a blind retry is unsafe."""
+        for handler_kind in ("sync", "async"):
+            for way, guidance in (
+                (serving_way.ServingWay(), "Restart or reconnect this MCP server"),
+                (
+                    serving_way.ServingWay(serving_way.SEAT_SERVER),
+                    "Reconnect the tool server in this thread, or reload the seat",
+                ),
+            ):
+                with (
+                    self.subTest(handler=handler_kind, way=way.way),
+                    TemporaryDirectory() as directory,
+                ):
+                    entered: list[str] = []
+                    server = _server(Path(directory))
+                    _add_failing_role_start(server, handler_kind, entered)
+                    with (
+                        patch("agents_remember.mcp.server.build_currentness", return_value=_STALE),
+                        patch("agents_remember.mcp.server.server_startup.start_after_discovery"),
+                        patch.object(serving_way, "_declared", way),
+                    ):
+                        result = await server.call_tool("role_start", {})
+                    self.assertEqual(entered, ["entered"])
+                    self.assertFalse(_direct_answer(result).is_error)
+                    answer = _answer(result)
+                    _assert_mutating_import_refusal(
+                        self,
+                        answer,
+                        loaded="a" * 64,
+                        installed="b" * 64,
+                        reason="FILE_GONE_REASON",
+                    )
+                    self.assertIn(guidance, answer["error"])
+
+    async def test_a_mutating_handler_that_started_on_a_changed_checkout_warns_before_retrying(
+        self,
+    ) -> None:
+        """The same warning answers on an editable checkout, whose call carries no reading."""
+        for handler_kind in ("sync", "async"):
+            with self.subTest(handler=handler_kind), TemporaryDirectory() as directory:
+                root = Path(directory)
+                with _checkout_after_a_source_change(root) as (checkout_build, installed):
+                    entered: list[str] = []
+                    server = _server(root)
+                    _add_failing_role_start(server, handler_kind, entered)
+                    with (
+                        patch("agents_remember.mcp.server.build_currentness", return_value=None),
+                        patch(
+                            "agents_remember.serving.build_info.process_serving_build",
+                            return_value=checkout_build,
+                        ),
+                        patch("agents_remember.mcp.server.server_startup.start_after_discovery"),
+                    ):
+                        result = await server.call_tool("role_start", {})
+                self.assertEqual(entered, ["entered"])
+                self.assertFalse(_direct_answer(result).is_error)
+                answer = _answer(result)
+                _assert_mutating_import_refusal(
+                    self,
+                    answer,
+                    loaded=str(checkout_build.source_digest),
+                    installed=installed,
+                    reason="FILE_GONE_REASON",
+                )
+                self.assertEqual(answer["buildCurrentness"]["mode"], "checkout")
+
+    async def test_a_lazy_lookup_miss_on_a_mutating_tool_still_says_nothing_changed(self) -> None:
+        """A lazy builder lookup miss itself proves nothing ran after the load failed."""
+        with TemporaryDirectory() as directory:
+            entered: list[str] = []
+            server = _server(Path(directory))
+
+            def role_start() -> dict[str, Any]:
+                entered.append("entered")
+                raise _missing_builder_failure()
+
+            server.add_tool(role_start, name="role_start")
+            with (
+                patch("agents_remember.mcp.server.build_currentness", return_value=_STALE),
+                patch("agents_remember.mcp.server.server_startup.start_after_discovery"),
+            ):
+                result = await server.call_tool("role_start", {})
+        self.assertEqual(entered, ["entered"])
+        self.assertFalse(_direct_answer(result).is_error)
+        answer = _answer(result)
+        _assert_import_refusal(
+            self,
+            answer,
+            loaded="a" * 64,
+            installed="b" * 64,
+            reason="not_a_payload_builder_any_module_carries",
+        )
+        self.assertIn("LazyToolLookupError", answer["error"])
