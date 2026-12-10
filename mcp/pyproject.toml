@@ -26,6 +26,11 @@ dependencies = [
   # RAISE(ABORT) triggers, recursive CTEs) that have to be proven on the locked release for each
   # platform the package claims, rather than assumed from the upstream project.
   "apsw>=3.53.4.0,<4",
+  # The HTTP client of the curated pipeline's single local-AI plugin. It is a base
+  # dependency because the plugin runs in a plain server installation, not only in a
+  # development environment. The `0.x` minor line is declared as the dependency policy
+  # requires: `>=0.X.Y,<0.X+1`.
+  "httpx>=0.29,<0.30",
   "mcp>=2.3.0,<3",
   "pydantic>=2,<3",
   "tiktoken>=0.12,<1",
@@ -46,7 +51,6 @@ dev = [
   "build>=1.3,<2",
   "coverage>=7.14,<8",
   "dagger-io==0.21.12",
-  "httpx>=0.27,<1",
   "pytest>=9,<10",
   "pytest-cov>=7,<8",
   "pytest-reportlog>=1,<2",

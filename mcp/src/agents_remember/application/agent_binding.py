@@ -49,7 +49,10 @@ EXCLUSION_MODE_SUPPLIED_MAP = "task-server-only"
 
 
 def launch_server_exclusion(
-    provider: str | None, *, servers: tuple[str, ...] = (TOOL_SERVER_NAME,)
+    provider: str | None,
+    *,
+    servers: tuple[str, ...] = (TOOL_SERVER_NAME,),
+    denied_rules: tuple[str, ...] = (),
 ) -> dict[str, Any] | None:
     """What this launch hands the host to keep the other server's tools out, if anything.
 
@@ -59,9 +62,13 @@ def launch_server_exclusion(
     server. That holds for Codex (the host narrows tools only for a server that the same
     request names, and restating the user's entry would shadow it), for a provider that the
     host runs over ACP such as Hermes (a session is given its folder and the request's servers
-    and nothing else), for Pi, and for every other provider the settings name. A launch that
-    carries no task server keeps the other one: without it the agent had none of the
-    product's tools.
+    and nothing else), for Pi, and for every other provider the settings name.
+
+    A launch that names no task server is handed the record only when it states the product's
+    own other-server rule among its denied rules: that is the curated seat, whose harness must
+    not inherit the product's server even though the launch hands none over. An ordinary role
+    launch with no task server keeps its configured denied tools alone; handing it the record
+    would strip the product's own tools from an agent that never received them.
 
     Pinned Paseo 0.17.4 has no per-launch switch for a server a harness reads from its own
     configuration. It narrows tools only along these routes: ``codex/options.js`` and
@@ -71,7 +78,7 @@ def launch_server_exclusion(
     upstream host capability; a config mutation here would deny it to concurrent sessions of
     the user.
     """
-    if provider == "claude" and servers:
+    if provider == "claude" and (servers or CLAUDE_OTHER_SERVER_RULE in denied_rules):
         return {
             "harness": provider,
             "mode": EXCLUSION_MODE_CLAUDE,
@@ -88,6 +95,16 @@ def exclusion_keeps_copy_out(record: object) -> bool:
     kept no copy out and does not count.
     """
     return isinstance(record, dict) and record.get("mode") == EXCLUSION_MODE_CLAUDE
+
+
+def other_product_rule() -> str:
+    """The rule that keeps the product's other tool server out of a launched agent.
+
+    A consumer that must state the rule (a curated seat's denied-tool list) asks for it here
+    instead of naming the harness: the exclusion mapping stays the one place a harness name is
+    a launch decision.
+    """
+    return CLAUDE_OTHER_SERVER_RULE
 
 
 def exclusion_agent_options(

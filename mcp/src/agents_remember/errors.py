@@ -776,3 +776,12 @@ class StateConversionError(AgentsRememberError):
 
     The message names the file and what to do; the conversion writes nothing when it is raised.
     """
+
+
+class CurationBackendError(AgentsRememberError):
+    """A curated-pipeline backend cannot be built or used as the settings state it.
+
+    It names the configuration fact that is wrong — a missing profile, a profile the settings
+    refuse, an API-key variable that is set to nothing — never a secret's value. A failed model
+    call is not this error: a call reports its own failure in ``LLMCallResult``.
+    """

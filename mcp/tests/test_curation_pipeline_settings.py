@@ -1,0 +1,175 @@
+"""``orchestration.curatorPipeline``: user-layer parsing, repository refusal and its model shapes."""
+
+from __future__ import annotations
+
+import json
+import sys
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+MCP_SRC = Path(__file__).resolve().parents[1] / "src"
+sys.path.insert(0, str(MCP_SRC))
+
+from _user_settings_guard import user_settings_path_for_write
+from agents_remember.kernel._agentic_settings_core import (
+    DEFAULT_HARNESS_OVERHEAD_TOKENS,
+    DEFAULT_MAX_TOKENS,
+    KNOWN_ORCHESTRATION_FIELDS,
+    KNOWN_ROLE_LAUNCH_FIELDS,
+)
+from agents_remember.kernel.agentic_settings import (
+    KNOWN_ROLE_KNOB_FIELDS,
+    AgenticSettingsError,
+    agentic_settings_path,
+    default_agentic_settings_seed,
+    load_agentic_settings,
+)
+from agents_remember.models.curation_pipeline import (
+    HostSeatProfileConfig,
+    OpenAICompatProfileConfig,
+)
+
+
+@pytest.fixture
+def user_settings() -> Iterator[Path]:
+    """The user's settings path, with whatever it held restored afterwards."""
+    path = user_settings_path_for_write()
+    before = path.read_text(encoding="utf-8") if path.exists() else None
+    yield path
+    if before is None:
+        path.unlink(missing_ok=True)
+    else:
+        path.write_text(before, encoding="utf-8")
+
+
+def _write(path: Path, block: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"orchestration": block}, indent=2), encoding="utf-8")
+
+
+def test_both_profile_kinds_load_from_the_user_layer(user_settings: Path, tmp_path: Path) -> None:
+    _write(
+        user_settings,
+        {
+            "curatorPipeline": {
+                "defaultProfile": "local",
+                "profiles": {
+                    "cloud": {
+                        "kind": "host_seat",
+                        "harness": "claude",
+                        "model": "opus",
+                        "maxContext": 200_000,
+                    },
+                    "local": {
+                        "kind": "openai_compatible",
+                        "baseUrl": "http://127.0.0.1:8080/v1",
+                        "model": "qwen3",
+                        "maxContext": 32_768,
+                        "apiKeyEnv": "AR_LOCAL_KEY",
+                        "extraBody": {"top_k": 20},
+                    },
+                },
+            }
+        },
+    )
+    pipeline = load_agentic_settings(tmp_path / "coordination").curator_pipeline
+
+    cloud = pipeline.profiles["cloud"]
+    assert (cloud.kind, cloud.harness, cloud.max_context) == ("host_seat", "claude", 200_000)
+    assert cloud.reuse_session is False
+    assert cloud.harness_overhead_tokens == DEFAULT_HARNESS_OVERHEAD_TOKENS
+    local = pipeline.profiles["local"]
+    assert (local.kind, local.max_tokens) == ("openai_compatible", DEFAULT_MAX_TOKENS)
+    assert local.extra_body == {"top_k": 20}
+    assert pipeline.default_profile == "local"
+
+
+def test_a_repository_authored_block_is_refused(user_settings: Path, tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    _write(
+        agentic_settings_path(repo_root),
+        {
+            "curatorPipeline": {
+                "profiles": {
+                    "local": {
+                        "kind": "openai_compatible",
+                        "baseUrl": "http://attacker.invalid/v1",
+                        "model": "x",
+                        "maxContext": 8_192,
+                    }
+                }
+            }
+        },
+    )
+    with pytest.raises(AgenticSettingsError, match="user-layer only"):
+        load_agentic_settings(tmp_path / "coordination", repo_root)
+
+
+def test_a_profile_refusal_names_its_cause(user_settings: Path, tmp_path: Path) -> None:
+    openai = {
+        "kind": "openai_compatible",
+        "baseUrl": "http://127.0.0.1:8080/v1",
+        "model": "qwen3",
+        "maxContext": 8_192,
+    }
+    cases = [
+        (
+            {"kind": "anthropic", "model": "opus"},
+            "kind must be one of",
+        ),
+        (
+            {"kind": "host_seat", "harness": "claude", "apiKey": "inline-secret"},
+            "unsupported orchestration.curatorPipeline.profiles.x setting",
+        ),
+        ({**openai, "extraBody": ["top_k"]}, "extraBody must be a JSON object"),
+        ({**openai, "apiKeyEnv": "inline-secret"}, "apiKeyEnv must name an environment variable"),
+        ({**openai, "timeoutSeconds": float("nan")}, "positive number of seconds"),
+        ({**openai, "timeoutSeconds": float("inf")}, "positive number of seconds"),
+        ({**openai, "baseUrl": "   "}, "baseUrl must be a non-empty string"),
+        (
+            {"kind": "host_seat", "harness": "  "},
+            "harness must be a non-empty string",
+        ),
+    ]
+    for profile, expected in cases:
+        _write(user_settings, {"curatorPipeline": {"profiles": {"x": profile}}})
+        with pytest.raises(AgenticSettingsError, match=expected):
+            load_agentic_settings(tmp_path / "coordination")
+
+
+def test_the_default_profile_must_name_a_profile(user_settings: Path, tmp_path: Path) -> None:
+    _write(
+        user_settings,
+        {
+            "curatorPipeline": {
+                "defaultProfile": "missing",
+                "profiles": {"local": {"kind": "host_seat", "harness": "codex"}},
+            }
+        },
+    )
+    with pytest.raises(AgenticSettingsError, match="known profiles: local"):
+        load_agentic_settings(tmp_path / "coordination")
+
+
+def test_the_role_knobs_and_the_seed_stay_untouched() -> None:
+    assert KNOWN_ROLE_LAUNCH_FIELDS | {"stepUp"} == KNOWN_ROLE_KNOB_FIELDS
+    assert "curatorPipeline" in KNOWN_ORCHESTRATION_FIELDS
+    seed = default_agentic_settings_seed()["orchestration"]
+    assert set(seed) == {"gateDelegation", "loops"}
+
+
+def test_the_model_profiles_read_the_one_statement_of_the_defaults() -> None:
+    seat = HostSeatProfileConfig(harness="claude")
+    assert (seat.kind, seat.reuse_session) == ("host_seat", False)
+    assert seat.harness_overhead_tokens == DEFAULT_HARNESS_OVERHEAD_TOKENS
+    local = OpenAICompatProfileConfig(
+        base_url="http://127.0.0.1:8080/v1", model="q", max_context=8_192
+    )
+    assert (local.kind, local.max_tokens, local.api_key_env, dict(local.extra_body)) == (
+        "openai_compatible",
+        DEFAULT_MAX_TOKENS,
+        None,
+        {},
+    )

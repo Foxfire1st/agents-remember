@@ -585,7 +585,9 @@ def build_launch_call(launch: SeatLaunch) -> dict[str, Any]:
     # The extra harness arguments the settings state travel in the same provider options
     # (MIK-R192); the bridge admits them beside the rules, each in its own shape.
     servers = (TOOL_SERVER_NAME,) if launch.tool_server is not None else ()
-    server_exclusion = launch_server_exclusion(launch.provider, servers=servers)
+    server_exclusion = launch_server_exclusion(
+        launch.provider, servers=servers, denied_rules=launch.host_denied_tools
+    )
     agent.update(
         _provider_options(
             exclusion_agent_options(server_exclusion, host_denied=launch.host_denied_tools),

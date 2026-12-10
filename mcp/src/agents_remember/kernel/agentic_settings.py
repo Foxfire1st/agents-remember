@@ -77,7 +77,9 @@ from agents_remember.kernel._agentic_settings_core import (
     AgenticSettings,
     AgenticSettingsError,
     ConcurrencySettings,
+    CuratorProfileSettings,
     ExtraArgument,
+    KernelCuratorPipelineSettings,
     LandingSettings,
     LoopComplexity,
     LoopDefaults,
@@ -101,6 +103,7 @@ from agents_remember.kernel._agentic_settings_core import (
     unused_orchestration_keys,
     user_agentic_settings_path,
 )
+from agents_remember.kernel._agentic_settings_curator import _parse_curator_pipeline
 from agents_remember.kernel._agentic_settings_policy import (
     _parse_gate_policy_rule,
     parse_gate_delegation,
@@ -148,6 +151,8 @@ __all__ = [
     "AgenticSettings",
     "AgenticSettingsError",
     "ConcurrencySettings",
+    "CuratorProfileSettings",
+    "KernelCuratorPipelineSettings",
     "LandingSettings",
     "LoopComplexity",
     "LoopDefaults",
@@ -379,6 +384,14 @@ def _step_up_row_origins(
 
 
 def _refuse_repository_role_authority(raw: dict[str, Any], path: Path) -> None:
+    if "curatorPipeline" in raw:
+        # A curated-pipeline profile names a base URL, an API-key variable and a harness's model
+        # choice, and it decides where the user's subscription is spent. Only the user's own
+        # layer states it; a repository-authored one must never point the pipeline anywhere.
+        raise AgenticSettingsError(
+            f"orchestration.curatorPipeline is user-layer only; remove it from {path} and "
+            f"configure the user's settings at {user_agentic_settings_path()}"
+        )
     families = [("orchestration.roles", raw.get("roles", {}))]
     families.extend(
         (f"orchestration.rolesPerLevel.{level}", roles)
@@ -528,6 +541,7 @@ def _parse_orchestration(
         concurrency=_parse_concurrency(raw.get("concurrency"), source=source),
         landing=_parse_landing(raw.get("landing"), source=source),
         quality_gate=_parse_quality_gate(raw.get("qualityGate"), source=source),
+        curator_pipeline=_parse_curator_pipeline(raw.get("curatorPipeline"), source=source),
         role_message_limit=role_message_limit,
         spawn_harness=_parse_spawn(
             raw.get("spawn"), source=source, harness_ids=harness_ids if strict else None
