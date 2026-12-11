@@ -137,6 +137,7 @@ unit-regression = [
   "mcp/tests/test_crossing_knowledge_writer.py",
   "mcp/tests/test_crossing_merge_writer_stamp.py",
   "mcp/tests/test_curation_pipeline_backends.py",
+  "mcp/tests/test_curation_pipeline_core.py",
   "mcp/tests/test_curation_pipeline_settings.py",
   "mcp/tests/test_curator_card_layouts.py",
   "mcp/tests/test_curator_coherence_file_transport.py",

@@ -204,7 +204,11 @@ def _seat_backend(
 ) -> HostSeatBackend:
     return HostSeatBackend(
         _config(tmp_path),
-        profile or HostSeatProfileConfig(harness="claude", timeout_seconds=1.0),
+        profile
+        or HostSeatProfileConfig(
+            harness="claude",
+            timeout_seconds=1.0,  # load-independent: fake host clock drives the deadline
+        ),
         HostSeatOptions(
             host=cast(SeatHost, host),
             scratch_parent=tmp_path / "scratch",
@@ -437,7 +441,10 @@ class TestHostSeat:
         worktree.mkdir()
         refused = HostSeatBackend(
             _config(tmp_path),
-            HostSeatProfileConfig(harness="claude", timeout_seconds=1.0),
+            HostSeatProfileConfig(
+                harness="claude",
+                timeout_seconds=1.0,  # load-independent: fake host clock drives the deadline
+            ),
             HostSeatOptions(
                 host=cast(SeatHost, FakeHost([_ended('{"a": 1}')])),
                 scratch_parent=worktree,
@@ -452,7 +459,11 @@ class TestHostSeat:
         self, tmp_path: Path
     ) -> None:
         host = FakeHost([TurnRead(state="running", turn_id="turn-9"), _ended('{"a": 1}')])
-        profile = HostSeatProfileConfig(harness="claude", reuse_session=True, timeout_seconds=1.0)
+        profile = HostSeatProfileConfig(
+            harness="claude",
+            reuse_session=True,
+            timeout_seconds=1.0,  # load-independent: fake host clock drives the deadline
+        )
         backend = _seat_backend(tmp_path, host, profile=profile)
         first = backend.complete_json(_request("call-1", "slice-a"))
         second = backend.complete_json(_request("call-2", "slice-b"))
@@ -532,7 +543,10 @@ class TestHostSeat:
         codex = _seat_backend(
             tmp_path / "codex",
             codex_host,
-            profile=HostSeatProfileConfig(harness="codex", timeout_seconds=1.0),
+            profile=HostSeatProfileConfig(
+                harness="codex",
+                timeout_seconds=1.0,  # load-independent: fake host clock drives the deadline
+            ),
         )
         result = codex.complete_json(_request())
         assert (result.ok, result.error) == (False, "tool_copy_not_excluded")
@@ -640,7 +654,11 @@ class TestHostSeat:
         self, tmp_path: Path
     ) -> None:
         host = FakeHost([_ended('{"a": 1}')])
-        profile = HostSeatProfileConfig(harness="claude", max_message_chars=4, timeout_seconds=1.0)
+        profile = HostSeatProfileConfig(
+            harness="claude",
+            max_message_chars=4,
+            timeout_seconds=1.0,  # load-independent: fake host clock drives the deadline
+        )
         backend = _seat_backend(tmp_path, host, profile=profile)
         backend.complete_json(_request())
         text = host.sent[0].text
