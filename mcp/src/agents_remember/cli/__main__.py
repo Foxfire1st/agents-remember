@@ -19,6 +19,7 @@ import argparse
 import sys
 
 from agents_remember.cli import (
+    curate,
     dashboard,
     explainer_browser,
     handoff_check,
@@ -55,6 +56,7 @@ def build_parser() -> argparse.ArgumentParser:
     dash.set_defaults(func=dashboard.run)
     _register_memory_commands(sub)
     _register_knowledge_commands(sub)
+    _register_curation_commands(sub)
     _register_runtime_commands(sub)
     for command in sub.choices.values():
         if command is not dash:
@@ -189,6 +191,19 @@ def _register_knowledge_commands(sub: argparse._SubParsersAction) -> None:
     )
     explainer_browser.add_arguments(browser)
     browser.set_defaults(func=explainer_browser.run)
+
+
+def _register_curation_commands(sub: argparse._SubParsersAction) -> None:
+    """The guided curation command."""
+    curation = sub.add_parser(
+        "curate",
+        help=(
+            "Run one leaf's guided curation through the orchestration.curatorPipeline profile "
+            "its settings name, writing the run's receipts under --out."
+        ),
+    )
+    curate.add_arguments(curation)
+    curation.set_defaults(func=curate.run)
 
 
 def _register_runtime_commands(sub: argparse._SubParsersAction) -> None:

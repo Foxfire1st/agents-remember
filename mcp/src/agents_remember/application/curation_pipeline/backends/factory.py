@@ -79,18 +79,26 @@ def _forbidden_roots(config: McpRuntimeConfig) -> tuple[Path, ...]:
 
 
 def _host_seat_profile(name: str, profile: CuratorProfileSettings) -> HostSeatProfileConfig:
-    if profile.harness is None:
+    missing = [
+        key
+        for key, value in (("harness", profile.harness), ("maxContext", profile.max_context))
+        if value is None
+    ]
+    if missing:
         raise CurationBackendError(
-            f"orchestration.curatorPipeline.profiles.{name} is a host_seat profile without a "
-            f"'harness'; name the harness whose subscription serves the pipeline"
+            f"orchestration.curatorPipeline.profiles.{name} is a host_seat profile without "
+            f"{', '.join(missing)}; state them in the user's settings"
         )
+    assert profile.harness is not None and profile.max_context is not None
     return HostSeatProfileConfig(
         harness=profile.harness,
+        max_context=profile.max_context,
         model=profile.model,
         effort=profile.effort,
-        max_context=profile.max_context,
         reuse_session=profile.reuse_session,
+        max_tokens=profile.max_tokens,
         harness_overhead_tokens=profile.harness_overhead_tokens,
+        max_items_per_batch=profile.max_items_per_batch,
         max_message_chars=profile.max_message_chars,
         timeout_seconds=profile.timeout_seconds,
     )
@@ -118,6 +126,7 @@ def _openai_profile(name: str, profile: CuratorProfileSettings) -> OpenAICompatP
         model=profile.model,
         max_context=profile.max_context,
         max_tokens=profile.max_tokens,
+        max_items_per_batch=profile.max_items_per_batch,
         api_key_env=profile.api_key_env,
         extra_body=dict(profile.extra_body),
         timeout_seconds=profile.timeout_seconds,

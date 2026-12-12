@@ -272,6 +272,8 @@ _COVER_REQUIREMENTS: Final[
     },
 }
 
+MOVED_REANCHOR_REQUIREMENT: Final[str] = _COVER_REQUIREMENTS["moved"][0][0]
+
 
 def _require_disposition_evidence(row: InvariantRow) -> None:
     """Refuse a disposition that its own covers or effect contradict (rule 3)."""

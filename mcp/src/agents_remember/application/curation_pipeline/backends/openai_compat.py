@@ -7,10 +7,10 @@ call's own keys — model, messages, temperature, max_tokens — always win over
 ``extra_body``, and no response format is forced: a thinking model writes its ``<think>`` block
 and answers JSON in the text, and a server that wants a grammar states it in ``extra_body``.
 
-A call never hangs on a repeatable failure: a timeout, ``429`` and a ``5xx`` are retried a
-bounded number of times. A ``400``, ``401`` or ``403`` is final at once, and its text is
-redacted of the API key before it enters a result. The key itself is read from the environment
-variable the profile names and is never written into a message, a log line or an error.
+Every call is validated against ``prompt_budget()`` before any network request is sent: an
+over-budget prompt fails closed as ``slice_overflow`` without silently truncating ``shared_prefix``
+or user prompts. A timeout, ``429`` and ``5xx`` are retried a bounded number of times; ``400``,
+``401`` and ``403`` are final at once and redacted of the API key before truncation.
 """
 
 from __future__ import annotations
@@ -28,7 +28,9 @@ from agents_remember.application.curation_pipeline.backends.json_extract import 
     extract_json,
 )
 from agents_remember.application.curation_pipeline.backends.token_gate import (
-    compute_verbatim_synth_cap,
+    check_request_budget,
+    compute_prompt_budget,
+    profile_fingerprint_with_digest,
 )
 from agents_remember.errors import CurationBackendError
 from agents_remember.models.curation_pipeline import (
@@ -73,9 +75,52 @@ class OpenAICompatBackend:
         self._sleep = sleep
         self._clock = clock
         self._client: httpx.Client | None = None
+        # Fail closed at construction if max_context / max_tokens leave < 8,192 prompt tokens.
+        self.prompt_budget()
+
+    @property
+    def default_max_tokens(self) -> int:
+        return self._profile.max_tokens
+
+    @property
+    def max_items_per_batch(self) -> int:
+        return self._profile.effective_max_items_per_batch
+
+    def prompt_budget(self, reserve_output_tokens: int | None = None) -> int:
+        output_reserve = (
+            reserve_output_tokens if reserve_output_tokens is not None else self._profile.max_tokens
+        )
+        return compute_prompt_budget(self._profile.max_context, output_reserve, overhead_tokens=0)
+
+    def profile_fingerprint(self) -> dict[str, Any]:
+        return profile_fingerprint_with_digest(
+            {
+                "kind": self._profile.kind,
+                "baseUrl": self._profile.base_url,
+                "model": self._profile.model,
+                "maxContext": self._profile.max_context,
+                "maxTokens": self._profile.max_tokens,
+                "maxItemsPerBatch": self.max_items_per_batch,
+                "reuseSession": False,
+                "harnessOverheadTokens": 0,
+                "extraBody": dict(sorted(self._profile.extra_body.items())),
+            }
+        )
 
     def complete_json(self, request: LLMCallRequest) -> LLMCallResult:
         started = self._clock()
+        budget_check = check_request_budget(
+            request,
+            budget=self.prompt_budget(request.max_tokens),
+            fingerprint=self.profile_fingerprint(),
+        )
+        if isinstance(budget_check, str):
+            return LLMCallResult(
+                ok=False,
+                elapsed_seconds=self._clock() - started,
+                error=budget_check,
+                retries_used=0,
+            )
         messages = _messages(request)
         json_retries = 0
         while True:
@@ -97,9 +142,6 @@ class OpenAICompatBackend:
                 {"role": "assistant", "content": exchange.text},
                 {"role": "user", "content": _repair_prompt(extraction.error_detail)},
             ]
-
-    def verbatim_synth_cap(self, max_tokens: int) -> int:
-        return compute_verbatim_synth_cap(self._profile.max_context, max_tokens, overhead_tokens=0)
 
     def close(self) -> None:
         if self._client is not None:
@@ -213,8 +255,9 @@ def _messages(request: LLMCallRequest) -> list[dict[str, str]]:
 
 def _repair_prompt(detail: str | None) -> str:
     return (
-        "Your previous reply was not valid JSON. Reply with one JSON value only: no prose and "
-        f"no code fences. The parser reported: {detail or 'no diagnostic'}"
+        "Your previous reply was not valid JSON. Re-emit the ENTIRE complete JSON object formatted "
+        "as 2-space indented multi-line JSON (do NOT minify onto one line), with no prose and no "
+        f"code fences. The parser reported: {detail or 'no diagnostic'}"
     )
 
 

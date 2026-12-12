@@ -88,13 +88,16 @@ def _parse_profile(name: object, raw: object, *, source: str) -> CuratorProfileS
 
 def _parse_host_seat(entry: dict[str, Any], owner: str, source: str) -> CuratorProfileSettings:
     _refuse_unknown(entry, KNOWN_CURATOR_PROFILE_FIELDS["host_seat"], owner, source)
+    max_context = _require_positive_int(entry.get("maxContext"), f"{owner}.maxContext", source)
     return CuratorProfileSettings(
         kind="host_seat",
         harness=_require_string(entry.get("harness"), f"{owner}.harness", source),
         model=_optional_string(entry, "model", owner, source),
         effort=_optional_string(entry, "effort", owner, source),
-        max_context=_optional_positive_int(entry, "maxContext", owner, source),
-        reuse_session=_optional_bool(entry, "reuseSession", owner, source, default=False),
+        max_context=max_context,
+        max_tokens=_positive_int_or(entry, "maxTokens", owner, source, default=DEFAULT_MAX_TOKENS),
+        max_items_per_batch=_optional_positive_int(entry, "maxItemsPerBatch", owner, source),
+        reuse_session=_optional_bool(entry, "reuseSession", owner, source, default=True),
         harness_overhead_tokens=_positive_int_or(
             entry, "harnessOverheadTokens", owner, source, default=DEFAULT_HARNESS_OVERHEAD_TOKENS
         ),
@@ -121,6 +124,7 @@ def _parse_openai_compatible(
         model=_require_string(entry.get("model"), f"{owner}.model", source),
         max_context=max_context,
         max_tokens=_positive_int_or(entry, "maxTokens", owner, source, default=DEFAULT_MAX_TOKENS),
+        max_items_per_batch=_optional_positive_int(entry, "maxItemsPerBatch", owner, source),
         api_key_env=_optional_api_key_env(entry, owner, source),
         extra_body=dict(extra_body),
         timeout_seconds=_optional_positive_number(

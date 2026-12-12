@@ -40,6 +40,8 @@ class AgenticSettingsError(AgentsRememberError):
 DEFAULT_HARNESS_OVERHEAD_TOKENS = 32_768
 DEFAULT_MAX_TOKENS = 16_384
 DEFAULT_TIMEOUT_SECONDS = 300.0
+DEFAULT_MAX_ITEMS_PER_BATCH_OPENAI = 4
+DEFAULT_MAX_ITEMS_PER_BATCH_HOST_SEAT = 16
 
 
 # The fail-loud key families. Every set names the complete schema of its level;
@@ -73,6 +75,8 @@ KNOWN_CURATOR_PROFILE_FIELDS = {
             "model",
             "effort",
             "maxContext",
+            "maxTokens",
+            "maxItemsPerBatch",
             "reuseSession",
             "harnessOverheadTokens",
             "maxMessageChars",
@@ -86,6 +90,7 @@ KNOWN_CURATOR_PROFILE_FIELDS = {
             "model",
             "maxContext",
             "maxTokens",
+            "maxItemsPerBatch",
             "apiKeyEnv",
             "extraBody",
             "timeoutSeconds",
@@ -485,12 +490,13 @@ class CuratorProfileSettings:
     model: str | None = None
     effort: str | None = None
     max_context: int | None = None
-    reuse_session: bool = False
+    reuse_session: bool = True
     harness_overhead_tokens: int = DEFAULT_HARNESS_OVERHEAD_TOKENS
     max_message_chars: int | None = None
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     base_url: str | None = None
     max_tokens: int = DEFAULT_MAX_TOKENS
+    max_items_per_batch: int | None = None
     api_key_env: str | None = None
     extra_body: dict[str, Any] = field(default_factory=dict)
 

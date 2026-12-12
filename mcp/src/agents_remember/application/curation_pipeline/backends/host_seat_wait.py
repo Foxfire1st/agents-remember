@@ -123,6 +123,8 @@ def _turn_observation(
 
 def _ended(read: TurnRead) -> SeatObservation:
     """A finished turn's answer, or the reason it holds none."""
+    if read.later_turn:
+        return SeatObservation(error=f"turn_later_turn:{read.reason or 'superseded'}")
     if read.error is not None:
         return SeatObservation(error=f"seat_turn_failed: {read.error}")
     if read.outcome in ("failed", "cancelled"):

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 import sys
 from collections.abc import Mapping
 from pathlib import Path
@@ -20,19 +22,30 @@ from agents_remember.application.agent_binding import (
     EXCLUSION_MODE_CLAUDE,
     exclusion_keeps_copy_out,
 )
-from agents_remember.application.curation_pipeline.backends import factory, token_gate
+from agents_remember.application.curation_pipeline.backends import (
+    factory,
+    host_seat_scratch,
+    token_gate,
+)
 from agents_remember.application.curation_pipeline.backends.host_seat import (
     JSON_ONLY_NOTE,
     HostSeatBackend,
     HostSeatOptions,
     SeatHost,
 )
+from agents_remember.application.curation_pipeline.backends.host_seat_scratch import (
+    SCRATCH_FOLDER_NAME,
+    STALE_PROMPT_MAX_AGE_SECONDS,
+    ensure_scratch_root,
+    write_prompt_file,
+)
 from agents_remember.application.curation_pipeline.backends.json_extract import extract_json
 from agents_remember.application.curation_pipeline.backends.openai_compat import (
     OpenAICompatBackend,
 )
 from agents_remember.application.curation_pipeline.backends.token_gate import (
-    compute_verbatim_synth_cap,
+    PROTOCOL_AND_TOKENIZER_MARGIN_TOKENS,
+    compute_prompt_budget,
     count_tokens,
 )
 from agents_remember.cli.paseo_host import PaseoHost
@@ -201,17 +214,19 @@ def _seat_backend(
     host: FakeHost,
     *,
     profile: HostSeatProfileConfig | None = None,
+    scratch_parent: Path | None = None,
 ) -> HostSeatBackend:
     return HostSeatBackend(
         _config(tmp_path),
         profile
         or HostSeatProfileConfig(
             harness="claude",
+            max_context=200_000,
             timeout_seconds=1.0,  # load-independent: fake host clock drives the deadline
         ),
         HostSeatOptions(
             host=cast(SeatHost, host),
-            scratch_parent=tmp_path / "scratch",
+            scratch_parent=scratch_parent or tmp_path / "scratch",
             sleep=lambda seconds: None,
             clock=_Clock(),
             poll_seconds=0.0,
@@ -231,6 +246,8 @@ class TestJsonExtract:
         cases = [
             ('```json\n{"a": 1}\n```', "strip_markdown_fence"),
             ('Here it is: {"a": 1} — done.', "strip_surrounding_prose"),
+            ('Anchor [1, 517] shifted.\n{"a": 1}', "strip_surrounding_prose"),
+            ('Snippet: async () => {\nSpan [1, 3792].\n{"a": 1}', "strip_surrounding_prose"),
             ('{"a": 1,}', "strip_trailing_comma"),
             ('<think>The chunk is short.</think>\n{"a": 1}', "strip_think_block"),
         ]
@@ -248,27 +265,106 @@ class TestJsonExtract:
         assert extraction.error_detail is not None
         assert extraction.error_detail.startswith("JSONDecodeError at line 1, column ")
         assert "HERE" in extraction.error_detail
+        truncated = extract_json('{"action": "update", "text": "claim [546] truncated')
+        assert truncated.valid is False
+        assert truncated.value is None
+
+    def test_depth_zero_scan_never_extracts_nested_object_from_broken_outer_json(self) -> None:
+        # (a) Missing closing '}' on outer item object must return valid=False (triggering retry).
+        malformed_nested = (
+            '{"items":[{"id":"DPD-Q4APMS","action":"confirm",'
+            '"record":{"kind":"dependent","id":"DPD-Q4APMS","fields":{"document":"mcp/README.md"},'
+            '"history_row":{"subject":"DPD-Q4APMS","disposition":"changed","reason":"ok"}}]}'
+        )
+        ex_nested = extract_json(malformed_nested)
+        assert ex_nested.valid is False and ex_nested.value is None
+        # (b) Prose + broken outer object/array must return valid=False.
+        assert extract_json('Here: {broken {"inner": 1}}').valid is False
+        assert extract_json('[{"inner": 1}, broken]').valid is False
+        # (c) Prose + valid outer object extracts cleanly.
+        ex_valid = extract_json('Here is the JSON:\n{"items": [{"id": "DPD-1"}]}\nThanks.')
+        assert ex_valid.valid is True
+        assert ex_valid.value == {"items": [{"id": "DPD-1"}]}
+        assert ex_valid.preparse_reason == "strip_surrounding_prose"
+
+    def test_unclosed_nested_object_json_triggers_openai_json_retry(self) -> None:
+        padding = "confirmed dependency detail " * 5
+        malformed_nested = (
+            '{"items":[{"id":"DPD-Q4APMS","action":"confirm",'
+            '"record":{"kind":"dependent","id":"DPD-Q4APMS","fields":{"document":"mcp/README.md"},'
+            f'"history_row":{{"subject":"DPD-Q4APMS","disposition":"changed","reason":"{padding}"}}}}]}}'
+        )
+        ex = extract_json(malformed_nested)
+        assert ex.valid is False and ex.error_detail is not None
+        assert "JSONDecodeError at line 1, column " in ex.error_detail
+        assert "<-- HERE" in ex.error_detail
+        assert "you opened 5 '{' and closed 4 '}'; 1 object(s) unclosed" in ex.error_detail
+        assert "the object opened at line 1 col 11 is not closed before ']' at line 1 col " in (
+            ex.error_detail
+        )
+        assert len(ex.error_detail) > 150
+
+        fixed = '{"items":[{"id":"DPD-Q4APMS","action":"confirm"}]}'
+        replies = iter([malformed_nested, fixed])
+        sent_bodies: list[dict[str, Any]] = []
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            sent_bodies.append(json.loads(req.content.decode("utf-8")))
+            return httpx.Response(200, json={"choices": [{"message": {"content": next(replies)}}]})
+
+        backend = OpenAICompatBackend(
+            OpenAICompatProfileConfig(
+                base_url="http://127.0.0.1:0/v1", model="synth", max_context=64_000
+            ),
+            transport=httpx.MockTransport(_handler),
+        )
+        res = backend.complete_json(_request("c19", "s19"))
+        backend.close()
+        assert res.ok is True and res.retries_used == 1
+        assert res.parsed_json == {"items": [{"id": "DPD-Q4APMS", "action": "confirm"}]}
+        assert all("response_format" not in body for body in sent_bodies)
+        retry_msg = sent_bodies[1]["messages"][-1]["content"]
+        assert "2-space indented multi-line JSON" in retry_msg
+        assert "you opened 5 '{' and closed 4 '}'" in retry_msg
 
 
 class TestTokenGate:
-    def test_the_cap_follows_the_window_and_only_a_host_seat_pays_harness_overhead(
+    def test_prompt_budget_follows_window_without_arbitrary_ceiling_and_refuses_too_small(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        assert compute_verbatim_synth_cap(None, 16_384) == 64_000
-        assert compute_verbatim_synth_cap(32_768, 16_384) == 16_384
-        assert compute_verbatim_synth_cap(131_072, 16_384) == 114_688
-        assert compute_verbatim_synth_cap(1_000_000, 16_384) == 160_000
-        assert compute_verbatim_synth_cap(131_072, 16_384, overhead_tokens=32_768) == 81_920
-        local = OpenAICompatBackend(
+        margin = PROTOCOL_AND_TOKENIZER_MARGIN_TOKENS
+        assert compute_prompt_budget(32_768, 16_384) == 32_768 - 16_384 - margin
+        assert compute_prompt_budget(262_144, 16_384) == 262_144 - 16_384 - margin
+        assert compute_prompt_budget(1_000_000, 16_384) == 1_000_000 - 16_384 - margin
+        assert (
+            compute_prompt_budget(200_000, 16_384, overhead_tokens=32_768)
+            == 200_000 - 16_384 - 32_768 - margin
+        )
+        with pytest.raises(CurationBackendError, match="minimum"):
+            compute_prompt_budget(24_000, 16_384)
+        with pytest.raises(CurationBackendError, match="minimum"):
+            OpenAICompatBackend(
+                OpenAICompatProfileConfig(
+                    base_url="http://127.0.0.1:8080/v1", model="q", max_context=24_000
+                )
+            )
+        local_small = OpenAICompatBackend(
             OpenAICompatProfileConfig(
-                base_url="http://127.0.0.1:8080/v1", model="q", max_context=32_768
+                base_url="http://127.0.0.1:8080/v1", model="q", max_context=65_536
             )
         )
-        assert local.verbatim_synth_cap(16_384) == 16_384
-        seat = HostSeatBackend(
-            _config(tmp_path), HostSeatProfileConfig(harness="claude", max_context=131_072)
+        local_large = OpenAICompatBackend(
+            OpenAICompatProfileConfig(
+                base_url="http://127.0.0.1:8080/v1", model="q", max_context=262_144
+            )
         )
-        assert seat.verbatim_synth_cap(16_384) == 81_920
+        assert local_large.prompt_budget() > local_small.prompt_budget()
+        assert local_large.prompt_budget() == 262_144 - 16_384 - margin
+        assert local_large.prompt_budget(4_096) == 262_144 - 4_096 - margin
+        seat = HostSeatBackend(
+            _config(tmp_path), HostSeatProfileConfig(harness="claude", max_context=200_000)
+        )
+        assert seat.prompt_budget() == 200_000 - 16_384 - 32_768 - margin
         assert count_tokens("hello world") > 0
 
         def unreadable(name: str):
@@ -349,7 +445,7 @@ class TestOpenAICompat:
         profile = OpenAICompatProfileConfig(
             base_url="http://127.0.0.1:8080/v1",
             model="qwen3",
-            max_context=8_192,
+            max_context=32_768,
             api_key_env="AR_CURATION_TEST_KEY",
         )
         monkeypatch.setenv("AR_CURATION_TEST_KEY", key)
@@ -362,7 +458,7 @@ class TestOpenAICompat:
 
         malformed = OpenAICompatBackend(
             OpenAICompatProfileConfig(
-                base_url="http://127.0.0.1:80x/v1", model="qwen3", max_context=8_192
+                base_url="http://127.0.0.1:80x/v1", model="qwen3", max_context=32_768
             )
         )
         with malformed:
@@ -391,7 +487,7 @@ class TestOpenAICompat:
             return httpx.Response(200, json={"choices": [{"message": {"content": '{"ok": 1}'}}]})
 
         profile = OpenAICompatProfileConfig(
-            base_url="http://127.0.0.1:8080/v1", model="qwen3", max_context=8_192
+            base_url="http://127.0.0.1:8080/v1", model="qwen3", max_context=32_768
         )
         backend = OpenAICompatBackend(
             profile, transport=httpx.MockTransport(handler), sleep=lambda _s: None
@@ -411,7 +507,7 @@ class TestOpenAICompat:
             )
 
         profile = OpenAICompatProfileConfig(
-            base_url="http://127.0.0.1:8080/v1", model="qwen3", max_context=8_192
+            base_url="http://127.0.0.1:8080/v1", model="qwen3", max_context=32_768
         )
         backend = OpenAICompatBackend(profile, transport=httpx.MockTransport(handler))
         with backend:
@@ -419,6 +515,30 @@ class TestOpenAICompat:
         assert result.ok is True
         assert result.retries_used == 1
         assert "JSONDecodeError at line 1, column" in seen[1]["messages"][-1]["content"]
+
+    def test_over_budget_request_fails_closed_without_sending_or_truncating(self) -> None:
+        seen: list[httpx.Request] = []
+        profile = OpenAICompatProfileConfig(
+            base_url="http://127.0.0.1:8080/v1",
+            model="qwen3",
+            max_context=32_768,
+            max_tokens=16_384,
+        )
+        backend = OpenAICompatBackend(
+            profile, transport=httpx.MockTransport(_completion_handler(seen, {}))
+        )
+        huge_prefix = "diff line content " * 4_500
+        with backend:
+            result = backend.complete_json(_request(shared_prefix=huge_prefix))
+        assert result.ok is False
+        assert seen == []
+        err = result.error or ""
+        assert err.startswith("slice_overflow:")
+        assert "system=" in err
+        assert "shared_prefix=" in err
+        assert "user=" in err
+        assert str(backend.prompt_budget()) in err
+        assert backend.profile_fingerprint()["sha256"] in err
 
 
 class TestHostSeat:
@@ -432,10 +552,13 @@ class TestHostSeat:
         assert result.parsed_json == {"aligned": True}
         assert host.seat_reads == 0
         assert folder.is_dir()
+        assert folder.name == SCRATCH_FOLDER_NAME
+        assert stat.S_IMODE(os.lstat(folder).st_mode) == 0o700
         assert list(folder.iterdir()) == []
         backend.close()
         assert host.archived == [agent_id]
-        assert not folder.exists()
+        assert folder.is_dir()
+        assert list(folder.iterdir()) == []
 
         worktree = tmp_path / "worktree"
         worktree.mkdir()
@@ -443,6 +566,7 @@ class TestHostSeat:
             _config(tmp_path),
             HostSeatProfileConfig(
                 harness="claude",
+                max_context=200_000,
                 timeout_seconds=1.0,  # load-independent: fake host clock drives the deadline
             ),
             HostSeatOptions(
@@ -452,8 +576,9 @@ class TestHostSeat:
                 clock=_Clock(),
             ),
         )
-        with pytest.raises(CurationBackendError, match="empty folder outside"):
+        with pytest.raises(CurationBackendError, match="outside every code and memory worktree"):
             refused.complete_json(_request())
+        assert not (worktree / SCRATCH_FOLDER_NAME).exists()
 
     def test_the_first_prompt_is_a_sent_turn_and_every_turn_reads_its_own_id(
         self, tmp_path: Path
@@ -461,6 +586,7 @@ class TestHostSeat:
         host = FakeHost([TurnRead(state="running", turn_id="turn-9"), _ended('{"a": 1}')])
         profile = HostSeatProfileConfig(
             harness="claude",
+            max_context=200_000,
             reuse_session=True,
             timeout_seconds=1.0,  # load-independent: fake host clock drives the deadline
         )
@@ -481,11 +607,20 @@ class TestHostSeat:
             "call-2-turn-2",
         }
 
-    def test_a_distinct_slice_gets_a_fresh_seat_and_a_fresh_scratch_folder(
+    def test_a_distinct_slice_gets_a_fresh_seat_when_reuse_is_disabled(
         self, tmp_path: Path
     ) -> None:
         host = FakeHost([_ended('{"a": 1}'), _ended('{"b": 2}')])
-        backend = _seat_backend(tmp_path, host)
+        backend = _seat_backend(
+            tmp_path,
+            host,
+            profile=HostSeatProfileConfig(
+                harness="claude",
+                max_context=200_000,
+                reuse_session=False,
+                timeout_seconds=1.0,  # load-independent: fake host clock drives the deadline
+            ),
+        )
         backend.complete_json(_request("call-1", "slice-a"))
         first_folder = Path(host.launches[0].placement.folder)
         backend.complete_json(_request("call-2", "slice-b"))
@@ -494,8 +629,110 @@ class TestHostSeat:
         assert len(host.launches) == 2
         assert host.launches[0].agent_id != host.launches[1].agent_id
         assert host.launches[0].agent_id in host.archived
-        assert not first_folder.exists()
-        assert second_folder != first_folder
+        assert second_folder == first_folder
+        assert second_folder.is_dir()
+
+    def test_reuse_session_deduplicates_prefix_tracks_dual_tokens_and_rotates(
+        self, tmp_path: Path
+    ) -> None:
+        host = FakeHost([_ended('{"t": 1}'), _ended('{"t": 2}'), _ended('{"t": 3}')])
+        # Window=48_000, overhead=1_024, max_tokens=8_192 -> rotate_threshold=14_208
+        profile = HostSeatProfileConfig(
+            harness="claude",
+            max_context=48_000,
+            max_tokens=8_192,
+            harness_overhead_tokens=1_024,
+            reuse_session=True,
+            timeout_seconds=1.0,  # load-independent: fake host clock drives the deadline
+        )
+        backend = _seat_backend(tmp_path, host, profile=profile)
+        shared = "SHARED_PREFIX_TOKEN " * 800
+        r1 = backend.complete_json(_request("c1", "s1", shared_prefix=shared))
+        retained_after_t1 = backend.retained_tokens
+        billed_after_t1 = backend.billed_tokens
+        r2 = backend.complete_json(_request("c2", "s2", shared_prefix=shared))
+        retained_after_t2 = backend.retained_tokens
+        billed_after_t2 = backend.billed_tokens
+        assert (r1.ok, r2.ok) == (True, True)
+        assert len(host.launches) == 1
+        assert "SHARED_PREFIX_TOKEN" in host.sent[0].text
+        assert "SHARED_PREFIX_TOKEN" not in host.sent[1].text
+        assert host.sent[1].text.startswith("Use the LEAF SHARED CONTEXT provided in Turn 1.\n\n")
+        # Turn 1 bills retained + overhead; Turn 2 bills full retained window + overhead (cumulative).
+        assert billed_after_t1 == retained_after_t1 + profile.harness_overhead_tokens
+        assert retained_after_t2 - retained_after_t1 < count_tokens(shared)
+        assert billed_after_t2 == (
+            billed_after_t1 + retained_after_t2 + profile.harness_overhead_tokens
+        )
+        assert backend.peak_retained_tokens == retained_after_t2
+        assert backend.session_telemetry() == {
+            "retainedTokens": retained_after_t2,
+            "peakRetainedTokens": retained_after_t2,
+            "billedTokens": billed_after_t2,
+            "seatRotations": 0,
+        }
+        # Turn 3 pushes retained + next_turn_est past rotate_threshold -> proactive rotation!
+        big_user = "extra context item " * 4_500
+        r3 = backend.complete_json(
+            LLMCallRequest(
+                phase="chunk",
+                call_id="c3",
+                slice_key="s3",
+                system_prompt="You curate one chunk.",
+                user_prompt=big_user,
+                shared_prefix=shared,
+            )
+        )
+        backend.close()
+        assert r3.ok is True
+        assert len(host.launches) == 2
+        assert backend.seat_rotations == 1
+        assert host.launches[0].agent_id in host.archived
+        assert "SHARED_PREFIX_TOKEN" in host.sent[2].text
+
+    def test_mid_leaf_later_turn_on_reused_seat_rotates_and_resends_prefix(
+        self, tmp_path: Path
+    ) -> None:
+        host = FakeHost(
+            [
+                _ended('{"t": 1}'),
+                TurnRead(state="ended", later_turn=True, reason="newer_turn"),
+                _ended('{"t": 2}'),
+            ]
+        )
+        profile = HostSeatProfileConfig(harness="claude", max_context=120_000, reuse_session=True)
+        backend = _seat_backend(tmp_path, host, profile=profile)
+        shared = "PREFIX_FOR_LATER_TURN " * 50
+        r1 = backend.complete_json(_request("c1", "s1", shared_prefix=shared))
+        r2 = backend.complete_json(_request("c2", "s2", shared_prefix=shared))
+        backend.close()
+        assert (r1.ok, r2.ok) == (True, True)
+        assert len(host.launches) == 2
+        assert backend.seat_rotations == 1
+        assert "PREFIX_FOR_LATER_TURN" in host.sent[-1].text
+
+    def test_mid_leaf_unavailable_on_reused_seat_rotates_and_resends_prefix(
+        self, tmp_path: Path
+    ) -> None:
+        host = FakeHost(
+            [
+                _ended('{"t": 1}'),
+                TurnRead(state="unavailable", reason="session_compacted_or_lost"),
+                _ended('{"t": 2}'),
+            ],
+            reading=AgentReading(lifecycle="closed"),
+        )
+        backend = _seat_backend(tmp_path, host)
+        first = backend.complete_json(_request("c1", "s1", shared_prefix="PREFIX_BODY"))
+        second = backend.complete_json(_request("c2", "s2", shared_prefix="PREFIX_BODY"))
+        backend.close()
+        assert (first.ok, second.ok) == (True, True)
+        assert len(host.launches) == 2
+        assert backend.seat_rotations == 1
+        assert host.launches[0].agent_id in host.archived
+        assert "PREFIX_BODY" in host.sent[0].text
+        assert "PREFIX_BODY" not in host.sent[1].text
+        assert "PREFIX_BODY" in host.sent[2].text
 
     def test_the_launch_carries_the_real_exclusion_record_and_a_codex_seat_is_refused(
         self, tmp_path: Path
@@ -545,6 +782,7 @@ class TestHostSeat:
             codex_host,
             profile=HostSeatProfileConfig(
                 harness="codex",
+                max_context=200_000,
                 timeout_seconds=1.0,  # load-independent: fake host clock drives the deadline
             ),
         )
@@ -656,6 +894,7 @@ class TestHostSeat:
         host = FakeHost([_ended('{"a": 1}')])
         profile = HostSeatProfileConfig(
             harness="claude",
+            max_context=200_000,
             max_message_chars=4,
             timeout_seconds=1.0,  # load-independent: fake host clock drives the deadline
         )
@@ -666,8 +905,210 @@ class TestHostSeat:
         files = list(folder.iterdir())
         assert "Read ONLY that one file" in text
         assert len(files) == 1
+        assert files[0].name.startswith("prompt-") and files[0].name.endswith("-call-1.txt")
+        assert stat.S_IMODE(os.lstat(files[0]).st_mode) == 0o600
         assert files[0].read_text(encoding="utf-8") == "Chunk: alpha"
         backend.close()
+        assert folder.is_dir()
+        assert list(folder.iterdir()) == []
+
+    def test_single_scratch_folder_reused_across_rotations_and_backends(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        assert not hasattr(host_seat_scratch, "remove_scratch")
+        assert not hasattr(host_seat_scratch, "SCRATCH_PREFIX")
+
+        xdg_state = tmp_path / "xdg_state"
+        monkeypatch.setenv("XDG_STATE_HOME", str(xdg_state))
+        default_dir = ensure_scratch_root()
+        assert default_dir == (xdg_state / "agents-remember" / SCRATCH_FOLDER_NAME).resolve()
+        assert stat.S_IMODE(os.lstat(default_dir).st_mode) == 0o700
+
+        monkeypatch.setenv("XDG_STATE_HOME", "relative/state")
+        with pytest.raises(CurationBackendError, match="XDG_STATE_HOME must be an absolute path"):
+            ensure_scratch_root()
+
+        shared_parent = tmp_path / "shared_parent"
+        profile = HostSeatProfileConfig(
+            harness="claude",
+            max_context=200_000,
+            reuse_session=False,
+            timeout_seconds=1.0,  # load-independent: fake host clock drives the deadline
+        )
+        host_a = FakeHost([_ended('{"a": 1}'), _ended('{"a": 2}')])
+        host_b = FakeHost([_ended('{"b": 1}')])
+        backend_a = _seat_backend(tmp_path, host_a, profile=profile, scratch_parent=shared_parent)
+        backend_b = _seat_backend(tmp_path, host_b, profile=profile, scratch_parent=shared_parent)
+        backend_a.complete_json(_request("c1", "slice-a"))
+        backend_a.complete_json(_request("c2", "slice-b"))
+        backend_b.complete_json(_request("c1", "slice-a"))
+        backend_a.close()
+        backend_b.close()
+        folders = {Path(launch.placement.folder) for launch in (*host_a.launches, *host_b.launches)}
+        assert folders == {(shared_parent / SCRATCH_FOLDER_NAME).resolve()}
+
+    def test_interleaved_backends_isolate_prompt_files_without_cross_deletion(
+        self, tmp_path: Path
+    ) -> None:
+        shared_parent = tmp_path / "shared"
+        profile = HostSeatProfileConfig(
+            harness="claude",
+            max_context=200_000,
+            max_message_chars=4,
+            timeout_seconds=1.0,  # load-independent: fake host clock drives the deadline
+        )
+        host_a, host_b = FakeHost([_ended('{"a": 1}')]), FakeHost([_ended('{"b": 2}')])
+        backend_a = _seat_backend(tmp_path, host_a, profile=profile, scratch_parent=shared_parent)
+        backend_b = _seat_backend(tmp_path, host_b, profile=profile, scratch_parent=shared_parent)
+        req_a = LLMCallRequest(
+            phase="chunk",
+            call_id="call-0001",
+            slice_key="s1",
+            system_prompt="You curate one chunk.",
+            user_prompt="Payload Alpha",
+        )
+        req_b = LLMCallRequest(
+            phase="chunk",
+            call_id="call-0001",
+            slice_key="s1",
+            system_prompt="You curate one chunk.",
+            user_prompt="Payload Beta",
+        )
+        assert backend_a.complete_json(req_a).ok is True
+        assert backend_b.complete_json(req_b).ok is True
+        folder = Path(host_a.launches[0].placement.folder)
+        assert folder == Path(host_b.launches[0].placement.folder)
+        live_files = sorted(folder.iterdir())
+        assert len(live_files) == 2
+        assert {p.read_text(encoding="utf-8") for p in live_files} == {
+            "Payload Alpha",
+            "Payload Beta",
+        }
+        assert all(stat.S_IMODE(os.lstat(p).st_mode) == 0o600 for p in live_files)
+
+        backend_a.close()
+        remaining = list(folder.iterdir())
+        assert [p.read_text(encoding="utf-8") for p in remaining] == ["Payload Beta"]
+        backend_b.close()
+        assert folder.is_dir() and list(folder.iterdir()) == []
+
+        # O_EXCL prevents colliding prompt file writes on identical (seat_token, call_id).
+        created = write_prompt_file(folder, "seat-tok", "call-0001", "first")
+        with pytest.raises(CurationBackendError, match="exclusively"):
+            write_prompt_file(folder, "seat-tok", "call-0001", "second")
+        assert created.read_text(encoding="utf-8") == "first"
+        created.unlink()
+
+    def test_scratch_root_refuses_symlink_non_dir_wrong_uid_loose_mode_and_forbidden_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sym_parent = tmp_path / "sym_parent"
+        sym_parent.mkdir()
+        real_dir = tmp_path / "real_dir"
+        real_dir.mkdir(mode=0o700)
+        (sym_parent / SCRATCH_FOLDER_NAME).symlink_to(real_dir)
+        with pytest.raises(CurationBackendError, match="symlink"):
+            ensure_scratch_root(parent=sym_parent)
+
+        file_parent = tmp_path / "file_parent"
+        file_parent.mkdir()
+        (file_parent / SCRATCH_FOLDER_NAME).write_text("not a dir", encoding="utf-8")
+        with pytest.raises(CurationBackendError, match="not a directory"):
+            ensure_scratch_root(parent=file_parent)
+
+        loose_parent = tmp_path / "loose_parent"
+        loose_parent.mkdir()
+        loose_dir = loose_parent / SCRATCH_FOLDER_NAME
+        loose_dir.mkdir()
+        os.chmod(loose_dir, 0o777)
+        with pytest.raises(CurationBackendError, match="loose permissions"):
+            ensure_scratch_root(parent=loose_parent)
+        assert stat.S_IMODE(os.lstat(loose_dir).st_mode) == 0o777
+
+        forbidden_parent = tmp_path / "forbidden_parent"
+        forbidden_target = forbidden_parent / SCRATCH_FOLDER_NAME
+        with pytest.raises(CurationBackendError, match="outside every code and memory worktree"):
+            ensure_scratch_root(parent=forbidden_parent, forbidden_roots=(forbidden_target,))
+        assert not forbidden_target.exists()
+
+        uid_parent = tmp_path / "uid_parent"
+        ensure_scratch_root(parent=uid_parent)
+        real_uid = os.getuid()
+        monkeypatch.setattr(os, "getuid", lambda: real_uid + 1)
+        with pytest.raises(CurationBackendError, match="owned by uid"):
+            ensure_scratch_root(parent=uid_parent)
+
+    def test_scratch_startup_sweep_removes_stale_prompt_files_only(self, tmp_path: Path) -> None:
+        parent = tmp_path / "sweep_parent"
+        folder = ensure_scratch_root(parent=parent)
+        now_ts = 1_700_100_000.0
+        stale = folder / "prompt-oldseat-call-1.txt"
+        fresh = folder / "prompt-liveseat-call-2.txt"
+        unrelated = folder / "notes.txt"
+        link = folder / "prompt-link-call-3.txt"
+        for path in (stale, fresh, unrelated):
+            path.write_text("data", encoding="utf-8")
+        link.symlink_to(fresh)
+        stale_ts = now_ts - STALE_PROMPT_MAX_AGE_SECONDS - 60
+        old_ts = now_ts - STALE_PROMPT_MAX_AGE_SECONDS * 2
+        os.utime(stale, (stale_ts, stale_ts))
+        os.utime(fresh, (now_ts - 3600, now_ts - 3600))
+        os.utime(unrelated, (old_ts, old_ts))
+
+        ensure_scratch_root(parent=parent, now=lambda: now_ts)
+        assert not stale.exists()
+        assert fresh.exists() and unrelated.exists() and link.is_symlink()
+
+    def test_prompt_files_unlinked_on_rotation_failure_exhausted_repair_and_interrupt(
+        self, tmp_path: Path
+    ) -> None:
+        profile = HostSeatProfileConfig(
+            harness="claude",
+            max_context=200_000,
+            max_message_chars=4,
+            reuse_session=False,
+            timeout_seconds=1.0,  # load-independent: fake host clock drives the deadline
+        )
+        parent = tmp_path / "exit_paths"
+        expected_folder = (parent / SCRATCH_FOLDER_NAME).resolve()
+
+        rot = _seat_backend(
+            tmp_path,
+            FakeHost([_ended('{"a": 1}'), _ended('{"a": 2}')]),
+            profile=profile,
+            scratch_parent=parent,
+        )
+        assert rot.complete_json(_request("c1", "slice-a")).ok is True
+        first_files = list(expected_folder.iterdir())
+        assert len(first_files) == 1
+        assert rot.complete_json(_request("c2", "slice-b")).ok is True
+        second_files = list(expected_folder.iterdir())
+        assert len(second_files) == 1 and second_files[0] != first_files[0]
+        assert not first_files[0].exists()
+        rot.close()
+        assert list(expected_folder.iterdir()) == []
+
+        fail = _seat_backend(
+            tmp_path,
+            FakeHost([TurnRead(state="ended", outcome="failed")]),
+            profile=profile,
+            scratch_parent=parent,
+        )
+        assert fail.complete_json(_request("c3")).ok is False
+        assert list(expected_folder.iterdir()) == []
+
+        bad = _seat_backend(
+            tmp_path, FakeHost([_ended("not json")]), profile=profile, scratch_parent=parent
+        )
+        assert bad.complete_json(_request("c4", max_json_retries=0)).ok is False
+        assert list(expected_folder.iterdir()) == []
+
+        int_host = FakeHost([_ended('{"a": 1}')])
+        int_host.turn_failure = KeyboardInterrupt()
+        interrupted = _seat_backend(tmp_path, int_host, profile=profile, scratch_parent=parent)
+        with pytest.raises(KeyboardInterrupt):
+            interrupted.complete_json(_request("c5"))
+        assert list(expected_folder.iterdir()) == [] and expected_folder.is_dir()
 
 
 class TestFactory:
@@ -682,7 +1123,9 @@ class TestFactory:
                         model="qwen3",
                         max_context=32_768,
                     ),
-                    "cloud": CuratorProfileSettings(kind="host_seat", harness="claude"),
+                    "cloud": CuratorProfileSettings(
+                        kind="host_seat", harness="claude", max_context=200_000
+                    ),
                 },
             )
         )

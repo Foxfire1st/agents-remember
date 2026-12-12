@@ -198,6 +198,7 @@ consumers = [
   "mcp/tests/test_cleanup_kept_line_carryover.py",
   "mcp/tests/test_cleanup_names_the_recording_route.py",
   "mcp/tests/test_cleanup_repeated_archive_ready.py",
+  "mcp/tests/test_cli_curate.py",
   "mcp/tests/test_cli_discovery.py",
   "mcp/tests/test_closed_held_store.py",
   "mcp/tests/test_closeout_certification_entrypoint.py",
@@ -242,7 +243,16 @@ consumers = [
   "mcp/tests/test_crossing_merge_writer_stamp.py",
   "mcp/tests/test_curation_pipeline_backends.py",
   "mcp/tests/test_curation_pipeline_core.py",
+  "mcp/tests/test_curation_pipeline_regressions.py",
   "mcp/tests/test_curation_pipeline_settings.py",
+  "mcp/tests/test_curation_pipeline_stage1_cards.py",
+  "mcp/tests/test_curation_pipeline_stage1_guards.py",
+  "mcp/tests/test_curation_pipeline_stage2a_knowledge.py",
+  "mcp/tests/test_curation_pipeline_stage2b_records.py",
+  "mcp/tests/test_curation_pipeline_stage2b_relations.py",
+  "mcp/tests/test_curation_pipeline_stage3_commit.py",
+  "mcp/tests/test_curation_pipeline_stage3_mqc_coherence.py",
+  "mcp/tests/test_curation_pipeline_writer_parity.py",
   "mcp/tests/test_curator_card_layouts.py",
   "mcp/tests/test_curator_coherence_closed_out.py",
   "mcp/tests/test_curator_coherence_file_transport.py",
@@ -1281,6 +1291,33 @@ consumers = [
 ]
 
 [[artifact]]
+path = "mcp/tests/curation_pipeline_test_support.py"
+kind = "shared-support"
+authority = "internal-canonical"
+owner = "curation-pipeline-tests"
+category = "unit-regression"
+fidelity = "local-composition"
+cadence = "affected"
+source_version_or_generator = "shared scripted model backend, bridge double, and temporary git/bundle fixtures for guided curation pipeline unit tests"
+introduced_by = "261210-GCP-L3"
+lifetime = "permanent"
+permanence_rationale = "Split curation pipeline unit test modules share one deterministic backend/bridge double and repository fixture builder."
+replacement_contract = "node:mcp/tests/test_curation_pipeline_core.py::test_orchestrator_end_to_end_and_always_flush_provenance_on_abort"
+consumer_scope = "exact"
+consumers = [
+  "mcp/tests/test_curation_pipeline_core.py",
+  "mcp/tests/test_curation_pipeline_regressions.py",
+  "mcp/tests/test_curation_pipeline_stage1_cards.py",
+  "mcp/tests/test_curation_pipeline_stage1_guards.py",
+  "mcp/tests/test_curation_pipeline_stage2a_knowledge.py",
+  "mcp/tests/test_curation_pipeline_stage2b_records.py",
+  "mcp/tests/test_curation_pipeline_stage2b_relations.py",
+  "mcp/tests/test_curation_pipeline_stage3_commit.py",
+  "mcp/tests/test_curation_pipeline_stage3_mqc_coherence.py",
+  "mcp/tests/test_curation_pipeline_writer_parity.py",
+]
+
+[[artifact]]
 path = "mcp/tests/curation_statement_surface.py"
 kind = "shared-support"
 authority = "internal-canonical"
@@ -1351,7 +1388,6 @@ consumers = [
   "mcp/tests/test_converted_onboarding_drift.py",
   "mcp/tests/test_converted_onboarding_drift_leaf_route.py",
   "mcp/tests/test_cross_master_concurrency.py",
-  "mcp/tests/test_curation_pipeline_core.py",
   "mcp/tests/test_curator_coherence_closed_out.py",
   "mcp/tests/test_curator_coherence_file_transport.py",
   "mcp/tests/test_curator_coherence_measured_quality.py",
@@ -2830,6 +2866,7 @@ consumers = [
   "mcp/tests/test_cleanup_kept_line_carryover.py",
   "mcp/tests/test_cleanup_names_the_recording_route.py",
   "mcp/tests/test_cleanup_repeated_archive_ready.py",
+  "mcp/tests/test_cli_curate.py",
   "mcp/tests/test_cli_discovery.py",
   "mcp/tests/test_closed_held_store.py",
   "mcp/tests/test_closeout_certification_entrypoint.py",
@@ -2874,7 +2911,16 @@ consumers = [
   "mcp/tests/test_crossing_merge_writer_stamp.py",
   "mcp/tests/test_curation_pipeline_backends.py",
   "mcp/tests/test_curation_pipeline_core.py",
+  "mcp/tests/test_curation_pipeline_regressions.py",
   "mcp/tests/test_curation_pipeline_settings.py",
+  "mcp/tests/test_curation_pipeline_stage1_cards.py",
+  "mcp/tests/test_curation_pipeline_stage1_guards.py",
+  "mcp/tests/test_curation_pipeline_stage2a_knowledge.py",
+  "mcp/tests/test_curation_pipeline_stage2b_records.py",
+  "mcp/tests/test_curation_pipeline_stage2b_relations.py",
+  "mcp/tests/test_curation_pipeline_stage3_commit.py",
+  "mcp/tests/test_curation_pipeline_stage3_mqc_coherence.py",
+  "mcp/tests/test_curation_pipeline_writer_parity.py",
   "mcp/tests/test_curator_card_layouts.py",
   "mcp/tests/test_curator_coherence_closed_out.py",
   "mcp/tests/test_curator_coherence_file_transport.py",
@@ -5571,7 +5617,6 @@ consumers = [
   "mcp/tests/test_cross_master_concurrency.py",
   "mcp/tests/test_crossing_history_interruption.py",
   "mcp/tests/test_crossing_knowledge_writer.py",
-  "mcp/tests/test_curation_pipeline_core.py",
   "mcp/tests/test_curator_instruction_wording.py",
   "mcp/tests/test_curator_instruction_wording_delivery.py",
   "mcp/tests/test_deferred_held_seat_archive.py",

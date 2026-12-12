@@ -1,31 +1,36 @@
-"""Count prompt tokens and bound one verbatim synthesis inside a backend's context window.
+"""Count prompt tokens and compute each backend's exact prompt budget.
 
 The count uses the repository's tiktoken dependency with an encoding chosen by the caller. The
 load runs inside :func:`models.tokens.vendored_vocabulary_cache`, whose verified copy of the
-shipped ``o200k_base`` vocabulary is what lets a cold or offline host count without a network
-fetch; an encoding this package does not ship, or a vocabulary that cannot be read, resolves to
-a deterministic four-characters-per-token estimate instead of a download. The cap is the room a
-verbatim synthesis may take: the window, less the reply the call may use, less whatever harness
-overhead the caller states (a host seat's own prompt; nothing for a direct HTTP server), never
-below the floor that keeps a reviewable realisation intact, never above the ceiling where a
-single synthesis stops being reviewable, and never more than a window smaller than the floor
-actually leaves.
+shipped ``o200k_base`` vocabulary lets a cold or offline host count without a network fetch; an
+encoding this package does not ship, or a vocabulary that cannot be read, resolves to a
+deterministic four-characters-per-token estimate instead of a download.
+
+Prompt budgeting is fail-closed with no silent fallback and no arbitrary 160K ceiling:
+``max_context - output_reserve - overhead - PROTOCOL_AND_TOKENIZER_MARGIN_TOKENS`` must be at
+least ``MIN_PROMPT_BUDGET_TOKENS`` (8,192).
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
+from collections.abc import Mapping
 from functools import lru_cache
+from typing import Any, Final
 
 import tiktoken
 
+from agents_remember.errors import CurationBackendError
+from agents_remember.models.curation_pipeline import LLMCallRequest
 from agents_remember.models.tokens import vendored_vocabulary_cache
 
-DEFAULT_ENCODING = "o200k_base"
-# A verbatim synthesis below this many tokens cannot hold a reviewable realisation of the chunk.
-VERBATIM_SYNTH_FLOOR = 64_000
-# A synthesis above this many tokens is split instead of handed to one call.
-VERBATIM_SYNTH_CEILING = 160_000
-_FALLBACK_CHARS_PER_TOKEN = 4
+DEFAULT_ENCODING: Final[str] = "o200k_base"
+#: Safety margin covering JSON protocol framing and tiktoken-vs-model tokenizer drift.
+PROTOCOL_AND_TOKENIZER_MARGIN_TOKENS: Final[int] = 4_096
+#: Smallest usable prompt budget; smaller effective windows fail closed at startup.
+MIN_PROMPT_BUDGET_TOKENS: Final[int] = 8_192
+_FALLBACK_CHARS_PER_TOKEN: Final[int] = 4
 
 
 @lru_cache(maxsize=4)
@@ -54,26 +59,65 @@ def _estimate_tokens(text: str) -> int:
     return max(1, -(-len(text) // _FALLBACK_CHARS_PER_TOKEN))
 
 
-def compute_verbatim_synth_cap(
-    max_context: int | None,
+def compute_prompt_budget(
+    max_context: int,
     max_tokens: int,
     *,
     overhead_tokens: int = 0,
-    floor: int = VERBATIM_SYNTH_FLOOR,
-    ceiling: int = VERBATIM_SYNTH_CEILING,
 ) -> int:
-    """The room a verbatim synthesis may take, clamped to the floor and the ceiling.
+    """Available input prompt tokens for one call, failing closed if below 8,192."""
+    if isinstance(max_context, bool) or not isinstance(max_context, int) or max_context <= 0:
+        raise CurationBackendError(
+            f"profile maxContext must be a positive integer, got {max_context!r}; "
+            "set a finite positive maxContext in orchestration.curatorPipeline"
+        )
+    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
+        raise CurationBackendError(
+            f"profile maxTokens must be a positive integer, got {max_tokens!r}"
+        )
+    if (
+        isinstance(overhead_tokens, bool)
+        or not isinstance(overhead_tokens, int)
+        or overhead_tokens < 0
+    ):
+        raise CurationBackendError(
+            f"profile harnessOverheadTokens must be a non-negative integer, got {overhead_tokens!r}"
+        )
+    budget = max_context - max_tokens - overhead_tokens - PROTOCOL_AND_TOKENIZER_MARGIN_TOKENS
+    if budget < MIN_PROMPT_BUDGET_TOKENS:
+        raise CurationBackendError(
+            f"profile prompt_budget is {budget} tokens (< {MIN_PROMPT_BUDGET_TOKENS} minimum): "
+            f"maxContext={max_context} - maxTokens={max_tokens} - "
+            f"harnessOverheadTokens={overhead_tokens} - "
+            f"protocolMargin={PROTOCOL_AND_TOKENIZER_MARGIN_TOKENS}; "
+            "raise maxContext or lower maxTokens/harnessOverheadTokens"
+        )
+    return budget
 
-    An unknown window (``max_context`` is ``None``) takes the floor: the cap is a floor promise,
-    so a backend that cannot state its window never hands over less than a reviewable synthesis.
-    A known window is the window less the reply and the overhead the caller's harness spends;
-    only a host seat passes overhead, because only a host seat carries a harness prompt. A
-    window too small for the floor never yields more than the window actually leaves, so the
-    cap is never larger than the context the model really has.
-    """
-    if max_context is None:
-        return floor
-    room = max_context - max_tokens - overhead_tokens
-    if room >= floor:
-        return min(ceiling, room)
-    return max(1, room)
+
+def profile_fingerprint_with_digest(fields: Mapping[str, Any]) -> dict[str, Any]:
+    """Attach a canonical SHA-256 digest over sorted sanitized profile fields."""
+    canonical = json.dumps(fields, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return {**fields, "sha256": digest}
+
+
+def check_request_budget(
+    request: LLMCallRequest,
+    *,
+    budget: int,
+    fingerprint: Mapping[str, Any],
+) -> tuple[int, int, int] | str:
+    """Return ``(sys, prefix, user)`` token counts or a fail-closed ``slice_overflow`` error."""
+    sys_tokens = count_tokens(request.system_prompt)
+    prefix_tokens = count_tokens(request.shared_prefix)
+    user_tokens = count_tokens(request.user_prompt)
+    total = sys_tokens + prefix_tokens + user_tokens
+    if total > budget:
+        profile_summary = json.dumps(fingerprint, sort_keys=True, separators=(",", ":"))
+        return (
+            f"slice_overflow: prompt tokens {total} exceed prompt_budget {budget} "
+            f"(system={sys_tokens}, shared_prefix={prefix_tokens}, user={user_tokens}, "
+            f"profile={profile_summary})"
+        )
+    return sys_tokens, prefix_tokens, user_tokens

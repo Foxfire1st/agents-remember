@@ -1,33 +1,30 @@
-"""The cloud backend: one ephemeral host seat per independent slice, reached only through HostPort.
+"""The cloud backend: ephemeral host seats reached exclusively through HostPort.
 
-The seat is created idle in an empty scratch folder, then handed its prompt as a message; each
-turn — the first one included — is followed through :meth:`HostPort.read_turn`, so no answer
-passes through the host's truncated status text. It is reached exclusively through
-:func:`host_port`; a host failure comes back as a structured result, never as a harness detail.
+Each seat is created idle in the single reusable per-user scratch folder, then handed its prompt
+as a message; every turn — the first one included — is followed through :meth:`HostPort.read_turn`,
+so no answer passes through the host's truncated status text. Tool isolation requires an exclusion
+record keeping the product tool copy out and fails closed on any permission prompt.
 
-Tool isolation is honest about its reach. A seat is launched with no task server, with the
-host's own denied-tool rules, and with the product's other-server rule, so a harness that reads
-its own configuration cannot inherit the product's server registration. The launch call must
-carry the exclusion record that says so, and a launch without one is refused
-before the host is asked to create anything. What that buys is a fail-closed posture, not a
-sandbox: an edit or a command the harness still asks permission for is caught by the permission
-read, marks ``tool_calls_detected`` and fails the call closed; reads inside the scratch folder
-are allowed; and the host does not report a turn's tool calls, so ``tool_calls_detected``
-records the guard's state rather than a count.
+When ``reuse_session`` is enabled (the default), one seat serves a leaf across turns while
+avoiding both prefix duplication and silent harness compaction:
 
-The default is a fresh seat per independent ``slice_key``. A seat outlives its first turn only
-for the retries of that same slice, or for a run that opted into ``reuse_session``; a reused seat
-is kept only while the system prompt is unchanged and its estimated conversation would still
-leave room for a reply, and every launch carries a fresh request identity so a later run can
-never replay an earlier run's archived seat. Every seat the backend created is archived in
-:meth:`HostSeatBackend.close`, on the failure paths, and by the context manager; a launch whose
-answer was uncertain archives the id it minted, and the archive error never masks the failure
-that reached it. The scratch folder belongs to the seat: it is removed whenever the seat retires
-and created again for the next one, so a later slice never sees an earlier slice's files.
+- ``shared_prefix`` is sent only on Turn 1 of a seat (or when its content hash changes) and
+  omitted on Turns 2..N of the same seat.
+- ``_retained_tokens`` tracks the live conversation window estimate (counting ``system_prompt``
+  once on Turn 1, ``shared_prefix`` once when sent, plus each turn's user message and reply);
+  ``_billed_tokens`` tracks cumulative billed input+output tokens for telemetry.
+- Before every turn, a predictive rotation check retires the seat if
+  ``_retained_tokens + next_turn_est >= rotate_threshold`` (keeping ``COMPACTION_SAFETY_MARGIN_TOKENS``
+  clear below ``max_context - harness_overhead_tokens - output_reserve``), so the next turn starts
+  fresh and automatically re-sends ``shared_prefix``.
+- If a reused seat fails mid-leaf on a real ``TurnRead`` / ``HostPort`` loss signal (unavailable,
+  unreadable, ended without reply, later turn, refused send, or closed session), the backend
+  retires it cleanly and performs at most one fresh-seat rotation retry with ``shared_prefix``.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import time
 import uuid
@@ -35,12 +32,12 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Protocol
+from typing import Any, Final, Protocol
 
 from agents_remember.application import agent_binding
 from agents_remember.application.curation_pipeline.backends.host_seat_scratch import (
-    create_scratch_root,
-    remove_scratch,
+    ensure_scratch_root,
+    remove_prompt_files,
     write_prompt_file,
 )
 from agents_remember.application.curation_pipeline.backends.host_seat_wait import (
@@ -54,8 +51,10 @@ from agents_remember.application.curation_pipeline.backends.json_extract import 
     extract_json,
 )
 from agents_remember.application.curation_pipeline.backends.token_gate import (
-    compute_verbatim_synth_cap,
+    check_request_budget,
+    compute_prompt_budget,
     count_tokens,
+    profile_fingerprint_with_digest,
 )
 from agents_remember.errors import (
     HostAuthorityRefusal,
@@ -85,13 +84,13 @@ from agents_remember.models.host.port import (
 from agents_remember.models.role_launch import LaunchOutcome
 
 _LOGGER = logging.getLogger(__name__)
-ROLE = "curator"
-JSON_ONLY_NOTE = (
+ROLE: Final[str] = "curator"
+JSON_ONLY_NOTE: Final[str] = (
     "Answer with exactly one JSON value. Do not use tools, do not ask for permission, and do "
     "not edit files: the reply itself is the whole answer."
 )
-REPLY_RESERVE_TOKENS = 16_384
-DEFAULT_SESSION_TOKEN_BUDGET = 160_000
+#: Safety margin kept clear below harness auto-compaction trigger for proactive pre-turn rotation.
+COMPACTION_SAFETY_MARGIN_TOKENS: Final[int] = 24_576
 #: The host failures a port call may raise; they cross as a structured result, never raw.
 HOST_FAILURES = (
     HostCallFailure,
@@ -99,6 +98,22 @@ HOST_FAILURES = (
     SeatRefusal,
     HostAuthorityRefusal,
     HostPortUnbound,
+)
+_MID_LEAF_LOSS_PREFIXES: Final[tuple[str, ...]] = (
+    "turn_unavailable:",
+    "turn_unreadable:",
+    "turn_later_turn:",
+    "message_not_delivered:",
+    "seat_unreachable:",
+    "seat_error:",
+)
+_MID_LEAF_LOSS_CODES: Final[frozenset[str]] = frozenset(
+    {
+        "seat_turn_ended_without_reply",
+        "seat_session_closed",
+        "seat_archived",
+        "seat_not_found",
+    }
 )
 
 
@@ -112,11 +127,7 @@ class _SeatFailure(Exception):
 
 
 class SeatHost(Protocol):
-    """The host reads and writes this backend uses, as ``HostPort`` already states them.
-
-    Stating the subset keeps a test double honest without reimplementing the whole host, and a
-    bound ``HostPort`` satisfies it structurally — no adapter and no second host access path.
-    """
+    """The host reads and writes this backend uses, as ``HostPort`` already states them."""
 
     def host_denied_tools(self, config: McpRuntimeConfig, provider: str) -> tuple[str, ...]: ...
 
@@ -176,47 +187,126 @@ class HostSeatBackend:
         self._seat_slice: str | None = None
         self._seat_system_prompt: str | None = None
         self._seat_turns = 0
-        self._session_tokens = 0
+        self._retained_tokens = 0
+        self._peak_retained_tokens = 0
+        self._billed_tokens = 0
+        self._sent_shared_prefix_hash: str | None = None
+        self._seat_rotations = 0
         self._scratch: Path | None = None
+        self._seat_token: str = uuid.uuid4().hex[:12]
+        self._written_prompt_files: list[Path] = []
+        # Fail closed at construction if max_context / overhead / max_tokens leave < 8,192 tokens.
+        self.prompt_budget()
+
+    @property
+    def default_max_tokens(self) -> int:
+        return self._profile.max_tokens
+
+    @property
+    def max_items_per_batch(self) -> int:
+        return self._profile.effective_max_items_per_batch
+
+    @property
+    def retained_tokens(self) -> int:
+        return self._retained_tokens
+
+    @property
+    def peak_retained_tokens(self) -> int:
+        return self._peak_retained_tokens
+
+    @property
+    def billed_tokens(self) -> int:
+        return self._billed_tokens
+
+    @property
+    def seat_rotations(self) -> int:
+        return self._seat_rotations
+
+    def session_telemetry(self) -> dict[str, int]:
+        return {
+            "retainedTokens": self._retained_tokens,
+            "peakRetainedTokens": self._peak_retained_tokens,
+            "billedTokens": self._billed_tokens,
+            "seatRotations": self._seat_rotations,
+        }
+
+    def prompt_budget(self, reserve_output_tokens: int | None = None) -> int:
+        output_reserve = (
+            reserve_output_tokens if reserve_output_tokens is not None else self._profile.max_tokens
+        )
+        return compute_prompt_budget(
+            self._profile.max_context,
+            output_reserve,
+            overhead_tokens=self._profile.harness_overhead_tokens,
+        )
+
+    def profile_fingerprint(self) -> dict[str, Any]:
+        return profile_fingerprint_with_digest(
+            {
+                "kind": self._profile.kind,
+                "harness": self._profile.harness,
+                "model": self._profile.model,
+                "effort": self._profile.effort,
+                "maxContext": self._profile.max_context,
+                "maxTokens": self._profile.max_tokens,
+                "maxItemsPerBatch": self.max_items_per_batch,
+                "reuseSession": self._profile.reuse_session,
+                "harnessOverheadTokens": self._profile.harness_overhead_tokens,
+                "maxMessageChars": self._profile.max_message_chars,
+            }
+        )
 
     def complete_json(self, request: LLMCallRequest) -> LLMCallResult:
         started = self._clock()
-        retries = 0
-        try:
-            agent_id = self._seat_for(request)
-            text = self._exchange(request, agent_id)
-            while True:
-                extraction = self._extraction(request, text)
-                if extraction.valid or retries >= request.max_json_retries:
-                    if not extraction.valid:
-                        # An exhausted parse leaves a seat whose conversation is a failed
-                        # answer; the next call starts clean instead of inheriting it.
-                        self._retire_seat()
-                    return self._answer(started, text, extraction, retries)
-                retries += 1
-                text = self._send_repair(agent_id, request, retries, extraction.error_detail)
-        except _SeatFailure as failure:
-            self._retire_seat()
-            return self._failure(
-                started,
-                failure.code,
-                retries,
-                tool_calls_detected=failure.tool_calls_detected,
-            )
-        except HOST_FAILURES as error:
-            self._retire_seat()
-            return self._failure(started, _host_error_code(error), retries)
-        except BaseException:
-            # A cancelled turn or a broken instrument must not leave the seat running.
-            self._retire_seat()
-            raise
-
-    def verbatim_synth_cap(self, max_tokens: int) -> int:
-        return compute_verbatim_synth_cap(
-            self._profile.max_context,
-            max_tokens,
-            overhead_tokens=self._profile.harness_overhead_tokens,
+        budget_check = check_request_budget(
+            request,
+            budget=self.prompt_budget(request.max_tokens),
+            fingerprint=self.profile_fingerprint(),
         )
+        if isinstance(budget_check, str):
+            return LLMCallResult(
+                ok=False,
+                elapsed_seconds=self._clock() - started,
+                error=budget_check,
+                retries_used=0,
+            )
+        rotation_retries = 0
+        while True:
+            retries = 0
+            was_reused = False
+            try:
+                agent_id, was_reused = self._seat_for(request)
+                text = self._exchange(request, agent_id)
+                while True:
+                    extraction = self._extraction(request, text)
+                    if extraction.valid or retries >= request.max_json_retries:
+                        if not extraction.valid:
+                            self._retire_seat()
+                        return self._answer(started, text, extraction, retries)
+                    retries += 1
+                    text = self._send_repair(agent_id, request, retries, extraction.error_detail)
+            except _SeatFailure as failure:
+                self._retire_seat()
+                if (
+                    was_reused
+                    and rotation_retries < 1
+                    and _is_recoverable_mid_leaf_loss(failure.code)
+                ):
+                    rotation_retries += 1
+                    self._seat_rotations += 1
+                    continue
+                return self._failure(
+                    started,
+                    failure.code,
+                    retries,
+                    tool_calls_detected=failure.tool_calls_detected,
+                )
+            except HOST_FAILURES as error:
+                self._retire_seat()
+                return self._failure(started, _host_error_code(error), retries)
+            except BaseException:
+                self._retire_seat()
+                raise
 
     def close(self) -> None:
         self._retire_seat()
@@ -232,17 +322,20 @@ class HostSeatBackend:
     ) -> None:
         self.close()
 
-    def _seat_for(self, request: LLMCallRequest) -> str:
-        """The seat for this call: created idle here, and its prompt sent by the first exchange."""
+    def _seat_for(self, request: LLMCallRequest) -> tuple[str, bool]:
+        """Return ``(agent_id, was_reused)``, rotating proactively before compaction margin."""
         if self._agent_id is not None and not self._keeps_seat(request):
+            self._seat_rotations += 1
             self._retire_seat()
         if self._agent_id is None:
             self._agent_id = self._launch(request)
             self._seat_slice = request.slice_key
             self._seat_system_prompt = request.system_prompt
             self._seat_turns = 0
-            self._session_tokens = 0
-        return self._agent_id
+            self._retained_tokens = 0
+            self._sent_shared_prefix_hash = None
+            return self._agent_id, False
+        return self._agent_id, self._seat_turns >= 1
 
     def _keeps_seat(self, request: LLMCallRequest) -> bool:
         if self._seat_system_prompt != request.system_prompt:
@@ -250,23 +343,32 @@ class HostSeatBackend:
         same_slice = self._seat_slice == request.slice_key
         if not (same_slice or self._profile.reuse_session):
             return False
-        return not self._context_exhausted()
+        return not self._would_hit_rotation_threshold(request)
 
-    def _context_exhausted(self) -> bool:
-        budget = DEFAULT_SESSION_TOKEN_BUDGET
-        if self._profile.max_context is not None:
-            budget = max(
-                1,
-                self._profile.max_context
-                - self._profile.harness_overhead_tokens
-                - REPLY_RESERVE_TOKENS,
-            )
-        return self._session_tokens >= budget
+    def _rotate_threshold(self, output_reserve: int) -> int:
+        return (
+            self._profile.max_context
+            - self._profile.harness_overhead_tokens
+            - output_reserve
+            - COMPACTION_SAFETY_MARGIN_TOKENS
+        )
+
+    def _would_hit_rotation_threshold(self, request: LLMCallRequest) -> bool:
+        output_reserve = (
+            request.max_tokens if request.max_tokens is not None else self._profile.max_tokens
+        )
+        prefix_hash = _prefix_hash(request.shared_prefix)
+        will_send_prefix = bool(request.shared_prefix) and (
+            self._seat_turns == 0 or self._sent_shared_prefix_hash != prefix_hash
+        )
+        sent_tokens = count_tokens(request.user_prompt) + (
+            count_tokens(request.shared_prefix) if will_send_prefix else 0
+        )
+        next_turn_est = sent_tokens
+        return self._retained_tokens + next_turn_est >= self._rotate_threshold(output_reserve)
 
     def _launch(self, request: LLMCallRequest) -> str:
         host = self._host()
-        # A fresh identity for every launch: a call id restarts per run, so an idempotency key
-        # derived from it would let a second run replay the first run's archived seat.
         agent_id = str(uuid.uuid4())
         launch = SeatLaunch(
             agent_id=agent_id,
@@ -292,7 +394,6 @@ class HostSeatBackend:
                 confirm=_create_seat,
             )
         except BaseException:
-            # The host may have created the agent before it failed; its id is ours alone.
             self._archive(agent_id)
             raise
         if outcome.kind != "created":
@@ -304,56 +405,71 @@ class HostSeatBackend:
 
     @staticmethod
     def _require_exclusion_cleared(host: SeatHost, launch_call: dict[str, Any]) -> None:
-        """Refuse a launch that does not carry a record keeping the tool copy out.
-
-        A seat whose launch states denied rules must carry the record that says the harness was
-        handed them; a launch without one fails closed here, before the host creates anything.
-        """
         record = launch_call.get("serverExclusion")
         if record is None or not host.keeps_tool_copy_out(record):
             raise _SeatFailure("tool_copy_not_excluded")
 
-    def _prompt_message(self, request: LLMCallRequest) -> str:
-        prompt = request.user_prompt
-        if request.shared_prefix:
-            prompt = f"{request.shared_prefix}\n\n{prompt}"
+    def _prompt_message(self, request: LLMCallRequest) -> tuple[str, bool, str | None]:
+        prefix_hash = _prefix_hash(request.shared_prefix)
+        send_prefix = bool(request.shared_prefix) and (
+            self._seat_turns == 0 or self._sent_shared_prefix_hash != prefix_hash
+        )
+        if send_prefix:
+            prompt = f"{request.shared_prefix}\n\n{request.user_prompt}"
+        elif request.shared_prefix:
+            prompt = f"Use the LEAF SHARED CONTEXT provided in Turn 1.\n\n{request.user_prompt}"
+        else:
+            prompt = request.user_prompt
         limit = self._profile.max_message_chars
         if limit is None or len(prompt) <= limit:
-            return prompt
-        path = write_prompt_file(self._scratch_dir(), request.call_id, prompt)
+            return prompt, send_prefix, prefix_hash
+        token = f"{self._seat_token}-t{self._seat_turns + 1}"
+        path = write_prompt_file(self._scratch_dir(), token, request.call_id, prompt)
+        self._written_prompt_files.append(path)
         _LOGGER.info("scratch-file prompt handoff for %s (%d chars)", request.call_id, len(prompt))
-        return (
+        handoff_text = (
             f"The prompt for this call is the file {path}. Read ONLY that one file, use no other "
             f"tools and edit no files, then answer with one JSON value."
         )
+        return handoff_text, send_prefix, prefix_hash
 
     def _exchange(self, request: LLMCallRequest, agent_id: str) -> str:
         """Send one turn's prompt and follow its answer; every turn uses the same pairing."""
+        message_text, send_prefix, prefix_hash = self._prompt_message(request)
+        turn_num = self._next_turn()
         send = MessageSend(
             agent_id=agent_id,
-            message_id=f"{request.call_id}-turn-{self._next_turn()}",
-            text=self._prompt_message(request),
+            message_id=f"{request.call_id}-turn-{turn_num}",
+            text=message_text,
         )
-        return self._await_turn(request, send, self._send(send))
+        added_input = (
+            (count_tokens(request.system_prompt) if turn_num == 1 else 0)
+            + (count_tokens(request.shared_prefix) if send_prefix else 0)
+            + count_tokens(request.user_prompt)
+        )
+        text = self._await_turn(send, self._send(send), added_input=added_input)
+        if send_prefix:
+            self._sent_shared_prefix_hash = prefix_hash
+        return text
 
     def _send_repair(
         self, agent_id: str, request: LLMCallRequest, attempt: int, detail: str | None
     ) -> str:
+        repair = _repair_text(detail)
+        turn_num = self._next_turn()
         send = MessageSend(
             agent_id=agent_id,
-            message_id=f"{request.call_id}-retry-{attempt}-turn-{self._next_turn()}",
-            text=_repair_text(detail),
+            message_id=f"{request.call_id}-retry-{attempt}-turn-{turn_num}",
+            text=repair,
         )
-        return self._await_turn(request, send, self._send(send))
+        return self._await_turn(send, self._send(send), added_input=count_tokens(repair))
 
-    def _await_turn(
-        self, request: LLMCallRequest, send: MessageSend, delivery: MessageDelivery
-    ) -> str:
+    def _await_turn(self, send: MessageSend, delivery: MessageDelivery, *, added_input: int) -> str:
         turn = SentTurn(agent_id=send.agent_id, send=send, delivery=delivery)
         observation = await_turn(self._host(), self._config, turn, self._watch())
-        return self._settle(observation, send.agent_id, request)
+        return self._settle(observation, send.agent_id, added_input=added_input)
 
-    def _settle(self, observation: SeatObservation, agent_id: str, request: LLMCallRequest) -> str:
+    def _settle(self, observation: SeatObservation, agent_id: str, *, added_input: int) -> str:
         if observation.permission_refused:
             _LOGGER.warning("seat %s asked for permission; failing the call closed", agent_id)
             self._retire_seat()
@@ -361,9 +477,10 @@ class HostSeatBackend:
         if observation.error is not None:
             raise _SeatFailure(observation.error)
         text = observation.text or ""
-        self._session_tokens += count_tokens(
-            request.system_prompt + request.shared_prefix + request.user_prompt
-        ) + count_tokens(text)
+        reply_tokens = count_tokens(text)
+        self._retained_tokens += added_input + reply_tokens
+        self._peak_retained_tokens = max(self._peak_retained_tokens, self._retained_tokens)
+        self._billed_tokens += self._retained_tokens + self._profile.harness_overhead_tokens
         return text
 
     def _next_turn(self) -> int:
@@ -433,7 +550,7 @@ class HostSeatBackend:
 
     def _scratch_dir(self) -> Path:
         if self._scratch is None:
-            self._scratch = create_scratch_root(
+            self._scratch = ensure_scratch_root(
                 parent=self._scratch_parent, forbidden_roots=self._forbidden_roots
             )
         return self._scratch
@@ -443,10 +560,13 @@ class HostSeatBackend:
         self._seat_slice = None
         self._seat_system_prompt = None
         self._seat_turns = 0
-        self._session_tokens = 0
-        scratch, self._scratch = self._scratch, None
-        if scratch is not None:
-            remove_scratch(scratch)
+        self._retained_tokens = 0
+        self._sent_shared_prefix_hash = None
+        self._scratch = None
+        self._seat_token = uuid.uuid4().hex[:12]
+        written, self._written_prompt_files = self._written_prompt_files, []
+        if written:
+            remove_prompt_files(written)
         if agent_id is not None:
             self._archive(agent_id)
 
@@ -457,26 +577,28 @@ class HostSeatBackend:
             _LOGGER.warning("archive_seat failed for seat %s: %s", agent_id, error)
 
 
-def _denied_tools(host: SeatHost, config: McpRuntimeConfig, harness: str) -> tuple[str, ...]:
-    """The host's own denied-tool rules plus the product's other-server rule, deduplicated.
+def _prefix_hash(shared_prefix: str) -> str | None:
+    if not shared_prefix:
+        return None
+    return hashlib.sha256(shared_prefix.encode("utf-8")).hexdigest()
 
-    A harness that reads its own configuration also reads the registrations beside the launch;
-    naming the product's server keeps that copy out of a seat whose launch carries no task
-    server at all. The rule is the product's own rule, never a copy of it.
-    """
+
+def _is_recoverable_mid_leaf_loss(code: str) -> bool:
+    return code in _MID_LEAF_LOSS_CODES or code.startswith(_MID_LEAF_LOSS_PREFIXES)
+
+
+def _denied_tools(host: SeatHost, config: McpRuntimeConfig, harness: str) -> tuple[str, ...]:
     rules = [*host.host_denied_tools(config, harness), agent_binding.other_product_rule()]
     return tuple(dict.fromkeys(rules))
 
 
 def _admit() -> bool:
-    """The launch's admission: a curated seat has no closing leaf to wait for."""
     return True
 
 
 def _create_seat(
     _config: McpRuntimeConfig, call: dict[str, Any], context: SeatCreationContext
 ) -> LaunchOutcome:
-    """The launch continuation: create the idle seat, as the call states it."""
     return context.seats.create(call)
 
 
@@ -491,6 +613,7 @@ def _host_error_code(error: object) -> str:
 
 def _repair_text(detail: str | None) -> str:
     return (
-        "Your previous reply was not valid JSON. Answer with exactly one JSON value: no prose and "
-        f"no code fences. The parser reported: {detail or 'no diagnostic'}"
+        "Your previous reply was not valid JSON. Re-emit the ENTIRE complete JSON object formatted "
+        "as 2-space indented multi-line JSON (do NOT minify onto one line), with no prose and no "
+        f"code fences. The parser reported: {detail or 'no diagnostic'}"
     )

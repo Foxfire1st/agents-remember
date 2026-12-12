@@ -15,6 +15,8 @@ sys.path.insert(0, str(MCP_SRC))
 from _user_settings_guard import user_settings_path_for_write
 from agents_remember.kernel._agentic_settings_core import (
     DEFAULT_HARNESS_OVERHEAD_TOKENS,
+    DEFAULT_MAX_ITEMS_PER_BATCH_HOST_SEAT,
+    DEFAULT_MAX_ITEMS_PER_BATCH_OPENAI,
     DEFAULT_MAX_TOKENS,
     KNOWN_ORCHESTRATION_FIELDS,
     KNOWN_ROLE_LAUNCH_FIELDS,
@@ -78,7 +80,9 @@ def test_both_profile_kinds_load_from_the_user_layer(user_settings: Path, tmp_pa
 
     cloud = pipeline.profiles["cloud"]
     assert (cloud.kind, cloud.harness, cloud.max_context) == ("host_seat", "claude", 200_000)
-    assert cloud.reuse_session is False
+    assert cloud.reuse_session is True
+    assert cloud.max_tokens == DEFAULT_MAX_TOKENS
+    assert cloud.max_items_per_batch is None
     assert cloud.harness_overhead_tokens == DEFAULT_HARNESS_OVERHEAD_TOKENS
     local = pipeline.profiles["local"]
     assert (local.kind, local.max_tokens) == ("openai_compatible", DEFAULT_MAX_TOKENS)
@@ -123,13 +127,30 @@ def test_a_profile_refusal_names_its_cause(user_settings: Path, tmp_path: Path) 
             {"kind": "host_seat", "harness": "claude", "apiKey": "inline-secret"},
             "unsupported orchestration.curatorPipeline.profiles.x setting",
         ),
+        (
+            {"kind": "host_seat", "harness": "claude"},
+            "maxContext must be a positive integer",
+        ),
+        (
+            {"kind": "host_seat", "harness": "claude", "maxContext": 0},
+            "maxContext must be a positive integer",
+        ),
+        (
+            {
+                "kind": "host_seat",
+                "harness": "claude",
+                "maxContext": 200_000,
+                "maxItemsPerBatch": 0,
+            },
+            "maxItemsPerBatch must be a positive integer",
+        ),
         ({**openai, "extraBody": ["top_k"]}, "extraBody must be a JSON object"),
         ({**openai, "apiKeyEnv": "inline-secret"}, "apiKeyEnv must name an environment variable"),
         ({**openai, "timeoutSeconds": float("nan")}, "positive number of seconds"),
         ({**openai, "timeoutSeconds": float("inf")}, "positive number of seconds"),
         ({**openai, "baseUrl": "   "}, "baseUrl must be a non-empty string"),
         (
-            {"kind": "host_seat", "harness": "  "},
+            {"kind": "host_seat", "harness": "  ", "maxContext": 200_000},
             "harness must be a non-empty string",
         ),
     ]
@@ -145,7 +166,9 @@ def test_the_default_profile_must_name_a_profile(user_settings: Path, tmp_path: 
         {
             "curatorPipeline": {
                 "defaultProfile": "missing",
-                "profiles": {"local": {"kind": "host_seat", "harness": "codex"}},
+                "profiles": {
+                    "local": {"kind": "host_seat", "harness": "codex", "maxContext": 200_000}
+                },
             }
         },
     )
@@ -161,11 +184,16 @@ def test_the_role_knobs_and_the_seed_stay_untouched() -> None:
 
 
 def test_the_model_profiles_read_the_one_statement_of_the_defaults() -> None:
-    seat = HostSeatProfileConfig(harness="claude")
-    assert (seat.kind, seat.reuse_session) == ("host_seat", False)
+    seat = HostSeatProfileConfig(harness="claude", max_context=200_000)
+    assert (seat.kind, seat.reuse_session, seat.max_tokens) == (
+        "host_seat",
+        True,
+        DEFAULT_MAX_TOKENS,
+    )
     assert seat.harness_overhead_tokens == DEFAULT_HARNESS_OVERHEAD_TOKENS
+    assert seat.effective_max_items_per_batch == DEFAULT_MAX_ITEMS_PER_BATCH_HOST_SEAT
     local = OpenAICompatProfileConfig(
-        base_url="http://127.0.0.1:8080/v1", model="q", max_context=8_192
+        base_url="http://127.0.0.1:8080/v1", model="q", max_context=32_768
     )
     assert (local.kind, local.max_tokens, local.api_key_env, dict(local.extra_body)) == (
         "openai_compatible",
@@ -173,3 +201,4 @@ def test_the_model_profiles_read_the_one_statement_of_the_defaults() -> None:
         None,
         {},
     )
+    assert local.effective_max_items_per_batch == DEFAULT_MAX_ITEMS_PER_BATCH_OPENAI

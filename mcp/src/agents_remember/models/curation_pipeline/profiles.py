@@ -13,6 +13,8 @@ from typing import Any, Literal
 
 from agents_remember.kernel._agentic_settings_core import (
     DEFAULT_HARNESS_OVERHEAD_TOKENS,
+    DEFAULT_MAX_ITEMS_PER_BATCH_HOST_SEAT,
+    DEFAULT_MAX_ITEMS_PER_BATCH_OPENAI,
     DEFAULT_MAX_TOKENS,
     DEFAULT_TIMEOUT_SECONDS,
 )
@@ -22,22 +24,32 @@ from agents_remember.kernel._agentic_settings_core import (
 class HostSeatProfileConfig:
     """A cloud model reached through the host's own subscription seat.
 
-    ``reuse_session`` defaults to false: an independent slice gets a fresh seat, and a seat is
-    reused only across the retries of one slice. ``harness_overhead_tokens`` is the room the
-    harness's own system prompt and tool scaffolding occupy in the same context window, so the
-    verbatim synthesis cap never hands the model more room than the window leaves.
-    ``max_message_chars`` bounds one rendered message; a longer prompt travels as a scratch file.
+    ``max_context`` is required and positive so prompt budgeting never falls back to a hidden
+    floor. ``reuse_session`` defaults to true so one seat serves a leaf while staying below the
+    proactive compaction margin. ``harness_overhead_tokens`` is the room the harness's own system
+    prompt and tool scaffolding occupy in the same context window. ``max_message_chars`` bounds
+    one rendered message; a longer prompt travels as a scratch file.
     """
 
     harness: str
+    max_context: int
     model: str | None = None
     effort: str | None = None
-    max_context: int | None = None
-    reuse_session: bool = False
+    reuse_session: bool = True
+    max_tokens: int = DEFAULT_MAX_TOKENS
     harness_overhead_tokens: int = DEFAULT_HARNESS_OVERHEAD_TOKENS
+    max_items_per_batch: int | None = None
     max_message_chars: int | None = None
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     kind: Literal["host_seat"] = "host_seat"
+
+    @property
+    def effective_max_items_per_batch(self) -> int:
+        return (
+            self.max_items_per_batch
+            if self.max_items_per_batch is not None
+            else DEFAULT_MAX_ITEMS_PER_BATCH_HOST_SEAT
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,10 +66,19 @@ class OpenAICompatProfileConfig:
     model: str
     max_context: int
     max_tokens: int = DEFAULT_MAX_TOKENS
+    max_items_per_batch: int | None = None
     api_key_env: str | None = None
     extra_body: Mapping[str, Any] = field(default_factory=dict)
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     kind: Literal["openai_compatible"] = "openai_compatible"
+
+    @property
+    def effective_max_items_per_batch(self) -> int:
+        return (
+            self.max_items_per_batch
+            if self.max_items_per_batch is not None
+            else DEFAULT_MAX_ITEMS_PER_BATCH_OPENAI
+        )
 
 
 #: One named profile: the host-seat shape or the local-server shape, told apart by ``kind``.

@@ -33,6 +33,10 @@ _FILE_TARGET_KEYS: Final[frozenset[str]] = frozenset({"kind", "path", "heading",
 _ANCHOR_TARGET_KEYS: Final[frozenset[str]] = frozenset({"kind", "anchor", "heading"})
 _ANCHOR_INNER_KEYS: Final[frozenset[str]] = frozenset({"path", "locator", "blob", "content"})
 _RECORD_TARGET_KEYS: Final[frozenset[str]] = frozenset({"kind", "id", "heading", "revision"})
+FILE_TARGET_KEYS: Final[frozenset[str]] = _FILE_TARGET_KEYS
+ANCHOR_TARGET_KEYS: Final[frozenset[str]] = _ANCHOR_TARGET_KEYS
+ANCHOR_INNER_KEYS: Final[frozenset[str]] = _ANCHOR_INNER_KEYS
+RECORD_TARGET_KEYS: Final[frozenset[str]] = _RECORD_TARGET_KEYS
 
 Issue = tuple[str, str]
 LocatorReader = Callable[[Any], Any]
