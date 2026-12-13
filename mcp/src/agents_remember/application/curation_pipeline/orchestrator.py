@@ -23,6 +23,7 @@ from .ar_bridge import InProcessARBridge
 from .assembler import HandoffDraft, ProvenanceLedger, write_strict_handoff
 from .batching import BatchModelClient
 from .config import MODEL_STOP_WORDS, HarnessAbort, PipelineConfig, StopReason
+from .lease import TerminationRequested
 from .prompts import build_system_contract, contract_sha256
 from .stage0_prep import run_stage0
 from .stage1_cards import Stage1Inputs, run_stage1
@@ -46,11 +47,19 @@ class CurationRunResult:
     phases: dict[str, Any] = field(default_factory=dict)
     counts: dict[str, int] = field(default_factory=dict)
     detail: str = ""
+    computation_ok: bool | None = None
+    evidence_flushed: bool = True
+    inner_seats_archived: bool = True
+    handoff_delivered: bool | None = None
 
     def to_document(self) -> dict[str, Any]:
-        return {
+        computation = self.ok if self.computation_ok is None else self.computation_ok
+        doc: dict[str, Any] = {
             "schema": "ar-curation-run/v1",
             "ok": self.ok,
+            "computationOk": computation,
+            "evidenceFlushed": self.evidence_flushed,
+            "innerSeatsArchived": self.inner_seats_archived,
             "state": self.state,
             "stopReason": self.stop_reason,
             "runId": self.run_id,
@@ -63,6 +72,9 @@ class CurationRunResult:
             "counts": self.counts,
             "detail": self.detail,
         }
+        if self.handoff_delivered is not None:
+            doc["handoffDelivered"] = self.handoff_delivered
+        return doc
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,6 +224,14 @@ def run_curation_pipeline(
         phases["stop"] = {"reason": abort.stop_reason.value, "detail": abort.detail}
         if fail_fast:
             raise
+    except TerminationRequested as exc:
+        result.ok = False
+        result.state = "stopped"
+        result.stop_reason = "terminated"
+        result.detail = str(exc)
+        phases["stop"] = {"reason": "TerminationRequested", "detail": str(exc)}
+        exc.run_result = result
+        raise
     except Exception as exc:
         result.state = "error"
         result.stop_reason = MODEL_STOP_WORDS[StopReason.BACKEND_ERROR]
@@ -224,31 +244,57 @@ def run_curation_pipeline(
     return result
 
 
+def _reconcile_finalize_status(result: CurationRunResult, owed_seats: tuple[str, ...]) -> None:
+    if not result.computation_ok or (result.evidence_flushed and result.inner_seats_archived):
+        return
+    result.ok = False
+    result.state = "error"
+    if not result.evidence_flushed:
+        result.stop_reason = "evidence_flush_failed"
+        result.detail = str(result.phases.get("flushError") or "Failed to flush curation evidence.")
+    else:
+        result.stop_reason = "inner_seat_archive_owed"
+        result.detail = str(
+            result.phases.get("closeError")
+            or f"Inner seats remain owed archival: {', '.join(owed_seats)}"
+        )
+
+
 def _finalize_run(env: _StageExecEnv, out: OutputPaths) -> None:
     """Isolate profile fingerprinting, client close, and provenance flush so each always runs."""
+    env.result.computation_ok = bool(env.result.ok)
     try:
         profile_fp = env.backend.profile_fingerprint()
     except Exception as exc:
         profile_fp = {"error": f"{type(exc).__name__}: {exc}"}
+    close_ok = True
     try:
         env.client.close()
     except Exception as exc:
+        close_ok = False
         env.result.phases["closeError"] = f"{type(exc).__name__}: {exc}"
+    owed_seats = tuple(getattr(env.backend, "owed_seat_ids", ()))
+    env.result.inner_seats_archived = close_ok and not owed_seats
+    bundle = _FlushBundle(
+        cfg=env.cfg,
+        out=out,
+        client=env.client,
+        draft=env.draft,
+        provenance=env.provenance,
+        bridge_stats=env.bridge.stats.summary(),
+        profile_fingerprint=profile_fp,
+        result=env.result,
+    )
+    flush_ok = True
     try:
-        _flush_outputs(
-            _FlushBundle(
-                cfg=env.cfg,
-                out=out,
-                client=env.client,
-                draft=env.draft,
-                provenance=env.provenance,
-                bridge_stats=env.bridge.stats.summary(),
-                profile_fingerprint=profile_fp,
-                result=env.result,
-            )
-        )
+        handoff_err = _flush_outputs(bundle, owed_seats)
+        if handoff_err is not None:
+            flush_ok = False
     except Exception as exc:
+        flush_ok = False
         env.result.phases["flushError"] = f"{type(exc).__name__}: {exc}"
+    env.result.evidence_flushed = flush_ok
+    _reconcile_finalize_status(env.result, owed_seats)
 
 
 def _timed(phases: dict[str, Any], name: str, action: Any) -> Any:
@@ -302,6 +348,9 @@ def _build_provenance_document(bundle: _FlushBundle, handoff_err: str | None) ->
         "runId": result.run_id,
         "leafId": result.leaf_id,
         "ok": result.ok,
+        "computationOk": result.ok if result.computation_ok is None else result.computation_ok,
+        "evidenceFlushed": result.evidence_flushed,
+        "innerSeatsArchived": result.inner_seats_archived,
         "state": result.state,
         "stopReason": result.stop_reason,
         "detail": result.detail,
@@ -328,11 +377,17 @@ def _build_provenance_document(bundle: _FlushBundle, handoff_err: str | None) ->
     return doc
 
 
-def _flush_outputs(bundle: _FlushBundle) -> None:
+def _flush_outputs(bundle: _FlushBundle, owed_seats: tuple[str, ...] = ()) -> str | None:
     handoff_err = _write_handoff_if_needed(bundle)
     bundle.result.handoff_path = (
         bundle.out.handoff.as_posix() if bundle.out.handoff.is_file() else ""
     )
+    if handoff_err is not None:
+        bundle.result.phases["flushError"] = handoff_err
+        bundle.result.evidence_flushed = False
+    else:
+        bundle.result.evidence_flushed = True
+    _reconcile_finalize_status(bundle.result, owed_seats)
     with bundle.out.llm_calls.open("w", encoding="utf-8") as stream:
         for call in bundle.client.calls:
             stream.write(json.dumps(call.to_document(), ensure_ascii=False) + "\n")
@@ -340,6 +395,7 @@ def _flush_outputs(bundle: _FlushBundle) -> None:
     bundle.out.provenance.write_text(
         json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
+    return handoff_err
 
 
 __all__ = ["CurationRunResult", "OutputPaths", "run_curation_pipeline"]

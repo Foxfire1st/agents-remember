@@ -217,6 +217,41 @@ def _bind_result_endpoint(config: McpRuntimeConfig):
     return endpoint
 
 
+def _load_options_catalog(
+    config: McpRuntimeConfig,
+    context: RoleLaunchContext,
+    request: RoleLauncherOptionsRequest,
+) -> dict[str, Any]:
+    role = canonical_role(request.role)
+    try:
+        response = _launcher_catalog(config, context, request)
+    except HostCallFailure as error:
+        if role == "curator":
+            from agents_remember.cli.role_pipeline_dispatch import (  # noqa: PLC0415
+                enrich_curator_launcher_options,
+            )
+
+            fallback = enrich_curator_launcher_options(
+                config, context, None, paseo_error=str(error)
+            )
+            if fallback is not None:
+                return fallback
+        if role != "bootstrap" or error.code not in COLD_OPTIONS_FAILURES:
+            raise
+        return _cold_bootstrap_catalog(config, context, request)
+    if role == "bootstrap" and _bootstrap_catalog_needs_host(response):
+        response = _cold_bootstrap_catalog(config, context, request)
+    if role == "curator":
+        from agents_remember.cli.role_pipeline_dispatch import (  # noqa: PLC0415
+            enrich_curator_launcher_options,
+        )
+
+        enriched = enrich_curator_launcher_options(config, context, response)
+        if enriched is not None:
+            response = enriched
+    return response
+
+
 @launcher_catalog_question()
 def _role_launch_options_endpoint(
     config: McpRuntimeConfig, request: RoleLauncherOptionsRequest
@@ -227,24 +262,23 @@ def _role_launch_options_endpoint(
             raise LaunchLockBusy
         context = resolve_role_launch_context(config, request)
         if request.agent_id is not None and request.model_id is not None:
+            if request.agent_id == "curator-pipeline":
+                from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+                    pipeline_model_options_payload,
+                )
+
+                return JSONResponse(
+                    {
+                        "modelOptions": pipeline_model_options_payload(
+                            request.agent_id, request.model_id
+                        )
+                    }
+                )
             options = launcher_model_options(
                 config, request.agent_id, request.model_id, host_port().catalog_scope(config)
             )
             return JSONResponse({"modelOptions": options})
-        try:
-            response = _launcher_catalog(config, context, request)
-        except HostCallFailure as error:
-            if (
-                canonical_role(request.role) != "bootstrap"
-                or error.code not in COLD_OPTIONS_FAILURES
-            ):
-                raise
-            response = _cold_bootstrap_catalog(config, context, request)
-        else:
-            if canonical_role(request.role) == "bootstrap" and _bootstrap_catalog_needs_host(
-                response
-            ):
-                response = _cold_bootstrap_catalog(config, context, request)
+        response = _load_options_catalog(config, context, request)
         response.update(launcher_receipts(config, request, _receipt_lock))
         return JSONResponse(response)
     except LaunchLockBusy as busy:
@@ -369,13 +403,28 @@ def _role_launch_dispatch_endpoint(
         _DISPATCH_LOCK.release()
 
 
+def _is_pipeline_result_request(config: McpRuntimeConfig, request: RoleResultRequest) -> bool:
+    if request.role != "curator":
+        return False
+    from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+        is_guided_pipeline_receipt,
+    )
+
+    try:
+        receipt = _read_receipt(_receipt_path(config, request))
+    except (HTTPException, OSError, ValueError):
+        return False
+    return receipt is not None and is_guided_pipeline_receipt(receipt)
+
+
 def _role_launch_result_endpoint(
     config: McpRuntimeConfig, request: RoleResultRequest
 ) -> JSONResponse:
-    try:
-        host_port().require_host(config)
-    except HostCallFailure as error:
-        raise bridge_http_error(error) from error
+    if not _is_pipeline_result_request(config, request):
+        try:
+            host_port().require_host(config)
+        except HostCallFailure as error:
+            raise bridge_http_error(error) from error
     try:
         if _DISPATCH_LOCK.locked():
             raise LaunchLockBusy
@@ -720,6 +769,15 @@ def _revive_execution(config: McpRuntimeConfig, request: RoleDispatchRequest) ->
     if receipt is None or not _receipt_address_matches(receipt, request):
         raise HTTPException(
             status_code=404, detail="No matching AR role execution is recorded to revive."
+        )
+    from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+        is_guided_pipeline_receipt,
+    )
+
+    if is_guided_pipeline_receipt(receipt):
+        raise HTTPException(
+            status_code=409,
+            detail="Guided curation pipeline executions cannot be revived on Paseo.",
         )
     agent_id = _recorded_agent_id(receipt)
     if agent_id is None:

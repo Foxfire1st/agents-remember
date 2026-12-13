@@ -9,6 +9,7 @@ from typing import Any
 from agents_remember.kernel._agentic_settings_core import (
     CAPABILITY_IDS,
     COMPLEXITY_SCALE,
+    CURATOR_PIPELINE_HARNESS,
     DEFAULT_COMMIT_CHECK_TIMEOUT_SECONDS,
     DEFAULT_LOOP_MAX_ROUNDS,
     DEFAULT_LOOP_PER_LEVEL,
@@ -175,7 +176,9 @@ def _parse_roles(
         )
         if "extraArgs" in knobs:
             _require_extra_args_place(role, knobs.get("harness"), f"{owner}.{role}", source)
-        parsed[role] = _role_choices(knobs, f"{owner}.{role}", source)
+        parsed[role] = _role_choices(
+            knobs, f"{owner}.{role}", source, allow_curator_pipeline=(role == "curator")
+        )
         if "stepUp" in knobs:
             parsed[role] = replace(
                 parsed[role],
@@ -251,12 +254,26 @@ def _parse_extra_args(
     return parsed
 
 
-def _role_choices(knobs: dict[str, Any], owner: str, source: str) -> RoleKnobs:
+def _role_choices(
+    knobs: dict[str, Any],
+    owner: str,
+    source: str,
+    *,
+    allow_curator_pipeline: bool = False,
+) -> RoleKnobs:
     text = {
         key: _require_string(knobs[key], f"{owner}.{key}", source)
         for key in ("harness", "model", "effort")
         if key in knobs
     }
+    if text.get("harness") == CURATOR_PIPELINE_HARNESS:
+        _require_harness_id(
+            knobs["harness"],
+            f"{owner}.harness",
+            source,
+            None,
+            allow_curator_pipeline=allow_curator_pipeline,
+        )
     return RoleKnobs(
         harness=text.get("harness"),
         model=text.get("model"),
@@ -413,6 +430,12 @@ def _parse_harnesses(
         if not isinstance(harness_id, str) or not harness_id:
             raise AgenticSettingsError(
                 f"orchestration.harnesses keys must be non-empty harness ids: {source}"
+            )
+        if harness_id == CURATOR_PIPELINE_HARNESS:
+            raise AgenticSettingsError(
+                f"orchestration.harnesses cannot declare {CURATOR_PIPELINE_HARNESS!r}; it is "
+                "admitted only on user-layer orchestration.roles.curator.harness and "
+                f"orchestration.rolesPerLevel.*.curator.harness: {source}"
             )
         owner = f"orchestration.harnesses.{harness_id}"
         entry = _require_object(value, owner, source)

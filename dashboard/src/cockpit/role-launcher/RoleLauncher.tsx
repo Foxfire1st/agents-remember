@@ -42,7 +42,7 @@ import {
   resolveModeChoice,
   type ResolvedAgentChoice,
 } from './roleLauncherDisplay';
-import { resolveLaunchReadiness, type LaunchReadiness } from './roleLauncherReadiness';
+import { resolveLaunchReadiness, startButtonTitle, type LaunchReadiness } from './roleLauncherReadiness';
 import { usePruneSeededSelection } from './useLauncherSelectionRepair';
 
 const roleLauncherGrid = css({
@@ -126,11 +126,14 @@ function defaultSourceTitle(
   key: string,
   choices: RoleDefaults['choices'],
   fallbackValue: string,
+  settingsPath?: string,
 ): string {
   const choice = choices?.[key];
   const value =
     choice?.value === undefined || choice?.value === null ? fallbackValue : String(choice.value);
-  return `${key}: ${value} · ${choice?.source ?? 'host default'}`;
+  const source = choice?.source ?? 'host default';
+  const fileSuffix = settingsPath && source === 'our settings' ? ` (${settingsPath})` : '';
+  return `${key}: ${value} · ${source}${fileSuffix}`;
 }
 
 // The hover text of a document selector: the complete rendered label it
@@ -490,7 +493,7 @@ function AgentOverrideSelect({
       <select
         className={launcherSelect}
         aria-label="Role agent override"
-        title={`${agentDisplayed} — ${defaultSourceTitle('agent', roleDefaults.choices, choice.selectedAgentLabel ?? roleDefaults.agent ?? 'unset')}`}
+        title={`${agentDisplayed} — ${defaultSourceTitle('agent', roleDefaults.choices, choice.selectedAgentLabel ?? roleDefaults.agent ?? 'unset', roleDefaults.settingsPath)}`}
         value={selection.agentOverride?.agentId ?? ''}
         disabled={!optionsReady || !agents.length || optionsLoading || busy || retryLocked}
         onChange={(event) => {
@@ -584,7 +587,7 @@ function ModelOverrideSelect({
         className={launcherSelect}
         aria-label="Role model override"
         aria-busy={modelOptionsPending || undefined}
-        title={`${modelDisplayed}${pending} — ${defaultSourceTitle('model', roleDefaults.choices, choice.defaultModel?.label ?? roleDefaults.model ?? 'unset')}`}
+        title={`${modelDisplayed}${pending} — ${defaultSourceTitle('model', roleDefaults.choices, choice.defaultModel?.label ?? roleDefaults.model ?? 'unset', roleDefaults.settingsPath)}`}
         value={selectedModelId}
         disabled={modelSelectDisabled(choice, optionsReady, optionsLoading, busy, retryLocked)}
         onChange={(event) => {
@@ -608,7 +611,7 @@ function ModelOverrideSelect({
           {selectedModelId ? '' : pending}
         </option>
         {choice.models.map((model) => (
-          <option key={model.id} value={model.id}>
+          <option key={model.id} value={model.id} title={model.unavailableReason}>
             {model.label}{selectedModelId === model.id ? pending : ''}
           </option>
         ))}
@@ -927,6 +930,7 @@ function ServiceTierChip({ roleDefaults, selectedAgentId, selectedModel, executi
 }
 
 type LauncherActionProps = {
+  catalogDiscovery?: CatalogDiscoveryState;
   roleDefaults: RoleDefaults;
   selectedAgentId: string;
   readiness: LaunchReadiness;
@@ -981,7 +985,7 @@ function LauncherButtons({
         className={launcherButton({ selected: true })}
         type="button"
         aria-label="Start role"
-        title="Start role"
+        title={startButtonTitle(readiness, currentScopedExecution, roleDefaults)}
         disabled={startButtonDisabled(readiness, selection, boundRoles)}
         onClick={() => void onLaunch(launchSelection)}
       >
@@ -1034,6 +1038,7 @@ function LauncherActionBar(props: LauncherActionProps) {
           props.executionError,
         )}
         failureTestId={failureTestId(props.readiness.choiceProblem, props.selectedAgent)}
+        catalogWarning={props.catalogDiscovery?.warning}
         className={roleLauncherMeta}
       />
     </>

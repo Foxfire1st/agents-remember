@@ -1,5 +1,6 @@
 import { launcherSelect } from '../../grammar/viewTabLook';
 import {
+  CURATOR_PIPELINE_AGENT_ID,
   roleAgentOverrideFor,
   type RoleDefaults,
   type RoleLaunchSelection,
@@ -19,6 +20,16 @@ export function defaultModeLabel(mode: ResolvedModeChoice): string {
 // the mode this start takes anyway, named with its source. It stands beside the effort selector.
 // A chosen mode the harness no longer lists stays in the list under its own name: the row keeps
 // showing and sending exactly what is chosen, and the host stays the judge of whether it applies.
+function isModeSelectDisabled(args: {
+  optionsReady: boolean;
+  hasAgent: boolean;
+  optionsLoading: boolean;
+  busy: boolean;
+  retryLocked: boolean;
+}): boolean {
+  return !args.optionsReady || !args.hasAgent || args.optionsLoading || args.busy || args.retryLocked;
+}
+
 export function ModeOverrideSelect({
   selection,
   roleDefaults,
@@ -42,10 +53,23 @@ export function ModeOverrideSelect({
   retryLocked: boolean;
   onSelectionChange: (selection: RoleLaunchSelection) => void;
 }) {
+  if (
+    choice.selectedAgent?.id === CURATOR_PIPELINE_AGENT_ID ||
+    selectedAgentId === CURATOR_PIPELINE_AGENT_ID
+  ) {
+    return null;
+  }
   const mode = resolveModeChoice(choice, roleDefaults);
   const defaultLabel = defaultModeLabel(mode);
   const chosenId = selection.agentOverride?.modeId;
   const chosenMissing = Boolean(chosenId) && !mode.modes.some((row) => row.id === chosenId);
+  const disabled = isModeSelectDisabled({
+    optionsReady,
+    hasAgent: Boolean(choice.selectedAgent),
+    optionsLoading,
+    busy,
+    retryLocked,
+  });
   return (
     <label className={`${roleLauncherField} ${roleLauncherModeField}`}>
       <select
@@ -53,7 +77,7 @@ export function ModeOverrideSelect({
         aria-label="Role mode override"
         title={`The first option, ${defaultLabel}, is what this start takes when you choose no mode.`}
         value={chosenId ?? ''}
-        disabled={!optionsReady || !choice.selectedAgent || optionsLoading || busy || retryLocked}
+        disabled={disabled}
         onChange={(event) => {
           const agentId = selection.agentOverride?.agentId ?? selectedAgentId;
           onSelectionChange({

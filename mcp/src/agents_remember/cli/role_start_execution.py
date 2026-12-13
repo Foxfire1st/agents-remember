@@ -67,6 +67,26 @@ def start_execution(
         if prior is not None:
             return prior
     _refuse_reused_request_id(config, path, request)
+    if request.role == "curator":
+        from agents_remember.cli.role_pipeline_dispatch import (  # noqa: PLC0415
+            PipelineStartContext,
+            start_pipeline_curator_execution,
+        )
+
+        pipeline_response = start_pipeline_curator_execution(
+            config,
+            context,
+            request,
+            PipelineStartContext(
+                started_by=started_by,
+                held=held,
+                path=path,
+                request_digest=request_digest,
+            ),
+        )
+        if pipeline_response is not None:
+            return pipeline_response
+        route._require_paseo_runtime(config)
     handover_args = {"step_up": request.step_up} if request.step_up is not None else {}
     if request.role == "manager" and started_by is not None:
         architect_id = route._architect_behind(config, started_by)

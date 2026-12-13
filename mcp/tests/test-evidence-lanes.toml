@@ -157,6 +157,7 @@ unit-regression = [
   "mcp/tests/test_curator_healing_contracts.py",
   "mcp/tests/test_curator_instruction_wording.py",
   "mcp/tests/test_curator_instruction_wording_delivery.py",
+  "mcp/tests/test_curator_pipeline_routing.py",
   "mcp/tests/test_curator_realization_refusals.py",
   "mcp/tests/test_dashboard_autostart_after_discovery.py",
   "mcp/tests/test_dashboard_build_currentness.py",

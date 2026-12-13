@@ -194,6 +194,32 @@ class _MessageSend:
 # ---------------------------------------------------------------------------------------------
 
 
+def _maybe_handle_pipeline_message(
+    config: McpRuntimeConfig,
+    call: RoleMessageCall,
+    sender: StartingAgent,
+    recipient: _Recipient,
+) -> dict[str, Any] | None:
+    from agents_remember.cli.role_pipeline_intake import (  # noqa: PLC0415
+        handle_pipeline_role_message,
+        preflight_held_pipeline_intake,
+    )
+    from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+        is_guided_pipeline_receipt,
+    )
+
+    if not is_guided_pipeline_receipt(recipient.receipt):
+        return None
+    if receipt_is_closed(recipient.receipt):
+        raise _archived(recipient.agent_id)
+    if recipient.receipt.get("status") == "held":
+        return preflight_held_pipeline_intake(config, sender, recipient.receipt, call.text)
+    recipient_path = _receipt_path(
+        config, RoleSelection.model_validate(recipient.receipt["selection"])
+    )
+    return handle_pipeline_role_message(config, call, sender, recipient_path, recipient.receipt)
+
+
 def send_role_message(
     config: McpRuntimeConfig,
     call: RoleMessageCall,
@@ -214,6 +240,9 @@ def send_role_message(
         own_path, own_receipt = _own_receipt(config, binding)
         sender = starting_agent(config, binding)
         recipient = _resolve_recipient(config, call, binding)
+        pipeline_answer = _maybe_handle_pipeline_message(config, call, sender, recipient)
+        if pipeline_answer is not None:
+            return pipeline_answer
         unresolved = _unfinished_start(recipient)
         if unresolved is not None:
             return _hold_for_unresolved(config, call, sender, recipient, unresolved)
@@ -407,10 +436,15 @@ def _deliver_or_hold(send: _MessageSend) -> dict[str, Any]:
     located = send.located
     if isinstance(send.recipient.receipt.get("retiredBy"), dict):
         raise _archived(send.recipient.agent_id)
-    # L58-R7: a reserved seat has no host agent or usage report yet; skip pre-open limit holds.
+    from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+        is_guided_pipeline_receipt,
+    )
+
+    # A reserved or guided-pipeline seat has no Paseo agent or usage report; skip pre-open limit holds.
     limit = (
         None
         if is_deferred_held_receipt(send.recipient.receipt)
+        or is_guided_pipeline_receipt(send.recipient.receipt)
         else provider_limit_hold(send.config, send.recipient.agent_id)
     )
     if limit is not None:
@@ -602,6 +636,13 @@ def _answer_finished_hold(
         return _held_partial_progress(send, taken, drain)
     if outcome in {"recipient-gone", "recipient-archived"}:
         raise _archived(send.recipient.agent_id)
+    if outcome == "open-failed":
+        raise _Refused(
+            "host-unreachable",
+            str(drain.get("detail") or "Failed to open held guided-pipeline Curator seat."),
+            "Inspect the leaf Curator receipt and replace or retry the launch.",
+            recipientAgentId=send.recipient.agent_id,
+        )
     if outcome == "recipient-generation-closed":
         raise HeldSeatClosed(ref.agent_id, "generation-changed")
     if outcome == "permission-pending" and send.call.wait:

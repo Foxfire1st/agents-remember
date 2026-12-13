@@ -27,14 +27,19 @@ import json
 from pathlib import Path
 
 from agents_remember.application.curation_pipeline.backends.factory import build_backend
+from agents_remember.application.curation_pipeline.backends.preflight import run_profile_preflight
 from agents_remember.application.curation_pipeline.config import (
     PipelineARSettings,
     PipelineConfig,
 )
+from agents_remember.application.curation_pipeline.lease import (
+    acquire_curation_writer_lease,
+    curation_lease_path,
+)
 from agents_remember.application.curation_pipeline.orchestrator import run_curation_pipeline
 from agents_remember.application.worktree_services import build_default_worktree_services
 from agents_remember.cli.discovery import ConfigDiscoveryError, discover_config
-from agents_remember.errors import CurationBackendError
+from agents_remember.errors import CurationBackendError, LockCapabilityError
 from agents_remember.kernel.agentic_settings import (
     AgenticSettingsError,
     load_agentic_settings,
@@ -56,14 +61,24 @@ EXIT_REFUSED = 2
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
+        "--check",
+        action="store_true",
+        help=(
+            "Read-only pre-flight check: verify user-layer profile settings, prompt_budget(), "
+            "and backend readiness without mutating any worktree."
+        ),
+    )
+    parser.add_argument(
         "--contract",
-        required=True,
+        required=False,
+        default=None,
         type=Path,
         help="The leaf's series contract; the code and memory worktrees it records are curated.",
     )
     parser.add_argument(
         "--out",
-        required=True,
+        required=False,
+        default=None,
         type=Path,
         help=(
             "Directory that receives llm_calls.jsonl, run_provenance.json and, when the handoff "
@@ -86,34 +101,74 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _run_check(args: argparse.Namespace) -> int:
+    try:
+        runtime = _runtime(args.config)
+        settings = load_agentic_settings(runtime.coordination_root, None)
+        report = run_profile_preflight(settings, runtime, args.profile)
+    except (
+        ConfigDiscoveryError,
+        ConfigError,
+        AgenticSettingsError,
+        CurationBackendError,
+        ValueError,
+    ) as error:
+        print(str(error))
+        return EXIT_REFUSED
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0 if report.get("ok") is True else 1
+
+
 def run(args: argparse.Namespace) -> int:
     """Build the run's configuration and execute its four stages; the receipt is the result."""
 
+    if getattr(args, "check", False):
+        return _run_check(args)
     backend = None
+    lease = None
     try:
+        if args.contract is None or args.out is None:
+            raise ValueError("--contract and --out are required unless --check is passed")
         runtime = _runtime(args.config)
         contract = load_contract(args.contract)
+        if contract.coordination_root.resolve() != runtime.coordination_root.resolve():
+            raise ValueError(
+                f"series contract coordination root {contract.coordination_root.resolve()} "
+                f"does not match active runtime coordination root {runtime.coordination_root.resolve()}"
+            )
         memory_root = _memory_worktree(contract)
         backend = build_backend(
-            load_agentic_settings(runtime.coordination_root, runtime.workspace_root),
+            load_agentic_settings(runtime.coordination_root, contract.code_worktree),
             runtime,
             args.profile,
+            verify_exclusion=True,
         )
         cfg = _pipeline_config(args, runtime, contract, memory_root)
+        lease = acquire_curation_writer_lease(contract.coordination_root, memory_root)
+        if lease is None:
+            lease_file = curation_lease_path(contract.coordination_root, memory_root)
+            raise ValueError(
+                f"another guided curation writer already holds the lease for {memory_root.resolve()} "
+                f"({lease_file}); wait for that run to finish before retrying"
+            )
     except (
         ConfigDiscoveryError,
         ConfigError,
         ContractError,
         AgenticSettingsError,
         CurationBackendError,
+        LockCapabilityError,
         ValueError,
     ) as error:
         if backend is not None:
             backend.close()
         print(str(error))
         return EXIT_REFUSED
-    bind_worktree_services(build_default_worktree_services())
-    result = run_curation_pipeline(cfg, backend=backend)
+    try:
+        bind_worktree_services(build_default_worktree_services())
+        result = run_curation_pipeline(cfg, backend=backend)
+    finally:
+        lease.close()
     print(json.dumps(result.to_document(), indent=2, sort_keys=True))
     return 0 if result.ok else 1
 

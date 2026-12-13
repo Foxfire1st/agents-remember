@@ -88,8 +88,19 @@ def opened_held_seat_answer(
 def apply_leaf_holder(
     public: dict[str, Any], receipt: dict[str, Any], status: Any, holder: str | None
 ) -> None:
-    """Name the leaf seat's holder while it holds the seat, including deferred held seats."""
+    """Name the leaf seat's holder while it holds the seat, including deferred held and pipeline seats."""
 
+    from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+        is_guided_pipeline_receipt,
+    )
+
+    if is_guided_pipeline_receipt(receipt):
+        agent_id = receipt.get("agentId")
+        if isinstance(agent_id, str) and agent_id:
+            public["agentId"] = agent_id
+            if not isinstance(receipt.get("retiredBy"), dict) and status != "rejected":
+                public["holderAgentId"] = agent_id
+        return
     if holder is None and is_deferred_held_receipt(receipt):
         holder = str(receipt["agentId"])
         public["agentId"] = holder

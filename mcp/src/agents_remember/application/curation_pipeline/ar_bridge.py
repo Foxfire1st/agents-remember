@@ -50,6 +50,7 @@ from agents_remember.models.memory import MemoryQualitySyncRequest
 from agents_remember.worktrees.worktree_contract import WorktreeContract, load_contract
 
 from .config import HarnessAbort, PipelineConfig, StopReason
+from .lease import defer_sigterm_during_commit
 
 
 @dataclass
@@ -215,16 +216,17 @@ class InProcessARBridge:
                     "problems": [{"where": "handoff", "message": f"unreadable handoff: {error}"}],
                 }
             try:
-                report = leaf_write_report(
-                    self.contract,
-                    WriteSubmission(
-                        document=document,
-                        handoff_path=handoff_path.name,
-                        authorization_ref=self.cfg.authorization_ref,
-                        commit=commit,
-                    ),
-                    self.runtime,
+                submission = WriteSubmission(
+                    document=document,
+                    handoff_path=handoff_path.name,
+                    authorization_ref=self.cfg.authorization_ref,
+                    commit=commit,
                 )
+                if commit:
+                    with defer_sigterm_during_commit():
+                        report = leaf_write_report(self.contract, submission, self.runtime)
+                else:
+                    report = leaf_write_report(self.contract, submission, self.runtime)
             except Exception as error:
                 raise HarnessAbort(
                     StopReason.SCHEMA_OR_REGISTRY_DRIFT,

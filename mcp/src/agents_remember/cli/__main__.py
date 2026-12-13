@@ -20,6 +20,7 @@ import sys
 
 from agents_remember.cli import (
     curate,
+    curate_execution,
     dashboard,
     explainer_browser,
     handoff_check,
@@ -251,6 +252,10 @@ def main(argv: list[str] | None = None) -> int:
         # the public parser, so no help lists it.
         with definition_scope():
             return leaf_enclosure_start.main(arguments[1:])
+    if arguments[:1] == [curate_execution.COMMAND]:
+        # Internal: detached guided-curation worker; binds host_port above and worktree_services inside.
+        with definition_scope():
+            return curate_execution.main(arguments[1:])
     args = build_parser().parse_args(arguments)
     return int(args.func(args))
 

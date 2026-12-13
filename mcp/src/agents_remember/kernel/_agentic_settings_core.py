@@ -42,6 +42,8 @@ DEFAULT_MAX_TOKENS = 16_384
 DEFAULT_TIMEOUT_SECONDS = 300.0
 DEFAULT_MAX_ITEMS_PER_BATCH_OPENAI = 4
 DEFAULT_MAX_ITEMS_PER_BATCH_HOST_SEAT = 16
+# Synthetic user-layer-only Curator harness selector; never added to global HARNESS_IDS.
+CURATOR_PIPELINE_HARNESS = "curator-pipeline"
 
 
 # The fail-loud key families. Every set names the complete schema of its level;
@@ -572,6 +574,14 @@ class AgenticSettings:
         if override is None:
             require_distinct_step_up(base, self.spawn_harness)
             return base
+        if role == "curator" and override.harness == CURATOR_PIPELINE_HARNESS:
+            merged = (
+                overlay_role_knobs(base, override)
+                if base.harness == CURATOR_PIPELINE_HARNESS
+                else override
+            )
+            require_distinct_step_up(merged, self.spawn_harness)
+            return merged
         resolved = overlay_role_knobs(base, override)
         require_distinct_step_up(resolved, self.spawn_harness)
         return resolved
@@ -733,15 +743,30 @@ def _require_positive_int(raw: object, owner: str, source: str) -> int:
 
 
 def _require_harness_id(
-    raw: object, owner: str, source: str, harness_ids: tuple[str, ...] | None
+    raw: object,
+    owner: str,
+    source: str,
+    harness_ids: tuple[str, ...] | None,
+    *,
+    allow_curator_pipeline: bool = False,
 ) -> str:
     """A harness reference: shape-checked always, membership-checked against the EFFECTIVE id set.
 
     ``harness_ids`` is the effective id set (builtin, then ``orchestration.harnesses``);
     ``None`` skips membership -- the per-file (non-strict) pass, where the other layer may declare
-    the id.
+    the id. ``curator-pipeline`` is admitted only when ``allow_curator_pipeline`` is true
+    (user-layer ``roles.curator.harness`` and ``rolesPerLevel.*.curator.harness``), never in
+    global ``HARNESS_IDS``.
     """
     value = _require_string(raw, owner, source)
+    if value == CURATOR_PIPELINE_HARNESS:
+        if allow_curator_pipeline:
+            return value
+        raise AgenticSettingsError(
+            f"{owner} cannot use {CURATOR_PIPELINE_HARNESS!r}; it is admitted only on "
+            f"user-layer orchestration.roles.curator.harness and "
+            f"orchestration.rolesPerLevel.*.curator.harness: {source}"
+        )
     if harness_ids is not None and value not in harness_ids:
         allowed = ", ".join(harness_ids)
         raise AgenticSettingsError(

@@ -286,6 +286,8 @@ class ArchiveAttempt:
         for agent_id in targets:
             state = outcomes.get(agent_id, {}).get("state")
             pending_creation = agent_id == receipt["agentId"] and _pending_creation(receipt)
+            if self._preview_pipeline_target(path, receipt, agent_id):
+                continue
             if (
                 state == "archived"
                 or (state == "gone" and not pending_creation)
@@ -299,6 +301,38 @@ class ArchiveAttempt:
                 or pending_creation
             ):
                 self._preview_debt(path, receipt, agent_id, pending_creation=pending_creation)
+
+    def _preview_pipeline_target(self, path: Path, receipt: dict[str, Any], agent_id: str) -> bool:
+        from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+            is_guided_pipeline_receipt,
+            is_stranded_starting_receipt,
+            pipeline_inner_seat_ids,
+            pipeline_process_liveness,
+        )
+
+        if not is_guided_pipeline_receipt(receipt) or agent_id != receipt.get("agentId"):
+            return False
+        liveness = (
+            "dead" if is_stranded_starting_receipt(receipt) else pipeline_process_liveness(receipt)
+        )
+        inner_seats = pipeline_inner_seat_ids(receipt)
+        if liveness == "dead" and not inner_seats:
+            return True
+        reasons: list[str] = []
+        if liveness == "alive":
+            reasons.append("The guided curation process is still running.")
+        elif liveness == "unknown":
+            reasons.append("The guided curation process state is unreadable.")
+        if inner_seats:
+            reasons.append(f"Inner Cloud seats remain owed archival: {', '.join(inner_seats)}.")
+        self.report["owed"].append(
+            {
+                **self._target_row(path, receipt, agent_id),
+                "state": "owed",
+                "reason": " ".join(reasons),
+            }
+        )
+        return True
 
     def _preview_debt(
         self, path: Path, receipt: dict[str, Any], agent_id: str, *, pending_creation: bool
@@ -400,6 +434,11 @@ class ArchiveAttempt:
             self._record_retired_target(path, receipt, agent_id)
             self.report["gone"].append({**row, **outcome})
             return debt_head
+        handled, updated_debt = self._settle_pipeline_target(
+            path, receipt, agent_id, outcomes, debt_head
+        )
+        if handled:
+            return updated_debt
         self._save(path, receipt, outcomes, pending=debt_head or agent_id)
         outcome = self._archive(agent_id)
         if outcome["state"] == "owed":
@@ -415,6 +454,71 @@ class ArchiveAttempt:
         key = "alreadyArchived" if outcome.get("alreadyArchived") else outcome["state"]
         self.report[key].append({**row, **outcome})
         return debt_head
+
+    def _settle_pipeline_target(
+        self,
+        path: Path,
+        receipt: dict[str, Any],
+        agent_id: str,
+        outcomes: dict[str, Any],
+        debt_head: str | None,
+    ) -> tuple[bool, str | None]:
+        from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+            is_guided_pipeline_receipt,
+            is_stranded_starting_receipt,
+            pipeline_process_liveness,
+            settle_pipeline_inner_seats,
+            stop_pipeline_process,
+        )
+
+        if not is_guided_pipeline_receipt(receipt) or agent_id != receipt.get("agentId"):
+            return False, debt_head
+        row = self._target_row(path, receipt, agent_id)
+        if is_stranded_starting_receipt(receipt):
+            with exclusive_file_lock(path, "role execution receipt"):
+                current = _same_request_receipt(path, receipt)
+                if is_stranded_starting_receipt(current):
+                    now = _now_iso()
+                    current["status"] = "failed"
+                    current["stopReason"] = "spawn_abandoned"
+                    current["detail"] = (
+                        "Guided curation pipeline never published process identity after starting."
+                    )
+                    current["updatedAt"] = now
+                    current["terminalObservedAt"] = now
+                    _write_receipt(path, current, archive_update=True)
+                    receipt = current
+            stop_result = "exited"
+        else:
+            liveness = pipeline_process_liveness(receipt)
+            stop_result = (
+                "exited"
+                if liveness == "dead"
+                else stop_pipeline_process(receipt.get("pipelineProcess"))
+            )
+        inner = settle_pipeline_inner_seats(self.config, path)
+        if stop_result != "exited" or inner.owed:
+            parts: list[str] = []
+            if stop_result != "exited":
+                parts.append("The guided curation process could not be confirmed dead.")
+            if inner.owed:
+                owed_desc = "; ".join(f"{item['agentId']}: {item['reason']}" for item in inner.owed)
+                parts.append(f"Owed inner Cloud seats remain: {owed_desc}")
+            outcome = {"state": "owed", "reason": " ".join(parts)}
+            new_debt = debt_head or agent_id
+            outcomes[agent_id] = {**outcome, "at": _now_iso()}
+            self._save(path, receipt, outcomes, pending=new_debt)
+            self.report["owed"].append({**row, **outcome})
+            return True, new_debt
+        outcome = {
+            "state": "gone",
+            "reason": "The guided curation pipeline process exited with zero owed inner seats.",
+        }
+        outcomes[agent_id] = {**outcome, "at": _now_iso()}
+        self._save(path, receipt, outcomes, pending=debt_head)
+        self._record_retired_target(path, receipt, agent_id)
+        self.report["gone"].append({**row, **outcome})
+        return True, debt_head
 
     def _archive(self, agent_id: str) -> dict[str, Any]:
         return _archive_agent(self.config, agent_id, self.deadline)

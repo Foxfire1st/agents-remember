@@ -20,6 +20,7 @@ import {
   openRoleExecutionReport,
   type ActiveRequestsRef,
   type ExecutionErrorState,
+  type FetchRoleExecutionResultOptions,
   type ResultFlowState,
   type SetExecutionErrorState,
 } from "./roleChatResult";
@@ -56,32 +57,31 @@ function applyActiveRequestUpdate(
   return current[key]?.requestId !== request?.requestId;
 }
 
+type ScopedExecutionEntry = { scope: RoleDocumentScope; value: RoleExecutionReceipt } | null;
+
+function matchesCurrentExecutionTarget(
+  currentSelection: RoleLaunchSelection,
+  activeRequests: Record<string, RoleTasklessActiveRequest | undefined>,
+  currentExecution: ScopedExecutionEntry,
+  scope: RoleDocumentScope,
+  requestId?: string,
+): boolean {
+  if (!sameRoleDocumentScope(roleDocumentScope(currentSelection), scope)) return false;
+  if (usesRequestReceipts(scope)) return activeRequests[roleRequestKey(scope)]?.requestId === requestId;
+  if (!requestId || !currentExecution || !sameRoleDocumentScope(currentExecution.scope, scope)) return true;
+  return !currentExecution.value.requestId || currentExecution.value.requestId === requestId;
+}
+
 // The run's stored state: the saved requests, receipts, errors and busy marks with
 // their stable writers.
-function useRoleChatRunState(currentSelectionRef: { current: RoleLaunchSelection }): {
-  activeRequestsRef: ActiveRequestsRef;
-  executionState: { scope: RoleDocumentScope; value: RoleExecutionReceipt } | null;
-  executionErrorState: ExecutionErrorState | null;
-  failureExecutionRef: { current: { scope: RoleDocumentScope; value: RoleExecutionReceipt } | null };
-  busyScope: RoleLaunchSelection | null;
-  launchRequestId: string | null;
-  updateActiveRequest: ResultFlowState["updateActiveRequest"];
-  rememberExecution: ResultFlowState["rememberExecution"];
-  rememberFailureExecution: ResultFlowState["rememberExecution"];
-  isCurrentExecutionTarget: ResultFlowState["isCurrentExecutionTarget"];
-  setExecutionState: (state: { scope: RoleDocumentScope; value: RoleExecutionReceipt } | null | ((current: { scope: RoleDocumentScope; value: RoleExecutionReceipt } | null) => { scope: RoleDocumentScope; value: RoleExecutionReceipt } | null)) => void;
-  setExecutionErrorState: SetExecutionErrorState;
-  setBusyScope: (selection: RoleLaunchSelection | null) => void;
-  setLaunchRequestId: (requestId: string | null) => void;
-} {
-  const [executionState, setExecutionState] = useState<{
-    scope: RoleDocumentScope;
-    value: RoleExecutionReceipt;
-  } | null>(null);
+function useRoleChatRunState(currentSelectionRef: { current: RoleLaunchSelection }) {
+  const [executionState, setExecutionState] = useState<ScopedExecutionEntry>(null);
+  const executionStateRef = useRef(executionState);
+  executionStateRef.current = executionState;
   const [executionErrorState, setExecutionErrorState] = useState<ExecutionErrorState | null>(null);
   const [launchRequestId, setLaunchRequestId] = useState<string | null>(null);
   const [busyScope, setBusyScope] = useState<RoleLaunchSelection | null>(null);
-  const failureExecutionRef = useRef<{ scope: RoleDocumentScope; value: RoleExecutionReceipt } | null>(null);
+  const failureExecutionRef = useRef<ScopedExecutionEntry>(null);
   const [activeRequests, setActiveRequests] = useState<Record<string, RoleTasklessActiveRequest | undefined>>(
     readTasklessActiveRequests,
   );
@@ -90,37 +90,29 @@ function useRoleChatRunState(currentSelectionRef: { current: RoleLaunchSelection
   const updateActiveRequest = useCallback(
     (scope: RoleDocumentScope, request: RoleTasklessActiveRequest | undefined) => {
       if (!usesRequestReceipts(scope)) return;
-      const turnedOver = applyActiveRequestUpdate(activeRequestsRef, setActiveRequests, scope, request);
-      if (turnedOver) {
+      if (applyActiveRequestUpdate(activeRequestsRef, setActiveRequests, scope, request)) {
         setExecutionErrorState((error) => (error && sameRoleDocumentScope(error.scope, scope) ? null : error));
       }
     },
     [activeRequestsRef],
   );
-  const rememberExecution = useCallback(
-    (scope: RoleDocumentScope, value: RoleExecutionReceipt) => {
-      // Controls may clear their receipt on refresh; failure rendering keeps the last scoped answer.
-      failureExecutionRef.current = { scope, value };
-      setExecutionState({ scope, value });
-    },
-    [],
-  );
-  // The options answer's failure reference only: it never becomes the active
-  // execution authority, so a delayed options reply cannot overwrite a newer Result
-  // receipt. The launcher still renders the options answer's own execution value.
-  const rememberFailureExecution = useCallback(
-    (scope: RoleDocumentScope, value: RoleExecutionReceipt) => {
-      failureExecutionRef.current = { scope, value };
-    },
-    [],
-  );
+  const rememberExecution = useCallback((scope: RoleDocumentScope, value: RoleExecutionReceipt) => {
+    failureExecutionRef.current = { scope, value };
+    executionStateRef.current = { scope, value };
+    setExecutionState({ scope, value });
+  }, []);
+  const rememberFailureExecution = useCallback((scope: RoleDocumentScope, value: RoleExecutionReceipt) => {
+    failureExecutionRef.current = { scope, value };
+  }, []);
   const isCurrentExecutionTarget = useCallback(
-    (scope: RoleDocumentScope, requestId?: string) => {
-      if (!sameRoleDocumentScope(roleDocumentScope(currentSelectionRef.current), scope)) return false;
-      return (
-        !usesRequestReceipts(scope) || activeRequestsRef.current[roleRequestKey(scope)]?.requestId === requestId
-      );
-    },
+    (scope: RoleDocumentScope, requestId?: string) =>
+      matchesCurrentExecutionTarget(
+        currentSelectionRef.current,
+        activeRequestsRef.current,
+        executionStateRef.current,
+        scope,
+        requestId,
+      ),
     [activeRequestsRef, currentSelectionRef],
   );
   return {
@@ -214,6 +206,28 @@ function dispatchWritersFor(
     requestOptionsRefresh,
   };
 }
+type RunActionsResult = {
+  fetchExecutionResult: (
+    scope: RoleDocumentScope,
+    reportNotFound: boolean,
+    requestId?: string,
+    options?: FetchRoleExecutionResultOptions,
+  ) => Promise<RoleExecutionReceipt | undefined>;
+  dispatch: (
+    live: Omit<DispatchLiveState, "activeRequestsRef" | "currentSelectionRef" | "notify" | "notifyRef">,
+    action: RoleAction,
+    launchSelection: RoleLaunchSelection,
+    replayRequestId?: string,
+  ) => Promise<void>;
+  refreshResult: (
+    selection: RoleLaunchSelection,
+    selectionComplete: boolean,
+    busy: boolean,
+    optionsLoading: boolean,
+    currentScopedExecution: RoleScopedExecution | undefined,
+  ) => Promise<void>;
+};
+
 function useRoleChatRunActions(
   run: RunState,
   waitForLaunch: () => void,
@@ -221,69 +235,37 @@ function useRoleChatRunActions(
   currentSelectionRef: { current: RoleLaunchSelection },
   onExecution: ((receipt: RoleExecutionReceipt, scope: RoleDocumentScope) => void) | undefined,
   setReport: (content: RoleReportContent | null) => void,
-): {
-  fetchExecutionResult: (scope: RoleDocumentScope, reportNotFound: boolean, requestId?: string) => Promise<RoleExecutionReceipt | undefined>;
-  dispatch: (live: Omit<DispatchLiveState, "activeRequestsRef" | "currentSelectionRef" | "notify" | "notifyRef">, action: RoleAction, launchSelection: RoleLaunchSelection, replayRequestId?: string) => Promise<void>;
-  refreshResult: (selection: RoleLaunchSelection, selectionComplete: boolean, busy: boolean, optionsLoading: boolean, currentScopedExecution: RoleScopedExecution | undefined) => Promise<void>;
-} {
-  const {
-    activeRequestsRef,
-    updateActiveRequest,
-    rememberExecution,
-    isCurrentExecutionTarget,
-    setExecutionErrorState,
-  } = run;
+): RunActionsResult {
+  const { activeRequestsRef, updateActiveRequest, rememberExecution, isCurrentExecutionTarget, setExecutionErrorState } = run;
   const executionCallback = useRef(onExecution);
   executionCallback.current = onExecution;
   const fetchExecutionResult = useCallback(
-    (scope: RoleDocumentScope, reportNotFound: boolean, requestId?: string) =>
+    (scope: RoleDocumentScope, reportNotFound: boolean, requestId?: string, options?: FetchRoleExecutionResultOptions) =>
       fetchRoleExecutionResult(
-        resultFlowFor(
-          { activeRequestsRef, isCurrentExecutionTarget, updateActiveRequest, rememberExecution, setExecutionErrorState },
-          waitForLaunch,
-        ),
+        resultFlowFor({ activeRequestsRef, isCurrentExecutionTarget, updateActiveRequest, rememberExecution, setExecutionErrorState }, waitForLaunch),
         scope,
         reportNotFound,
         requestId,
+        options,
       ),
     [activeRequestsRef, isCurrentExecutionTarget, updateActiveRequest, rememberExecution, waitForLaunch, setExecutionErrorState],
   );
-  const dispatch = useCallback(
-    (
-      live: Omit<DispatchLiveState, "activeRequestsRef" | "currentSelectionRef" | "notify" | "notifyRef">,
-      action: RoleAction,
-      launchSelection: RoleLaunchSelection,
-      replayRequestId?: string,
-    ) => {
-      const writers = dispatchWritersFor(run, fetchExecutionResult, requestOptionsRefresh);
-      return dispatchRoleAction(
+  const dispatch: RunActionsResult["dispatch"] = useCallback(
+    (live, action, launchSelection, replayRequestId) =>
+      dispatchRoleAction(
         { ...live, activeRequestsRef, currentSelectionRef, notify: executionCallback.current, notifyRef: executionCallback },
-        writers,
+        dispatchWritersFor(run, fetchExecutionResult, requestOptionsRefresh),
         action,
         launchSelection,
         replayRequestId,
-      );
-    },
+      ),
     [run, activeRequestsRef, currentSelectionRef, fetchExecutionResult, requestOptionsRefresh],
   );
-  const refreshResult = useCallback(
-    (
-      selection: RoleLaunchSelection,
-      selectionComplete: boolean,
-      busy: boolean,
-      optionsLoading: boolean,
-      currentScopedExecution: RoleScopedExecution | undefined,
-    ) =>
+  const refreshResult: RunActionsResult["refreshResult"] = useCallback(
+    (selection, selectionComplete, busy, optionsLoading, currentScopedExecution) =>
       refreshRoleResult(
         run,
-        {
-          currentSelectionRef,
-          isCurrentExecutionTarget,
-          setExecutionErrorState,
-          setReport,
-          fetchExecutionResult,
-          setBusyScope: run.setBusyScope,
-        },
+        { currentSelectionRef, isCurrentExecutionTarget, setExecutionErrorState, setReport, fetchExecutionResult, setBusyScope: run.setBusyScope },
         selection,
         selectionComplete,
         busy,

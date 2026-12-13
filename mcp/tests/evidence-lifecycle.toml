@@ -263,6 +263,7 @@ consumers = [
   "mcp/tests/test_curator_healing_contracts.py",
   "mcp/tests/test_curator_instruction_wording.py",
   "mcp/tests/test_curator_instruction_wording_delivery.py",
+  "mcp/tests/test_curator_pipeline_routing.py",
   "mcp/tests/test_curator_realization_refusals.py",
   "mcp/tests/test_curator_review_assessment_publication.py",
   "mcp/tests/test_dagger_registry_lock.py",
@@ -1516,6 +1517,60 @@ consumers = [
   "mcp/tests/test_worktree_status_terminal_next_tool.py",
   "mcp/tests/test_worktree_support.py",
   "mcp/tests/test_worktree_support_tests_1.py",
+]
+
+[[artifact]]
+path = "mcp/tests/curator_pipeline_audit_support.py"
+kind = "shared-support"
+authority = "internal-hand-authored"
+owner = "paseo-role-tool-fixture-cases"
+category = "unit-regression"
+fidelity = "in-process"
+cadence = "affected"
+source_version_or_generator = "subtest helpers proving guided-curation-pipeline intake, verdict parser, canonical binding, terminal-first delivery, drift, lock-free SIGTERM, build identity, starting/closeout fences, Cloud pre-create debt, and per-level settings authority"
+introduced_by = "261210-GCP-L4"
+lifetime = "permanent"
+permanence_rationale = "Keeps test_curator_pipeline_routing.py under the 1,200-line file_size limit while pinning guided-curation-pipeline durability regressions without adding new pytest test items."
+replacement_contract = "contract:paseo-role-tool-fixture-cases"
+consumer_scope = "exact"
+consumers = [
+  "mcp/tests/test_curator_pipeline_routing.py",
+]
+
+[[artifact]]
+path = "mcp/tests/curator_pipeline_lifecycle_support.py"
+kind = "shared-support"
+authority = "internal-hand-authored"
+owner = "paseo-role-tool-fixture-cases"
+category = "unit-regression"
+fidelity = "in-process"
+cadence = "affected"
+source_version_or_generator = "subtest helpers proving route-level options/result/revive endpoints, RoleMessageResponse validation, real SIGTERM handler commit durability, freeze-anchored handoff verification, cross-mode Paseo replacement, held-open and retire concurrency races, and provenance/owed-seat cleanup"
+introduced_by = "261210-GCP-L4"
+lifetime = "permanent"
+permanence_rationale = "Keeps test_curator_pipeline_routing.py and curator_pipeline_audit_support.py under the 1,200-line file_size limit while pinning lifecycle, route, and concurrency regressions without adding new pytest test items."
+replacement_contract = "contract:paseo-role-tool-fixture-cases"
+consumer_scope = "exact"
+consumers = [
+  "mcp/tests/test_curator_pipeline_routing.py",
+]
+
+[[artifact]]
+path = "mcp/tests/curator_pipeline_routing_support.py"
+kind = "shared-support"
+authority = "internal-hand-authored"
+owner = "paseo-role-tool-fixture-cases"
+category = "unit-regression"
+fidelity = "in-process"
+cadence = "affected"
+source_version_or_generator = "isolated temporary-repo fixtures and subtest helpers exercising guided-curation-pipeline preflight, detached spawn handshake, occupancy replacement, and intake branches"
+introduced_by = "261210-GCP-L4"
+lifetime = "permanent"
+permanence_rationale = "Keeps test_curator_pipeline_routing.py under the 1,200-line file_size limit while exercising branch-coverage subtests for every new guided-curation-pipeline routing module without adding new pytest test items."
+replacement_contract = "contract:paseo-role-tool-fixture-cases"
+consumer_scope = "exact"
+consumers = [
+  "mcp/tests/test_curator_pipeline_routing.py",
 ]
 
 [[artifact]]
@@ -2931,6 +2986,7 @@ consumers = [
   "mcp/tests/test_curator_healing_contracts.py",
   "mcp/tests/test_curator_instruction_wording.py",
   "mcp/tests/test_curator_instruction_wording_delivery.py",
+  "mcp/tests/test_curator_pipeline_routing.py",
   "mcp/tests/test_curator_realization_refusals.py",
   "mcp/tests/test_curator_review_assessment_publication.py",
   "mcp/tests/test_dagger_registry_lock.py",

@@ -8,6 +8,7 @@ any seat is launched or any request is sent.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 from agents_remember.application.curation_pipeline.backends.host_seat import (
@@ -15,6 +16,12 @@ from agents_remember.application.curation_pipeline.backends.host_seat import (
     HostSeatOptions,
 )
 from agents_remember.application.curation_pipeline.backends.openai_compat import OpenAICompatBackend
+from agents_remember.application.curation_pipeline.backends.preflight import (
+    SUPPORTED_HOST_SEAT_HARNESS,
+    non_claude_host_seat_reason,
+    resolve_profile_name,
+    verify_host_seat_preflight,
+)
 from agents_remember.application.curation_pipeline.backends.protocol import CurationModelBackend
 from agents_remember.errors import CurationBackendError
 from agents_remember.kernel.agentic_settings import AgenticSettings, CuratorProfileSettings
@@ -26,33 +33,47 @@ from agents_remember.models.curation_pipeline import (
 
 
 def build_backend(
-    settings: AgenticSettings, config: McpRuntimeConfig, name: str | None = None
+    settings: AgenticSettings,
+    config: McpRuntimeConfig,
+    name: str | None = None,
+    *,
+    on_seat_change: Callable[[str, str], None] | None = None,
+    verify_exclusion: bool = False,
 ) -> CurationModelBackend:
     """Build the named profile's backend, or the default profile's when no name is given."""
     pipeline = settings.curator_pipeline
-    profile_name = name or pipeline.default_profile
-    if profile_name is None:
-        raise CurationBackendError(
-            "no curated-pipeline profile was named and orchestration.curatorPipeline has no "
-            "defaultProfile; name a profile or set the default in the user's settings"
-        )
-    profile = pipeline.profiles.get(profile_name)
-    if profile is None:
-        known = ", ".join(sorted(pipeline.profiles)) or "(no profiles)"
-        raise CurationBackendError(
-            f"orchestration.curatorPipeline has no profile {profile_name!r}; known: {known}"
-        )
-    return _backend_for(profile_name, profile, config)
+    profile_name = resolve_profile_name(pipeline, name, infer_sole=False)
+    profile = pipeline.profiles[profile_name]
+    return _backend_for(
+        profile_name,
+        profile,
+        config,
+        on_seat_change=on_seat_change,
+        verify_exclusion=verify_exclusion,
+    )
 
 
 def _backend_for(
-    name: str, profile: CuratorProfileSettings, config: McpRuntimeConfig
+    name: str,
+    profile: CuratorProfileSettings,
+    config: McpRuntimeConfig,
+    *,
+    on_seat_change: Callable[[str, str], None] | None = None,
+    verify_exclusion: bool = False,
 ) -> CurationModelBackend:
     if profile.kind == "host_seat":
+        host_profile = _host_seat_profile(name, profile)
+        if host_profile.harness != SUPPORTED_HOST_SEAT_HARNESS:
+            raise CurationBackendError(non_claude_host_seat_reason(name, host_profile.harness))
+        if verify_exclusion:
+            verify_host_seat_preflight(name, profile, config)
         return HostSeatBackend(
             config,
-            _host_seat_profile(name, profile),
-            HostSeatOptions(forbidden_roots=_forbidden_roots(config)),
+            host_profile,
+            HostSeatOptions(
+                forbidden_roots=_forbidden_roots(config),
+                on_seat_change=on_seat_change,
+            ),
         )
     if profile.kind == "openai_compatible":
         return OpenAICompatBackend(_openai_profile(name, profile))

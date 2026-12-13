@@ -1,6 +1,9 @@
 import { sameTaskDocumentRef } from '../data/taskIdentity';
 import type { TaskDocumentRef,TaskEntry } from '../types/projection';
 
+export const CURATOR_PIPELINE_AGENT_ID = 'curator-pipeline';
+export const GUIDED_PIPELINE_EXECUTION_KIND = 'guided-curation-pipeline';
+
 export type LauncherRole =
   | 'architect'
   | 'bootstrap'
@@ -40,6 +43,7 @@ export interface CatalogDiscoveryState {
   source: 'fresh' | 'saved' | 'cold' | 'unknown';
   readAt: string | null;
   error?: string;
+  warning?: string;
 }
 
 export interface RoleModelChoice {
@@ -52,6 +56,8 @@ export interface RoleModelChoice {
   serviceTiers?: RoleEffortChoice[];
   serviceTierError?: string;
   features?: RoleFeatureChoice[];
+  available?: boolean;
+  unavailableReason?: string;
 }
 
 export interface RoleFeatureChoice {
@@ -107,6 +113,10 @@ export interface RoleDefaults {
   >;
   /** False when the host's catalog does not offer this default; it is never replaced. */
   available?: boolean;
+  /** Explicit refusal explaining why the configured default cannot launch. */
+  refusal?: string;
+  /** User settings file where the effective default is configured. */
+  settingsPath?: string;
   /** Present on a Bootstrap answer before the host exists: the start provisions it. */
   coldStart?: boolean;
 }
@@ -151,6 +161,11 @@ export interface RoleScopedExecution {
   /** True on an answer the host could not confirm: the other fields are the last known ones. */
   hostUnreachable?: boolean;
   hostUnreachableReason?: string;
+  executionKind?: string;
+  pipelineProfile?: string;
+  stopReason?: string;
+  intakeMode?: string;
+  repairRound?: number;
 }
 
 export interface RoleLaunchSelection {
@@ -494,7 +509,7 @@ export function launchChoiceProblem(
   catalogDiscovery?: CatalogDiscoveryState,
 ): string | null {
   if (catalogDiscovery?.source === 'unknown') return null;
-  if (!override) return unofferedRoleDefault(defaults);
+  if (!override) return unofferedRoleDefault(defaults, agents);
   const agentId = override.agentId ?? defaults.agent;
   const agent = agents.find((choice) => matchesChoice(choice, agentId));
   if (!agent) return unofferedAgent(agentId);
@@ -516,8 +531,8 @@ export function launchChoiceProblem(
 }
 
 function sameConfiguredModel(agent: RoleAgentChoice, selected: string | undefined, configured: string | undefined): boolean {
-  const model = agent.models.find((row) => matchesChoice(row, configured));
-  return selected === configured || Boolean(model && matchesChoice(model, selected));
+  const model = agent.models.find((row) => matchesModelChoice(agent.id, row, configured));
+  return selected === configured || Boolean(model && matchesModelChoice(agent.id, model, selected));
 }
 
 function selectedServiceTier(override: RoleAgentOverride, configured: string | undefined): string | undefined {
@@ -534,6 +549,18 @@ export function matchesChoice(choice: { id: string; label: string }, value: stri
   return name !== undefined && (choice.id.toLowerCase() === name || choice.label.toLowerCase() === name);
 }
 
+/** Exact case-sensitive profile ID matching for ``curator-pipeline``; fuzzy matching elsewhere. */
+export function matchesModelChoice(
+  agentId: string | undefined,
+  choice: { id: string; label: string },
+  value: string | undefined,
+): boolean {
+  if (agentId === CURATOR_PIPELINE_AGENT_ID) {
+    return value !== undefined && choice.id === value;
+  }
+  return matchesChoice(choice, value);
+}
+
 function unofferedAgent(agentId: string | undefined): string {
   return 'Agent ' + (agentId ?? 'unset') + ' is not offered by the Paseo runtime.';
 }
@@ -545,7 +572,7 @@ function unofferedServiceTier(
 ): string | null {
   if (!tier) return null;
   const model = modelId
-    ? agent.models.find((row) => matchesChoice(row, modelId))
+    ? agent.models.find((row) => matchesModelChoice(agent.id, row, modelId))
     : agent.models.find((row) => row.isDefault);
   if (unknownModels(agent) || unknownServiceTiers(model)) return null;
   return model?.serviceTiers?.some((row) => matchesChoice(row, tier))
@@ -563,16 +590,31 @@ function roleValue(applies: boolean, value: string | undefined): string | undefi
   return applies && value ? value : undefined;
 }
 
-function unofferedRoleDefault(defaults: RoleDefaults): string | null {
-  if (defaults.available !== false) return null;
-  const configured = [defaults.agent, defaults.model, defaults.effort, defaults.serviceTier]
-    .filter(Boolean)
-    .join(' · ');
-  return configured
-    ? 'Role default ' +
-        configured +
-        ' is not offered by the Paseo runtime; pick an agent, model or effort it offers.'
-    : 'No agent is configured for this role; pick an agent the Paseo runtime offers.';
+function unavailableModelReason(model: RoleModelChoice | undefined): string | null {
+  if (!model || model.available !== false) return null;
+  return model.unavailableReason || 'Profile ' + model.id + ' is currently unavailable.';
+}
+
+function unofferedRoleDefault(defaults: RoleDefaults, agents: RoleAgentChoice[]): string | null {
+  if (defaults.available === false) {
+    if (defaults.refusal?.trim()) return defaults.refusal.trim();
+    const configured = [defaults.agent, defaults.model, defaults.effort, defaults.serviceTier]
+      .filter(Boolean)
+      .join(' · ');
+    return configured
+      ? 'Role default ' +
+          configured +
+          ' is not offered by the Paseo runtime; pick an agent, model or effort it offers.'
+      : 'No agent is configured for this role; pick an agent the Paseo runtime offers.';
+  }
+  if (defaults.agent === CURATOR_PIPELINE_AGENT_ID) {
+    const pipeline = agents.find((agent) => agent.id === CURATOR_PIPELINE_AGENT_ID);
+    const model = defaults.model
+      ? pipeline?.models.find((row) => row.id === defaults.model)
+      : pipeline?.models.find((row) => row.isDefault);
+    return unavailableModelReason(model);
+  }
+  return null;
 }
 
 function unofferedModelOrEffort(
@@ -581,10 +623,19 @@ function unofferedModelOrEffort(
   effortId: string | undefined,
 ): string | null {
   if (unknownModels(agent)) return null;
-  if (!modelId) return effortId ? 'Effort ' + effortId + ' needs a model; pick a model.' : null;
-  const model = agent.models.find((choice) => matchesChoice(choice, modelId));
+  if (!modelId) {
+    if (agent.id === CURATOR_PIPELINE_AGENT_ID) {
+      const defaultProfile = agent.models.find((choice) => choice.isDefault);
+      const unavailable = unavailableModelReason(defaultProfile);
+      if (unavailable) return unavailable;
+    }
+    return effortId ? 'Effort ' + effortId + ' needs a model; pick a model.' : null;
+  }
+  const model = agent.models.find((choice) => matchesModelChoice(agent.id, choice, modelId));
   if (!model)
     return 'Model ' + modelId + ' is not offered for ' + agent.label + '; pick a model it offers.';
+  const unavailable = unavailableModelReason(model);
+  if (unavailable) return unavailable;
   return unofferedEffort(model, effortId);
 }
 

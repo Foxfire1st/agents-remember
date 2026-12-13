@@ -163,6 +163,7 @@ class HostSeatOptions:
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
     poll_seconds: float = 0.0
+    on_seat_change: Callable[[str, str], None] | None = None
 
 
 class HostSeatBackend:
@@ -183,6 +184,7 @@ class HostSeatBackend:
         self._sleep = chosen.sleep
         self._clock = chosen.clock
         self._poll_seconds = chosen.poll_seconds
+        self._on_seat_change = chosen.on_seat_change
         self._agent_id: str | None = None
         self._seat_slice: str | None = None
         self._seat_system_prompt: str | None = None
@@ -195,8 +197,20 @@ class HostSeatBackend:
         self._scratch: Path | None = None
         self._seat_token: str = uuid.uuid4().hex[:12]
         self._written_prompt_files: list[Path] = []
+        self._owed_seats: set[str] = set()
+        self._uncertain_seats: set[str] = set()
         # Fail closed at construction if max_context / overhead / max_tokens leave < 8,192 tokens.
         self.prompt_budget()
+
+    @property
+    def owed_seat_ids(self) -> tuple[str, ...]:
+        """Inner seat IDs still owed archival confirmation (including unresolved creations)."""
+        return tuple(sorted(self._owed_seats))
+
+    @property
+    def uncertain_seat_ids(self) -> tuple[str, ...]:
+        """Inner seat IDs whose creation outcome remained unresolved."""
+        return tuple(sorted(self._uncertain_seats))
 
     @property
     def default_max_tokens(self) -> int:
@@ -310,6 +324,8 @@ class HostSeatBackend:
 
     def close(self) -> None:
         self._retire_seat()
+        for seat_id in tuple(self._owed_seats):
+            self._archive(seat_id, uncertain=seat_id in self._uncertain_seats)
 
     def __enter__(self) -> HostSeatBackend:
         return self
@@ -386,21 +402,52 @@ class HostSeatBackend:
         )
         call = host.build_launch(launch)
         self._require_exclusion_cleared(host, call)
+        self._owed_seats.add(agent_id)
+        self._uncertain_seats.add(agent_id)
+        self._notify_seat_change("minted", agent_id)
+        entered_create = False
+
+        def _track_admit() -> bool:
+            nonlocal entered_create
+            entered_create = True
+            return _admit()
+
         try:
             outcome = host.run_launch(
                 self._config,
                 call,
-                before_create=_admit,
+                before_create=_track_admit,
                 confirm=_create_seat,
             )
         except BaseException:
-            self._archive(agent_id)
+            if not entered_create:
+                self._uncertain_seats.discard(agent_id)
+                self._owed_seats.discard(agent_id)
+                self._notify_seat_change("archived", agent_id)
+            else:
+                self._notify_seat_change("uncertain", agent_id)
+                self._archive(agent_id, uncertain=True)
             raise
         if outcome.kind != "created":
-            self._archive(agent_id)
+            if not entered_create and outcome.lost_agent_id is None:
+                self._uncertain_seats.discard(agent_id)
+                self._owed_seats.discard(agent_id)
+                self._notify_seat_change("archived", agent_id)
+                raise _SeatFailure(_outcome_code(outcome))
+            uncertain = outcome.kind not in {"refused"}
+            if uncertain:
+                self._notify_seat_change("uncertain", agent_id)
+            else:
+                self._uncertain_seats.discard(agent_id)
+            self._archive(agent_id, uncertain=uncertain)
             if outcome.lost_agent_id is not None:
-                self._archive(outcome.lost_agent_id)
+                self._owed_seats.add(outcome.lost_agent_id)
+                self._uncertain_seats.add(outcome.lost_agent_id)
+                self._notify_seat_change("lost", outcome.lost_agent_id)
+                self._archive(outcome.lost_agent_id, uncertain=True)
             raise _SeatFailure(_outcome_code(outcome))
+        self._uncertain_seats.discard(agent_id)
+        self._notify_seat_change("created", agent_id)
         return agent_id
 
     @staticmethod
@@ -570,11 +617,24 @@ class HostSeatBackend:
         if agent_id is not None:
             self._archive(agent_id)
 
-    def _archive(self, agent_id: str) -> None:
+    def _notify_seat_change(self, event: str, agent_id: str) -> None:
+        if self._on_seat_change is not None:
+            self._on_seat_change(event, agent_id)
+
+    def _archive(self, agent_id: str, *, uncertain: bool = False) -> None:
         try:
-            self._host().archive_seat(self._config, agent_id)
+            reply = self._host().archive_seat(self._config, agent_id)
         except Exception as error:  # cleanup must never mask the failure that reached it
             _LOGGER.warning("archive_seat failed for seat %s: %s", agent_id, error)
+            return
+        # A host absence while creation is still unresolved never clears owed debt.
+        archived = getattr(reply, "archived", None)
+        found = getattr(reply, "found", None)
+        cleared = archived is True or (found is False and not uncertain)
+        if cleared:
+            self._owed_seats.discard(agent_id)
+            self._uncertain_seats.discard(agent_id)
+            self._notify_seat_change("archived", agent_id)
 
 
 def _prefix_hash(shared_prefix: str) -> str | None:

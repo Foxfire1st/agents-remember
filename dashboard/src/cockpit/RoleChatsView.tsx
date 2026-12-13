@@ -5,6 +5,7 @@ import { PaseoChatFrame } from './PaseoChatFrame';
 import { useFrameChat } from './frameTrayChannel';
 import { chatFrameScope, chatFrameTarget, type AgentChatTarget } from './roleChatTarget';
 import { RoleLauncher } from './role-launcher/RoleLauncher';
+import { usePipelineExecutionPolling } from './role-launcher/usePipelineExecutionPolling';
 import { useRoleLaunchProgress } from './role-launcher/useRoleLaunchProgress';
 import { NotesReaderViewer } from '../panels/notes-reader/NotesReaderViewer';
 import { TrayColumnDock } from '../tray/TrayDock';
@@ -178,6 +179,13 @@ function useRoleChatsPresentation(props: RoleChatsViewProps) {
     options.optionsLoadingScope,
   );
   const execution = chatExecution(props, display);
+  usePipelineExecutionPolling({
+    active,
+    documentScope,
+    execution: execution.currentScopedExecution,
+    fetchExecutionResult: controls.fetchExecutionResult,
+    onConflict: props.onRefreshOptions,
+  });
   const progress = useRoleLaunchProgress(controls.launchRequestId);
   const savedCatalog = options.savedCatalogState && sameRoleOptionsScope(options.savedCatalogState.scope, optionsScope)
     ? options.savedCatalogState.value : undefined;

@@ -676,6 +676,39 @@ def _receipt_address_matches(
     return matches_selection(receipt, selection) and request_matches
 
 
+def _public_execution_flags(receipt: dict[str, Any], status: Any) -> dict[str, bool]:
+    from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+        is_guided_pipeline_receipt,
+    )
+
+    pipeline_seat = is_guided_pipeline_receipt(receipt)
+    if pipeline_seat:
+        can_start = status == "rejected" or isinstance(receipt.get("retiredBy"), dict)
+    elif canonical_role(str(receipt.get("role", ""))) in TASKLESS_ROLES:
+        # Taskless roles admit a fresh deliberate session under a new requestId; unresolved requests remain guarded.
+        can_start = status in {
+            "running",
+            "stopped",
+            "completed",
+            "failed",
+            "rejected",
+            "interrupted",
+        }
+    else:
+        can_start = status in {"completed", "failed", "stopped", "rejected"}
+    can_revive = False if pipeline_seat else receipt.get("canRevive") is True
+    can_retry = (
+        False
+        if pipeline_seat
+        else (
+            status in {"starting", "unknown"}
+            or (status == "rejected" and bool(receipt.get("stepUp")))
+        )
+        and isinstance(receipt.get("replayRequest"), dict)
+    )
+    return {"canStart": can_start, "canRevive": can_revive, "canRetry": can_retry}
+
+
 def _public_execution(receipt: dict[str, Any]) -> dict[str, Any]:
     status = receipt.get("status")
     public = {
@@ -706,26 +739,19 @@ def _public_execution(receipt: dict[str, Any]) -> dict[str, Any]:
                 "reportCollection",
                 "bindingConfirmation",
                 "canRevive",
+                "executionKind",
+                "pipelineProfile",
+                "stopReason",
+                "intakeMode",
+                "repairRound",
+                "pendingDelivery",
+                "pipelineOutcome",
+                "passAcknowledged",
             )
             if key in receipt
         },
+        **_public_execution_flags(receipt, status),
     }
-    if canonical_role(str(receipt.get("role", ""))) in TASKLESS_ROLES:
-        # Taskless roles admit a fresh deliberate session under a new requestId; unresolved requests remain guarded.
-        public["canStart"] = status in {
-            "running",
-            "stopped",
-            "completed",
-            "failed",
-            "rejected",
-            "interrupted",
-        }
-    else:
-        public["canStart"] = status in {"completed", "failed", "stopped", "rejected"}
-    public["canRevive"] = receipt.get("canRevive") is True
-    public["canRetry"] = (
-        status in {"starting", "unknown"} or (status == "rejected" and bool(receipt.get("stepUp")))
-    ) and isinstance(receipt.get("replayRequest"), dict)
     if canonical_role(str(receipt.get("role", ""))) in LEAF_ROLES:
         _apply_leaf_holder(public, receipt, status)
     report = receipt.get("report")

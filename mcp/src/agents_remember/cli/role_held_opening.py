@@ -82,6 +82,19 @@ def _run_held_open_call(
 def open_held_seat(batch: _DrainBatch) -> dict[str, Any]:
     """Give a held seat its handover and its waiting messages in one turn (rule 4)."""
 
+    from agents_remember.cli.role_pipeline_intake import (  # noqa: PLC0415
+        open_held_pipeline_seat,
+    )
+    from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+        is_guided_pipeline_receipt,
+    )
+
+    if is_guided_pipeline_receipt(batch.receipt):
+        return open_held_pipeline_seat(batch)
+    return _open_host_held_seat(batch)
+
+
+def _open_host_held_seat(batch: _DrainBatch) -> dict[str, Any]:
     messages = _confirmed(batch)
 
     launch_call = batch.receipt.get("replayRequest")

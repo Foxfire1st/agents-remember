@@ -218,7 +218,7 @@ def test_a_stopped_run_exits_one(
         {
             "curatorPipeline": {
                 "profiles": {
-                    "local": {"kind": "host_seat", "harness": "codex", "maxContext": 200_000}
+                    "local": {"kind": "host_seat", "harness": "claude", "maxContext": 200_000}
                 },
                 "defaultProfile": "local",
             }
@@ -282,7 +282,7 @@ def test_an_unknown_profile_lists_the_known_profiles(
             "curatorPipeline": {
                 "defaultProfile": "local",
                 "profiles": {
-                    "local": {"kind": "host_seat", "harness": "codex", "maxContext": 200_000}
+                    "local": {"kind": "host_seat", "harness": "claude", "maxContext": 200_000}
                 },
             }
         }
@@ -306,7 +306,7 @@ def test_an_omitted_config_uses_the_discovered_settings(
             "curatorPipeline": {
                 "defaultProfile": "local",
                 "profiles": {
-                    "local": {"kind": "host_seat", "harness": "codex", "maxContext": 200_000}
+                    "local": {"kind": "host_seat", "harness": "claude", "maxContext": 200_000}
                 },
             }
         }

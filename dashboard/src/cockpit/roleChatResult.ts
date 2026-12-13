@@ -171,6 +171,61 @@ function handleResultResponse(
   return applyResultReceipt(state, requestScope, value as RoleExecutionReceipt, requestId);
 }
 
+export interface FetchRoleExecutionResultOptions {
+  signal?: AbortSignal;
+  onHttpStatus?: (status: number) => void;
+}
+
+function isResultFetchAborted(error: unknown, signal: AbortSignal | undefined): boolean {
+  return Boolean(signal?.aborted) || (error instanceof Error && error.name === "AbortError");
+}
+
+function buildResultRequestInit(
+  requestScope: RoleDocumentScope,
+  requestId: string | undefined,
+  signal: AbortSignal | undefined,
+): RequestInit {
+  return {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...requestScope, ...(requestId ? { requestId } : {}) }),
+    ...(signal ? { signal } : {}),
+  };
+}
+
+function reportResultReadError(
+  state: ResultFlowState,
+  requestScope: RoleDocumentScope,
+  requestId: string | undefined,
+  error: unknown,
+  signal: AbortSignal | undefined,
+): void {
+  if (isResultFetchAborted(error, signal) || !state.isCurrentExecutionTarget(requestScope, requestId)) return;
+  state.setExecutionErrorState({
+    scope: requestScope,
+    message: "Could not read the role result. Check the dashboard connection and refresh it.",
+  });
+}
+
+async function readResultResponse(
+  state: ResultFlowState,
+  response: Response,
+  requestScope: RoleDocumentScope,
+  reportNotFound: boolean,
+  requestId: string | undefined,
+  options: FetchRoleExecutionResultOptions | undefined,
+): Promise<RoleExecutionReceipt | undefined> {
+  if (options?.signal?.aborted) return undefined;
+  options?.onHttpStatus?.(response.status);
+  if (response.status === 404) {
+    handleMissingResult(state, requestScope, reportNotFound, requestId);
+    return undefined;
+  }
+  const value = (await response.json()) as RoleExecutionReceipt | { detail?: unknown; launchInProgress?: unknown };
+  if (options?.signal?.aborted) return undefined;
+  return handleResultResponse(state, response, value, requestScope, reportNotFound, requestId);
+}
+
 // Reads one role result and folds it into the scoped execution. Answers the receipt,
 // or undefined where there is none to show.
 export async function fetchRoleExecutionResult(
@@ -178,27 +233,17 @@ export async function fetchRoleExecutionResult(
   requestScope: RoleDocumentScope,
   reportNotFound: boolean,
   requestId?: string,
+  options?: FetchRoleExecutionResultOptions,
 ): Promise<RoleExecutionReceipt | undefined> {
   if (usesRequestReceipts(requestScope) && !requestId) return undefined;
   try {
-    const response = await fetch("/api/role-launch/result", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...requestScope, ...(requestId ? { requestId } : {}) }),
-    });
-    if (response.status === 404) {
-      handleMissingResult(state, requestScope, reportNotFound, requestId);
-      return undefined;
-    }
-    const value = (await response.json()) as RoleExecutionReceipt | { detail?: unknown; launchInProgress?: unknown };
-    return handleResultResponse(state, response, value, requestScope, reportNotFound, requestId);
-  } catch {
-    if (state.isCurrentExecutionTarget(requestScope, requestId)) {
-      state.setExecutionErrorState({
-        scope: requestScope,
-        message: "Could not read the role result. Check the dashboard connection and refresh it.",
-      });
-    }
+    const response = await fetch(
+      "/api/role-launch/result",
+      buildResultRequestInit(requestScope, requestId, options?.signal),
+    );
+    return await readResultResponse(state, response, requestScope, reportNotFound, requestId, options);
+  } catch (error) {
+    reportResultReadError(state, requestScope, requestId, error, options?.signal);
     return undefined;
   }
 }

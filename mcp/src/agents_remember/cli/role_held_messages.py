@@ -1089,8 +1089,12 @@ def apply_drain_to_receipt(
 
 
 def _apply_drain_result(path: Path, current: dict[str, Any], result: dict[str, Any]) -> bool:
+    from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+        is_guided_pipeline_receipt,
+    )
+
     rows, endpoints = _stage_and_record_ends(current, result)
-    if result.get("outcome") == "opened":
+    if result.get("outcome") == "opened" and not is_guided_pipeline_receipt(current):
         current.update(
             status="running",
             detail="The held seat opened with its handover and its waiting messages in one turn.",

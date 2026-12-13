@@ -2,6 +2,7 @@ import {
   EMPTY_ROLE_EFFORTS,
   EMPTY_ROLE_MODELS,
   matchesChoice,
+  matchesModelChoice,
   type RoleAgentChoice,
   type RoleDefaults,
   type RoleEffortChoice,
@@ -41,10 +42,14 @@ function resolveModel(
 ): Pick<ResolvedAgentChoice, "defaultModel" | "selectedModelId" | "selectedModel"> {
   const { models, selectedAgent } = agent;
   const roleModel = selectedAgent && matchesChoice(selectedAgent, roleDefaults.agent) ? roleDefaults.model : undefined;
-  const defaultModel = models.find((model) => matchesChoice(model, roleModel));
+  const defaultModel = models.find((model) => matchesModelChoice(selectedAgent?.id, model, roleModel));
   const nativeDefault = models.find((model) => model.isDefault);
   const selectedModelId = selection.agentOverride?.modelId ?? defaultModel?.id ?? roleModel ?? nativeDefault?.id ?? "";
-  return { defaultModel, selectedModelId, selectedModel: models.find((model) => matchesChoice(model, selectedModelId)) };
+  return {
+    defaultModel,
+    selectedModelId,
+    selectedModel: models.find((model) => matchesModelChoice(selectedAgent?.id, model, selectedModelId)),
+  };
 }
 
 function resolveEffort(

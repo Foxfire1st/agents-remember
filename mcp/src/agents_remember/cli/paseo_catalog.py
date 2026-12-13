@@ -156,12 +156,16 @@ def launcher_options(
     )
     try:
         configured_agent = _canonical_agent_id(catalog, defaults.get("agent"))
-        if configured_agent and not is_role_launch_provider_offered(configured_agent):
+        if (
+            configured_agent
+            and configured_agent != "curator-pipeline"
+            and not is_role_launch_provider_offered(configured_agent)
+        ):
             raise host_port().role_start_refusal()
         agent_id, options = resolve_agent_selection(
             config, defaults, harness_order, None, catalog=catalog
         )
-        if not is_role_launch_provider_offered(agent_id):
+        if agent_id != "curator-pipeline" and not is_role_launch_provider_offered(agent_id):
             raise host_port().role_start_refusal()
         role_defaults = {
             "agent": agent_id,
@@ -192,6 +196,26 @@ def launcher_options(
     }
 
 
+def _try_resolve_pipeline_selection(
+    config: McpRuntimeConfig,
+    defaults: dict[str, Any],
+    override: RoleAgentOverride | None,
+) -> tuple[str, dict[str, Any]] | None:
+    raw_call = override.model_dump(by_alias=True, exclude_none=True) if override else {}
+    if raw_call.get("agentId") != "curator-pipeline" and not (
+        raw_call.get("agentId") is None and defaults.get("agent") == "curator-pipeline"
+    ):
+        return None
+    from agents_remember.cli.role_pipeline_dispatch import (  # noqa: PLC0415
+        resolve_pipeline_choice,
+    )
+
+    try:
+        return resolve_pipeline_choice(config, defaults, raw_call)
+    except ValueError as error:
+        raise LaunchSelectionRefused("curator_pipeline_refused", str(error)) from error
+
+
 def resolve_agent_selection(
     config: McpRuntimeConfig,
     defaults: dict[str, Any],
@@ -201,12 +225,20 @@ def resolve_agent_selection(
     catalog: LauncherCatalog | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Resolve fields by source, keeping lower choices bound to their provider/model."""
+    resolved_pipeline = _try_resolve_pipeline_selection(config, defaults, override)
+    if resolved_pipeline is not None:
+        return resolved_pipeline
     catalog = launcher_catalog(config) if catalog is None or not catalog.asked else catalog
     defaults = canonical_defaults(catalog.agents, defaults)
-    settings_agent = _default_agent(defaults["agent"], harness_order, catalog)
-    profile_read = defaults.get("hostRole", {})
+    settings_agent = (
+        "curator-pipeline"
+        if defaults.get("agent") == "curator-pipeline"
+        else _default_agent(defaults["agent"], harness_order, catalog)
+    )
     profile = canonical_fields(
-        catalog.agents, profile_read.get("profile", {}), ("provider", "model", "thinkingOptionId")
+        catalog.agents,
+        defaults.get("hostRole", {}).get("profile", {}),
+        ("provider", "model", "thinkingOptionId"),
     )
     host_agent = profile.get("provider") or None
     call = canonical_fields(
@@ -215,8 +247,7 @@ def resolve_agent_selection(
         ("agentId", "modelId", "effortId"),
     )
     call_features = call.get("featureValues", {})
-    agent_id = call.get("agentId") or host_agent or settings_agent
-    agent_id = _canonical_agent_id(catalog, agent_id)
+    agent_id = _canonical_agent_id(catalog, call.get("agentId") or host_agent or settings_agent)
     if agent_id is None:
         raise LaunchSelectionRefused("agent_not_selected", "No agent is selected.")
     choices: dict[str, Any] = {}
@@ -360,7 +391,7 @@ def resolve_agent_selection(
     choices["notes"] = _resolve_notes(defaults, profile)
     choices["featureValues"] = feature_sources
     choices["settingsSources"] = defaults.get("settingsSources", [])
-    choices["profileRead"] = profile_read
+    choices["profileRead"] = defaults.get("hostRole", {})
     omitted.extend(
         _omitted_lower_choices(
             [
