@@ -1,7 +1,9 @@
 # Roles and role agents
 
-Agents Remember runs work on a code repository through role agents. A role agent is a chat of a
-harness that the host (Paseo) runs in one role for one assignment. This page names the roles and
+Agents Remember runs work on a code repository through role agents. Most role agents run as chats
+of a harness that the host (Paseo) runs in one role for one assignment; a Curator configured with
+the user-layer `"curator-pipeline"` harness instead runs as a detached native guided-curation
+process (`_curate-execution`) with no Paseo chat. This page names the roles and
 tells how you start work and who coordinates it. It also tells what a role agent receives at its
 start, how role agents send messages, and where their questions reach you.
 
@@ -166,14 +168,21 @@ The Manager starts the role agents of a task in this order:
    [Workflows](workflows.md#closeout).
 
 With `role_start_set` the Manager starts the three in one call: the Worker opens, and the Reviewer
-and the Curator are [held](concepts.md#held) until a first message reaches each. The call's
-`reviewer_message` opens the Reviewer at once.
+and the Curator are [held](concepts.md#held) on disk (`hostAgentExists: false`) until a first
+message opens each. The call's `reviewer_message` opens the Reviewer at once. Whereas a held
+Paseo-hosted seat stores `replayRequest` in its receipt and creates a Paseo chat when opened, a
+held `"curator-pipeline"` Curator stores `pipelineLaunchSpec` in its receipt and opens only on a
+Reviewer `role_message` carrying verified code-review `PASS` and `handoff-check` intake (premature
+or non-Reviewer messages are refused).
 
 The Worker, the Reviewer and the Curator hand their work to each other directly with
 `role_message`. The frozen candidate goes to the Reviewer, the verdict with its findings to the
 Worker, the passed candidate to the Curator, and the memory change back to the Reviewer. The
 Manager reads their reports. It hears from the three on named occasions only, such as a question
-for you, a limit, a disagreement, or readiness for closeout.
+for you, a limit, a disagreement, or readiness for closeout. A guided-pipeline Curator delivers its
+finished memory candidate directly to the leaf's live Reviewer with `role_message` (recording
+`pendingDelivery` with live-Manager fallback if delivery fails) and processes verified memory-review
+verdicts rather than interactive chat turns.
 
 Each of the three marks its own step of the task document `done`, with a one-line note, when its
 part is finished.
@@ -234,8 +243,8 @@ slows the calls of the others.
 
 ## What a role agent receives at its start
 
-The first message of a role agent holds its Tier-1 instructions and a slimmed projection of its
-handover:
+The first message of a Paseo-hosted role agent holds its Tier-1 instructions and a slimmed
+projection of its handover:
 
 - The instructions are the role capsule, compiled under three-tier progressive disclosure: the
   role-filtered shared rules from `core/every-role.md`, the text of the role, and the text of one
@@ -247,7 +256,7 @@ handover:
   carries a slimmed inline wire projection (deduplicated reader arguments, the active bound
   document, and compact fields); the complete handover object stands in `.handover.json`.
 
-The start also gives the role agent its tool server, `agents-remember-task`. The harness starts
+For a Paseo-hosted role agent, the start also gives it its tool server, `agents-remember-task`. The harness starts
 it as a [forwarder](concepts.md#forwarder), which joins the role agent's one
 [seat server](concepts.md#seat-server). The first forwarder starts the seat server, and the seat
 server ends by itself when it has been idle for 30 seconds.
@@ -291,6 +300,15 @@ SHA-256 digests of `.handover.txt` and `.handover.json`, keeping the static pref
 line tells the role agent to read the files again whenever its assignment has left its context.
 The answer of `role_start` names both handover files (`handoverArtifactPath`, `handoverFilePath`),
 and the whole result in `log` also names `reportPath`.
+
+A native guided-pipeline Curator (`"curator-pipeline"`) receives no Paseo chat, no
+`agents-remember-task` seat server, and no `.handover.txt` or `.handover.json` launch files. Its
+execution receipt stores `pipelineLaunchSpec` (profile, contract and workspace paths) rather than
+a Paseo `replayRequest` field, records `hostAgentExists: false`, writes its canonical summary
+report to `notes/reports/role-launch/<leaf-id>-curator-<request-id>.md`, and keeps per-round
+scratch artifacts and `runner.stderr.log` under `<enclosure>/scratch/curator-pipeline/<request-id>/`.
+When its profile uses `host_seat`, inner seats run with tool-server exclusion and are tracked in
+`innerSeatIds` for archival.
 
 ## Where a role agent's files lie
 
@@ -392,6 +410,14 @@ carries `taken` with the value `replaced` and a warning.
 One recipient holds at most twenty messages. A further message is refused with `recipient-busy`,
 and its `nextAction` appends
 `See skill://agents-remember/skills/l-01-agent-lifecycles/reference/message-handover.md#handle-a-full-store-refusal.`.
+
+This held-message queue and running-turn steering apply to Paseo-hosted role chats. A native
+guided-pipeline Curator has no Paseo chat to steer or hold generic messages against: while its seat
+is held, premature or non-Reviewer messages are refused (`scope-check-failed`) rather than queued,
+and only a live Reviewer message carrying verified code-review `PASS` (`verdictRef`) and
+`handoff-check` confirmation opens the detached run. Once open, `role_message` accepts only
+canonical Reviewer memory-review `BLOCK` (spawning a scoped repair round on the same seat) or
+`PASS` (`taken: "acknowledged-pass"`) notices and refuses other messages.
 
 ### Waiting for the answer
 
@@ -531,5 +557,9 @@ While the wait is open, the dashboard shows the task with the status `waiting fo
 - No call stops the seat server of a role agent. It ends by itself when it has been idle for 30
   seconds, as [Seat server](concepts.md#seat-server) describes.
 - When a leaf is finalized, cleaned up or abandoned, the product archives its leaf role agents.
-- When the developer archives an agent in Paseo, AR records its retirement on the next host-state
-  refresh. The AR dashboard offers "Revive" for closed role agents. See [Dashboard](dashboard.md).
+- When the developer archives a Paseo-hosted agent in Paseo, AR records its retirement on the next
+  host-state refresh. The AR dashboard offers "Revive" for closed Paseo-hosted role agents (see
+  [Dashboard](dashboard.md)). Native guided-pipeline Curator executions have no Paseo chat, cannot
+  be revived on Paseo (revive is refused), and are retired or replaced through `retire_child` or an
+  explicit replacement (`replaces_agent_id` in `role_start`, or `replacesAgentId` in launcher
+  requests).

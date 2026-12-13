@@ -4,19 +4,19 @@ Agents Remember is installed in the same four steps for every harness. This page
 and links the page of each harness. [Getting started](../getting-started.md) tells the steps in
 full.
 
-Agents Remember registers no tool server in a harness. Every role seat, the Bootstrap included, is
-started from the dashboard with its own bound `agents-remember-task` server, which serves exactly
-that role's tools.
+Agents Remember registers no tool server in a harness. Every interactive role seat, the Bootstrap
+included, starts with its own bound `agents-remember-task` server, which serves exactly that role's
+tools.
 
 ## Platforms
 
 The package declares Linux and macOS as its platforms, and it requires Python 3.14
 (`>=3.14,<3.15`). Windows is supported through WSL, which counts as Linux.
 
-The host, which runs the role agents, supports Linux x86_64 only. On another platform, the
-Bootstrap start of step 4 refuses at its host stage, the part of the start that installs and starts
-the host, and no role agent starts. [Platforms without a host](../host.md#platforms-without-a-host)
-tells what the start does there.
+The host, which runs the role agents, supports Linux x86_64 only. On another platform, choosing
+Bootstrap in the role launcher in step 4 refuses at its host provisioning stage (before "Start"
+can launch a seat), and no role agent starts. [Platforms without a host](../host.md#platforms-without-a-host)
+tells what the host stage does there.
 
 ## The explainer's browser
 
@@ -41,13 +41,15 @@ tells it in full.
 3. **Start the dashboard.** Run `agents-remember dashboard` and open the address it prints, by
    default `http://127.0.0.1:8765/`.
 4. **Start Bootstrap from the dashboard.** On the tab "Chats", choose the role Bootstrap in the
-   role launcher and press "Start". The start creates the coordination root, installs and starts
-   the host, and starts one role agent in the role Bootstrap. Continue the setup in that agent's
-   chat below the launcher.
+   role launcher. On a machine where the host does not run yet, that launcher view creates the
+   coordination root, installs and starts the host, and waits for its catalog before showing the
+   host's harness, model, effort and mode choices. Choose them and press "Start" to start one role
+   agent in the role Bootstrap. Continue the setup in that agent's chat below the launcher.
 
-A machine where the host does not run yet needs no separate step: the Bootstrap start of step 4
-installs and starts it. The launcher then lists the host's harnesses and models; the first start
-uses the host's default harness and model.
+A machine where the host does not run yet needs no separate step: choosing Bootstrap in the role
+launcher provisions and starts the host before you press "Start", then lists the host's harnesses,
+models, efforts and modes (or refuses if the host catalog does not answer) so the first start uses
+the choices you select.
 
 ## Choose your harness
 

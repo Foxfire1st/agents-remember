@@ -65,9 +65,13 @@ A start checks `harness`, `model` and `effort` against the catalog of the host: 
 the host can start, with the models and efforts that the host reports for each. A start refuses a
 choice that the catalog does not hold, with `agent_not_offered`, `model_not_offered` or
 `effort_not_offered`; a part that the host does not report, for example the models of a harness,
-is not checked. So a row names only what the host offers. A row without `model` takes the host's
-default model for that harness. After a setup by Bootstrap, every row names a harness and nothing
-else.
+is not checked. So an ordinary role row names only what the host offers; the one exception is the
+synthetic user-layer harness `"curator-pipeline"` on `curator` (`orchestration.roles.curator.harness`
+or `orchestration.rolesPerLevel.<level>.curator.harness`), where `model` names a profile under
+`orchestration.curatorPipeline.profiles` rather than a host catalog model (see
+[Settings Reference](../reference/settings-json.md#orchestrationcuratorpipeline)). For a host
+harness, a row without `model` takes the host's default model for that harness. After a setup by
+Bootstrap, every row names a harness and nothing else.
 
 One start can differ from the settings: the role launcher of the dashboard and the arguments
 `agent`, `model` and `effort` of `role_start` choose for that start only.
@@ -89,8 +93,8 @@ one chat, before its context window is full and before it reaches the provider l
 provider.
 
 A role can have a second set of choices, the step-up, under `orchestration.roles.<role>.stepUp`.
-For a Worker and a Curator, the step-up is taken after a number of review rounds that left
-findings; the number is 3 unless the row names another in `afterTries`.
+For a Worker, a Curator and a Consolidator, the step-up is taken after a number of review rounds
+that left findings; the number is 3 unless the row names another in `afterTries`.
 
 Advice: give the Curator a stronger model as its step-up. The cost-efficient model then does the
 ordinary work, and the stronger model takes only the work that the first one did not finish.
@@ -128,9 +132,11 @@ holds:
 
 ## Harness Notes
 
-The host runs each role agent as a chat of a harness. A role can use only a harness that the host
-offers. [The host](../host.md#what-the-host-needs) says how to see which harnesses it offers
-and how to add one. The page [Install](../install/README.md) leads to the page of each harness,
-which lists what that harness needs.
+The host runs each interactive role agent as a chat of a harness, and such a role can use only a
+harness that the host offers. The user-layer `"curator-pipeline"` option for `curator` is the one
+exception: it runs the guided curation pipeline against a configured `orchestration.curatorPipeline`
+profile instead of as a host chat. [The host](../host.md#what-the-host-needs) says how to see which
+harnesses it offers and how to add one. The page [Install](../install/README.md) leads to the page
+of each harness, which lists what that harness needs.
 
 Advice: prefer a harness that reaches the provider of your chosen model directly.
