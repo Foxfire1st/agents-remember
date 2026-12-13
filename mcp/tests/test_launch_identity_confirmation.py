@@ -675,12 +675,14 @@ class TestHeldSeatReconfirmation(RoleToolsTestCase):
         self.runtime.write_server_bindings = False
 
         answer = self.message(manager, agent_id=old_id, text="Review plan.")
-        self.assertEqual(answer["status"], "held")
-        self.assertEqual(answer["heldReason"], "seat-lost")
+        self.assertFalse(answer["ok"])
+        self.assertEqual(answer["status"], "refused")
+        self.assertEqual(answer["refusal"], "seat-lost")
         self.assertEqual(answer["recipientAgentId"], old_id)
         self.assertNotIn("bindingConfirmation", answer)
         validated = RoleMessageResponse.model_validate(answer)
-        self.assertEqual(validated.status, "held")
+        self.assertEqual(validated.status, "refused")
+        self.assertEqual(validated.refusal, "seat-lost")
         self.assertIsNone(validated.bindingConfirmation)
         receipt = self.receipt_for("reviewer")
         self.assertEqual((receipt["status"], receipt["hostAgentExists"]), ("rejected", False))

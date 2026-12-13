@@ -300,13 +300,38 @@ def note_held_receipt(config: McpRuntimeConfig, receipt_path: Path) -> None:
     _update_queue(config, note)
 
 
-def forget_held_receipt(config: McpRuntimeConfig, receipt_path: Path) -> None:
-    """Forget one receipt that holds nothing now; an absent entry changes nothing."""
+def forget_held_receipt(
+    config: McpRuntimeConfig,
+    receipt_path: Path,
+    *,
+    if_stamped: str | None = None,
+    should_forget: Callable[[], bool] | None = None,
+) -> None:
+    """Forget one receipt that holds nothing now; preserve entries refreshed since observation."""
+
+    key = receipt_path.as_posix()
 
     def forget(entries: dict[str, str]) -> bool:
-        return entries.pop(receipt_path.as_posix(), None) is not None
+        current = entries.get(key)
+        if current is None:
+            return False
+        if if_stamped is not None and current != if_stamped:
+            return False
+        if should_forget is not None and not should_forget():
+            return False
+        del entries[key]
+        return True
 
     _update_queue(config, forget)
+
+
+def held_queue_entries(config: McpRuntimeConfig) -> list[tuple[Path, str]]:
+    """Live held-queue receipts with their observed stamps, oldest visit first."""
+
+    return [
+        (Path(path), stamped)
+        for path, stamped in _live_queue(_read_queue(held_queue_path(config))).items()
+    ]
 
 
 def held_queue_receipts(config: McpRuntimeConfig) -> list[Path]:
@@ -315,7 +340,7 @@ def held_queue_receipts(config: McpRuntimeConfig) -> list[Path]:
     Reading is lock-free: the queue is replaced whole, so a reader sees one complete body.
     """
 
-    return [Path(path) for path in _live_queue(_read_queue(held_queue_path(config)))]
+    return [path for path, _stamped in held_queue_entries(config)]
 
 
 def waiting_total(workspace_path: str | Path, agent_id: str) -> int:

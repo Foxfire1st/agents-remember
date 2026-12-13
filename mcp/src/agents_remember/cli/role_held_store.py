@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from agents_remember.controlplane.held_store_layout import (
     MAX_HELD_RECORD_LINES,
+    _blank_store,
     _now_iso,
     _read_store_file,
     _write_store_file,
@@ -26,6 +27,9 @@ if TYPE_CHECKING:
 
 GENERATION = "heldStoreGeneration"
 CLOSURES = "heldStoreClosures"
+MIGRATION = "heldStoreMigration"
+PENDING_RETRY_AGENT_ID = "pendingRetryAgentId"
+PENDING_RETRY = "pendingRetry"
 _RESTARTABLE_STATUSES = ("stopped", "rejected")
 _REPLAY_STATUSES = ("held", "starting", "unknown")
 _ENDED = "not-delivered-archived-or-gone"
@@ -77,6 +81,15 @@ class HeldStoreSettlement:
     message_count: int
     store_removed: bool
     lock_removed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class MigrationPostWork:
+    """Unlocked follow-up required after committing a store opening or retry migration."""
+
+    ref: HeldSeatRef
+    held_waiting: int
+    reset_rekey_pending: bool
 
 
 def receipt_generation(receipt: Mapping[str, Any]) -> int:
@@ -182,12 +195,19 @@ def _current(ref: HeldSeatRef) -> dict[str, Any]:
 @contextmanager
 def open_held_store(ref: HeldSeatRef) -> Iterator[HeldStoreTransaction]:
     """Admit one local write or link creation after checking the exact live receipt."""
+    from agents_remember.cli.role_held_migration import (  # noqa: PLC0415
+        finish_migration_copy_locked,
+        has_pending_file_work,
+    )
+
     with exclusive_file_lock(ref.receipt_path, "role execution receipt"):
         receipt = _current(ref)
         if receipt_is_closed(receipt):
             raise HeldSeatClosed(ref.agent_id, "closed")
         if ref.workspace is None or not ref.workspace.is_dir():
             raise HeldSeatClosed(ref.agent_id, "workspace-missing")
+        if has_pending_file_work(receipt):
+            finish_migration_copy_locked(ref.receipt_path, receipt)
         yield HeldStoreTransaction(ref, receipt)
 
 
@@ -243,16 +263,17 @@ def preview_held_store_reconciliation(
     ref: HeldSeatRef, *, host_state: HostClosure | None = None
 ) -> HeldStoreSettlement:
     """Read the same shared operands and validate them without acquiring a lock."""
+    from agents_remember.cli.role_held_migration import preview_effective_store  # noqa: PLC0415
+
     receipt = _current(ref)
     _reconciliation_updates(ref, receipt, host_state)
-    path = ref.store_path
     lock = _store_lock(ref)
-    store = _settlement_store(ref, path)
-    if store is not None:
-        _closed_messages(receipt, store, list(store["messages"]), {})
+    store, messages = preview_effective_store(ref, receipt)
+    if store is not None or messages:
+        _closed_messages(receipt, store or _blank_store(ref.agent_id), messages, {})
     return HeldStoreSettlement(
         ref.agent_id,
-        len(store["messages"]) if store is not None else 0,
+        len(messages),
         store is not None,
         _regular_file(lock),
     )
@@ -260,10 +281,12 @@ def preview_held_store_reconciliation(
 
 def preview_held_store_settlement(ref: HeldSeatRef) -> None:
     """Verify that a recorded task seat's store can be moved out without changing it."""
+    from agents_remember.cli.role_held_migration import preview_effective_store  # noqa: PLC0415
+
     receipt = _current(ref)
-    store = _settlement_store(ref, ref.store_path)
-    if store is not None:
-        _closed_messages(receipt, store, list(store["messages"]), {})
+    store, messages = preview_effective_store(ref, receipt)
+    if store is not None or messages:
+        _closed_messages(receipt, store or _blank_store(ref.agent_id), messages, {})
 
 
 def _remove_ids(
@@ -385,13 +408,25 @@ def _settle(
     updates: Mapping[str, Any],
     remove_fields: tuple[str, ...] = (),
 ) -> HeldStoreSettlement:
+    from agents_remember.cli.role_held_migration import (  # noqa: PLC0415
+        has_pending_migration,
+        settle_pending_migration_locked,
+    )
     from agents_remember.cli.role_launch_receipts import _write_receipt  # noqa: PLC0415
 
+    if has_pending_migration(receipt):
+        return settle_pending_migration_locked(ref, receipt, updates, remove_fields)
     path = ref.store_path
     store = _settlement_store(ref, path)
     closures = dict(receipt.get(CLOSURES, {}))
     generation = str(ref.generation)
-    if store is None and generation in closures and not updates and not remove_fields:
+    if (
+        store is None
+        and generation in closures
+        and not updates
+        and not remove_fields
+        and MIGRATION not in receipt
+    ):
         return HeldStoreSettlement(ref.agent_id, 0, False, False)
 
     before = closures.get(generation, {})
@@ -412,6 +447,7 @@ def _settle(
     )
     for field in remove_fields:
         receipt.pop(field, None)
+    receipt.pop(MIGRATION, None)
     receipt.update({CLOSURES: closures, "heldWaiting": 0})
     _write_receipt(ref.receipt_path, receipt, archive_update="leafArchive" in updates)
     if store is not None and path is not None:
@@ -456,12 +492,15 @@ def _closed_messages(
     return list(saved.values())
 
 
-def _is_same_request_binding_retry(current: dict[str, Any], receipt: dict[str, Any]) -> bool:
+def _is_same_request_binding_retry(current: Mapping[str, Any], receipt: Mapping[str, Any]) -> bool:
     """Whether ``receipt`` records an L51-R2 retry advancing ``agentId`` within one request."""
     if current.get("requestId") != receipt.get("requestId"):
         return False
     if current.get("status") not in {"starting", "unknown", "held"}:
         return False
+    target_id = receipt.get("agentId")
+    if isinstance(target_id, str) and current.get(PENDING_RETRY_AGENT_ID) == target_id:
+        return receipt.get("status") in {"running", "held", "rejected"}
     confirmation = receipt.get("bindingConfirmation")
     if not isinstance(confirmation, dict) or confirmation.get("retried") is not True:
         return False
@@ -555,5 +594,7 @@ def begin_held_generation(
         receipt.pop("leafCreateEntered", None)
         receipt.pop("retiredBy", None)
         receipt.pop("retireReason", None)
+        receipt.pop(PENDING_RETRY_AGENT_ID, None)
+        receipt.pop(PENDING_RETRY, None)
         _write_receipt(ref.receipt_path, receipt, prior_generation=ref.generation)
         return held_seat_ref(ref.receipt_path, receipt)

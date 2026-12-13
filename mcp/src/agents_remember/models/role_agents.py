@@ -139,6 +139,7 @@ RoleMessageRefusal = Literal[
     "recipient-archived",
     "recipient-ambiguous",
     "recipient-cannot-be-resumed",
+    "seat-lost",
     "scope-check-failed",
     "caller-has-no-binding",
     "no-paseo-runtime-configured",

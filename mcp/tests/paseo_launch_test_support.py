@@ -243,6 +243,10 @@ class FakeRuntime:
         agent = self.agents.get(payload["agentId"])
         return {"serverId": SERVER_ID, "agent": self.state(agent) if agent else None}
 
+    def _agent_get(self, payload: dict[str, Any]) -> dict[str, Any]:
+        agent = self.agents.get(payload["agentId"])
+        return {"serverId": SERVER_ID, "agent": agent}
+
     def _agent_resume(self, payload: dict[str, Any]) -> dict[str, Any]:
         agent = self.agents.get(payload["agentId"])
         resume: dict[str, Any] = {"attempted": False, "resumed": False}

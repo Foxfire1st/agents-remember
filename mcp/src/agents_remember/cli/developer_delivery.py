@@ -46,6 +46,12 @@ from agents_remember.cli.paseo_role_tools import (
     _undelivered,
 )
 from agents_remember.cli.provider_limit_drain import provider_limit_hold
+from agents_remember.cli.role_held_answers import (
+    drain_ended_ids,
+    live_drain_agent_id,
+    normalize_migrated_reason,
+    receipt_status_of,
+)
 from agents_remember.cli.role_held_messages import (
     MAX_HELD_PER_RECIPIENT,
     HeldMessage,
@@ -54,7 +60,13 @@ from agents_remember.cli.role_held_messages import (
     drain_held,
     waiting_total,
 )
-from agents_remember.cli.role_held_store import HeldSeatClosed, held_seat_ref, open_held_store
+from agents_remember.cli.role_held_migration import has_pending_migration
+from agents_remember.cli.role_held_store import (
+    HeldSeatClosed,
+    HeldSeatRef,
+    held_seat_ref,
+    open_held_store,
+)
 from agents_remember.cli.role_message_delivery import _Recipient, _Refused
 from agents_remember.kernel.primitives.control_vocabulary import PROVIDER_LIMIT_REASON
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
@@ -108,7 +120,9 @@ def deliver_or_hold(delivery: DeveloperDelivery) -> dict[str, Any]:
         # F20: a message queued behind a waiting one is still held by the limit, so its answer
         # names the reset too; otherwise only the first hold would say when work resumes.
         return _hold(delivery, reason="held-seat-unopened", limited_until=_limited_until(delivery))
-    if folder is not None and waiting_total(folder, delivery.agent_id) > 0:
+    if folder is not None and (
+        has_pending_migration(delivery.receipt) or waiting_total(folder, delivery.agent_id) > 0
+    ):
         return _hold(delivery, reason="held-behind-waiting", limited_until=_limited_until(delivery))
     limited = provider_limit_hold(delivery.config, delivery.agent_id)
     if limited is not None:
@@ -261,45 +275,105 @@ def _hold(  # noqa: PLR0913 - one hold states the message's own reasons
         drain = drain_held(delivery.config, path, receipt)
     except Exception as error:  # the drain is retried by the sweep; the message stays held
         drain = {"outcome": "drain-failed", "detail": str(error)}
-    apply_drain_to_receipt(path, drain, expected=ref)
+    live_id = live_drain_agent_id(drain, delivery.agent_id)
+    apply_ref = (
+        ref
+        if live_id == ref.agent_id
+        else HeldSeatRef(ref.receipt_path, ref.request_id, live_id, ref.workspace, ref.generation)
+    )
+    applied = apply_drain_to_receipt(path, drain, expected=apply_ref)
     outcome = str(drain.get("outcome") or "")
     # Both end every waiting message as not delivered, this one with them: a loss, never a wait.
     if outcome in {"recipient-gone", "recipient-archived"}:
-        raise _archived(delivery.agent_id)
+        raise _archived(live_id)
     if outcome == "recipient-generation-closed":
         raise _held_refusal(HeldSeatClosed(delivery.agent_id, "generation-changed"))
     if outcome == "seat-lost":
         raise _Refused(
             "seat-lost",
-            f"Agent {delivery.agent_id} can never take its first message, so the message was not "
+            f"Agent {live_id} can never take its first message, so the message was not "
             f"delivered: {drain.get('detail') or 'the held seat was lost'}",
             "Start the role again if the work continues; the message stays in its file, marked "
             "undelivered.",
-            recipientAgentId=delivery.agent_id,
+            recipientAgentId=live_id,
         )
+    return _held_answer(
+        taken,
+        drain,
+        reason=reason,
+        detail=detail,
+        original_agent_id=delivery.agent_id,
+        live_id=live_id,
+        limited_until=limited_until,
+        applied=applied,
+        receipt_status=receipt_status_of(path),
+    )
+
+
+def _held_answer(  # noqa: PLR0913 -- maps one post-drain held take to its answer
+    taken: dict[str, Any],
+    drain: dict[str, Any],
+    *,
+    reason: str,
+    detail: str,
+    original_agent_id: str,
+    live_id: str,
+    limited_until: str | None,
+    applied: bool = True,
+    receipt_status: str | None = None,
+) -> dict[str, Any]:
+    outcome = str(drain.get("outcome") or "")
     mine = taken.get("heldMessageId")
-    # A drain that delivered part of what waited answers by this message's own part.
-    if outcome in {"delivered", "opened"} or (
-        outcome == "partially-delivered" and mine in _ended_ids(drain)
+    # Every delivery outcome answers by whether this message's own held id ended.
+    if outcome in {"delivered", "opened", "partially-delivered"} and (
+        isinstance(mine, str) and mine in drain_ended_ids(drain)
     ):
+        if not applied:
+            return {
+                "state": "held",
+                "reason": "receipt-update-failed",
+                "detail": (
+                    f"The host accepted this message for agent {live_id} (do not resend), "
+                    "but updating the recipient's launch receipt did not complete."
+                ),
+                "heldMessageId": mine,
+                "warning": (
+                    "The host accepted this message, but its launch receipt could not be "
+                    "updated; do not resend."
+                ),
+            }
         return {
             "state": "delivered",
             "detail": "The message was held and then delivered with what waited, in order.",
             "heldMessageId": mine,
         }
-    waits = {"still-held", "drain-failed", "nothing-waiting", "partially-delivered", ""}
-    final = reason if outcome in waits else outcome
+    waits = {
+        "still-held",
+        "drain-failed",
+        "nothing-waiting",
+        "delivered",
+        "partially-delivered",
+        "",
+    }
+    final = (
+        "recipient-in-turn" if outcome == "opened" else (reason if outcome in waits else outcome)
+    )
+    final = normalize_migrated_reason(
+        final, original_agent_id, live_id, receipt_status=receipt_status
+    )
     last = str(drain.get("detail") or "") or detail
     held: dict[str, Any] = {
         "state": "held",
         "reason": final,
         "detail": (
-            f"The message is held for agent {delivery.agent_id}: {_WHY_HELD.get(final, final)}. "
+            f"The message is held for agent {live_id}: {_WHY_HELD.get(final, final)}. "
             "It is delivered when the recipient can be written to, in the order it was taken; "
             "nothing has to be sent again." + (f" The last attempt said: {last}" if last else "")
         ),
         "heldMessageId": mine,
     }
+    if not applied:
+        held["warning"] = "Updating the recipient's launch receipt after the drain did not finish."
     # MIK-R190 rule 9: the reset time the waiting row carries reaches the caller too, as it does
     # in role_message's answer -- the tray's word names the moment work resumes (rule 13).
     until = taken.get("limitedUntil") or limited_until
@@ -318,11 +392,3 @@ def _limited_until(delivery: DeveloperDelivery) -> str | None:
     limited = provider_limit_hold(delivery.config, delivery.agent_id)
     until = limited.get("limitedUntil") if limited else None
     return str(until) if until else None
-
-
-def _ended_ids(drain: dict[str, Any]) -> set[str]:
-    """The held ids one drain ended."""
-
-    ended = drain.get("ended")
-    rows = ended if isinstance(ended, list) else []
-    return {str(row.get("id")) for row in rows if isinstance(row, dict)}
