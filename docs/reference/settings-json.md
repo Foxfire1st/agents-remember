@@ -414,8 +414,8 @@ stay. A list replaces a list whole.
 message names the file.
 
 **`null`.** A `null` at one of these keys refuses the load in either file: `loops`, `roles`,
-`rolesPerLevel`, `concurrency`, `spawn`, `harnesses`, `roleMessageLimit`, `landing`
-and `qualityGate`. `null` never means "use
+`rolesPerLevel`, `concurrency`, `spawn`, `harnesses`, `roleMessageLimit`, `landing`,
+`curatorPipeline` and `qualityGate`. `null` never means "use
 the default": remove the key to take the value of the user settings file or the default.
 
 **When the files are read.** Every reader reads the files at its own call, so an edit holds for
@@ -429,6 +429,7 @@ the next call without a restart.
 | `orchestration.loops.defaults.maxRounds` | accepted and not applied | `task_doc`, when a review round begins |
 | `orchestration.roleMessageLimit` | accepted | every `role_message` call |
 | `orchestration.landing.commitCheckTimeoutSeconds` | accepted | every landing and continued code-sync commit check |
+| `orchestration.curatorPipeline` | refused, with the user settings file named | every run of `agents-remember curate` |
 
 ### Closing the user's file to writing
 
@@ -896,6 +897,87 @@ or answers `sync-commit-check-failed` while leaving the staged merge intact.
   "orchestration": {
     "landing": {
       "commitCheckTimeoutSeconds": 900
+    }
+  }
+}
+```
+
+### orchestration.curatorPipeline
+
+`orchestration.curatorPipeline` names the model backends that `agents-remember curate` and guided-pipeline
+Curator seats (`orchestration.roles.curator.harness = "curator-pipeline"`, with `model` naming an exact
+profile key) use for one leaf's guided curation. Both blocks belong to the user settings file only: the
+settings file that the tool server reads refuses `curatorPipeline`, a repository settings file that holds
+`curatorPipeline` or `"curator-pipeline"` refuses the load, and repository-layer `roles.curator` overrides
+cannot hijack a user-configured `"curator-pipeline"` Curator. Every run reads the block, so a changed
+profile holds for the next run without a restart. Verify a profile read-only before running with
+`agents-remember curate --check [--profile <name>] [--config <path>]`. An unknown key in the block or in
+a profile refuses the load, and the message names the file.
+
+| Key | Meaning |
+| --- | --- |
+| `defaultProfile` | The profile a run uses when `--profile` names none. It must name a profile of `profiles`; a name that is absent refuses the load and lists the known profiles. |
+| `profiles` | An object keyed by exact profile name. Every profile states its `kind`; an unknown kind refuses the load. |
+
+A profile is one of two kinds.
+
+`host_seat` runs each model call on a seat through the host and the subscription that the harness already
+uses. It needs no API key, and the host must hold the named harness. On pinned Paseo `0.17.4`, per-launch
+tool-server exclusion is verified for `claude` only; `codex`, ACP harnesses, and `pi` are refused
+fail-closed before any mutation. By default (`reuseSession: true`) it keeps one seat across the leaf run,
+sends the system contract and leaf diff once, rotates proactively to a fresh seat before the harness's
+compaction threshold, and archives the seat when the run ends; `reuseSession: false` starts one seat per
+call.
+
+| Key | Meaning |
+| --- | --- |
+| `harness` | Required. On pinned Paseo `0.17.4`, `claude` is the only supported `host_seat` harness (per-launch server exclusion is verified for `claude` only). |
+| `maxContext` | Required. The context window in tokens, used to size prompts and trigger proactive seat rotation before compaction. |
+| `model`, `effort` | The model and effort that the host's catalog offers. Absent leaves the harness's default. |
+| `maxTokens` | The completion bound in tokens. |
+| `maxItemsPerBatch` | The maximum number of worklist items packed into one batched call (default `16`). |
+| `reuseSession` | `true`, the default, keeps one seat across the leaf run and rotates it before compaction; `false` starts a fresh seat for each call. |
+| `harnessOverheadTokens` | The tokens the harness's own prompt and tools occupy in the same window, kept clear of the request. |
+| `maxMessageChars` | The longest message sent to the seat. A longer prompt travels as a file in the seat's scratch folder. |
+| `timeoutSeconds` | The bound on one seat exchange. |
+
+`openai_compatible` calls one HTTP endpoint that speaks the OpenAI chat-completions shape. It
+needs no host and no subscription; it is the path to a local AI server.
+
+| Key | Meaning |
+| --- | --- |
+| `baseUrl` | Required. The endpoint's base, such as `http://127.0.0.1:8080/v1`; `/chat/completions` is appended. |
+| `model` | Required. The model name the server takes. |
+| `maxContext` | Required. The context window in tokens. |
+| `maxTokens` | The completion bound in tokens. |
+| `maxItemsPerBatch` | The maximum number of worklist items packed into one batched call (default `4`). |
+| `apiKeyEnv` | The name of an environment variable that holds the key, never the key itself. Absent sends no `Authorization` header. A value that is not an environment-variable name refuses the load. |
+| `extraBody` | A JSON object of extra request fields merged under the built request, such as `{"top_k": 20}`; core request fields (`model`, `messages`, `temperature`, `max_tokens`) always take precedence. It must be an object. |
+| `timeoutSeconds` | The bound on one HTTP call. |
+
+A run names its profile with `--profile`; without that argument it uses `defaultProfile`. When
+neither names one, the run is refused and the message names the key to add. This example is a
+complete user settings file:
+
+```json
+{
+  "orchestration": {
+    "curatorPipeline": {
+      "defaultProfile": "local",
+      "profiles": {
+        "cloud": {
+          "kind": "host_seat",
+          "harness": "claude",
+          "model": "opus",
+          "maxContext": 200000
+        },
+        "local": {
+          "kind": "openai_compatible",
+          "baseUrl": "http://127.0.0.1:8080/v1",
+          "model": "qwen3",
+          "maxContext": 32768
+        }
+      }
     }
   }
 }

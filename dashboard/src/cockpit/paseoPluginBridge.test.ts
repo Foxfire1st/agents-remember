@@ -32,14 +32,28 @@ afterEach(() => {
 });
 
 describe("the control channel inside the frame", () => {
-  function fakeClient() {
+  function fakeClient(extraAgents: Record<string, { archivedAt: string | null; workspaceId: string; parentAgentId?: string | null }> = {}) {
     const catalog = emptyHierarchyClient();
     const opened: Array<Record<string, string> | undefined> = [];
-    const agents: Record<string, { archivedAt: string | null; workspaceId: string } | Error> = {
+    const agents: Record<string, { archivedAt: string | null; workspaceId: string; parentAgentId?: string | null } | Error> = {
       live: { archivedAt: null, workspaceId: "wks_leaf" },
       archived: { archivedAt: "2026-10-02T01:00:00.000Z", workspaceId: "wks_leaf" },
       broken: new Error("socket closed"),
+      ...extraAgents,
     };
+    const directoryEntries = Object.entries(agents)
+      .filter((entry): entry is [string, { archivedAt: string | null; workspaceId: string; parentAgentId?: string | null }] => !(entry[1] instanceof Error))
+      .map(([id, info]) => ({
+        agent: {
+          id,
+          provider: "claude",
+          status: "idle" as const,
+          pendingPermissions: [] as readonly unknown[],
+          workspaceId: info.workspaceId,
+          archivedAt: info.archivedAt,
+          ...(info.parentAgentId ? { labels: { "paseo.parent-agent-id": info.parentAgentId } } : {}),
+        },
+      }));
     const client: BridgeClient = {
       ...catalog,
       openScreen: (input) => opened.push(input.params),
@@ -47,6 +61,19 @@ describe("the control channel inside the frame", () => {
         ...catalog.paseo,
         agents: {
           ...catalog.paseo.agents,
+          list: Object.keys(extraAgents).length > 0
+            ? async () => ({
+                entries: directoryEntries,
+                pageInfo: { hasMore: false, nextCursor: null },
+                subscription: {
+                  subscribe(observer: { snapshot(value: { entries: typeof directoryEntries; pageInfo: { hasMore: boolean; nextCursor: null } }): void }) {
+                    observer.snapshot({ entries: directoryEntries, pageInfo: { hasMore: false, nextCursor: null } });
+                    return () => {};
+                  },
+                  release: async () => {},
+                },
+              })
+            : catalog.paseo.agents.list,
           ref: (agentId) => {
             const known = agents[agentId];
             const handle = { archivedAt: null as unknown, workspaceId: null as string | null, refresh: async () => {
@@ -696,5 +723,460 @@ describe("the control channel inside the frame", () => {
     await flush();
     expect(opened).toHaveLength(2);
     expect(answers(load.posted)).toHaveLength(2);
+  });
+
+  describe("split-pane focused display confirmation", () => {
+    const FULL_CAPS = ["late-answer", "navigated", "on-chat", "load-failed", "pick", "showing"];
+    const TWO_PANES = [{ id: "left", focusedTabId: "agent_left" }, { id: "right", focusedTabId: "agent_right" }];
+    type PaneSpec = {
+      id: string;
+      focusedTabId: string | null;
+      tabs?: Array<{ tabId: string; selected?: boolean; visible?: boolean }>;
+      compact?: boolean;
+      body?: "chat" | "loading" | "load-error" | "not-found" | "empty";
+      visible?: boolean;
+      scrollVisible?: boolean;
+    };
+    const setVisible = (node: Element, visible: boolean) => {
+      Object.assign(node, {
+        checkVisibility: () => visible,
+        getBoundingClientRect: () => (visible ? { width: 480, height: 320 } : { width: 0, height: 0 }),
+      });
+    };
+    const seedSplitLayout = (tab: Tab, panes: Array<{ id: string; focusedTabId: string | null }>, focusedPaneId: string) => {
+      tab.local.put("workspace-layout-state", {
+        state: {
+          layoutByWorkspace: {
+            "srv_test:wks_leaf": {
+              root: {
+                kind: "group",
+                group: {
+                  id: "workspace-root",
+                  children: panes.map((p) => ({ kind: "pane", pane: { id: p.id, tabIds: p.focusedTabId ? [p.focusedTabId] : [], focusedTabId: p.focusedTabId, tabs: [] } })),
+                },
+              },
+              focusedPaneId,
+            },
+          },
+        },
+        version: 2,
+      });
+    };
+    const paneBodyHtml = (body: PaneSpec["body"]): string =>
+      body === "loading" ? `<div data-testid="agent-loading"></div>`
+        : body === "load-error" ? `<div data-testid="agent-load-error"><button data-testid="agent-load-error-retry">Retry</button></div>`
+        : body === "not-found" ? `<div data-testid="agent-not-found"></div>`
+        : body === "empty" ? ""
+        : `<div id="agent-chat-scroll-web-dom-scroll">Chat</div>`;
+    const renderSplitPanes = (panes: PaneSpec[]) => {
+      document.body.innerHTML = panes.map((pane) => {
+        const header = pane.compact
+          ? `<button data-testid="workspace-tab-switcher-trigger" aria-label="Switch tabs"></button>`
+          : (pane.tabs ?? (pane.focusedTabId ? [{ tabId: pane.focusedTabId, selected: true }] : []))
+              .map((t) => `<button data-testid="workspace-tab-${t.tabId}" aria-selected="${t.selected === false ? "false" : "true"}" data-vis="${t.visible === false ? "0" : "1"}"></button>`)
+              .join("");
+        return `<div data-testid="workspace-pane-${pane.id}" data-pane-vis="${pane.visible === false ? "0" : "1"}" data-scroll-vis="${pane.scrollVisible === false ? "0" : "1"}">${header}${paneBodyHtml(pane.body ?? "chat")}</div>`;
+      }).join("");
+      for (const paneEl of document.querySelectorAll('[data-testid^="workspace-pane-"]')) {
+        const paneVis = paneEl.getAttribute("data-pane-vis") !== "0";
+        const scrollVis = paneVis && paneEl.getAttribute("data-scroll-vis") !== "0";
+        setVisible(paneEl, paneVis);
+        for (const child of paneEl.querySelectorAll("button, div")) {
+          if (child.getAttribute("data-vis") === "0") setVisible(child, false);
+          else if (child.id.startsWith("agent-chat-scroll-")) setVisible(child, scrollVis);
+          else setVisible(child, paneVis);
+        }
+      }
+    };
+    const startSplitBridge = (tab: Tab) => {
+      const load = pageLoad(tab, { href: LEAF_URL });
+      Object.assign(load.page.window, { setTimeout: window.setTimeout.bind(window), clearTimeout: window.clearTimeout.bind(window) });
+      const { client } = fakeClient({
+        left: { archivedAt: null, workspaceId: "wks_leaf" },
+        right: { archivedAt: null, workspaceId: "wks_leaf" },
+        mid: { archivedAt: null, workspaceId: "wks_leaf" },
+      });
+      const stop = installBridge(client, load.page, DASHBOARD);
+      return {
+        load,
+        stop,
+        answers: () => answers(load.posted),
+        showing: () => load.posted.map((e) => e.data).filter((d) => d.type === "showing").map((d) => d.agentId),
+        selections: () => load.posted.map((e) => e.data).filter((d) => d.type === "selection").map((d) => d.agentIds),
+      };
+    };
+
+    it("confirms real ar.open in both split-pane focus directions while sibling panes stay selected and drawn", async () => {
+      const tab = newTab();
+      renderSplitPanes([{ id: "left", focusedTabId: "agent_left" }, { id: "right", focusedTabId: "agent_right" }]);
+      seedSplitLayout(tab, TWO_PANES, "left");
+      const { load, stop, answers: getAnswers } = startSplitBridge(tab);
+      load.receive({ type: "ar.hello", capabilities: FULL_CAPS });
+      load.posted.length = 0;
+
+      load.receive({ type: "ar.open", agentId: "left" });
+      await flush();
+      expect(getAnswers()).toEqual([
+        { source: "ar-plugin", type: "navigated", agentId: "left" },
+        { source: "ar-plugin", type: "on-chat", agentId: "left" },
+        { source: "ar-plugin", type: "shown", agentId: "left", workspaceId: "wks_leaf" },
+      ]);
+
+      load.posted.length = 0;
+      seedSplitLayout(tab, TWO_PANES, "right");
+      load.receive({ type: "ar.open", agentId: "right" });
+      await flush();
+      expect(getAnswers()).toEqual([
+        { source: "ar-plugin", type: "navigated", agentId: "right" },
+        { source: "ar-plugin", type: "on-chat", agentId: "right" },
+        { source: "ar-plugin", type: "shown", agentId: "right", workspaceId: "wks_leaf" },
+        { source: "ar-plugin", type: "showing", agentId: "right" },
+      ]);
+      stop();
+    });
+
+    it("confirms the middle pane in a three-pane split layout", async () => {
+      const tab = newTab();
+      const three = [{ id: "left", focusedTabId: "agent_left" }, { id: "mid", focusedTabId: "agent_mid" }, { id: "right", focusedTabId: "agent_right" }];
+      renderSplitPanes(three);
+      seedSplitLayout(tab, three, "mid");
+      const { load, stop, answers: getAnswers } = startSplitBridge(tab);
+      load.receive({ type: "ar.hello", capabilities: FULL_CAPS });
+      load.posted.length = 0;
+
+      load.receive({ type: "ar.open", agentId: "mid" });
+      await flush();
+      expect(getAnswers()).toEqual([
+        { source: "ar-plugin", type: "navigated", agentId: "mid" },
+        { source: "ar-plugin", type: "on-chat", agentId: "mid" },
+        { source: "ar-plugin", type: "shown", agentId: "mid", workspaceId: "wks_leaf" },
+      ]);
+      stop();
+    });
+
+    it("confirms the same agent open in two panes and ignores unfocused pane load-error", async () => {
+      const tab = newTab();
+      const sameAgent = [{ id: "left", focusedTabId: "agent_live" }, { id: "right", focusedTabId: "agent_live" }];
+      renderSplitPanes([
+        { id: "left", focusedTabId: "agent_live", body: "load-error" },
+        { id: "right", focusedTabId: "agent_live", body: "loading" },
+      ]);
+      seedSplitLayout(tab, sameAgent, "right");
+      const { load, stop, answers: getAnswers } = startSplitBridge(tab);
+      load.receive({ type: "ar.hello", capabilities: FULL_CAPS });
+      load.posted.length = 0;
+
+      load.receive({ type: "ar.open", agentId: "live" });
+      await flush();
+      expect(getAnswers()).toEqual([
+        { source: "ar-plugin", type: "navigated", agentId: "live" },
+        { source: "ar-plugin", type: "on-chat", agentId: "live" },
+      ]);
+
+      renderSplitPanes([
+        { id: "left", focusedTabId: "agent_live", body: "load-error" },
+        { id: "right", focusedTabId: "agent_live", body: "chat" },
+      ]);
+      await flush();
+      expect(getAnswers().some((a) => a.type === "shown" && a.agentId === "live")).toBe(true);
+
+      load.posted.length = 0;
+      renderSplitPanes([
+        { id: "left", focusedTabId: "agent_live", body: "chat" },
+        { id: "right", focusedTabId: "agent_live", body: "load-error" },
+      ]);
+      seedSplitLayout(tab, sameAgent, "left");
+      load.receive({ type: "ar.open", agentId: "live" });
+      await flush();
+      expect(getAnswers().map((a) => a.type)).toEqual(["navigated", "on-chat", "shown"]);
+      stop();
+    });
+
+    it("never lets a sibling's drawn chat satisfy a loading or empty focused pane until focused mounts via DOM or timer", async () => {
+      const tab = newTab();
+      renderSplitPanes([{ id: "left", focusedTabId: "agent_left", body: "chat" }, { id: "right", focusedTabId: "agent_right", body: "loading" }]);
+      seedSplitLayout(tab, TWO_PANES, "right");
+      const { load, stop, answers: getAnswers } = startSplitBridge(tab);
+      load.receive({ type: "ar.hello", capabilities: FULL_CAPS });
+      load.posted.length = 0;
+
+      load.receive({ type: "ar.open", agentId: "right" });
+      await flush();
+      await vi.advanceTimersByTimeAsync(600);
+      expect(getAnswers()).toEqual([
+        { source: "ar-plugin", type: "navigated", agentId: "right" },
+        { source: "ar-plugin", type: "on-chat", agentId: "right" },
+      ]);
+
+      // Detaching/replacing the focused pane invalidates the cached pane element and stays waiting when empty.
+      renderSplitPanes([{ id: "left", focusedTabId: "agent_left", body: "chat" }, { id: "right", focusedTabId: "agent_right", body: "empty" }]);
+      await flush();
+      await vi.advanceTimersByTimeAsync(600);
+      expect(getAnswers()).toHaveLength(2);
+
+      // Mounting the focused pane's own visible scroll root confirms via DOM mutation.
+      renderSplitPanes([{ id: "left", focusedTabId: "agent_left", body: "chat" }, { id: "right", focusedTabId: "agent_right", body: "chat" }]);
+      await flush();
+      expect(getAnswers().some((a) => a.type === "shown" && a.agentId === "right")).toBe(true);
+
+      // Second open: focused scroll root flips visible with no DOM mutation -> 250ms timer alone settles it.
+      load.posted.length = 0;
+      renderSplitPanes([{ id: "left", focusedTabId: "agent_left", body: "chat" }, { id: "right", focusedTabId: "agent_right", body: "chat", scrollVisible: false }]);
+      load.receive({ type: "ar.open", agentId: "right" });
+      await flush();
+      expect(getAnswers().map((a) => a.type)).toEqual(["navigated", "on-chat"]);
+      setVisible(document.querySelector('[data-testid="workspace-pane-right"] #agent-chat-scroll-web-dom-scroll')!, true);
+      await vi.advanceTimersByTimeAsync(260);
+      expect(getAnswers().map((a) => a.type)).toEqual(["navigated", "on-chat", "shown"]);
+      stop();
+    });
+
+    it("isolates sibling loading/error/not-found markers from focused pane and fails closed on focused load-error", async () => {
+      for (const siblingBody of ["loading", "load-error", "not-found"] as const) {
+        const tab = newTab();
+        renderSplitPanes([{ id: "left", focusedTabId: "agent_left", body: siblingBody }, { id: "right", focusedTabId: "agent_right", body: "chat" }]);
+        seedSplitLayout(tab, TWO_PANES, "right");
+        const { load, stop, answers: getAnswers, showing } = startSplitBridge(tab);
+        load.receive({ type: "ar.hello", capabilities: FULL_CAPS });
+        expect(showing()).toEqual(["right"]);
+        load.posted.length = 0;
+        load.receive({ type: "ar.open", agentId: "right" });
+        await flush();
+        expect(getAnswers().map((a) => a.type)).toEqual(["navigated", "on-chat", "shown"]);
+        stop();
+      }
+
+      const tab = newTab();
+      renderSplitPanes([{ id: "left", focusedTabId: "agent_left", body: "chat" }, { id: "right", focusedTabId: "agent_right", body: "load-error" }]);
+      seedSplitLayout(tab, TWO_PANES, "right");
+      const { load, stop, answers: getAnswers, showing } = startSplitBridge(tab);
+      load.receive({ type: "ar.hello", capabilities: FULL_CAPS });
+      expect(showing()).toEqual([null]);
+      load.posted.length = 0;
+      load.receive({ type: "ar.open", agentId: "right" });
+      await flush();
+      expect(getAnswers()).toEqual([
+        { source: "ar-plugin", type: "navigated", agentId: "right" },
+        { source: "ar-plugin", type: "on-chat", agentId: "right" },
+        { source: "ar-plugin", type: "load-failed", agentId: "right" },
+      ]);
+      expect(vi.getTimerCount()).toBe(0);
+      stop();
+    });
+
+    it("handles mixed-width split panes (wide sibling + compact focused) and focused terminal without sibling bleed", async () => {
+      const tab = newTab();
+      renderSplitPanes([{ id: "left", focusedTabId: "agent_left" }, { id: "right", focusedTabId: "agent_right", compact: true }]);
+      seedSplitLayout(tab, TWO_PANES, "right");
+      const { load, stop, answers: getAnswers, showing } = startSplitBridge(tab);
+      load.receive({ type: "ar.hello", capabilities: FULL_CAPS });
+      expect(showing()).toEqual(["right"]);
+      load.posted.length = 0;
+
+      load.receive({ type: "ar.open", agentId: "right" });
+      await flush();
+      expect(getAnswers().map((a) => a.type)).toEqual(["navigated", "on-chat", "shown"]);
+
+      seedSplitLayout(tab, [{ id: "left", focusedTabId: "agent_left" }, { id: "right", focusedTabId: "terminal_1" }], "right");
+      touchDom();
+      await vi.advanceTimersByTimeAsync(SHOWING_SETTLE_MS);
+      expect(showing()).toEqual([null]);
+      stop();
+    });
+
+    it("stays waiting with rate-limited diagnostics on stale/terminal/unselected tab lag, then settles on 250ms timer alone", async () => {
+      const debugSpy = vi.spyOn(console, "debug").mockImplementation(() => {});
+      const tab = newTab();
+      renderSplitPanes([{ id: "left", focusedTabId: "agent_left" }, { id: "right", focusedTabId: "agent_right" }]);
+      seedSplitLayout(tab, TWO_PANES, "left");
+      const { load, stop, answers: getAnswers, showing } = startSplitBridge(tab);
+      load.receive({ type: "ar.hello", capabilities: FULL_CAPS });
+      expect(showing()).toEqual(["left"]);
+      load.posted.length = 0;
+
+      load.receive({ type: "ar.open", agentId: "right" });
+      await flush();
+      await vi.advanceTimersByTimeAsync(750);
+      expect(getAnswers()).toEqual([{ source: "ar-plugin", type: "navigated", agentId: "right" }]);
+      expect(debugSpy.mock.calls.filter((c) => (c[1] as { reason?: string })?.reason === "no-focused-pane")).toHaveLength(1);
+
+      // Storage-only update settles shown + showing on 250ms timer alone and clears timer cleanly.
+      seedSplitLayout(tab, TWO_PANES, "right");
+      await vi.advanceTimersByTimeAsync(260);
+      expect(getAnswers().map((a) => [a.type, a.agentId])).toEqual([
+        ["navigated", "right"], ["on-chat", "right"], ["shown", "right"], ["showing", "right"],
+      ]);
+      expect(vi.getTimerCount()).toBe(0);
+
+      for (const tabs of [
+        [{ tabId: "agent_left", selected: true }],
+        [{ tabId: "terminal_1", selected: true }],
+        [{ tabId: "agent_right", selected: false }],
+        [{ tabId: "terminal_1", selected: false }],
+      ]) {
+        debugSpy.mockClear();
+        load.posted.length = 0;
+        renderSplitPanes([{ id: "left", focusedTabId: "agent_left" }, { id: "right", focusedTabId: "agent_right", tabs }]);
+        load.receive({ type: "ar.open", agentId: "right" });
+        await flush();
+        await vi.advanceTimersByTimeAsync(750);
+        // Never confirms on-chat/shown while focused tab strip lags; showing transitions to null on disagreement.
+        expect(getAnswers().filter((a) => a.type !== "showing")).toEqual([{ source: "ar-plugin", type: "navigated", agentId: "right" }]);
+        expect(debugSpy.mock.calls.filter((c) => (c[1] as { reason?: string })?.reason === "tab-disagrees")).toHaveLength(1);
+      }
+      debugSpy.mockRestore();
+      stop();
+    });
+
+    it("ignores hidden cached duplicates and unknown workspace-pane chrome, while failing closed on ambiguous or missing panes", async () => {
+      const debugSpy = vi.spyOn(console, "debug").mockImplementation(() => {});
+      const runOpen = async (tab: Tab, agentId: string) => {
+        const b = startSplitBridge(tab);
+        b.load.receive({ type: "ar.hello", capabilities: FULL_CAPS });
+        b.load.posted.length = 0;
+        b.load.receive({ type: "ar.open", agentId });
+        await flush();
+        await vi.advanceTimersByTimeAsync(600);
+        const result = b.answers();
+        b.stop();
+        return result;
+      };
+
+      // 1. Hidden cached workspace-pane-main ignored while active visible workspace-pane-main confirms.
+      const tab1 = newTab();
+      renderSplitPanes([
+        { id: "main", focusedTabId: "agent_left", visible: false },
+        { id: "main", focusedTabId: "agent_live", visible: true },
+        { id: "right", focusedTabId: "agent_right", visible: true },
+      ]);
+      seedSplitLayout(tab1, [{ id: "main", focusedTabId: "agent_live" }, { id: "right", focusedTabId: "agent_right" }], "main");
+      expect((await runOpen(tab1, "live")).map((a) => a.type)).toEqual(["navigated", "on-chat", "shown"]);
+
+      // 2. Two visible workspace-pane-main -> ambiguous-panes fail closed (logged once).
+      debugSpy.mockClear();
+      const tab2 = newTab();
+      renderSplitPanes([{ id: "main", focusedTabId: "agent_live" }, { id: "main", focusedTabId: "agent_live" }]);
+      seedSplitLayout(tab2, [{ id: "main", focusedTabId: "agent_live" }], "main");
+      expect(await runOpen(tab2, "live")).toEqual([{ source: "ar-plugin", type: "navigated", agentId: "live" }]);
+      expect(debugSpy.mock.calls.filter((c) => (c[1] as { reason?: string })?.reason === "ambiguous-panes")).toHaveLength(1);
+
+      // 3. Visible sibling exists, focused pane missing -> pane-not-found fail closed (logged once).
+      debugSpy.mockClear();
+      const tab3 = newTab();
+      renderSplitPanes([{ id: "left", focusedTabId: "agent_left" }]);
+      seedSplitLayout(tab3, TWO_PANES, "right");
+      expect(await runOpen(tab3, "right")).toEqual([{ source: "ar-plugin", type: "navigated", agentId: "right" }]);
+      expect(debugSpy.mock.calls.filter((c) => (c[1] as { reason?: string })?.reason === "pane-not-found")).toHaveLength(1);
+
+      // 4. Unrelated visible data-testid="workspace-pane-chrome" (not in paneIds) does NOT trigger wrapped=true stall.
+      const tab4 = newTab();
+      document.body.innerHTML =
+        `<div data-testid="workspace-pane-chrome"></div>` +
+        `<button data-testid="workspace-tab-switcher-trigger"></button>` +
+        `<div id="agent-chat-scroll-web-dom-scroll">Chat</div>`;
+      for (const el of document.querySelectorAll("div, button")) setVisible(el, true);
+      seedSplitLayout(tab4, [{ id: "main", focusedTabId: "agent_live" }], "main");
+      expect((await runOpen(tab4, "live")).map((a) => a.type)).toEqual(["navigated", "on-chat", "shown"]);
+
+      // 5. DOM query error in resolvePaneScope reports distinct scope-read-failed diagnostic (not pane-not-found).
+      debugSpy.mockClear();
+      const tab5 = newTab();
+      seedSplitLayout(tab5, [{ id: "main", focusedTabId: "agent_live" }], "main");
+      const b5 = startSplitBridge(tab5);
+      b5.load.page.document.querySelectorAll = (sel: string) => {
+        if (sel.includes("workspace-pane-")) throw new Error("dom read error");
+        return document.querySelectorAll(sel);
+      };
+      b5.load.receive({ type: "ar.hello", capabilities: FULL_CAPS });
+      b5.load.posted.length = 0;
+      b5.load.receive({ type: "ar.open", agentId: "live" });
+      await flush();
+      await vi.advanceTimersByTimeAsync(600);
+      expect(b5.answers()).toEqual([{ source: "ar-plugin", type: "navigated", agentId: "live" }]);
+      expect(debugSpy.mock.calls.filter((c) => (c[1] as { reason?: string })?.reason === "scope-read-failed")).toHaveLength(1);
+      b5.stop();
+      debugSpy.mockRestore();
+    });
+
+    const openMainWithHiddenDup = async (body: "chat" | "loading", scrollVisible = true) => {
+      const tab = newTab();
+      renderSplitPanes([
+        { id: "main", focusedTabId: "agent_live", body, visible: true, scrollVisible },
+        { id: "main", focusedTabId: "agent_live", body: "chat", visible: false },
+      ]);
+      seedSplitLayout(tab, [{ id: "main", focusedTabId: "agent_live" }], "main");
+      const bridge = startSplitBridge(tab);
+      bridge.load.receive({ type: "ar.hello", capabilities: FULL_CAPS });
+      bridge.load.posted.length = 0;
+      bridge.load.receive({ type: "ar.open", agentId: "live" });
+      await flush();
+      expect(bridge.answers().map((a) => a.type)).toEqual(["navigated", "on-chat"]);
+      const [first, dup] = document.querySelectorAll('[data-testid="workspace-pane-main"]');
+      return { bridge, first, dup };
+    };
+
+    it("reconfirms cached pane uniqueness before emitting shown on timer-only scroll and settles once ambiguity clears", async () => {
+      const debugSpy = vi.spyOn(console, "debug").mockImplementation(() => {});
+      const { bridge, first, dup } = await openMainWithHiddenDup("chat", false);
+      setVisible(dup, true);
+      setVisible(first.querySelector("#agent-chat-scroll-web-dom-scroll")!, true);
+      await vi.advanceTimersByTimeAsync(600);
+      expect(bridge.answers().map((a) => a.type)).toEqual(["navigated", "on-chat"]);
+      expect(debugSpy.mock.calls.filter((c) => (c[1] as { reason?: string })?.reason === "ambiguous-panes")).toHaveLength(1);
+      setVisible(dup, false);
+      await vi.advanceTimersByTimeAsync(260);
+      expect(bridge.answers().filter((a) => a.type === "shown")).toHaveLength(1);
+      expect(vi.getTimerCount()).toBe(0);
+      debugSpy.mockRestore();
+      bridge.stop();
+    });
+
+    it("reconfirms cached pane uniqueness before emitting load-failed on DOM mutation and settles once ambiguity clears", async () => {
+      const debugSpy = vi.spyOn(console, "debug").mockImplementation(() => {});
+      const { bridge, first, dup } = await openMainWithHiddenDup("loading");
+      setVisible(dup, true);
+      first.querySelector('[data-testid="agent-loading"]')!.remove();
+      const errNode = document.createElement("div");
+      errNode.setAttribute("data-testid", "agent-load-error");
+      setVisible(errNode, true);
+      first.append(errNode);
+      await flush();
+      await vi.advanceTimersByTimeAsync(600);
+      expect(bridge.answers().filter((a) => a.type === "load-failed")).toHaveLength(0);
+      expect(debugSpy.mock.calls.filter((c) => (c[1] as { reason?: string })?.reason === "ambiguous-panes")).toHaveLength(1);
+      setVisible(dup, false);
+      await vi.advanceTimersByTimeAsync(260);
+      expect(bridge.answers().filter((a) => a.type === "load-failed")).toHaveLength(1);
+      expect(vi.getTimerCount()).toBe(0);
+      debugSpy.mockRestore();
+      bridge.stop();
+    });
+
+    it("preserves flat-DOM multi-tab refusal, compact 2-pane stored layout confirmation, and plural selection", async () => {
+      const tab1 = newTab();
+      showTabs(["left", "right"]);
+      seedSplitLayout(tab1, TWO_PANES, "right");
+      const b1 = startSplitBridge(tab1);
+      await flush();
+      expect(b1.selections().at(-1)).toEqual(["left", "right"]);
+      b1.load.receive({ type: "ar.hello", capabilities: FULL_CAPS });
+      b1.load.posted.length = 0;
+      b1.load.receive({ type: "ar.open", agentId: "right" });
+      await flush();
+      await vi.advanceTimersByTimeAsync(600);
+      expect(b1.answers()).toEqual([{ source: "ar-plugin", type: "navigated", agentId: "right" }]);
+      b1.stop();
+
+      const tab2 = newTab();
+      showCompact("chat");
+      seedSplitLayout(tab2, TWO_PANES, "right");
+      const b2 = startSplitBridge(tab2);
+      b2.load.receive({ type: "ar.hello", capabilities: FULL_CAPS });
+      b2.load.posted.length = 0;
+      b2.load.receive({ type: "ar.open", agentId: "right" });
+      await flush();
+      expect(b2.answers().map((a) => a.type)).toEqual(["navigated", "on-chat", "shown"]);
+      b2.stop();
+    });
   });
 });

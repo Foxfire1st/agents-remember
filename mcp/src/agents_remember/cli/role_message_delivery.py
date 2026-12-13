@@ -354,7 +354,9 @@ def _candidate_state(config: McpRuntimeConfig, receipt: dict[str, Any]) -> tuple
         return None
     if isinstance(receipt.get("retiredBy"), dict):
         return ("archived", agent_id)
-    if is_deferred_held_receipt(receipt):
+    from agents_remember.cli.role_pipeline_seat import is_guided_pipeline_receipt  # noqa: PLC0415
+
+    if is_deferred_held_receipt(receipt) or is_guided_pipeline_receipt(receipt):
         return ("archived" if receipt_is_closed(receipt) else "live", agent_id)
     reading = host_port().read_seat(config, agent_id)
     if not reading.reachable:

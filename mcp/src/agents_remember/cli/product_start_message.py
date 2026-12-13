@@ -36,6 +36,7 @@ from agents_remember.cli.product_messages import (
 from agents_remember.cli.role_launch_receipts import _read_receipt, _receipt_path, _write_receipt
 from agents_remember.cli.role_launch_workspace import _leaf_contract_path
 from agents_remember.cli.role_message_delivery import _Refused
+from agents_remember.cli.role_pipeline_seat import is_guided_pipeline_receipt
 from agents_remember.cli.role_start_answer import _started_agent_id
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.models.role_launcher import RoleDispatchRequest, RoleSelection
@@ -100,6 +101,7 @@ def _receipt_without_message(path: Path, agent_id: str) -> dict[str, Any] | None
         return None
     if (
         receipt is None
+        or is_guided_pipeline_receipt(receipt)
         or _started_agent_id(receipt) != agent_id
         or receipt.get("heldSeat") is True
         or RECORD_KEY in receipt
@@ -135,6 +137,8 @@ def held_seat_opening(
     seat opens all the same.
     """
 
+    if is_guided_pipeline_receipt(receipt):
+        return None
     role = receipt.get("role")
     agent_id = _started_agent_id(receipt)
     if role not in MOMENT_OF_ROLE or agent_id is None or _task_ref(receipt) is None:
@@ -213,7 +217,11 @@ def dashboard_start_message(
         receipt = _read_receipt(_receipt_path(config, request))
     except HTTPException:
         return None
-    if receipt is None or receipt.get("requestId") != str(request.request_id):
+    if (
+        receipt is None
+        or is_guided_pipeline_receipt(receipt)
+        or receipt.get("requestId") != str(request.request_id)
+    ):
         return None
     if str(receipt.get("status")) in {"rejected", "starting", "unknown", "held"}:
         return None

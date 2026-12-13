@@ -24,6 +24,27 @@ from agents_remember.models.role_identity import TASKLESS_ROLES
 from agents_remember.models.role_launcher import RoleDispatchRequest
 
 
+def _bootstrap_start_fields(
+    config: McpRuntimeConfig, result: dict[str, Any], agent_id: Any, launch: str
+) -> None:
+    # MIK-R196 rule 1: answer with the seat's identity and live dashboard address.
+    result.update(dashboard_address_for(config))
+    result.update(chat_address_for(config, agent_id))
+    if launch != "running":
+        return
+    address = result.get("dashboardAddress")
+    result["nextAction"] = (
+        f"Open {address} and continue the setup with this seat in the chat it lists; "
+        "the call started no task and no other role."
+        if address
+        else (
+            "The dashboard could not be started, so this answer names no address to open: "
+            f"{result.get('dashboardAddressDetail')}. Start the dashboard, then open this "
+            "answer's seat in the chat the dashboard lists."
+        )
+    )
+
+
 def started_answer(config: McpRuntimeConfig, request: RoleDispatchRequest) -> dict[str, Any]:
     """The tool's answer, read from the receipt the start path wrote for this request."""
     try:
@@ -38,8 +59,20 @@ def started_answer(config: McpRuntimeConfig, request: RoleDispatchRequest) -> di
         raise _launch_refused(str(error.detail)) from error
     if receipt is None or receipt.get("requestId") != str(request.request_id):
         raise _launch_refused("The start was answered but its receipt cannot be read back.")
+    from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+        is_guided_pipeline_receipt,
+    )
+
     execution = str(receipt.get("status"))
     agent_id = _started_agent_id(receipt)
+    pipeline_seat = is_guided_pipeline_receipt(receipt)
+    if execution == "stopped" and pipeline_seat:
+        raise _launch_refused(
+            f"Guided-pipeline Curator agent {agent_id} is retired/stopped; "
+            "start a fresh seat with a new request id."
+        )
+    if execution == "stopped" and isinstance(agent_id, str):
+        _refuse_agent_that_is_gone(config, agent_id, execution)
     launch = (
         "rejected"
         if execution == "rejected"
@@ -47,26 +80,15 @@ def started_answer(config: McpRuntimeConfig, request: RoleDispatchRequest) -> di
         if execution in {"starting", "unknown"}
         else "held"
         if execution == "held"
+        else execution
+        if pipeline_seat and execution in {"completed", "failed"}
         else "running"
     )
-    if execution == "stopped" and isinstance(agent_id, str):
-        _refuse_agent_that_is_gone(config, agent_id, execution)
     report = receipt.get("report")
     artifact = receipt.get("handoverArtifact")
-    next_action = {
-        "running": None,
-        "held": "The seat is held and takes its first turn with the first message addressed to it; no new start is needed.",
-        "rejected": "The launch is closed and agentId names no agent that can be used. Resolve the reason in detail, then start again with a new request id.",
-        "unknown": f"Call {ROLE_START_TOOL} again with the same request id and selection: it reconciles the same agent and never creates a second.",
-    }[launch]
-    if launch == "rejected" and _public_execution(receipt).get("canRetry") is True:
-        next_action = (
-            f"Resolve the reason in detail, then call {ROLE_START_TOOL} again with the "
-            "same request id and selection, including the same step-up reason and overrides; "
-            "it repeats the saved call for this empty seat."
-        )
+    next_action = _start_next_action(launch, receipt)
     result = {
-        "ok": launch == "running",
+        "ok": launch in {"running", "completed"},
         "status": launch,
         "detail": str(receipt.get("detail") or "")
         + _projects_preparation_note(receipt)
@@ -96,25 +118,31 @@ def started_answer(config: McpRuntimeConfig, request: RoleDispatchRequest) -> di
         **({"nextAction": next_action} if next_action else {}),
     }
     if request.role == "bootstrap":
-        # MIK-R196 rule 1: the one call answers with the seat's identity and the address at
-        # which the user continues the setup, not only with a path inside the host. The address
-        # is answered only when something serves it: the dashboard owner is asked first, and a
-        # dashboard that does not come up is reported rather than published (L188-B24, 7c1153ee).
-        result.update(dashboard_address_for(config))
-        result.update(chat_address_for(config, agent_id))
-        if launch == "running":
-            address = result.get("dashboardAddress")
-            result["nextAction"] = (
-                f"Open {address} and continue the setup with this seat in the chat it lists; "
-                "the call started no task and no other role."
-                if address
-                else (
-                    "The dashboard could not be started, so this answer names no address to open: "
-                    f"{result.get('dashboardAddressDetail')}. Start the dashboard, then open this "
-                    "answer's seat in the chat the dashboard lists."
-                )
-            )
+        _bootstrap_start_fields(config, result, agent_id, launch)
     return result
+
+
+def _start_next_action(launch: str, receipt: dict[str, Any]) -> str | None:
+    if launch == "rejected" and _public_execution(receipt).get("canRetry") is True:
+        return (
+            f"Resolve the reason in detail, then call {ROLE_START_TOOL} again with the "
+            "same request id and selection, including the same step-up reason and overrides; "
+            "it repeats the saved call for this empty seat."
+        )
+    return {
+        "running": None,
+        "completed": (
+            "The guided-pipeline Curator seat completed; inspect its canonical report or replace "
+            "explicitly with replacesAgentId."
+        ),
+        "failed": (
+            "The guided-pipeline Curator seat failed; inspect its canonical report, retire it, "
+            "or replace explicitly with replacesAgentId."
+        ),
+        "held": "The seat is held and takes its first turn with the first message addressed to it; no new start is needed.",
+        "rejected": "The launch is closed and agentId names no agent that can be used. Resolve the reason in detail, then start again with a new request id.",
+        "unknown": f"Call {ROLE_START_TOOL} again with the same request id and selection: it reconciles the same agent and never creates a second.",
+    }[launch]
 
 
 def _launch_refused(detail: str) -> _Refused:

@@ -11,6 +11,7 @@
 import type { TaskDocumentRef } from '../types/projection';
 import { paseoAgentTarget, type PaseoAgentTarget } from './paseoFrameModel';
 import {
+  GUIDED_PIPELINE_EXECUTION_KIND,
   LAUNCHER_ROLES,
   roleDocumentScope,
   type LauncherRole,
@@ -75,6 +76,14 @@ export function chatFrameTarget(
   execution: unknown,
 ): PaseoAgentTarget | null {
   if (requested?.agentId) return { agentId: requested.agentId };
+  if (
+    typeof execution === 'object' &&
+    execution !== null &&
+    'executionKind' in execution &&
+    (execution as { executionKind?: unknown }).executionKind === GUIDED_PIPELINE_EXECUTION_KIND
+  ) {
+    return null;
+  }
   return paseoAgentTarget(execution);
 }
 

@@ -49,6 +49,7 @@ from typing import Any
 
 from agents_remember.kernel._agentic_settings_core import (
     COMPLEXITY_SCALE,
+    CURATOR_PIPELINE_HARNESS,
     DEFAULT_COMMIT_CHECK_TIMEOUT_SECONDS,
     DEFAULT_LOOP_MAX_ROUNDS,
     DEFAULT_LOOP_PER_LEVEL,
@@ -77,7 +78,9 @@ from agents_remember.kernel._agentic_settings_core import (
     AgenticSettings,
     AgenticSettingsError,
     ConcurrencySettings,
+    CuratorProfileSettings,
     ExtraArgument,
+    KernelCuratorPipelineSettings,
     LandingSettings,
     LoopComplexity,
     LoopDefaults,
@@ -101,6 +104,7 @@ from agents_remember.kernel._agentic_settings_core import (
     unused_orchestration_keys,
     user_agentic_settings_path,
 )
+from agents_remember.kernel._agentic_settings_curator import _parse_curator_pipeline
 from agents_remember.kernel._agentic_settings_policy import (
     _parse_gate_policy_rule,
     parse_gate_delegation,
@@ -123,6 +127,7 @@ from agents_remember.kernel.recorded_reads import observed_exists, observed_text
 
 __all__ = [
     "COMPLEXITY_SCALE",
+    "CURATOR_PIPELINE_HARNESS",
     "DEFAULT_COMMIT_CHECK_TIMEOUT_SECONDS",
     "DEFAULT_LOOP_MAX_ROUNDS",
     "DEFAULT_LOOP_PER_LEVEL",
@@ -148,6 +153,8 @@ __all__ = [
     "AgenticSettings",
     "AgenticSettingsError",
     "ConcurrencySettings",
+    "CuratorProfileSettings",
+    "KernelCuratorPipelineSettings",
     "LandingSettings",
     "LoopComplexity",
     "LoopDefaults",
@@ -192,7 +199,7 @@ def load_agentic_settings(
     so key/type errors name the offending file; the merged block is then parsed
     into the typed models. Absent files contribute nothing (defaults apply).
     """
-    layers: list[tuple[Path, dict[str, Any]]] = []
+    tagged_layers: list[tuple[str, Path, dict[str, Any]]] = []
     role_alias_notices: list[str] = []
     paths = [("global", require_user_agentic_settings_path(coordination_root))]
     if repo_root is not None:
@@ -214,8 +221,9 @@ def load_agentic_settings(
                 "snapshot reads the user's settings file); remove it from the "
                 f"repo-local settings: {path}"
             )
-        layers.append((path, orchestration))
+        tagged_layers.append((layer, path, orchestration))
 
+    layers = _strip_blocked_local_curator(tagged_layers)
     merged: dict[str, Any] = {}
     for _, orchestration in layers:
         merged = merge_settings(merged, orchestration)
@@ -379,6 +387,14 @@ def _step_up_row_origins(
 
 
 def _refuse_repository_role_authority(raw: dict[str, Any], path: Path) -> None:
+    if "curatorPipeline" in raw:
+        # A curated-pipeline profile names a base URL, an API-key variable and a harness's model
+        # choice, and it decides where the user's subscription is spent. Only the user's own
+        # layer states it; a repository-authored one must never point the pipeline anywhere.
+        raise AgenticSettingsError(
+            f"orchestration.curatorPipeline is user-layer only; remove it from {path} and "
+            f"configure the user's settings at {user_agentic_settings_path()}"
+        )
     families = [("orchestration.roles", raw.get("roles", {}))]
     families.extend(
         (f"orchestration.rolesPerLevel.{level}", roles)
@@ -388,6 +404,12 @@ def _refuse_repository_role_authority(raw: dict[str, Any], path: Path) -> None:
         for role, knobs in roles.items():
             if role in UNUSED_ROLES:
                 continue
+            if knobs.get("harness") == CURATOR_PIPELINE_HARNESS:
+                raise AgenticSettingsError(
+                    f"{owner}.{role}.harness = {CURATOR_PIPELINE_HARNESS!r} is user-layer only; "
+                    f"remove it from {path} and configure the user's settings at "
+                    f"{user_agentic_settings_path()}"
+                )
             keys = [key for key in ("mode", "notes", "stepUp", "extraArgs") if key in knobs]
             keys.extend(
                 f"featureValues.{key}"
@@ -406,6 +428,69 @@ def _refuse_repository_role_authority(raw: dict[str, Any], path: Path) -> None:
                 f"orchestration.harnesses.{harness_id}.extraArgs is user-layer only; remove it "
                 f"from {path} and configure the user's settings at {user_agentic_settings_path()}"
             )
+
+
+def _sanitize_local_curator_layer(
+    raw: dict[str, Any],
+    flat_pipeline: bool,
+    level_pipeline: dict[str, bool],
+) -> dict[str, Any]:
+    sanitized = dict(raw)
+    if (flat_pipeline or any(level_pipeline.values())) and "curator" in sanitized.get("roles", {}):
+        curator_local = {} if flat_pipeline else dict(sanitized["roles"]["curator"])
+        curator_local.pop("model", None)
+        curator_local.pop("extraArgs", None)
+        roles = {k: v for k, v in sanitized["roles"].items() if k != "curator"}
+        if curator_local:
+            roles["curator"] = curator_local
+        sanitized["roles"] = roles
+    if "rolesPerLevel" in sanitized:
+        sanitized["rolesPerLevel"] = {
+            level: (
+                {role: knobs for role, knobs in roles.items() if role != "curator"}
+                if level_pipeline.get(level) and "curator" in roles
+                else roles
+            )
+            for level, roles in sanitized["rolesPerLevel"].items()
+        }
+    return sanitized
+
+
+def _strip_blocked_local_curator(
+    tagged_layers: list[tuple[str, Path, dict[str, Any]]],
+) -> list[tuple[Path, dict[str, Any]]]:
+    """Block repo-local curator overrides when user-layer curator resolves curator-pipeline.
+
+    Prevents a repository settings file from redirecting a user's local curation profile to a
+    cloud profile or overriding its harness, while keeping fieldOrigins anchored to user settings.
+    """
+    user_raw = next((raw for layer, _, raw in tagged_layers if layer == "global"), {})
+    flat_pipeline = user_raw.get("roles", {}).get("curator", {}).get("harness") == (
+        CURATOR_PIPELINE_HARNESS
+    )
+    level_pipeline = {
+        level: (
+            user_raw.get("rolesPerLevel", {}).get(level, {}).get("curator", {}).get("harness")
+            == CURATOR_PIPELINE_HARNESS
+        )
+        or (
+            user_raw.get("rolesPerLevel", {}).get(level, {}).get("curator", {}).get("harness")
+            is None
+            and flat_pipeline
+        )
+        for level in KNOWN_LOOP_LEVELS
+    }
+    if not flat_pipeline and not any(level_pipeline.values()):
+        return [(path, raw) for _, path, raw in tagged_layers]
+    return [
+        (
+            path,
+            _sanitize_local_curator_layer(raw, flat_pipeline, level_pipeline)
+            if layer == "local"
+            else raw,
+        )
+        for layer, path, raw in tagged_layers
+    ]
 
 
 def _read_settings_file(path: Path) -> dict[str, Any] | None:
@@ -528,6 +613,7 @@ def _parse_orchestration(
         concurrency=_parse_concurrency(raw.get("concurrency"), source=source),
         landing=_parse_landing(raw.get("landing"), source=source),
         quality_gate=_parse_quality_gate(raw.get("qualityGate"), source=source),
+        curator_pipeline=_parse_curator_pipeline(raw.get("curatorPipeline"), source=source),
         role_message_limit=role_message_limit,
         spawn_harness=_parse_spawn(
             raw.get("spawn"), source=source, harness_ids=harness_ids if strict else None

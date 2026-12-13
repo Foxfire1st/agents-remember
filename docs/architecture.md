@@ -77,6 +77,13 @@ call into the [tool log](concepts.md#tool-log): under `<coordination-root>/logs/
 and under `<enclosure>/logs/` for a role agent on a task with an enclosure. The
 [MCP tool reference](reference/mcp-tools.md) lists the tools.
 
+`agents-remember curate` runs one leaf's guided curation through the profile that
+`orchestration.curatorPipeline` names. It is a finite command: the process resolves its sources
+once, writes its run receipts beneath `--out` and applies leaf curation updates to the leaf's
+memory worktree through the canonical in-process routes, and starts no tool server. The
+[settings reference](reference/settings-json.md#orchestrationcuratorpipeline) describes its two
+profile kinds.
+
 ## The dashboard
 
 The dashboard's server starts with `agents-remember dashboard`; with `--daemon` it runs in the

@@ -140,7 +140,12 @@ def prepare_first_run_for(
     """
 
     if canonical_role(request.role) != "bootstrap" or request.action != "start":
-        route._require_paseo_runtime(config)
+        from agents_remember.cli.role_pipeline_dispatch import (  # noqa: PLC0415
+            request_targets_pipeline,
+        )
+
+        if not request_targets_pipeline(config, request):
+            route._require_paseo_runtime(config)
         return
     if admission.existing:
         return

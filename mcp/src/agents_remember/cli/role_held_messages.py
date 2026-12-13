@@ -43,12 +43,25 @@ from fastapi import HTTPException
 
 from agents_remember.cli.role_activity import resume_role_agent
 from agents_remember.cli.role_deferred_held import is_deferred_held_receipt
+from agents_remember.cli.role_held_migration import has_pending_migration
+from agents_remember.cli.role_held_reconcile import (
+    claim_batch as _claim_batch,
+)
+from agents_remember.cli.role_held_reconcile import (
+    closed_drain as _closed_drain,
+)
+from agents_remember.cli.role_held_reconcile import (
+    drain_moved_retry,
+    prepare_drain_seat,
+)
+from agents_remember.cli.role_held_reconcile import (
+    flush_pending_lines as _flush_pending_lines,
+)
 from agents_remember.cli.role_held_store import (
     HeldSeatClosed,
     HeldSeatRef,
     HostClosure,
     _batch_store,
-    _merge_pending_lines,
     _release_claim,
     _remove_ids,
     held_seat_ref,
@@ -89,9 +102,9 @@ from agents_remember.controlplane.held_store_layout import (
     combined_text,
     end_waiting_as,
     forget_held_receipt,
+    held_queue_entries,
     held_queue_receipts,
     hold_message,
-    live_claim,
     note_held_receipt,
     record_lines,
     recount_waiting_for,
@@ -157,73 +170,12 @@ _END_NOT_DELIVERED = "not-delivered-archived-or-gone"
 _END_WITHDRAWN = "withdrawn"
 
 
-def _live_claim(store: dict[str, Any]) -> str | None:
-    """The store's delivery claim when one is live; ``None`` when absent or stale."""
-
-    return live_claim(store, STALE_CLAIM_SECONDS)
-
-
-def _flush_pending_lines(ref: HeldSeatRef) -> bool:
-    """Publish the staged receipt lines before removing them from the store."""
-    path = _batch_store(ref)
-    try:
-        with open_held_store(ref) as transaction:
-            store = _read_store_file(path, ref.agent_id)
-            staged = [row for row in store.get("pendingLines", ()) if isinstance(row, dict)]
-            if not staged:
-                return True
-            _merge_pending_lines(transaction.receipt, staged)
-            _write_receipt(ref.receipt_path, transaction.receipt)
-            store["pendingLines"] = []
-            _write_store_file(path, store)
-    except HeldSeatClosed:
-        raise
-    except (ValueError, OSError):
-        return False
-    return True
-
-
-def _claim_batch(ref: HeldSeatRef) -> tuple[list[dict[str, Any]], str] | None:
-    """Claim everything waiting for one delivery; a live claim is never taken over.
-
-    A stale claim resumes exactly its batch, with its stable id: the earlier drain
-    may have sent it before the crash, so the host's message-id deduplication
-    settles the resend. Later arrivals stay ordered behind it for the next batch.
-    The stored claim is reused unchanged: recomputing it from the survivors
-    would hand the resend a new id and defeat that same deduplication.
-    """
-
-    path = _batch_store(ref)
-    with open_held_store(ref):
-        store = _read_store_file(path, ref.agent_id)
-        messages = [row for row in store["messages"] if isinstance(row, dict)]
-        if not messages:
-            return None
-        if _live_claim(store) is not None:
-            return None
-        if isinstance(store.get("deliveryClaim"), str):
-            member_ids = [
-                entry for entry in store.get("deliveryClaimIds", []) if isinstance(entry, str)
-            ]
-            if member_ids:
-                by_id = {row.get("id"): row for row in messages if isinstance(row.get("id"), str)}
-                resumed = [by_id[entry] for entry in member_ids if entry in by_id]
-                if resumed:
-                    messages = resumed
-                    claim = str(store["deliveryClaim"])
-                    store["deliveryClaimAt"] = _now_iso()
-                    _write_store_file(path, store)
-                    return messages, claim
-        claim = combined_message_id(messages)
-        store["deliveryClaim"] = claim
-        store["deliveryClaimAt"] = _now_iso()
-        store["deliveryClaimIds"] = [row.get("id") for row in messages]
-        _write_store_file(path, store)
-    return messages, claim
-
-
 def drain_held(
-    config: McpRuntimeConfig, receipt_path: Path, receipt: dict[str, Any]
+    config: McpRuntimeConfig,
+    receipt_path: Path,
+    receipt: dict[str, Any],
+    *,
+    _followed_retry: bool = False,
 ) -> dict[str, Any]:
     """Deliver everything held for one recipient in one delivery, or say why it stays held.
 
@@ -235,7 +187,9 @@ def drain_held(
     """
 
     try:
-        ref = held_seat_ref(receipt_path, receipt)
+        ref, early = prepare_drain_seat(config, receipt_path, receipt)
+        if early is not None:
+            return early
         batch = _claimed_batch(config, ref)
         _check_drain_readiness(batch)
         if str(batch.receipt.get("status")) == "held":
@@ -244,6 +198,8 @@ def drain_held(
     except _DrainPause as paused:
         return paused.outcome
     except HeldSeatClosed as error:
+        if error.reason == "receipt-moved" and not _followed_retry:
+            return drain_moved_retry(config, receipt_path, receipt, error)
         if error.reason == "closed":
             fresh = _read_receipt(receipt_path)
             if fresh is not None and _leaf_is_closing(fresh):
@@ -267,14 +223,6 @@ class _DrainBatch:
     @property
     def ref(self) -> HeldSeatRef:
         return held_seat_ref(self.path, self.receipt)
-
-
-def _closed_drain(error: HeldSeatClosed) -> dict[str, Any]:
-    outcome = {
-        "generation-changed": "recipient-generation-closed",
-        "workspace-missing": "nothing-waiting",
-    }.get(error.reason, "recipient-archived")
-    return {"outcome": outcome, "agentId": error.agent_id, "detail": str(error)}
 
 
 class _DrainPause(Exception):
@@ -360,6 +308,7 @@ def _check_drain_readiness(batch: _DrainBatch) -> None:
         raise _DrainPause(
             {
                 "outcome": "recipient-gone",
+                "appliedToReceipt": True,
                 "detail": "The recipient is archived or gone; its waiting messages end as not delivered.",
                 "ended": ended,
                 "how": _END_NOT_DELIVERED,
@@ -605,7 +554,9 @@ def _deliver_waiting(batch: _DrainBatch) -> dict[str, Any]:
             if len(deliveries) == 1
             else (f"The held messages were delivered in {len(deliveries)} deliveries, in order.")
         ),
+        "liveAgentId": batch.agent_id,
         "ended": ended,
+        "endedIds": [str(row.get("id")) for row in ended if isinstance(row, dict)],
         "how": _END_DELIVERED,
         "deliveries": deliveries,
         "messageId": batch.claim,
@@ -681,6 +632,7 @@ def _recipient_gone(
     missing = _end_batch(batch, host_state=host_state)
     return {
         "outcome": "recipient-gone",
+        "appliedToReceipt": True,
         "detail": "The recipient is archived or gone; its waiting messages end as not delivered.",
         "ended": missing,
         "how": _END_NOT_DELIVERED,
@@ -699,6 +651,7 @@ def _partially_delivered(
             f"{len(deliveries)} deliveries; the rest stay held: {reason}"
         ),
         "ended": ended,
+        "endedIds": [str(row.get("id")) for row in ended if isinstance(row, dict)],
         "how": _END_DELIVERED,
         "deliveries": deliveries,
     }
@@ -883,18 +836,17 @@ def sweep_held_messages(config: McpRuntimeConfig) -> dict[str, Any]:
     tally = {"swept": 0, "delivered": 0, "stillHeld": 0}
     reads = 0
     visited: set[str] = set()
-    queue = list(held_queue_receipts(config))
+    queue = held_queue_entries(config)
     start = _sweep_queue_cursor["index"] % len(queue) if queue else 0
     # The queue is visited in a slice that starts where the last tick stopped, so a
     # receipt beyond the first SWEEP_MAX_DRAINS_PER_TICK is reached within a bounded
     # number of ticks even while the receipts ahead of it stay held (MIK-R171 rule 1).
     ordered = queue[start:] + queue[:start]
-    for path in ordered[:SWEEP_MAX_DRAINS_PER_TICK]:
+    for path, seen_stamp in ordered[:SWEEP_MAX_DRAINS_PER_TICK]:
         reads += 1
         visited.add(path.as_posix())
         if _tally_drain(config, path, tally) in {None, "delivered", "recipient-archived"}:
-            # Nothing waits there now: a delivered receipt needs no further visit.
-            forget_held_receipt(config, path)
+            _maybe_forget_held_receipt(config, path, seen_stamp)
         if tally["swept"] >= SWEEP_MAX_DRAINS_PER_TICK:
             break
     if queue:
@@ -944,7 +896,7 @@ def deliver_ended_turns(config: McpRuntimeConfig, agent_ids: Iterable[str]) -> d
     tally = {"swept": 0, "delivered": 0, "stillHeld": 0}
     if not ended:
         return tally
-    for path in held_queue_receipts(config):
+    for path, seen_stamp in held_queue_entries(config):
         if tally["swept"] >= HELD_TURN_END_MAX_DRAINS:
             break
         receipt = _readable_queued_receipt(path)
@@ -953,18 +905,28 @@ def deliver_ended_turns(config: McpRuntimeConfig, agent_ids: Iterable[str]) -> d
         if _receipt_agent(receipt) not in ended:
             continue
         if _tally_drain(config, path, tally) in {None, "delivered", "recipient-archived"}:
-            # Nothing waits there now: a delivered receipt needs no further visit.
-            forget_held_receipt(config, path)
+            _maybe_forget_held_receipt(config, path, seen_stamp)
     return tally
 
 
-def _readable_queued_receipt(path: Path) -> dict[str, Any] | None:
+def _maybe_forget_held_receipt(config: McpRuntimeConfig, path: Path, seen_stamp: str) -> None:
+    """Drop ``path`` from the queue only when nothing waits and no newer admission refreshed it."""
+
+    def _still_empty() -> bool:
+        latest = _readable_queued_receipt(path, warn=False)
+        return latest is None or receipt_is_closed(latest) or not _receipt_needs_drain(latest)
+
+    forget_held_receipt(config, path, if_stamped=seen_stamp, should_forget=_still_empty)
+
+
+def _readable_queued_receipt(path: Path, *, warn: bool = True) -> dict[str, Any] | None:
     """One queued receipt as read now; a receipt that is gone stops being queued."""
 
     try:
         return _read_receipt(path)
     except (ValueError, HTTPException) as error:
-        logger.warning("Could not read held-message receipt %s: %s.", path, error)
+        if warn:
+            logger.warning("Could not read held-message receipt %s: %s.", path, error)
         return None
 
 
@@ -990,6 +952,8 @@ def _receipt_needs_drain(receipt: dict[str, Any] | None) -> bool:
 
     if receipt is None:
         return False
+    if has_pending_migration(receipt):
+        return True
     waiting = receipt.get("heldWaiting")
     if isinstance(waiting, int) and waiting > 0:
         return True
@@ -1024,8 +988,7 @@ def _sweep_receipt(config: McpRuntimeConfig, path: Path) -> str | None:
     if outcome in {"recipient-archived", "recipient-generation-closed"}:
         return str(outcome)
     if outcome in {"delivered", "opened"}:
-        apply_drain_to_receipt(path, result, expected=ref)
-        return "delivered"
+        return "delivered" if apply_drain_to_receipt(path, result, expected=ref) else "still-held"
     if outcome in {"recipient-gone", "seat-lost", "partially-delivered"}:
         apply_drain_to_receipt(path, result, expected=ref)
     else:
@@ -1070,6 +1033,8 @@ def apply_drain_to_receipt(
     recoverable for the next flush; a successful write clears what it recorded.
     """
 
+    if result.get("appliedToReceipt") is True:
+        return True
     try:
         current = _read_receipt(path)
     except (ValueError, HTTPException) as error:
@@ -1081,7 +1046,15 @@ def apply_drain_to_receipt(
     try:
         with open_held_store(ref) as transaction:
             return _apply_drain_result(path, transaction.receipt, result)
-    except HeldSeatClosed:
+    except HeldSeatClosed as error:
+        if result.get("ended"):
+            logger.warning(
+                "Could not apply %d ended held messages to receipt %s (%s): %s.",
+                len(result["ended"]),
+                path,
+                ref.agent_id,
+                error.reason,
+            )
         return False
     except (ValueError, HTTPException) as error:
         logger.warning("Could not read held-message receipt %s: %s.", path, error)
@@ -1089,8 +1062,12 @@ def apply_drain_to_receipt(
 
 
 def _apply_drain_result(path: Path, current: dict[str, Any], result: dict[str, Any]) -> bool:
+    from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+        is_guided_pipeline_receipt,
+    )
+
     rows, endpoints = _stage_and_record_ends(current, result)
-    if result.get("outcome") == "opened":
+    if result.get("outcome") == "opened" and not is_guided_pipeline_receipt(current):
         current.update(
             status="running",
             detail="The held seat opened with its handover and its waiting messages in one turn.",

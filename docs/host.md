@@ -10,6 +10,13 @@ A role agent is a chat of a harness that runs in one role for one assignment. Th
 chat, keeps it open, delivers messages to it and shows it in a browser. The host is that program.
 The tool server and the dashboard start without it.
 
+`agents-remember curate` can use the host too. A `host_seat` profile of
+`orchestration.curatorPipeline` runs model calls on a seat of a harness (reusing one seat across
+the leaf with proactive rotation before compaction by default, or starting one seat per call when
+`reuseSession` is `false`) and archives the seat when done, so the curated pipeline runs on the
+subscription that the harness already uses. [The settings
+reference](reference/settings-json.md#orchestrationcuratorpipeline) describes the profile.
+
 One installation has one host: one installed copy, one home folder and one listen address.
 
 ## What installs and starts it

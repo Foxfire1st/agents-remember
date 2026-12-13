@@ -68,6 +68,12 @@ from agents_remember.worktrees.modules.quality.dagger_authority import HOST_REGI
 PASEO_AGENT_KIND = "paseo-agent"
 NATIVE_ANTIGRAVITY = "antigravity"
 NATIVE_ANTIGRAVITY_REPLAY_MISSING = REPLAY_AGENT_MISSING
+# Package and source inspection of pinned @getpaseo/server / @getpaseo/client 0.17.4 together
+# with cli/paseo_bridge.mjs (FIRST_MESSAGE_SUFFIX, sendFirstMessage, agentHasMessage) confirms
+# opening prompts are sent under ``<effective_idempotencyKey>:first-message`` and queried via
+# projected timeline user_message clientMessageId / messageId (INV-0TCWT9).
+LAUNCH_IDEMPOTENCY_PREFIX = "ar-role-launch:"
+FIRST_MESSAGE_SUFFIX = ":first-message"
 # The labels every role agent carries; a task reference is `<repository>/<document path>`.
 ROLE_LABEL = "ar.role"
 REQUEST_LABEL = "ar.request-id"
@@ -548,7 +554,7 @@ def build_launch_call(launch: SeatLaunch) -> dict[str, Any]:
 
     agent: dict[str, Any] = {
         "agentId": launch.agent_id,
-        "idempotencyKey": f"ar-role-launch:{launch.request_id}",
+        "idempotencyKey": f"{LAUNCH_IDEMPOTENCY_PREFIX}{launch.request_id}",
         "title": launch.title[:_TITLE_LIMIT],
         "labels": dict(launch.labels),
         "provider": launch.provider,
@@ -585,7 +591,9 @@ def build_launch_call(launch: SeatLaunch) -> dict[str, Any]:
     # The extra harness arguments the settings state travel in the same provider options
     # (MIK-R192); the bridge admits them beside the rules, each in its own shape.
     servers = (TOOL_SERVER_NAME,) if launch.tool_server is not None else ()
-    server_exclusion = launch_server_exclusion(launch.provider, servers=servers)
+    server_exclusion = launch_server_exclusion(
+        launch.provider, servers=servers, denied_rules=launch.host_denied_tools
+    )
     agent.update(
         _provider_options(
             exclusion_agent_options(server_exclusion, host_denied=launch.host_denied_tools),
@@ -837,22 +845,41 @@ def opened_workspace_id(reply: dict[str, Any], folder: str) -> str:
     return workspace_id
 
 
-def _created_outcome(reply: dict[str, Any], agent_id: str, workspace_id: str) -> LaunchOutcome:
-    agent = reply.get("agent")
-    server_id = reply.get("serverId")
-    provider = agent.get("provider") if isinstance(agent, dict) else None
-    if (
-        not isinstance(agent, dict)
-        or agent.get("id") != agent_id
-        or not isinstance(server_id, str)
-        or not server_id
-        or not isinstance(provider, str)
-        or not provider
-    ):
-        raise PaseoBridgeFailure(
-            BRIDGE_INVALID_REPLY, "The Paseo bridge returned an unreadable agent."
-        )
-    agent_workspace = agent.get("workspaceId")
+def _base_idempotency_key(request_id: str, receipt: Mapping[str, Any] | None) -> str:
+    if isinstance(receipt, Mapping):
+        replay = receipt.get("replayRequest")
+        agent = replay.get("agent") if isinstance(replay, dict) else None
+        raw_key = agent.get("idempotencyKey") if isinstance(agent, dict) else None
+        if isinstance(raw_key, str) and raw_key:
+            return raw_key
+    return f"{LAUNCH_IDEMPOTENCY_PREFIX}{request_id}"
+
+
+def opening_first_message_id(
+    request_id: str,
+    original_agent_id: str,
+    candidate_id: str,
+    *,
+    base_idempotency_key: str | None = None,
+    receipt: Mapping[str, Any] | None = None,
+) -> str:
+    """Compute Paseo's ``<effective_idempotencyKey>:first-message`` ID for attempt 1 or retry 2.
+
+    Derived from package and source inspection of pinned ``@getpaseo/server`` 0.17.4 and
+    ``cli/paseo_bridge.mjs`` (``FIRST_MESSAGE_SUFFIX`` / ``sendFirstMessage`` / ``agentHasMessage``)
+    paired with ``role_launch_confirmation._retry_launch_call`` (``:retry-1`` / ``:open-retry-1``).
+    """
+    effective_base = base_idempotency_key or _base_idempotency_key(request_id, receipt)
+    if candidate_id == original_agent_id:
+        return f"{effective_base}{FIRST_MESSAGE_SUFFIX}"
+    suffix = ":open-retry-1" if effective_base.endswith(":retry-1") else ":retry-1"
+    return f"{effective_base}{suffix}{FIRST_MESSAGE_SUFFIX}"
+
+
+def _applied_from_agent(agent: Mapping[str, Any]) -> dict[str, Any] | None:
+    provider = agent.get("provider")
+    if not isinstance(provider, str) or not provider:
+        return None
     applied: dict[str, Any] = {"id": provider}
     for key, source in (
         ("model", "model"),
@@ -865,6 +892,88 @@ def _created_outcome(reply: dict[str, Any], agent_id: str, workspace_id: str) ->
             applied[key] = value
     if agent.get("featureValues"):
         applied["featureValues"] = agent["featureValues"]
+    return applied
+
+
+def _resolve_adopted_workspace(
+    config: McpRuntimeConfig,
+    replay_request: Mapping[str, Any] | None,
+    server_id: Any,
+    workspace_id: Any,
+) -> tuple[Any, Any, str | None]:
+    if (_is_text(server_id) and _is_text(workspace_id)) or not isinstance(replay_request, Mapping):
+        return server_id, workspace_id, None
+    workspace = replay_request.get("workspace")
+    folder = workspace.get("cwd") if isinstance(workspace, dict) else None
+    if not isinstance(workspace, dict) or not isinstance(folder, str) or not folder:
+        return server_id, workspace_id, None
+    try:
+        opened = bridge_call(config, "workspace-open", workspace)
+        resolved_ws = (
+            workspace_id if _is_text(workspace_id) else opened_workspace_id(opened, folder)
+        )
+        resolved_srv = server_id if _is_text(server_id) else opened.get("serverId")
+    except PaseoBridgeFailure as error:
+        return None, None, str(error)
+    return resolved_srv, resolved_ws, None
+
+
+def adopted_execution(
+    config: McpRuntimeConfig,
+    agent_id: str,
+    *,
+    prior_execution: Mapping[str, Any] | None = None,
+    replay_request: Mapping[str, Any] | None = None,
+    fallback_applied: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None]:
+    """Read Paseo's execution identity for a crash-adopted seat so downstream readers own it."""
+    try:
+        reply = bridge_call(config, "agent-get", {"agentId": agent_id})
+    except PaseoBridgeFailure as error:
+        return None, None, str(error)
+    agent = reply.get("agent")
+    if not isinstance(agent, dict) or agent.get("id") != agent_id:
+        return None, None, f"The Paseo runtime did not return agent {agent_id} for adoption."
+    prior = prior_execution if isinstance(prior_execution, Mapping) else {}
+    server_id = reply.get("serverId") if _is_text(reply.get("serverId")) else prior.get("serverId")
+    workspace_id = (
+        agent.get("workspaceId") if _is_text(agent.get("workspaceId")) else prior.get("workspaceId")
+    )
+    server_id, workspace_id, ws_err = _resolve_adopted_workspace(
+        config, replay_request, server_id, workspace_id
+    )
+    if ws_err is not None:
+        return None, None, ws_err
+    if not _is_text(server_id) or not _is_text(workspace_id):
+        return (
+            None,
+            None,
+            f"The Paseo runtime returned an incomplete execution identity for {agent_id}.",
+        )
+    execution = {
+        "kind": PASEO_AGENT_KIND,
+        "serverId": str(server_id),
+        "workspaceId": str(workspace_id),
+        "agentId": agent_id,
+    }
+    return execution, _applied_from_agent(agent) or fallback_applied, None
+
+
+def _created_outcome(reply: dict[str, Any], agent_id: str, workspace_id: str) -> LaunchOutcome:
+    agent = reply.get("agent")
+    server_id = reply.get("serverId")
+    applied = _applied_from_agent(agent) if isinstance(agent, dict) else None
+    if (
+        not isinstance(agent, dict)
+        or agent.get("id") != agent_id
+        or not isinstance(server_id, str)
+        or not server_id
+        or applied is None
+    ):
+        raise PaseoBridgeFailure(
+            BRIDGE_INVALID_REPLY, "The Paseo bridge returned an unreadable agent."
+        )
+    agent_workspace = agent.get("workspaceId")
     creation_error = reply.get("creationError")
     return LaunchOutcome(
         kind="created",

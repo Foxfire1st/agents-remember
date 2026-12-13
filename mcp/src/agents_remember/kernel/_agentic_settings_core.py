@@ -34,6 +34,18 @@ class AgenticSettingsError(AgentsRememberError):
     """Raised when an agentic settings file is malformed or carries unknown ``orchestration.*`` keys."""
 
 
+# The one statement of the curated pipeline's defaults. The parser, these kernel dataclasses and
+# the served profile shapes all read these constants, so a change lands in one place; the served
+# models import them from here because the settings family must never import models back.
+DEFAULT_HARNESS_OVERHEAD_TOKENS = 32_768
+DEFAULT_MAX_TOKENS = 16_384
+DEFAULT_TIMEOUT_SECONDS = 300.0
+DEFAULT_MAX_ITEMS_PER_BATCH_OPENAI = 4
+DEFAULT_MAX_ITEMS_PER_BATCH_HOST_SEAT = 16
+# Synthetic user-layer-only Curator harness selector; never added to global HARNESS_IDS.
+CURATOR_PIPELINE_HARNESS = "curator-pipeline"
+
+
 # The fail-loud key families. Every set names the complete schema of its level;
 # anything else raises AgenticSettingsError with the offending file's path.
 KNOWN_ORCHESTRATION_FIELDS = frozenset(
@@ -50,8 +62,43 @@ KNOWN_ORCHESTRATION_FIELDS = frozenset(
         "roleMessageLimit",
         # MIK-R152: the bound on the seconds one landing commit-check run may take.
         "landing",
+        # The user's named backends for the curated pipeline; user-layer only.
+        "curatorPipeline",
     }
 )
+# ``orchestration.curatorPipeline`` states a default name and the profiles it names. A profile
+# is one backend kind with that kind's own closed field set; an unknown key or kind fails loud.
+KNOWN_CURATOR_PIPELINE_FIELDS = frozenset({"defaultProfile", "profiles"})
+KNOWN_CURATOR_PROFILE_FIELDS = {
+    "host_seat": frozenset(
+        {
+            "kind",
+            "harness",
+            "model",
+            "effort",
+            "maxContext",
+            "maxTokens",
+            "maxItemsPerBatch",
+            "reuseSession",
+            "harnessOverheadTokens",
+            "maxMessageChars",
+            "timeoutSeconds",
+        }
+    ),
+    "openai_compatible": frozenset(
+        {
+            "kind",
+            "baseUrl",
+            "model",
+            "maxContext",
+            "maxTokens",
+            "maxItemsPerBatch",
+            "apiKeyEnv",
+            "extraBody",
+            "timeoutSeconds",
+        }
+    ),
+}
 # MIK-R152 rule 6: the bound on the seconds one landing commit-check run may take,
 # read from ``orchestration.landing``; where the settings name none, the run is
 # stopped with its children after this many seconds.
@@ -432,6 +479,45 @@ class QualityGateSettings:
 
 
 @dataclass(frozen=True)
+class CuratorProfileSettings:
+    """One ``orchestration.curatorPipeline.profiles.<name>`` entry, as the kernel parsed it.
+
+    The shape carries the union of both backend kinds; ``kind`` says which fields apply, and the
+    parser refuses a field of the other kind. It is kernel-local on purpose: the settings family
+    must not import ``models.curation_pipeline``, and the factory adapts this value at its rank.
+    """
+
+    kind: str
+    harness: str | None = None
+    model: str | None = None
+    effort: str | None = None
+    max_context: int | None = None
+    reuse_session: bool = True
+    harness_overhead_tokens: int = DEFAULT_HARNESS_OVERHEAD_TOKENS
+    max_message_chars: int | None = None
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+    base_url: str | None = None
+    max_tokens: int = DEFAULT_MAX_TOKENS
+    max_items_per_batch: int | None = None
+    api_key_env: str | None = None
+    extra_body: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class KernelCuratorPipelineSettings:
+    """``orchestration.curatorPipeline``: the default profile name and every named profile.
+
+    Kernel-local by design: the settings family must not import ``models.curation_pipeline``, so
+    the profile values stay ``CuratorProfileSettings`` and the factory adapts them at its rank.
+    The ``Kernel`` prefix keeps this struct distinct from the served
+    ``models.curation_pipeline.CuratorPipelineSettings`` in a stack trace.
+    """
+
+    default_profile: str | None = None
+    profiles: dict[str, CuratorProfileSettings] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class AgenticSettings:
     """The merged, typed agentic settings for one read (global <- local)."""
 
@@ -450,6 +536,11 @@ class AgenticSettings:
     concurrency: ConcurrencySettings = field(default_factory=ConcurrencySettings)
     landing: LandingSettings = field(default_factory=LandingSettings)
     quality_gate: QualityGateSettings = field(default_factory=QualityGateSettings)
+    # The user's named curated-pipeline backends (user-layer only: the loader refuses the block
+    # in a repository-authored layer before this value is built).
+    curator_pipeline: KernelCuratorPipelineSettings = field(
+        default_factory=KernelCuratorPipelineSettings
+    )
     # MIK-R192: the extra harness arguments stated for every role of one harness, keyed by harness
     # id and then by flag name, each with the key and file that state it.
     harness_extra_args: dict[str, dict[str, ExtraArgument]] = field(default_factory=dict)
@@ -483,6 +574,14 @@ class AgenticSettings:
         if override is None:
             require_distinct_step_up(base, self.spawn_harness)
             return base
+        if role == "curator" and override.harness == CURATOR_PIPELINE_HARNESS:
+            merged = (
+                overlay_role_knobs(base, override)
+                if base.harness == CURATOR_PIPELINE_HARNESS
+                else override
+            )
+            require_distinct_step_up(merged, self.spawn_harness)
+            return merged
         resolved = overlay_role_knobs(base, override)
         require_distinct_step_up(resolved, self.spawn_harness)
         return resolved
@@ -631,8 +730,8 @@ def _require_object(raw: object, owner: str, source: str) -> dict[str, Any]:  # 
 
 
 # 260731-EFA-L7 R10: verbatim L7 split; unchanged branch, out of this leaf's behavior scope (mcp/src/agents_remember/kernel/_agentic_settings_core.py:439).
-def _require_string(raw: object, owner: str, source: str) -> str:  # pragma: no cover
-    if not isinstance(raw, str) or not raw:
+def _require_string(raw: object, owner: str, source: str) -> str:
+    if not isinstance(raw, str) or not raw.strip():
         raise AgenticSettingsError(f"{owner} must be a non-empty string: {source}")
     return raw
 
@@ -644,15 +743,30 @@ def _require_positive_int(raw: object, owner: str, source: str) -> int:
 
 
 def _require_harness_id(
-    raw: object, owner: str, source: str, harness_ids: tuple[str, ...] | None
+    raw: object,
+    owner: str,
+    source: str,
+    harness_ids: tuple[str, ...] | None,
+    *,
+    allow_curator_pipeline: bool = False,
 ) -> str:
     """A harness reference: shape-checked always, membership-checked against the EFFECTIVE id set.
 
     ``harness_ids`` is the effective id set (builtin, then ``orchestration.harnesses``);
     ``None`` skips membership -- the per-file (non-strict) pass, where the other layer may declare
-    the id.
+    the id. ``curator-pipeline`` is admitted only when ``allow_curator_pipeline`` is true
+    (user-layer ``roles.curator.harness`` and ``rolesPerLevel.*.curator.harness``), never in
+    global ``HARNESS_IDS``.
     """
     value = _require_string(raw, owner, source)
+    if value == CURATOR_PIPELINE_HARNESS:
+        if allow_curator_pipeline:
+            return value
+        raise AgenticSettingsError(
+            f"{owner} cannot use {CURATOR_PIPELINE_HARNESS!r}; it is admitted only on "
+            f"user-layer orchestration.roles.curator.harness and "
+            f"orchestration.rolesPerLevel.*.curator.harness: {source}"
+        )
     if harness_ids is not None and value not in harness_ids:
         allowed = ", ".join(harness_ids)
         raise AgenticSettingsError(

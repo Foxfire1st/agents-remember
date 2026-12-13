@@ -198,6 +198,7 @@ consumers = [
   "mcp/tests/test_cleanup_kept_line_carryover.py",
   "mcp/tests/test_cleanup_names_the_recording_route.py",
   "mcp/tests/test_cleanup_repeated_archive_ready.py",
+  "mcp/tests/test_cli_curate.py",
   "mcp/tests/test_cli_discovery.py",
   "mcp/tests/test_closed_held_store.py",
   "mcp/tests/test_closeout_certification_entrypoint.py",
@@ -240,6 +241,20 @@ consumers = [
   "mcp/tests/test_crossing_history_interruption.py",
   "mcp/tests/test_crossing_knowledge_writer.py",
   "mcp/tests/test_crossing_merge_writer_stamp.py",
+  "mcp/tests/test_curation_pipeline_backends.py",
+  "mcp/tests/test_curation_pipeline_core.py",
+  "mcp/tests/test_curation_pipeline_regressions.py",
+  "mcp/tests/test_curation_pipeline_review_repair.py",
+  "mcp/tests/test_curation_pipeline_scoped_repair.py",
+  "mcp/tests/test_curation_pipeline_settings.py",
+  "mcp/tests/test_curation_pipeline_stage1_cards.py",
+  "mcp/tests/test_curation_pipeline_stage1_guards.py",
+  "mcp/tests/test_curation_pipeline_stage2a_knowledge.py",
+  "mcp/tests/test_curation_pipeline_stage2b_records.py",
+  "mcp/tests/test_curation_pipeline_stage2b_relations.py",
+  "mcp/tests/test_curation_pipeline_stage3_commit.py",
+  "mcp/tests/test_curation_pipeline_stage3_mqc_coherence.py",
+  "mcp/tests/test_curation_pipeline_writer_parity.py",
   "mcp/tests/test_curator_card_layouts.py",
   "mcp/tests/test_curator_coherence_closed_out.py",
   "mcp/tests/test_curator_coherence_file_transport.py",
@@ -250,6 +265,7 @@ consumers = [
   "mcp/tests/test_curator_healing_contracts.py",
   "mcp/tests/test_curator_instruction_wording.py",
   "mcp/tests/test_curator_instruction_wording_delivery.py",
+  "mcp/tests/test_curator_pipeline_routing.py",
   "mcp/tests/test_curator_realization_refusals.py",
   "mcp/tests/test_curator_review_assessment_publication.py",
   "mcp/tests/test_dagger_registry_lock.py",
@@ -614,6 +630,7 @@ consumers = [
   "mcp/tests/test_paseo_role_answers_l111.py",
   "mcp/tests/test_paseo_role_bridge.py",
   "mcp/tests/test_paseo_role_messages.py",
+  "mcp/tests/test_paseo_role_messages_wait.py",
   "mcp/tests/test_paseo_role_tools.py",
   "mcp/tests/test_paseo_role_tools_start.py",
   "mcp/tests/test_paseo_running_node.py",
@@ -690,6 +707,9 @@ consumers = [
   "mcp/tests/test_request_logical_digests.py",
   "mcp/tests/test_response_address_binding.py",
   "mcp/tests/test_retired_door_publication_fields.py",
+  "mcp/tests/test_retried_held_store_callers.py",
+  "mcp/tests/test_retried_held_store_migration.py",
+  "mcp/tests/test_retried_held_store_remediation.py",
   "mcp/tests/test_retry_coverage.py",
   "mcp/tests/test_retry_selection.py",
   "mcp/tests/test_review_answer_open_leaf.py",
@@ -1278,6 +1298,52 @@ consumers = [
 ]
 
 [[artifact]]
+path = "mcp/tests/curation_pipeline_repair_fixtures.py"
+kind = "shared-support"
+authority = "internal-canonical"
+owner = "mcp/tests/curation_pipeline_repair_fixtures.py"
+category = "unit-regression"
+fidelity = "in-process"
+cadence = "affected"
+source_version_or_generator = "in-process git worktree, checkpoint, and isolated knowledge impact fixtures for L5 review-repair tests"
+introduced_by = "261210-GCP-L5"
+lifetime = "permanent"
+permanence_rationale = "Shared temp-world and checkpoint builders consumed by both split L5 review-repair contract test modules."
+replacement_contract = "node:mcp/tests/test_curation_pipeline_review_repair.py::CurationPipelineReviewRepairTests::test_post_mqc_checkpoint_roundtrip_and_live_tree_drift_guards"
+consumer_scope = "exact"
+consumers = [
+  "mcp/tests/test_curation_pipeline_review_repair.py",
+  "mcp/tests/test_curation_pipeline_scoped_repair.py",
+]
+
+[[artifact]]
+path = "mcp/tests/curation_pipeline_test_support.py"
+kind = "shared-support"
+authority = "internal-canonical"
+owner = "curation-pipeline-tests"
+category = "unit-regression"
+fidelity = "local-composition"
+cadence = "affected"
+source_version_or_generator = "shared scripted model backend, bridge double, and temporary git/bundle fixtures for guided curation pipeline unit tests"
+introduced_by = "261210-GCP-L3"
+lifetime = "permanent"
+permanence_rationale = "Split curation pipeline unit test modules share one deterministic backend/bridge double and repository fixture builder."
+replacement_contract = "node:mcp/tests/test_curation_pipeline_core.py::test_orchestrator_end_to_end_and_always_flush_provenance_on_abort"
+consumer_scope = "exact"
+consumers = [
+  "mcp/tests/test_curation_pipeline_core.py",
+  "mcp/tests/test_curation_pipeline_regressions.py",
+  "mcp/tests/test_curation_pipeline_stage1_cards.py",
+  "mcp/tests/test_curation_pipeline_stage1_guards.py",
+  "mcp/tests/test_curation_pipeline_stage2a_knowledge.py",
+  "mcp/tests/test_curation_pipeline_stage2b_records.py",
+  "mcp/tests/test_curation_pipeline_stage2b_relations.py",
+  "mcp/tests/test_curation_pipeline_stage3_commit.py",
+  "mcp/tests/test_curation_pipeline_stage3_mqc_coherence.py",
+  "mcp/tests/test_curation_pipeline_writer_parity.py",
+]
+
+[[artifact]]
 path = "mcp/tests/curation_statement_surface.py"
 kind = "shared-support"
 authority = "internal-canonical"
@@ -1476,6 +1542,60 @@ consumers = [
   "mcp/tests/test_worktree_status_terminal_next_tool.py",
   "mcp/tests/test_worktree_support.py",
   "mcp/tests/test_worktree_support_tests_1.py",
+]
+
+[[artifact]]
+path = "mcp/tests/curator_pipeline_audit_support.py"
+kind = "shared-support"
+authority = "internal-hand-authored"
+owner = "paseo-role-tool-fixture-cases"
+category = "unit-regression"
+fidelity = "in-process"
+cadence = "affected"
+source_version_or_generator = "subtest helpers proving guided-curation-pipeline intake, verdict parser, canonical binding, terminal-first delivery, drift, lock-free SIGTERM, build identity, starting/closeout fences, Cloud pre-create debt, and per-level settings authority"
+introduced_by = "261210-GCP-L4"
+lifetime = "permanent"
+permanence_rationale = "Keeps test_curator_pipeline_routing.py under the 1,200-line file_size limit while pinning guided-curation-pipeline durability regressions without adding new pytest test items."
+replacement_contract = "contract:paseo-role-tool-fixture-cases"
+consumer_scope = "exact"
+consumers = [
+  "mcp/tests/test_curator_pipeline_routing.py",
+]
+
+[[artifact]]
+path = "mcp/tests/curator_pipeline_lifecycle_support.py"
+kind = "shared-support"
+authority = "internal-hand-authored"
+owner = "paseo-role-tool-fixture-cases"
+category = "unit-regression"
+fidelity = "in-process"
+cadence = "affected"
+source_version_or_generator = "subtest helpers proving route-level options/result/revive endpoints, RoleMessageResponse validation, real SIGTERM handler commit durability, freeze-anchored handoff verification, cross-mode Paseo replacement, held-open and retire concurrency races, and provenance/owed-seat cleanup"
+introduced_by = "261210-GCP-L4"
+lifetime = "permanent"
+permanence_rationale = "Keeps test_curator_pipeline_routing.py and curator_pipeline_audit_support.py under the 1,200-line file_size limit while pinning lifecycle, route, and concurrency regressions without adding new pytest test items."
+replacement_contract = "contract:paseo-role-tool-fixture-cases"
+consumer_scope = "exact"
+consumers = [
+  "mcp/tests/test_curator_pipeline_routing.py",
+]
+
+[[artifact]]
+path = "mcp/tests/curator_pipeline_routing_support.py"
+kind = "shared-support"
+authority = "internal-hand-authored"
+owner = "paseo-role-tool-fixture-cases"
+category = "unit-regression"
+fidelity = "in-process"
+cadence = "affected"
+source_version_or_generator = "isolated temporary-repo fixtures and subtest helpers exercising guided-curation-pipeline preflight, detached spawn handshake, occupancy replacement, and intake branches"
+introduced_by = "261210-GCP-L4"
+lifetime = "permanent"
+permanence_rationale = "Keeps test_curator_pipeline_routing.py under the 1,200-line file_size limit while exercising branch-coverage subtests for every new guided-curation-pipeline routing module without adding new pytest test items."
+replacement_contract = "contract:paseo-role-tool-fixture-cases"
+consumer_scope = "exact"
+consumers = [
+  "mcp/tests/test_curator_pipeline_routing.py",
 ]
 
 [[artifact]]
@@ -2826,6 +2946,7 @@ consumers = [
   "mcp/tests/test_cleanup_kept_line_carryover.py",
   "mcp/tests/test_cleanup_names_the_recording_route.py",
   "mcp/tests/test_cleanup_repeated_archive_ready.py",
+  "mcp/tests/test_cli_curate.py",
   "mcp/tests/test_cli_discovery.py",
   "mcp/tests/test_closed_held_store.py",
   "mcp/tests/test_closeout_certification_entrypoint.py",
@@ -2868,6 +2989,20 @@ consumers = [
   "mcp/tests/test_crossing_history_interruption.py",
   "mcp/tests/test_crossing_knowledge_writer.py",
   "mcp/tests/test_crossing_merge_writer_stamp.py",
+  "mcp/tests/test_curation_pipeline_backends.py",
+  "mcp/tests/test_curation_pipeline_core.py",
+  "mcp/tests/test_curation_pipeline_regressions.py",
+  "mcp/tests/test_curation_pipeline_review_repair.py",
+  "mcp/tests/test_curation_pipeline_scoped_repair.py",
+  "mcp/tests/test_curation_pipeline_settings.py",
+  "mcp/tests/test_curation_pipeline_stage1_cards.py",
+  "mcp/tests/test_curation_pipeline_stage1_guards.py",
+  "mcp/tests/test_curation_pipeline_stage2a_knowledge.py",
+  "mcp/tests/test_curation_pipeline_stage2b_records.py",
+  "mcp/tests/test_curation_pipeline_stage2b_relations.py",
+  "mcp/tests/test_curation_pipeline_stage3_commit.py",
+  "mcp/tests/test_curation_pipeline_stage3_mqc_coherence.py",
+  "mcp/tests/test_curation_pipeline_writer_parity.py",
   "mcp/tests/test_curator_card_layouts.py",
   "mcp/tests/test_curator_coherence_closed_out.py",
   "mcp/tests/test_curator_coherence_file_transport.py",
@@ -2878,6 +3013,7 @@ consumers = [
   "mcp/tests/test_curator_healing_contracts.py",
   "mcp/tests/test_curator_instruction_wording.py",
   "mcp/tests/test_curator_instruction_wording_delivery.py",
+  "mcp/tests/test_curator_pipeline_routing.py",
   "mcp/tests/test_curator_realization_refusals.py",
   "mcp/tests/test_curator_review_assessment_publication.py",
   "mcp/tests/test_dagger_registry_lock.py",
@@ -3242,6 +3378,7 @@ consumers = [
   "mcp/tests/test_paseo_role_answers_l111.py",
   "mcp/tests/test_paseo_role_bridge.py",
   "mcp/tests/test_paseo_role_messages.py",
+  "mcp/tests/test_paseo_role_messages_wait.py",
   "mcp/tests/test_paseo_role_tools.py",
   "mcp/tests/test_paseo_role_tools_start.py",
   "mcp/tests/test_paseo_running_node.py",
@@ -3318,6 +3455,9 @@ consumers = [
   "mcp/tests/test_request_logical_digests.py",
   "mcp/tests/test_response_address_binding.py",
   "mcp/tests/test_retired_door_publication_fields.py",
+  "mcp/tests/test_retried_held_store_callers.py",
+  "mcp/tests/test_retried_held_store_migration.py",
+  "mcp/tests/test_retried_held_store_remediation.py",
   "mcp/tests/test_retry_coverage.py",
   "mcp/tests/test_retry_selection.py",
   "mcp/tests/test_review_answer_open_leaf.py",
@@ -4597,6 +4737,7 @@ consumers = [
   "mcp/tests/test_paseo_launch_roles.py",
   "mcp/tests/test_paseo_role_answers_l111.py",
   "mcp/tests/test_paseo_role_messages.py",
+  "mcp/tests/test_paseo_role_messages_wait.py",
   "mcp/tests/test_paseo_role_tools.py",
   "mcp/tests/test_paseo_role_tools_start.py",
   "mcp/tests/test_paseo_status.py",
@@ -4604,6 +4745,9 @@ consumers = [
   "mcp/tests/test_previous_host_removed.py",
   "mcp/tests/test_product_start_messages.py",
   "mcp/tests/test_refusal_references.py",
+  "mcp/tests/test_retried_held_store_callers.py",
+  "mcp/tests/test_retried_held_store_migration.py",
+  "mcp/tests/test_retried_held_store_remediation.py",
   "mcp/tests/test_role_document_chats.py",
   "mcp/tests/test_role_first_message.py",
   "mcp/tests/test_role_first_message_guards.py",
@@ -4676,10 +4820,14 @@ consumers = [
   "mcp/tests/test_paseo_launch_outcomes.py",
   "mcp/tests/test_paseo_role_answers_l111.py",
   "mcp/tests/test_paseo_role_messages.py",
+  "mcp/tests/test_paseo_role_messages_wait.py",
   "mcp/tests/test_paseo_role_tools.py",
   "mcp/tests/test_paseo_role_tools_start.py",
   "mcp/tests/test_product_start_messages.py",
   "mcp/tests/test_refusal_references.py",
+  "mcp/tests/test_retried_held_store_callers.py",
+  "mcp/tests/test_retried_held_store_migration.py",
+  "mcp/tests/test_retried_held_store_remediation.py",
   "mcp/tests/test_role_document_chats.py",
   "mcp/tests/test_role_message_files.py",
   "mcp/tests/test_role_start_set.py",
@@ -4755,6 +4903,7 @@ consumers = [
   "mcp/tests/test_paseo_role_answers_l111.py",
   "mcp/tests/test_paseo_role_bridge.py",
   "mcp/tests/test_paseo_role_messages.py",
+  "mcp/tests/test_paseo_role_messages_wait.py",
   "mcp/tests/test_paseo_role_tools.py",
   "mcp/tests/test_paseo_role_tools_start.py",
   "mcp/tests/test_paseo_running_node.py",
@@ -4769,6 +4918,9 @@ consumers = [
   "mcp/tests/test_provider_limit_suppression.py",
   "mcp/tests/test_read_cancellation.py",
   "mcp/tests/test_refusal_references.py",
+  "mcp/tests/test_retried_held_store_callers.py",
+  "mcp/tests/test_retried_held_store_migration.py",
+  "mcp/tests/test_retried_held_store_remediation.py",
   "mcp/tests/test_role_document_chats.py",
   "mcp/tests/test_role_first_message.py",
   "mcp/tests/test_role_first_message_guards.py",

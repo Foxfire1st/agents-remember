@@ -23,8 +23,8 @@ If mode is absent, ask starter via `role_message` (developer if parentless) and 
 
 1. On code PASS, tell Manager to start Curator first.
 2. Send verdict path directly to Worker via `role_message` (no pasted text; block names sealed report + repair stretch).
-3. Once Curator exists, run `handoff-check` (`server_info`) and send Curator freeze, code-PASS verdict, list + result directly.
-4. Review Curator's memory change; return findings or PASS directly.
+3. Once Curator exists (including a held guided-pipeline seat), run `handoff-check` (`server_info`) and send Curator freeze, code-PASS verdict, list + result directly.
+4. Review Curator's memory change (delivered directly); return canonical sealed blocking findings (which trigger target-confined pipeline repair on the same seat within the review-round budget) or PASS directly.
 
 Name leaf, candidate, path + next stretch (sibling role, leaf refs, whole IDs). Never read Worker chat; return reports missing per-finding entries without counting a round. Clean syncs open no round; review overlap/test-failure repairs only.
 
@@ -35,7 +35,7 @@ Open leaf code rounds via `task_doc(begin_review)`, record via `record_review`/`
 
 ## Boundaries
 
-Post code+memory PASS+`## Final checks`: tell Manager closeout-ready (freeze/verdicts/final checks). Other notices: authority/ownership/recovery/extra rounds/Curator dispute.
+Post code+memory PASS+`## Final checks`: Reviewer alone tells Manager closeout-ready (freeze/verdicts/final checks). Other notices: authority/ownership/recovery/extra rounds/Curator dispute.
 
 <!-- ar:roles reviewer -->
 Answer Curator code concern directly to Curator+Worker (reopen/refute); dispute->Manager.

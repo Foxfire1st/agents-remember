@@ -19,6 +19,8 @@ import argparse
 import sys
 
 from agents_remember.cli import (
+    curate,
+    curate_execution,
     dashboard,
     explainer_browser,
     handoff_check,
@@ -55,6 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
     dash.set_defaults(func=dashboard.run)
     _register_memory_commands(sub)
     _register_knowledge_commands(sub)
+    _register_curation_commands(sub)
     _register_runtime_commands(sub)
     for command in sub.choices.values():
         if command is not dash:
@@ -191,6 +194,19 @@ def _register_knowledge_commands(sub: argparse._SubParsersAction) -> None:
     browser.set_defaults(func=explainer_browser.run)
 
 
+def _register_curation_commands(sub: argparse._SubParsersAction) -> None:
+    """The guided curation command."""
+    curation = sub.add_parser(
+        "curate",
+        help=(
+            "Run one leaf's guided curation through the orchestration.curatorPipeline profile "
+            "its settings name, writing the run's receipts under --out."
+        ),
+    )
+    curate.add_arguments(curation)
+    curation.set_defaults(func=curate.run)
+
+
 def _register_runtime_commands(sub: argparse._SubParsersAction) -> None:
     """The runtime and settings maintenance commands, the configured host's own commands first."""
     for host_command in host_port().commands():
@@ -236,6 +252,10 @@ def main(argv: list[str] | None = None) -> int:
         # the public parser, so no help lists it.
         with definition_scope():
             return leaf_enclosure_start.main(arguments[1:])
+    if arguments[:1] == [curate_execution.COMMAND]:
+        # Internal: detached guided-curation worker; binds host_port above and worktree_services inside.
+        with definition_scope():
+            return curate_execution.main(arguments[1:])
     args = build_parser().parse_args(arguments)
     return int(args.func(args))
 

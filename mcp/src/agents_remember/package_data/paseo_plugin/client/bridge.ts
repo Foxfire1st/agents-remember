@@ -35,10 +35,11 @@ import type { PluginPage } from "./page";
 // `shown` is display evidence, never navigation receipt: an opened agent is reported only when
 // the shared sign below is satisfied for it — the frame's route names its workspace as exact
 // path segments, the stored tab layout under the exact key names it as the shown pane's
-// focused tab, no visible selected agent tab names another agent, and an agent chat is
-// visibly mounted with no loading/error pane — evaluated at once when the display already
-// satisfies the request and re-evaluated on later observations. A screen that never appears
-// is never reported, so the dashboard's deadline ends the request.
+// focused tab, within the focused pane (or document-wide when no pane wrapper exists) the
+// visible desktop tab strip agrees and an agent chat is visibly mounted with no loading/error
+// pane — evaluated at once when the display already satisfies the request and re-evaluated on
+// later observations. A screen that never appears is never reported, so the dashboard's
+// deadline ends the request.
 //
 // `on-chat` is the same sign without its last part: the application is on the agent's chat,
 // its header and its input are that agent's, while the conversation may still be loading. It
@@ -152,6 +153,334 @@ function errorText(error: unknown): string {
   return String((error as { message?: unknown } | null)?.message ?? error);
 }
 
+const LAYOUT_STATE_KEY = "workspace-layout-state";
+const PANE_TESTID_PREFIX = "workspace-pane-";
+const TAB_TESTID_PREFIX = "workspace-tab-";
+const DESKTOP_TABS_SELECTOR = '[data-testid^="workspace-tab-"][aria-selected]';
+const CHAT_SCROLL_SELECTOR = '[id^="agent-chat-scroll-"], [data-testid^="agent-chat-scroll-"]';
+const AGENT_LOADING_SELECTOR = '[id="agent-loading"], [data-testid="agent-loading"]';
+const AGENT_NOT_FOUND_SELECTOR = '[id="agent-not-found"], [data-testid="agent-not-found"]';
+const AGENT_LOAD_ERROR_SELECTOR = '[id="agent-load-error"], [data-testid="agent-load-error"]';
+
+interface DomRoot {
+  querySelectorAll(selector: string): Iterable<unknown>;
+}
+
+interface DomElementLike {
+  isConnected?: unknown;
+  getAttribute?(name: string): unknown;
+  getBoundingClientRect?(): { width?: unknown; height?: unknown };
+  checkVisibility?(): unknown;
+  querySelectorAll?(selector: string): Iterable<unknown>;
+}
+
+interface FocusedPane {
+  paneId: string;
+  focusedTabId: string | null;
+  paneIds: Set<string>;
+}
+
+type PaneScopeReason = "pane-not-found" | "ambiguous-panes" | "scope-read-failed";
+
+interface PaneScope {
+  wrapped: boolean;
+  root: DomRoot | null;
+  reason?: PaneScopeReason;
+}
+
+type DisplayWaitReason = "no-focused-pane" | PaneScopeReason | "tab-disagrees";
+
+interface PendingDisplay {
+  agentId: string;
+  workspaceId: string | null;
+  sourceAgentId?: string;
+  generation: number;
+  onChatTold?: boolean;
+  cachedPane?: { paneId: string; element: DomRoot & DomElementLike };
+  loggedReasons: Set<DisplayWaitReason>;
+}
+
+function isVisibleElement(node: unknown): boolean {
+  if (typeof node !== "object" || node === null) return false;
+  const element = node as DomElementLike;
+  if (typeof element.getBoundingClientRect !== "function") return false;
+  const bounds = element.getBoundingClientRect();
+  if (typeof bounds?.width !== "number" || typeof bounds?.height !== "number") return false;
+  if (bounds.width <= 0 || bounds.height <= 0) return false;
+  if (typeof element.checkVisibility === "function" && !element.checkVisibility()) return false;
+  return true;
+}
+
+function firstVisible(root: DomRoot, selector: string): unknown {
+  for (const node of root.querySelectorAll(selector)) {
+    if (isVisibleElement(node)) return node;
+  }
+  return null;
+}
+
+/**
+ * A visibly mounted agent chat with no loading/not-found pane inside `root`. Identity comes
+ * from the shared sign below; this probe only says a chat screen is mounted in scope.
+ *
+ * Scroll-root prefix (`agent-chat-scroll-`):
+ * - @getpaseo/server 0.16.2 live-agent measurement (2026-10-09): web runtime renders
+ *   `id="agent-chat-scroll-web-dom-scroll"` (960x512 visible) while the bundle carried the
+ *   native literal (`agent-chat-scroll-native-virtualized`).
+ * - @getpaseo/server 0.17.4 package and source inspection (index-54a011df700dffe27d37d223755d8af1.js):
+ *   native virtualized `LegendList` sets `testID: "agent-chat-scroll"` (@22823660), whereas the
+ *   web DOM renderer sets `id: "agent-chat-scroll-"` + `"web-dom-virtualized"` / `"web-dom-scroll"`
+ *   (@23023548), inline inside `WorkspacePanelHost` (no portal).
+ */
+function agentChatVisible(root: DomRoot): boolean {
+  if (firstVisible(root, CHAT_SCROLL_SELECTOR) === null) return false;
+  return firstVisible(root, AGENT_LOADING_SELECTOR) === null &&
+    firstVisible(root, AGENT_NOT_FOUND_SELECTOR) === null;
+}
+
+/**
+ * Tab-strip agreement inside `root`.
+ *
+ * @getpaseo/server 0.17.4 package and source inspection (index-54a011df700dffe27d37d223755d8af1.js,
+ * `WorkspaceDesktopTabsRow` @21919098–21919821): every desktop tab renders
+ * `testID: "workspace-tab-" + tabId`, `accessibilityRole: "button"`, and boolean `aria-selected`
+ * (`"true"` / `"false"`), whereas the compact `workspace-tab-switcher-trigger` (@22428160) carries
+ * no `aria-selected`.
+ *
+ * - Zero visible desktop tabs inside `root` (compact switcher): returns `true` so stored focus
+ *   decides alone.
+ * - One or more visible desktop tabs inside `root`: requires exact count 1 with
+ *   `aria-selected === "true"` AND `data-testid === "workspace-tab-agent_" + agentId`. This
+ *   catches wrong-agent tabs, terminal-only lag, unselected deselection gaps, and flat-DOM
+ *   multi-selected-tab ambiguity in one rule.
+ * - Note: positive bounds + `checkVisibility()` + `aria-selected` checks DOM attribute and
+ *   visibility state, not horizontal scroll-clip containment inside a scrollable tab strip.
+ */
+function paneSelectionAgrees(root: DomRoot, agentId: string): boolean {
+  try {
+    const expectedTestId = `${TAB_TESTID_PREFIX}agent_${agentId}`;
+    let visibleTabCount = 0;
+    let selectedCount = 0;
+    let selectedMatches = false;
+    for (const node of root.querySelectorAll(DESKTOP_TABS_SELECTOR)) {
+      if (!isVisibleElement(node)) continue;
+      visibleTabCount += 1;
+      const element = node as DomElementLike;
+      if (typeof element.getAttribute !== "function") return false;
+      if (element.getAttribute("aria-selected") === "true") {
+        selectedCount += 1;
+        if (element.getAttribute("data-testid") === expectedTestId) selectedMatches = true;
+      }
+    }
+    if (visibleTabCount === 0) return true;
+    return selectedCount === 1 && selectedMatches;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The application's own pane for a host that could not load the agent, with its own Retry
+ * (`agent-load-error`, @getpaseo/server 0.16.2 and 0.11.0-beta.2 to 0.12.0; @getpaseo/server
+ * 0.17.4 package and source inspection: inline inside `WorkspacePanelHost`, no portal;
+ * unsupported, read only, like the loading and not-found markers).
+ */
+function loadFailedIn(root: DomRoot): boolean {
+  try {
+    return firstVisible(root, AGENT_LOAD_ERROR_SELECTOR) !== null;
+  } catch {
+    return false;
+  }
+}
+
+/** The application's own pane for an agent it does not know (`agent-not-found`; read only). */
+function notFoundIn(root: DomRoot): boolean {
+  try {
+    return firstVisible(root, AGENT_NOT_FOUND_SELECTOR) !== null;
+  } catch {
+    return false;
+  }
+}
+
+function panesOf(node: unknown, into: Array<Record<string, unknown>>): void {
+  if (typeof node !== "object" || node === null) return;
+  const record = node as Record<string, unknown>;
+  if (record.kind === "pane") {
+    if (typeof record.pane === "object" && record.pane !== null) into.push(record.pane as Record<string, unknown>);
+    return;
+  }
+  if (record.kind === "group") {
+    const group = record.group;
+    if (typeof group === "object" && group !== null) {
+      const children = (group as Record<string, unknown>).children;
+      if (Array.isArray(children)) for (const child of children) panesOf(child, into);
+    }
+  }
+}
+
+function agentIdFromTab(tabId: string | null): string | null {
+  return typeof tabId === "string" && tabId.startsWith("agent_") && tabId.length > "agent_".length
+    ? tabId.slice("agent_".length)
+    : null;
+}
+
+/**
+ * The shared display sign, one for both single-pane and split-pane layouts: the frame's route
+ * names the workspace as exact path segments `/h/<server>/workspace/<workspaceId>`, the
+ * application's stored tab layout under the exact key `<server>:<workspaceId>` names a
+ * non-hidden focused pane, and when split-pane wrappers exist the display checks scope strictly
+ * to the single visible `workspace-pane-${focusedPaneId}` container. Same class as
+ * client/selection.ts and client/look.ts: pinned, unsupported, read-only, fail-closed.
+ * It only reads; it writes nothing into the application's storage and calls nothing of
+ * the application.
+ *
+ * @getpaseo/server 0.16.2, web build index-3d51f4c450eeff5bd838a646e9c611f2.js (package and
+ * source inspection): the agent route is `/h/<server>/workspace/<workspace>` with the agent
+ * named in the query (`?open=agent:<agent id>`; the value must carry the `agent:` intent and a
+ * bare id is rejected); the app persists its tab store under the localStorage name
+ * `workspace-layout-state` as `{ state, version }`, with
+ * `state.layoutByWorkspace[<serverId>:<workspaceId>]` holding `focusedPaneId` and a tree of
+ * `{ kind: "group", group: { children } }` / `{ kind: "pane", pane }` nodes, each pane with
+ * `id`, `tabIds`, `focusedTabId` and optional `hidden`. An agent's tab id is
+ * `agent_<agent id>` (buildDeterministicWorkspaceTabId), the same identity the wide strip
+ * shows as `workspace-tab-agent_<id>`. Comparisons are exact: route path segments, never a
+ * search of the whole address (a workspace id in the query names nothing); the whole stored
+ * key, never its ending (another server's key never matches).
+ *
+ * @getpaseo/server 0.17.4, web build index-54a011df700dffe27d37d223755d8af1.js (package and
+ * source inspection): `SplitContainer` (@22433753) reads `layout` from `useWorkspaceLayoutStore`
+ * (`workspace-layout-state`), passes `focusedPaneId`, and renders each `SplitPaneView` (@22441983)
+ * with template literal `testID = "workspace-pane-" + p.id` (@22447964, `collapsable: false`),
+ * wrapping both `AdaptiveWorkspaceChrome` / `WorkspaceDesktopTabsRow` and `WorkspacePanelHost`
+ * (@22450450, inline `agent-loading`, `agent-not-found`, `agent-load-error`, and scroll root,
+ * no portals). `RetainedPanel` (@2770184) keeps inactive cached workspaces and inactive tabs
+ * mounted with `display: "none"`, so visibility filtering excludes them cleanly. The non-split /
+ * compact shell renders without `workspace-pane-*` wrappers.
+ *
+ * NATIVE MEASUREMENT 2026-10-09 (@getpaseo/server 0.16.2, sandbox ar-l121-witness, real
+ * Chromium, no live roles): the state lies in the page's localStorage under
+ * `workspace-layout-state` (absent before the workspace is entered); a tab creation flips the
+ * new tab to focused and a manual tab change flips `focusedTabId` to it, both stored within
+ * ~0.15 s and visible in the strip (`workspace-tab-terminal_<terminalId>`, `aria-selected`);
+ * below the desktop breakpoint the strip is replaced by `workspace-tab-switcher-trigger`
+ * ("Switch tabs (N open)") with per-tab options naming the full stored tab ids and a check on
+ * the focused one; closing a tab falls the focus back and renames the trigger count; shell exit
+ * removes its tab with `focusedTabId` null on the empty pane; focus survives a reload. All focus
+ * changes funnel through the one store reducer with a no-dangling-focus normalizer. Two agents
+ * of one workspace were not opened (needs live roles): agent tabs were verified statically
+ * (`agent_<id>`, same funnel), not clicked.
+ *
+ * LIVE-AGENT MEASUREMENT 2026-10-09 (@getpaseo/server 0.16.2, FINAL sandbox ar-l121-witness,
+ * scripted Chromium, stopped agents, real bridge context): opening a stopped agent's deep link
+ * settles with the strip showing `workspace-tab-agent_<full agent uuid>` `aria-selected="true"`
+ * 160x28 visible, the other agent's tab `aria-selected="false"`, ten visible `assistant-message`
+ * nodes, one `agent-chat-scroll-web-dom-scroll` 960x512 visible, and no `agent-loading` /
+ * `agent-not-found` node once settled (a loading skeleton appears transiently mid-render). The
+ * bundle carries only the native scroll literal (`agent-chat-scroll-native-virtualized`); the
+ * web runtime constructs the `agent-chat-scroll-web-dom-scroll` variant, so the probe matches
+ * the shared `agent-chat-scroll-` prefix on id or test id. The store key is exactly
+ * `<server>:<workspace>` with the opened agent as the shown pane's focused tab.
+ *
+ * Compact identity reliance (bundle names unstable): the compact sheet's row select and the
+ * wide strip's tab click call one layout-store focus function with (workspace key, tab id);
+ * opening an agent ends in the same function; the trigger's shown tab derives from the stored
+ * layout's focused pane. Wide manual switches flip focusedTabId within ~0.15 s; compact
+ * close-driven flips flip it the same way; sheet-row selects and agent tabs share the funnel
+ * without a clicked observation here. Where the compact trigger replaces the strip there is
+ * no selected tab to contradict, and the stored focus decides alone.
+ *
+ * UNSUPPORTED application behaviour this relies on: the storage name, the `{state,version}`
+ * envelope, the `<serverId>:<workspaceId>` key, the pane tree with `focusedPaneId` /
+ * `focusedTabId`, the `workspace-pane-${paneId}` wrapper test id, the `agent_<id>` tab id, the
+ * `workspace-tab-*` strip test id with `aria-selected`, the `agent-chat-scroll-` scroll root,
+ * the loading/not-found/load-error markers, and the `/h/<server>/workspace/<id>` route. Any of
+ * it absent, unparsable, of another shape, without the workspace, or with another focused or
+ * selected tab: no confirmation, never a fall back to "some chat is visible".
+ */
+function readFocusedPane(page: PluginPage, expectedWorkspaceId?: string | null): FocusedPane | null {
+  try {
+    // Route path segments only: the query and hash name nothing. A workspace id that
+    // appears only in `?next=` (or anywhere but the route) never satisfies.
+    const pathname = page.location?.pathname;
+    if (typeof pathname !== "string") return null;
+    const segments = pathname.split("/");
+    // ["", "h", "<server>", "workspace", "<workspace>", ...]
+    if (segments.length < 5 || segments[1] !== "h" || segments[3] !== "workspace") return null;
+    const server = segments[2];
+    const workspace = segments[4];
+    if (!server || !workspace) return null;
+    if (expectedWorkspaceId !== undefined && (!expectedWorkspaceId || workspace !== expectedWorkspaceId)) return null;
+    const raw = page.localStorage.getItem(LAYOUT_STATE_KEY);
+    if (typeof raw !== "string") return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const state = (parsed as Record<string, unknown>).state;
+    if (typeof state !== "object" || state === null) return null;
+    const layouts = (state as Record<string, unknown>).layoutByWorkspace;
+    if (typeof layouts !== "object" || layouts === null) return null;
+    // The whole key, never its ending: another server's workspace never matches.
+    const layout = (layouts as Record<string, unknown>)[`${server}:${workspace}`];
+    if (typeof layout !== "object" || layout === null) return null;
+    const focusedPaneId = (layout as Record<string, unknown>).focusedPaneId;
+    if (typeof focusedPaneId !== "string" || focusedPaneId === "") return null;
+    const panes: Array<Record<string, unknown>> = [];
+    panesOf((layout as Record<string, unknown>).root, panes);
+    const paneIds = new Set<string>();
+    for (const pane of panes) {
+      if (typeof pane.id === "string" && pane.id !== "") paneIds.add(pane.id);
+    }
+    const shown = panes.find((pane) => pane.id === focusedPaneId);
+    if (!shown || shown.hidden === true) return null;
+    const focusedTabId = typeof shown.focusedTabId === "string" ? shown.focusedTabId : null;
+    return { paneId: focusedPaneId, focusedTabId, paneIds };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve the DOM scope strictly against layout `paneIds`: only visible elements whose exact
+ * `data-testid` equals `workspace-pane-${id}` for an `id` in `paneIds` count as pane wrappers
+ * (no raw CSS selector interpolation and no mistaking arbitrary `workspace-pane-*` chrome for a
+ * real pane). When any visible real pane wrapper exists (`wrapped: true`), require exact count
+ * 1 for `workspace-pane-${paneId}`; 0 or >1 matches fail closed. When none exist (`wrapped:
+ * false`), return `documentRoot` so compact/non-split shells and flat DOM preserve document-wide
+ * strictness.
+ */
+function resolvePaneScope(
+  documentRoot: DomRoot,
+  paneId: string,
+  paneIds: ReadonlySet<string>,
+): PaneScope {
+  try {
+    const targetTestId = `${PANE_TESTID_PREFIX}${paneId}`;
+    let wrapped = false;
+    let match: DomRoot | null = null;
+    let matchCount = 0;
+    for (const node of documentRoot.querySelectorAll(`[data-testid^="${PANE_TESTID_PREFIX}"]`)) {
+      if (typeof node !== "object" || node === null) continue;
+      const element = node as DomElementLike;
+      if (typeof element.getAttribute !== "function") continue;
+      const testId = element.getAttribute("data-testid");
+      if (typeof testId !== "string" || !testId.startsWith(PANE_TESTID_PREFIX)) continue;
+      const id = testId.slice(PANE_TESTID_PREFIX.length);
+      if (!paneIds.has(id) || !isVisibleElement(node)) continue;
+      wrapped = true;
+      if (testId === targetTestId) {
+        matchCount += 1;
+        if (matchCount === 1 && typeof element.querySelectorAll === "function") {
+          match = element as DomRoot;
+        }
+      }
+    }
+    if (!wrapped) return { wrapped: false, root: documentRoot };
+    if (matchCount === 0) return { wrapped: true, root: null, reason: "pane-not-found" };
+    if (matchCount > 1 || match === null) return { wrapped: true, root: null, reason: "ambiguous-panes" };
+    return { wrapped: true, root: match };
+  } catch {
+    return { wrapped: true, root: null, reason: "scope-read-failed" };
+  }
+}
+
 /** Start answering the listed parent. Returns the function that stops it. */
 export function installBridge(
   client: BridgeClient,
@@ -178,7 +507,7 @@ export function installBridge(
    * mounted chat, so another agent's screen or an Opening screen never satisfies it — while
    * a display that already shows the requested agent confirms at once.
    */
-  let pendingDisplay: { agentId: string; workspaceId: string | null; sourceAgentId?: string; generation: number; onChatTold?: boolean } | null = null;
+  let pendingDisplay: PendingDisplay | null = null;
   const send = (payload: Record<string, unknown>) => {
     if (!live) return;
     page.window.parent.postMessage({ source: PLUGIN_ID, ...payload }, parentOrigin);
@@ -190,73 +519,6 @@ export function installBridge(
     lastSelection = value;
     send({ type: "selection", agentIds });
     confirmDisplay();
-  };
-  /** The published selection surface is intentionally left exactly as MIK-R95 fixed it: an
-   * unknown compact selection stays unknown there. Display acknowledgement below reads its own
-   * compact observation and never reinterprets the published set. */
-  const firstVisible = (selector: string): unknown => {
-    const nodes = page.document.querySelectorAll(selector);
-    for (const node of nodes) {
-      const element = node as { getBoundingClientRect?: unknown; checkVisibility?: unknown };
-      if (typeof element.getBoundingClientRect !== "function") continue;
-      const bounds = element.getBoundingClientRect() as { width?: unknown; height?: unknown };
-      if (typeof bounds.width !== "number" || typeof bounds.height !== "number") continue;
-      if (bounds.width <= 0 || bounds.height <= 0) continue;
-      if (typeof element.checkVisibility === "function" && !element.checkVisibility()) continue;
-      return node;
-    }
-    return null;
-  };
-  /**
-   * A visibly mounted agent chat with no loading/error pane, in either layout. Identity comes
-   * from the shared sign below; this probe only says a chat screen is mounted. The scroll
-   * root is matched by its shared `agent-chat-scroll-` prefix on either id or test id: the
-   * pinned bundle carries the native literal while the web runtime constructs its own
-   * variant (observed live `agent-chat-scroll-web-dom-scroll`, 960x512 visible).
-   */
-  const agentChatVisible = () => {
-    const roots = page.document.querySelectorAll("[id], [data-testid]");
-    let mounted = false;
-    for (const node of roots) {
-      const element = node as { getAttribute?: unknown; getBoundingClientRect?: unknown; checkVisibility?: unknown };
-      if (typeof element.getAttribute !== "function") continue;
-      const id = element.getAttribute("id");
-      const testid = element.getAttribute("data-testid");
-      const name = (typeof id === "string" && id.startsWith("agent-chat-scroll-")) ? id
-        : (typeof testid === "string" && testid.startsWith("agent-chat-scroll-")) ? testid : null;
-      if (name === null) continue;
-      if (typeof element.getBoundingClientRect !== "function") continue;
-      const bounds = element.getBoundingClientRect() as { width?: unknown; height?: unknown };
-      if (typeof bounds.width !== "number" || typeof bounds.height !== "number") continue;
-      if (bounds.width <= 0 || bounds.height <= 0) continue;
-      if (typeof element.checkVisibility === "function" && !element.checkVisibility()) continue;
-      mounted = true;
-      break;
-    }
-    if (!mounted) return false;
-    return firstVisible('[id="agent-loading"], [data-testid="agent-loading"]') === null &&
-      firstVisible('[id="agent-not-found"], [data-testid="agent-not-found"]') === null;
-  };
-  /**
-   * No contradicting visible selection: every on-screen selected agent tab names the
-   * request's agent. Cached workspace tabs remain selected with zero bounds and are
-   * excluded by visibility. Where the compact trigger replaces the strip there is no
-   * tab to contradict, and the stored focus below decides alone.
-   */
-  const noContradictingSelection = (agentId: string): boolean => {
-    const tabs = page.document.querySelectorAll('[data-testid^="workspace-tab-agent_"][aria-selected="true"]');
-    for (const node of tabs) {
-      const element = node as { getAttribute?: unknown; getBoundingClientRect?: unknown; checkVisibility?: unknown };
-      if (typeof element.getBoundingClientRect !== "function") continue;
-      const bounds = element.getBoundingClientRect() as { width?: unknown; height?: unknown };
-      if (typeof bounds.width !== "number" || typeof bounds.height !== "number") continue;
-      if (bounds.width <= 0 || bounds.height <= 0) continue;
-      if (typeof element.checkVisibility === "function" && !element.checkVisibility()) continue;
-      if (typeof element.getAttribute !== "function") return false;
-      const testid = element.getAttribute("data-testid");
-      if (typeof testid !== "string" || testid !== `workspace-tab-agent_${agentId}`) return false;
-    }
-    return true;
   };
   /**
    * The stored layout may be written after the last DOM change of the display, so the wait
@@ -287,196 +549,123 @@ export function installBridge(
       displayTimer = null;
     }
   };
-  /**
-   * The shared display sign, one for both layouts: the frame's route names the request's
-   * workspace as exact path segments, the application's stored tab layout under the exact
-   * key `<server>:<workspace>` names `agent_<agent id>` as the focused tab of its shown
-   * (non-hidden focused) pane, no visible selected agent tab names another agent, and an
-   * agent chat is visibly mounted with no loading or not-found pane. Same class as
-   * client/selection.ts and client/look.ts: pinned, unsupported, read-only, fail-closed.
-   * It only reads; it writes nothing into the application's storage and calls nothing of
-   * the application.
-   *
-   * @getpaseo/server 0.16.2, web build
-   * index-3d51f4c450eeff5bd838a646e9c611f2.js: the agent route is
-   * `/h/<server>/workspace/<workspace>` with the agent named in the query
-   * (`?open=agent:<agent id>`; the value must carry the `agent:` intent and a bare id is
-   * rejected); the app persists
-   * its tab store under the localStorage name `workspace-layout-state` as `{ state, version }`,
-   * with `state.layoutByWorkspace[<serverId>:<workspaceId>]` holding `focusedPaneId` and a tree
-   * of `{ kind: "group", group: { children } }` / `{ kind: "pane", pane }` nodes, each pane
-   * with `id`, `tabIds`, `focusedTabId` and optional `hidden`. An agent's tab id is
-   * `agent_<agent id>` (buildDeterministicWorkspaceTabId), the same identity the wide strip
-   * shows as `workspace-tab-agent_<id>`. Comparisons are exact: route path segments, never a
-   * search of the whole address (a workspace id in the query names nothing); the whole stored
-   * key, never its ending (another server's key never matches).
-   *
-   * NATIVE MEASUREMENT 2026-10-09 (sandbox ar-l121-witness, pinned bundle, real Chromium,
-   * no live roles): the state lies in the page's localStorage under `workspace-layout-state`
-   * (absent before the workspace is entered); a tab creation flips the new tab to focused and
-   * a manual tab change flips `focusedTabId` to it, both stored within ~0.15 s and visible in
-   * the strip (`workspace-tab-terminal_<terminalId>`, `aria-selected`); below the desktop
-   * breakpoint the strip is replaced by `workspace-tab-switcher-trigger` ("Switch tabs (N
-   * open)") with per-tab options naming the full stored tab ids and a check on the focused
-   * one; closing a tab falls the focus back and renames the trigger count; shell exit removes
-   * its tab with `focusedTabId` null on the empty pane; focus survives a reload. All focus
-   * changes funnel through the one store reducer with a no-dangling-focus normalizer. Two
-   * agents of one workspace were not opened (needs live roles): agent tabs were verified
-   * statically (`agent_<id>`, same funnel), not clicked.
-   *
-   * LIVE-AGENT MEASUREMENT 2026-10-09 (FINAL sandbox ar-l121-witness, scripted Chromium,
-   * stopped agents, real bridge context): opening a stopped agent's deep link settles with
-   * the strip showing `workspace-tab-agent_<full agent uuid>` `aria-selected="true"`
-   * 160x28 visible, the other agent's tab `aria-selected="false"`, ten visible
-   * `assistant-message` nodes, one `agent-chat-scroll-web-dom-scroll` 960x512 visible, and
-   * no `agent-loading` / `agent-not-found` node once settled (a loading skeleton appears
-   * transiently mid-render). The bundle carries only the native scroll literal
-   * (`agent-chat-scroll-native-virtualized`); the web runtime constructs the
-   * `agent-chat-scroll-web-dom-scroll` variant, so the probe matches the shared
-   * `agent-chat-scroll-` prefix on id or test id. The store key is exactly
-   * `<server>:<workspace>` with the opened agent as the shown pane's focused tab.
-   *
-   * Compact identity reliance (bundle names unstable): the compact sheet's row select and the
-   * wide strip's tab click call one layout-store focus function with (workspace key, tab id);
-   * opening an agent ends in the same function; the trigger's shown tab derives from the stored
-   * layout's focused pane. Wide manual switches flip focusedTabId within ~0.15 s; compact
-   * close-driven flips flip it the same way; sheet-row selects and agent tabs share the funnel
-   * without a clicked observation here. Where the compact trigger replaces the strip there is
-   * no selected tab to contradict, and the stored focus decides alone.
-   *
-   * UNSUPPORTED application behaviour this relies on: the storage name, the `{state,version}`
-   * envelope, the `<serverId>:<workspaceId>` key, the pane tree with `focusedPaneId` /
-   * `focusedTabId`, the `agent_<id>` tab id, the `workspace-tab-agent_<id>` strip test id
-   * with `aria-selected`, the `agent-chat-scroll-` scroll root, the loading/not-found
-   * markers, and the `/h/<server>/workspace/<id>` route. Any of it absent, unparsable, of
-   * another shape, without the workspace, or with another focused or selected tab: no
-   * confirmation, never a fall back to "some chat is visible".
-   */
-  const LAYOUT_STATE_KEY = "workspace-layout-state";
-  const panesOf = (node: unknown, into: Array<Record<string, unknown>>): void => {
-    if (typeof node !== "object" || node === null) return;
-    const record = node as Record<string, unknown>;
-    if (record.kind === "pane") {
-      if (typeof record.pane === "object" && record.pane !== null) into.push(record.pane as Record<string, unknown>);
-      return;
-    }
-    if (record.kind === "group") {
-      const group = record.group;
-      if (typeof group === "object" && group !== null) {
-        const children = (group as Record<string, unknown>).children;
-        if (Array.isArray(children)) for (const child of children) panesOf(child, into);
-      }
+  const noteDisplayWait = (
+    pending: PendingDisplay,
+    reason: DisplayWaitReason,
+    detail: Record<string, unknown>,
+  ) => {
+    if (pending.loggedReasons.has(reason)) return;
+    pending.loggedReasons.add(reason);
+    if (typeof console !== "undefined" && typeof console.debug === "function") {
+      console.debug("agents-remember display confirmation waiting", {
+        generation: pending.generation,
+        agentId: pending.agentId,
+        workspaceId: pending.workspaceId,
+        reason,
+        ...detail,
+      });
     }
   };
-  const onAgentChat = (workspaceId: string | null, agentId: string): boolean => {
+  const resolvePendingScope = (
+    pending: PendingDisplay,
+    focused: FocusedPane,
+  ): { scope: PaneScope; fromCache: boolean } => {
+    const cached = pending.cachedPane;
+    if (
+      cached &&
+      cached.paneId === focused.paneId &&
+      cached.element.isConnected === true &&
+      cached.element.getAttribute?.("data-testid") === `${PANE_TESTID_PREFIX}${focused.paneId}` &&
+      isVisibleElement(cached.element)
+    ) {
+      return { scope: { wrapped: true, root: cached.element }, fromCache: true };
+    }
+    pending.cachedPane = undefined;
+    const scope = resolvePaneScope(page.document, focused.paneId, focused.paneIds);
+    if (scope.wrapped && scope.root !== null) {
+      pending.cachedPane = { paneId: focused.paneId, element: scope.root as DomRoot & DomElementLike };
+    }
+    return { scope, fromCache: false };
+  };
+  const reconfirmCachedScope = (
+    pending: PendingDisplay,
+    focused: FocusedPane,
+    cachedRoot: DomRoot,
+  ): DomRoot | null => {
+    const fresh = resolvePaneScope(page.document, focused.paneId, focused.paneIds);
+    pending.cachedPane = fresh.wrapped && fresh.root !== null
+      ? { paneId: focused.paneId, element: fresh.root as DomRoot & DomElementLike }
+      : undefined;
+    if (fresh.root === null) {
+      noteDisplayWait(pending, fresh.reason ?? "pane-not-found", { focusedPaneId: focused.paneId });
+      return null;
+    }
+    if (fresh.root !== cachedRoot && !paneSelectionAgrees(fresh.root, pending.agentId)) {
+      noteDisplayWait(pending, "tab-disagrees", { focusedPaneId: focused.paneId, wrapped: fresh.wrapped });
+      return null;
+    }
+    return fresh.root;
+  };
+  const chatDrawn = (root: DomRoot): boolean => {
     try {
-      if (!workspaceId) return false;
-      // Route path segments only: the query and hash name nothing. A workspace id that
-      // appears only in `?next=` (or anywhere but the route) never satisfies.
-      const pathname = page.location?.pathname;
-      if (typeof pathname !== "string") return false;
-      const segments = pathname.split("/");
-      // ["", "h", "<server>", "workspace", "<workspace>", ...]
-      if (segments.length < 5 || segments[1] !== "h" || segments[3] !== "workspace") return false;
-      const server = segments[2];
-      if (typeof server !== "string" || server === "" || segments[4] !== workspaceId) return false;
-      const raw = page.localStorage.getItem(LAYOUT_STATE_KEY);
-      if (typeof raw !== "string") return false;
-      const parsed: unknown = JSON.parse(raw);
-      if (typeof parsed !== "object" || parsed === null) return false;
-      const state = (parsed as Record<string, unknown>).state;
-      if (typeof state !== "object" || state === null) return false;
-      const layouts = (state as Record<string, unknown>).layoutByWorkspace;
-      if (typeof layouts !== "object" || layouts === null) return false;
-      // The whole key, never its ending: another server's workspace never matches.
-      const layout = (layouts as Record<string, unknown>)[`${server}:${workspaceId}`];
-      if (typeof layout !== "object" || layout === null) return false;
-      const focusedPaneId = (layout as Record<string, unknown>).focusedPaneId;
-      if (typeof focusedPaneId !== "string") return false;
-      const panes: Array<Record<string, unknown>> = [];
-      panesOf((layout as Record<string, unknown>).root, panes);
-      const shown = panes.find((pane) => pane.id === focusedPaneId);
-      if (!shown || shown.hidden === true || typeof shown.focusedTabId !== "string") return false;
-      if (shown.focusedTabId !== `agent_${agentId}`) return false;
-      // The visible strip agrees: no on-screen selected agent tab may name another agent.
-      // A render lag between the store write and the strip keeps the wait open; the timer
-      // below re-observes it.
-      return noContradictingSelection(agentId);
+      return agentChatVisible(root);
     } catch {
       return false;
     }
   };
   /**
-   * The agent the stored layout names as the shown pane's focused tab, for the workspace the
-   * frame's route names: the same pinned route, store, key and pane tree as the shared sign
-   * above, read only. `null` when any of it is absent or the focused tab is not an agent's.
+   * The published selection surface is intentionally left as plural visible tabs: an unknown
+   * compact selection stays unknown there. Display identity below reads focused-pane scope
+   * when pane wrappers exist, and falls back to document-wide observation when no pane wrapper
+   * is mounted or no stored layout exists yet.
    */
-  const focusedRouteAgent = (): string | null => {
-    try {
-      const pathname = page.location?.pathname;
-      if (typeof pathname !== "string") return null;
-      const segments = pathname.split("/");
-      if (segments.length < 5 || segments[1] !== "h" || segments[3] !== "workspace" || !segments[2] || !segments[4]) return null;
-      const raw = page.localStorage.getItem(LAYOUT_STATE_KEY);
-      if (typeof raw !== "string") return null;
-      const layout = JSON.parse(raw)?.state?.layoutByWorkspace?.[`${segments[2]}:${segments[4]}`];
-      if (typeof layout !== "object" || layout === null || typeof layout.focusedPaneId !== "string") return null;
-      const panes: Array<Record<string, unknown>> = [];
-      panesOf(layout.root, panes);
-      const shown = panes.find((pane) => pane.id === layout.focusedPaneId);
-      const tab = shown && shown.hidden !== true ? shown.focusedTabId : null;
-      return typeof tab === "string" && tab.startsWith("agent_") && tab.length > "agent_".length ? tab.slice("agent_".length) : null;
-    } catch {
-      return null;
+  const observeDisplay = ():
+    | { wrapped: true; agentId: string | null; root: DomRoot | null }
+    | { wrapped: false; focusedTabId: string | null } => {
+    const focused = readFocusedPane(page);
+    if (focused === null) return { wrapped: false, focusedTabId: null };
+    const scope = resolvePaneScope(page.document, focused.paneId, focused.paneIds);
+    if (!scope.wrapped) return { wrapped: false, focusedTabId: focused.focusedTabId };
+    if (scope.root === null) return { wrapped: true, agentId: null, root: null };
+    const agentId = agentIdFromTab(focused.focusedTabId);
+    if (agentId === null || !paneSelectionAgrees(scope.root, agentId)) {
+      return { wrapped: true, agentId: null, root: scope.root };
     }
+    return { wrapped: true, agentId, root: scope.root };
   };
-  /**
-   * The agent of the chat the frame shows, for a text pick's provenance (client/pick.ts): the
-   * one visible selected agent tab where the wide strip shows tabs; the stored focus where the
-   * compact trigger replaces the strip; with several visible selected tabs (split panes) the
-   * focused one among them. Anything else is unknown (`null`), never a guess.
-   */
-  const visibleChatAgent = (): string | null => {
+  const unwrappedVisibleChatAgent = (focusedTabId: string | null): string | null => {
     const visible = readSelectedChats(page);
     if (visible.length === 1) return visible[0];
-    const focused = focusedRouteAgent();
+    const focused = agentIdFromTab(focusedTabId);
     if (visible.length === 0) return focused;
     return focused !== null && visible.includes(focused) ? focused : null;
   };
-  const chatDrawn = (): boolean => {
-    try {
-      return agentChatVisible();
-    } catch {
-      return false;
-    }
+  /**
+   * The agent of the chat the frame shows, for a text pick's provenance (client/pick.ts): when
+   * pane wrappers exist, strictly the focused pane's agreed agent (never inheriting a wide
+   * sibling over a compact focused pane or focused terminal); without wrappers, the single
+   * visible selected agent tab or stored focus. Anything else is unknown (`null`), never a guess.
+   */
+  const visibleChatAgent = (): string | null => {
+    const observed = observeDisplay();
+    return observed.wrapped ? observed.agentId : unwrappedVisibleChatAgent(observed.focusedTabId);
   };
   /**
-   * The application's own pane for a host that could not load the agent, with its own Retry
-   * (`agent-load-error`, @getpaseo/server 0.16.2, also 0.11.0-beta.2 to 0.12.0; unsupported, read
-   * only, like the loading and not-found markers).
+   * The chat the frame shows, for `showing`: the agent `visibleChatAgent` names, checked for
+   * not-found or load-error inside the focused pane (when wrapped) or document (when unwrapped).
+   * `null` where it names no agent (another screen, a terminal tab, missing/ambiguous pane, tab
+   * disagreement) or the scoped screen shows not-found or load-error.
    */
-  const loadFailed = (): boolean => {
-    try {
-      return firstVisible('[id="agent-load-error"], [data-testid="agent-load-error"]') !== null;
-    } catch {
-      return false;
+  const shownChat = (): string | null => {
+    const observed = observeDisplay();
+    if (observed.wrapped) {
+      if (observed.agentId === null || observed.root === null) return null;
+      return notFoundIn(observed.root) || loadFailedIn(observed.root) ? null : observed.agentId;
     }
+    return notFoundIn(page.document) || loadFailedIn(page.document)
+      ? null
+      : unwrappedVisibleChatAgent(observed.focusedTabId);
   };
-  /** The application's own pane for an agent it does not know (`agent-not-found`; read only). */
-  const notFound = (): boolean => {
-    try {
-      return firstVisible('[id="agent-not-found"], [data-testid="agent-not-found"]') !== null;
-    } catch {
-      return false;
-    }
-  };
-  /**
-   * The chat the frame shows, for `showing`: the agent `visibleChatAgent` names. In the compact
-   * layout that is the routed workspace's stored focus, as the `shown` sign reads it; there the
-   * strip is gone and no selection is published (MIK-R95). `null` where it names no agent (another
-   * screen, a terminal tab) or the agent's screen is the not-found or load-error pane.
-   */
-  const shownChat = (): string | null => (notFound() || loadFailed() ? null : visibleChatAgent());
   let toldShowing: string | null | undefined = undefined;
   let showingTimer: unknown = null;
   const readsShowing = () => live && dashboardAbilities.includes(SHOWING_ABILITY);
@@ -514,16 +703,16 @@ export function installBridge(
     }
   };
   /**
-   * `shown` means the shared sign below is satisfied for this request: the frame's route
-   * names the request's workspace as exact path segments, the stored layout under the exact
-   * key names the request's agent as the shown pane's focused tab, no visible selected
-   * agent tab names another agent, and an agent chat is visibly mounted with no loading
-   * or not-found pane. A display that already satisfies the request confirms at once, on
-   * any observation. A newer request, a stopped bridge, or a changed parent relation drops
-   * the wait, and the dashboard's deadline ends it. Where all but the mounted chat holds, a
-   * dashboard that reads it is told once that the application is on the agent's chat; and
-   * where the application shows there that the host could not load the agent, it is told
-   * that instead of `shown`, and the wait ends.
+   * `shown` means the shared sign is satisfied for this request: the frame's route names the
+   * request's workspace as exact path segments, the stored layout under the exact key names
+   * the request's agent as the shown pane's focused tab, within the focused pane (or
+   * document-wide when no pane wrapper exists) the visible desktop tab strip agrees, and an
+   * agent chat is visibly mounted with no loading or not-found pane. A display that already
+   * satisfies the request confirms at once, on any observation. A newer request, a stopped
+   * bridge, or a changed parent relation drops the wait, and the dashboard's deadline ends it.
+   * Where all but the mounted chat holds, a dashboard that reads it is told once that the
+   * application is on the agent's chat; and where the application shows there that the host
+   * could not load the agent, it is told that instead of `shown`, and the wait ends.
    */
   const confirmDisplay = () => {
     const pending = pendingDisplay;
@@ -533,19 +722,43 @@ export function installBridge(
       clearPending();
       return;
     }
-    if (!onAgentChat(pending.workspaceId, pending.agentId)) return;
+    const focused = readFocusedPane(page, pending.workspaceId);
+    if (!focused || focused.focusedTabId !== `agent_${pending.agentId}`) {
+      noteDisplayWait(pending, "no-focused-pane", {
+        focusedPaneId: focused?.paneId ?? null,
+        focusedTabId: focused?.focusedTabId ?? null,
+      });
+      return;
+    }
+    const resolved = resolvePendingScope(pending, focused);
+    const scope = resolved.scope;
+    if (scope.root === null) {
+      noteDisplayWait(pending, scope.reason ?? "pane-not-found", { focusedPaneId: focused.paneId });
+      return;
+    }
+    if (!paneSelectionAgrees(scope.root, pending.agentId)) {
+      noteDisplayWait(pending, "tab-disagrees", { focusedPaneId: focused.paneId, wrapped: scope.wrapped });
+      return;
+    }
+    const wantsOnChat = !pending.onChatTold && !pending.sourceAgentId && dashboardAbilities.includes("on-chat");
+    const wantsLoadFailed = !pending.sourceAgentId && dashboardAbilities.includes("load-failed") && loadFailedIn(scope.root);
+    const wantsShown = !wantsLoadFailed && chatDrawn(scope.root);
+    if (!wantsOnChat && !wantsLoadFailed && !wantsShown) return;
+    const activeRoot = resolved.fromCache ? reconfirmCachedScope(pending, focused, scope.root) : scope.root;
+    if (activeRoot === null) return;
     if (!pending.onChatTold && !pending.sourceAgentId && dashboardAbilities.includes("on-chat")) {
       pending.onChatTold = true;
       post({ type: "on-chat", agentId: pending.agentId });
     }
-    if (!pending.sourceAgentId && dashboardAbilities.includes("load-failed") && loadFailed()) {
+    if (!pending.sourceAgentId && dashboardAbilities.includes("load-failed") && loadFailedIn(activeRoot)) {
       clearPending();
       post({ type: "load-failed", agentId: pending.agentId });
       return;
     }
-    if (!chatDrawn()) return;
+    if (!chatDrawn(activeRoot)) return;
     clearPending();
     post({ type: "shown", agentId: pending.agentId, workspaceId: pending.workspaceId });
+    tellShowing();
   };
   const post = (payload: Record<string, unknown>) => {
     send(payload);
@@ -594,7 +807,13 @@ export function installBridge(
     // A display that already satisfies the request confirms at once; otherwise the wait
     // stays open for a later observation — a mutation batch, a re-published selection, or
     // the timer below for a later store write.
-    pendingDisplay = { agentId, workspaceId: agent.workspaceId, ...(sourceAgentId ? { sourceAgentId } : {}), generation };
+    pendingDisplay = {
+      agentId,
+      workspaceId: agent.workspaceId,
+      ...(sourceAgentId ? { sourceAgentId } : {}),
+      generation,
+      loggedReasons: new Set(),
+    };
     armDisplayTimer();
     confirmDisplay();
   };

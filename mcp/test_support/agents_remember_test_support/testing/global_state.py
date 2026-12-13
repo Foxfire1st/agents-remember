@@ -162,6 +162,12 @@ def _row(
 # Every discovered state has exactly one row; test_suite_load_independence checks both ways.
 PROCESS_MUTABLE_STATES = (
     _row(
+        "application.curation_pipeline.backends.token_gate",
+        "_encoding",
+        "Forget the cached vendored tiktoken encoding between test modules.",
+        _clear_cache,
+    ),
+    _row(
         "application.knowledge_gate.predicates",
         "GATE_PREDICATES",
         "Written only by the module's import-time predicate registrations.",

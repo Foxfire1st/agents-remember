@@ -52,8 +52,17 @@ from agents_remember.cli.role_deferred_held import (
     retried_outcome_agent_id as _retried_outcome_agent_id,
 )
 from agents_remember.cli.role_handover_restore import HandoverFileRefusal, restore_launch_files
+from agents_remember.cli.role_held_migration import (
+    PendingRetryOverwriteError,
+    finish_migration_post_work,
+    record_pending_retry_agent,
+)
+from agents_remember.cli.role_held_reconcile import reconcile_pending_ordinary_retry
 from agents_remember.cli.role_held_store import (
+    PENDING_RETRY_AGENT_ID,
     HeldSeatClosed,
+    MigrationPostWork,
+    held_seat_ref,
     preserve_held_closure,
     receipt_generation,
     settle_held_store,
@@ -62,7 +71,10 @@ from agents_remember.cli.role_instruction_details import validate_instruction_de
 from agents_remember.cli.role_launch_choices import (
     observe_launch_choices as _observe_launch_choices,
 )
-from agents_remember.cli.role_launch_confirmation import run_confirmed_launch
+from agents_remember.cli.role_launch_confirmation import (
+    BINDING_CONFIRMATION_FAILED_CODE,
+    run_confirmed_launch,
+)
 from agents_remember.cli.role_launch_digest import digest
 from agents_remember.cli.role_launch_outcome import publish_launch_outcome
 from agents_remember.cli.role_launch_request_digest import (
@@ -111,7 +123,7 @@ from agents_remember.kernel.file_lock import exclusive_file_lock
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.models.host.port import host_port
 from agents_remember.models.role_identity import LEAF_ROLES, TASKLESS_ROLES, canonical_role
-from agents_remember.models.role_launch import LaunchExecutionPolicy
+from agents_remember.models.role_launch import LaunchExecutionPolicy, LaunchOutcome
 from agents_remember.models.role_launcher import (
     RoleDispatchRequest,
     RoleResultRequest,
@@ -166,6 +178,9 @@ def _execute_prepared_launch(
         launch_call = None if _leaf_is_closing(current) else _prepare_saved_launch(path, current)
     if launch_call is None:
         return _refuse_closing_launch(config, path, current)
+    reconciled = reconcile_pending_ordinary_retry(config, path, current, launch_call)
+    if reconciled is not None:
+        return reconciled
     return _run_prepared_launch(config, path, current, launch_call)
 
 
@@ -189,6 +204,56 @@ def _prepare_saved_launch(path: Path, current: dict[str, Any]) -> dict[str, Any]
     return launch_call
 
 
+def _refused_retry_overwrite(
+    config: McpRuntimeConfig, error: PendingRetryOverwriteError
+) -> LaunchOutcome:
+    existing_retry = error.existing_retry_id
+    lost_id: str | None = None
+    archived_ids: list[str] = []
+    if existing_retry:
+        reading = host_port().read_seat(config, existing_retry)
+        if reading.reachable and (reading.archived or not reading.found):
+            archived_ids.append(existing_retry)
+        else:
+            lost_id = existing_retry
+    return LaunchOutcome(
+        kind="refused",
+        code=BINDING_CONFIRMATION_FAILED_CODE,
+        message=str(error),
+        lost_agent_id=lost_id,
+        binding_confirmation=(
+            {"status": "failed", "retried": True, "archivedAgentIds": archived_ids}
+            if archived_ids
+            else None
+        ),
+    )
+
+
+def _execute_confirmed_launch(
+    config: McpRuntimeConfig, path: Path, current: dict[str, Any], launch_call: dict[str, Any]
+) -> LaunchOutcome:
+    seat_ref = held_seat_ref(path, current)
+
+    def _on_retry_agent(agent_id: str) -> None:
+        record_pending_retry_agent(seat_ref, agent_id)
+        publish_receipt_role_agent(config, {**current, "agentId": agent_id})
+
+    policy = LaunchExecutionPolicy(on_retry_agent=_on_retry_agent)
+    try:
+        return run_confirmed_launch(
+            config,
+            launch_call,
+            guard=(
+                (lambda: _leaf_before_create(path, current))
+                if current.get("role") in LEAF_ROLES
+                else None
+            ),
+            execution=policy,
+        )
+    except PendingRetryOverwriteError as error:
+        return _refused_retry_overwrite(config, error)
+
+
 def _run_prepared_launch(
     config: McpRuntimeConfig, path: Path, current: dict[str, Any], launch_call: dict[str, Any]
 ) -> JSONResponse:
@@ -208,43 +273,38 @@ def _run_prepared_launch(
     ):
         return _defer_held_launch(config, path, current, launch_call, prior)
     publish_receipt_role_agent(config, current)
-    policy = LaunchExecutionPolicy(
-        on_retry_agent=lambda agent_id: publish_receipt_role_agent(
-            config, {**current, "agentId": agent_id}
-        )
-    )
-    outcome = run_confirmed_launch(
-        config,
-        launch_call,
-        guard=(
-            (lambda: _leaf_before_create(path, current))
-            if current.get("role") in LEAF_ROLES
-            else None
-        ),
-        execution=policy,
-    )
+    outcome = _execute_confirmed_launch(config, path, current, launch_call)
+    post_work: list[MigrationPostWork] = []
+    response: JSONResponse | None = None
     with exclusive_file_lock(path, "role execution receipt"):
         current = _same_request_receipt(path, current)
         settled = finish_replacing_predecessor(path, current, launch_call, outcome)
         if prior is not None and settled.predecessor_settled:
             settle_held_store(prior, host_state="archived")
         if not _leaf_is_closing(current):
-            response = publish_launch_outcome(path, current, launch_call, settled)
+            response = publish_launch_outcome(
+                path, current, launch_call, settled, post_work=post_work
+            )
             record_step_up(config, current)
-            return response
-        if outcome.kind == "created":
+        elif outcome.kind == "created":
             current.update(execution=outcome.execution, agent=outcome.applied, hostAgentExists=True)
             _observe_launch_choices(current, outcome.applied)
             _write_receipt(path, current)
         elif outcome.lost_agent_id:
             current["hostAgentExists"] = True
             _write_receipt(path, current)
+    if response is not None:
+        for work in post_work:
+            finish_migration_post_work(config, work)
+        return response
+    pending_retry = current.get(PENDING_RETRY_AGENT_ID)
     return _refuse_closing_launch(
         config,
         path,
         current,
         creation_returned=outcome.kind == "created",
-        retried_agent_id=_retried_outcome_agent_id(outcome, current),
+        retried_agent_id=_retried_outcome_agent_id(outcome, current)
+        or (pending_retry if isinstance(pending_retry, str) else None),
     )
 
 
@@ -676,6 +736,39 @@ def _receipt_address_matches(
     return matches_selection(receipt, selection) and request_matches
 
 
+def _public_execution_flags(receipt: dict[str, Any], status: Any) -> dict[str, bool]:
+    from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+        is_guided_pipeline_receipt,
+    )
+
+    pipeline_seat = is_guided_pipeline_receipt(receipt)
+    if pipeline_seat:
+        can_start = status == "rejected" or isinstance(receipt.get("retiredBy"), dict)
+    elif canonical_role(str(receipt.get("role", ""))) in TASKLESS_ROLES:
+        # Taskless roles admit a fresh deliberate session under a new requestId; unresolved requests remain guarded.
+        can_start = status in {
+            "running",
+            "stopped",
+            "completed",
+            "failed",
+            "rejected",
+            "interrupted",
+        }
+    else:
+        can_start = status in {"completed", "failed", "stopped", "rejected"}
+    can_revive = False if pipeline_seat else receipt.get("canRevive") is True
+    can_retry = (
+        False
+        if pipeline_seat
+        else (
+            status in {"starting", "unknown"}
+            or (status == "rejected" and bool(receipt.get("stepUp")))
+        )
+        and isinstance(receipt.get("replayRequest"), dict)
+    )
+    return {"canStart": can_start, "canRevive": can_revive, "canRetry": can_retry}
+
+
 def _public_execution(receipt: dict[str, Any]) -> dict[str, Any]:
     status = receipt.get("status")
     public = {
@@ -706,26 +799,19 @@ def _public_execution(receipt: dict[str, Any]) -> dict[str, Any]:
                 "reportCollection",
                 "bindingConfirmation",
                 "canRevive",
+                "executionKind",
+                "pipelineProfile",
+                "stopReason",
+                "intakeMode",
+                "repairRound",
+                "pendingDelivery",
+                "pipelineOutcome",
+                "passAcknowledged",
             )
             if key in receipt
         },
+        **_public_execution_flags(receipt, status),
     }
-    if canonical_role(str(receipt.get("role", ""))) in TASKLESS_ROLES:
-        # Taskless roles admit a fresh deliberate session under a new requestId; unresolved requests remain guarded.
-        public["canStart"] = status in {
-            "running",
-            "stopped",
-            "completed",
-            "failed",
-            "rejected",
-            "interrupted",
-        }
-    else:
-        public["canStart"] = status in {"completed", "failed", "stopped", "rejected"}
-    public["canRevive"] = receipt.get("canRevive") is True
-    public["canRetry"] = (
-        status in {"starting", "unknown"} or (status == "rejected" and bool(receipt.get("stepUp")))
-    ) and isinstance(receipt.get("replayRequest"), dict)
     if canonical_role(str(receipt.get("role", ""))) in LEAF_ROLES:
         _apply_leaf_holder(public, receipt, status)
     report = receipt.get("report")

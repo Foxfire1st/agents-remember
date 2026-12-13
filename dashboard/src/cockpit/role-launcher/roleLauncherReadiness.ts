@@ -1,4 +1,5 @@
 import {
+  GUIDED_PIPELINE_EXECUTION_KIND,
   launchChoiceProblem,
   launchSelectionComplete,
   roleDocumentScope,
@@ -113,4 +114,28 @@ export function resolveLaunchReadiness(args: {
     canStart,
     canRefreshResult,
   };
+}
+
+/** Concise hover title explaining Start readiness, occupancy, or settings path. */
+export function startButtonTitle(
+  readiness: LaunchReadiness,
+  execution: RoleScopedExecution | undefined,
+  roleDefaults: RoleDefaults,
+): string {
+  if (readiness.choiceProblem) return readiness.choiceProblem;
+  if (readiness.status === "held") {
+    return execution?.executionKind === GUIDED_PIPELINE_EXECUTION_KIND
+      ? "Guided-pipeline Curator is reserved (held) and waits for checked Reviewer code PASS intake."
+      : "Seat is reserved (held) and waits for its opening message.";
+  }
+  if (
+    execution?.executionKind === GUIDED_PIPELINE_EXECUTION_KIND &&
+    execution.canStart === false
+  ) {
+    return "Guided-pipeline Curator holds this leaf seat (" + execution.status + ") until retired or replaced.";
+  }
+  if (roleDefaults.settingsPath) {
+    return "Start role (defaults from " + roleDefaults.settingsPath + ")";
+  }
+  return "Start role";
 }

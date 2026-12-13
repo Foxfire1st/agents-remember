@@ -5,26 +5,36 @@ from __future__ import annotations
 import json
 import unittest
 import uuid
-from typing import Any
+from pathlib import Path
+from typing import Any, cast
 from unittest.mock import patch
 
 from agents_remember.cli import (
     provider_limit_drain,
+    role_held_answers,
     role_held_messages,
+    role_held_reconcile,
     role_launch_liveness,
     role_launch_routes,
     role_retirement_receipt,
 )
+from agents_remember.cli.paseo_launch import StartingAgent
 from agents_remember.cli.paseo_role_tools import start_leaf_set
-from agents_remember.cli.role_held_store import held_seat_ref, open_held_store
+from agents_remember.cli.role_held_store import HeldSeatRef, held_seat_ref, open_held_store
 from agents_remember.cli.role_launch_receipts import _read_receipt, _receipt_path
+from agents_remember.cli.role_message_delivery import _Recipient, _Refused
+from agents_remember.cli.role_pipeline_seat import GUIDED_PIPELINE_EXECUTION_KIND
 from agents_remember.cli.role_retire import retire_native_seat
 from agents_remember.controlplane.held_store_layout import (
     HeldMessage,
     hold_message,
     recount_waiting,
 )
-from agents_remember.models.role_agents import RoleStartSetCall, SeatLaunchOverride
+from agents_remember.models.role_agents import (
+    RoleMessageCall,
+    RoleStartSetCall,
+    SeatLaunchOverride,
+)
 from agents_remember.models.role_launcher import RoleSelection
 from agents_remember.models.structural.agent import RetireChildRequest
 from agents_remember.observer.host_activity import HOST_ACTIVITY_FILE
@@ -445,3 +455,143 @@ class TestDeferredHeldReplacementAndLimits(RoleToolsTestCase):
         self.assertEqual(
             (held["ok"], held["status"], held["heldReason"]), (True, "held", "provider-limit")
         )
+
+
+class TestGuidedPipelineHeldGuards(RoleToolsTestCase):
+    """Direct hermetic coverage of guided-pipeline guards in held reconcile, drain, and answers."""
+
+    def _guided_receipt(
+        self, workspace: Path, *, agent_id: str, status: str, **extra: Any
+    ) -> dict[str, Any]:
+        return {
+            "schema": "ar-role-execution/v1",
+            "requestId": str(uuid.uuid4()),
+            "role": "curator",
+            "agentId": agent_id,
+            "status": status,
+            "executionKind": GUIDED_PIPELINE_EXECUTION_KIND,
+            "hostAgentExists": False,
+            "execution": {"kind": GUIDED_PIPELINE_EXECUTION_KIND},
+            "workspace": str(workspace),
+            "heldStoreGeneration": 1,
+            **extra,
+        }
+
+    def _make_send(
+        self, workspace: Path, receipt_path: Path, agent_id: str, receipt: dict[str, Any] | None
+    ) -> role_held_answers._MessageSend:
+        manager = binding("manager")
+        return role_held_answers._MessageSend(
+            config=self.config,
+            call=RoleMessageCall(agent_id=agent_id, text="Trigger open."),
+            sender=StartingAgent(agent_id=manager.agent_id, role="manager", subject="M1"),
+            recipient=_Recipient(agent_id=agent_id, receipt=cast(dict[str, Any], receipt)),
+            located=(receipt_path, receipt or {}, str(workspace)),
+            withdrawn=None,
+            collection=None,
+        )
+
+    def _assert_reconcile_skips_guided_held_open(self, workspace: Path, receipt_path: Path) -> None:
+        receipt = self._guided_receipt(
+            workspace,
+            agent_id=str(uuid.uuid4()),
+            status="held",
+            heldOpenPending=True,
+            pendingRetryAgentId=str(uuid.uuid4()),
+        )
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        ref = held_seat_ref(receipt_path, receipt)
+        self.runtime.calls.clear()
+        with patch.object(
+            role_held_reconcile, "host_port", side_effect=AssertionError("must not probe host")
+        ):
+            result = role_held_reconcile.reconcile_unresolved_held_open(self.config, ref, receipt)
+        self.assertIsNone(result)
+        self.assertEqual(self.runtime.calls, [])
+
+    def _assert_pending_ordinary_retry_skips_guided(self, workspace: Path) -> None:
+        cur_id, retry_id = str(uuid.uuid4()), str(uuid.uuid4())
+        launch_call = {"agent": {"agentId": cur_id}}
+        guided = self._guided_receipt(
+            workspace, agent_id=cur_id, status="starting", pendingRetryAgentId=retry_id
+        )
+        self.assertIsNone(role_held_reconcile._pending_ordinary_retry_target(guided, launch_call))
+        ordinary = {"status": "starting", "agentId": cur_id, "pendingRetryAgentId": retry_id}
+        self.assertEqual(
+            role_held_reconcile._pending_ordinary_retry_target(ordinary, launch_call),
+            (retry_id, {"agentId": cur_id}),
+        )
+
+    def _assert_apply_drain_opened_preserves_guided_status(
+        self, workspace: Path, receipt_path: Path
+    ) -> None:
+        receipt = self._guided_receipt(workspace, agent_id=str(uuid.uuid4()), status="starting")
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        applied = role_held_messages._apply_drain_result(
+            receipt_path, dict(receipt), {"outcome": "opened", "ended": [], "how": "delivered"}
+        )
+        self.assertTrue(applied)
+        saved = _read_receipt(receipt_path)
+        assert saved is not None
+        self.assertEqual((saved["status"], saved["hostAgentExists"]), ("starting", False))
+        self.assertNotIn("openedHeldAt", saved)
+
+    def _assert_refuse_pipeline_open_failed(self, workspace: Path, receipt_path: Path) -> None:
+        cur_id = str(uuid.uuid4())
+        guided = self._guided_receipt(workspace, agent_id=cur_id, status="held")
+        receipt_path.write_text(json.dumps(guided), encoding="utf-8")
+        ref = held_seat_ref(receipt_path, guided)
+        drain = {"outcome": "open-failed", "detail": "guided pipeline spawn handshake timed out"}
+        taken = {"heldMessageId": "m-open-1", "waitingMine": 1, "waitingTotal": 1}
+
+        with self.assertRaises(_Refused) as raised:
+            role_held_answers.answer_finished_hold(
+                self._make_send(workspace, receipt_path, cur_id, guided), taken, drain, ref
+            )
+        self.assertEqual(
+            (raised.exception.refusal, raised.exception.fields["recipientAgentId"]),
+            ("host-unreachable", cur_id),
+        )
+        with self.assertRaises(_Refused) as raised_disk:
+            role_held_answers._refuse_pipeline_open_failed(
+                self._make_send(workspace, receipt_path, cur_id, None), drain, ref, cur_id
+            )
+        self.assertEqual(raised_disk.exception.refusal, "host-unreachable")
+
+        missing_path = workspace / "missing-curator.json"
+        missing_ref = HeldSeatRef(missing_path, guided["requestId"], cur_id, workspace, 1)
+        answer = role_held_answers.answer_post_drain_hold(
+            self._make_send(workspace, missing_path, cur_id, None),
+            taken,
+            drain,
+            missing_ref,
+            reason="held-seat-unopened",
+            permission=None,
+            detail="",
+        )
+        self.assertEqual(
+            (answer["ok"], answer["status"], answer["heldReason"]), (True, "held", "open-failed")
+        )
+        corrupt_path = workspace / "corrupt-curator.json"
+        corrupt_path.write_text("{not valid json", encoding="utf-8")
+        corrupt_ref = HeldSeatRef(corrupt_path, guided["requestId"], cur_id, workspace, 1)
+        self.assertIsNone(
+            role_held_answers.answer_finished_hold(
+                self._make_send(workspace, corrupt_path, cur_id, None), taken, drain, corrupt_ref
+            )
+        )
+
+    def test_guided_pipeline_held_guards(self) -> None:
+        workspace = self.config.coordination_root / "guided-guards-workspace"
+        workspace.mkdir(parents=True, exist_ok=True)
+        receipt_path = workspace / "curator.json"
+        with self.subTest("reconcile_unresolved_held_open skips guided receipt without host probe"):
+            self._assert_reconcile_skips_guided_held_open(workspace, receipt_path)
+        with self.subTest("_pending_ordinary_retry_target skips guided receipt"):
+            self._assert_pending_ordinary_retry_skips_guided(workspace)
+        with self.subTest("_apply_drain_result opened leaves guided receipt status unchanged"):
+            self._assert_apply_drain_opened_preserves_guided_status(workspace, receipt_path)
+        with self.subTest(
+            "_refuse_pipeline_open_failed refuses guided and holds missing/unreadable"
+        ):
+            self._assert_refuse_pipeline_open_failed(workspace, receipt_path)

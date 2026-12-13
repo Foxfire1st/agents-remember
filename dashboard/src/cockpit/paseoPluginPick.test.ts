@@ -437,6 +437,64 @@ describe("chat text picks inside the frame", () => {
     expect(offer()).toBeNull();
     expect(frame.sent()).toEqual([{ source: "ar-plugin", type: "pick-unavailable", reason: "chat-root-unreadable" }]);
   });
+
+  it("attributes a text pick in a compact focused split pane to that pane's agent rather than a wide sibling, and offers no pick on a focused terminal", async () => {
+    const SIBLING = "agent-sibling";
+    const FOCUSED = "agent-focused";
+    document.body.innerHTML =
+      `<div data-testid="workspace-pane-left">` +
+      `<button data-testid="workspace-tab-agent_${SIBLING}" aria-selected="true"></button>` +
+      `<div id="agent-chat-scroll-web-dom-scroll-sibling">Sibling</div>` +
+      `</div>` +
+      `<div data-testid="workspace-pane-right">` +
+      `<button data-testid="workspace-tab-switcher-trigger" aria-label="Switch tabs"></button>` +
+      `<div data-testid="agent-chat-scroll" id="agent-chat-scroll-web-dom-scroll"><div>` +
+      `<div data-history-row-id="msg_7f2" data-message-id="msg_7f2"><div data-testid="assistant-message"><p id="said">${SAID}</p></div></div>` +
+      `</div></div>` +
+      `</div>`;
+    for (const node of document.querySelectorAll("[data-history-row-id]")) record(node, ITEMS[node.getAttribute("data-history-row-id")!]);
+    for (const node of document.querySelectorAll("div, button")) {
+      Object.assign(node, { checkVisibility: () => true, getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 28 }) });
+    }
+    const tab = newTab();
+    const seedTwoPanes = (rightTabId: string) => tab.local.put("workspace-layout-state", {
+      state: {
+        layoutByWorkspace: {
+          "srv_test:wks_leaf": {
+            root: {
+              kind: "group",
+              group: {
+                id: "workspace-root",
+                children: [
+                  { kind: "pane", pane: { id: "left", tabIds: [`agent_${SIBLING}`], focusedTabId: `agent_${SIBLING}`, tabs: [] } },
+                  { kind: "pane", pane: { id: "right", tabIds: [rightTabId], focusedTabId: rightTabId, tabs: [] } },
+                ],
+              },
+            },
+            focusedPaneId: "right",
+          },
+        },
+      },
+      version: 2,
+    });
+    seedTwoPanes(`agent_${FOCUSED}`);
+    const frame = framedChat(tab);
+    frame.trayDashboard({ copyOnHighlight: false, picks: true });
+
+    highlight("said");
+    release(document.getElementById("said")!);
+    offer()!.click();
+    await flush();
+    expect(frame.sent("pick")).toEqual([
+      { source: "ar-plugin", type: "pick", text: SAID, agentId: FOCUSED, messageId: "msg_7f2", messageTime: "2026-10-19T12:05:00.000Z" },
+    ]);
+
+    // Focused terminal beside wide sibling A: never attributes pick to sibling A.
+    seedTwoPanes("terminal_1");
+    highlight("said");
+    release(document.getElementById("said")!);
+    expect(offer()).toBeNull();
+  });
 });
 
 describe("the message box and the tray's space", () => {

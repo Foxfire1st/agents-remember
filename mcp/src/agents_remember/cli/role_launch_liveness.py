@@ -36,6 +36,7 @@ from agents_remember.cli.role_launch_receipts import (
     _write_receipt,
     is_deferred_held_receipt,
 )
+from agents_remember.cli.role_pipeline_seat import is_guided_pipeline_receipt
 from agents_remember.cli.role_retirement_receipt import (
     Retirement,
     RetirementUpdate,
@@ -106,7 +107,7 @@ def _reconcile_prior_execution(
             )
         record_step_up(config, current)
         status = current.get("status")
-        if status in {"starting", "unknown"}:
+        if status in {"starting", "unknown"} and not is_guided_pipeline_receipt(current):
             return _execute_prepared_launch(config, path, current)
         if (
             (status == "stopped" or (status == "rejected" and current.get("stepUp")))
@@ -190,19 +191,28 @@ def _reconcile_leaf_occupancy(
     current: dict[str, Any],
     replacement: _Replacement,
 ) -> JSONResponse | None:
-    """One seat holds one agent (MIK-R100 rule 9): the occupied-seat contract.
+    """One seat holds one agent (MIK-R100 rule 9): the occupied-seat contract."""
 
-    A leaf seat is held by its recorded agent as long as that agent is not archived,
-    whether it is in a turn, idle, held or closed -- a finished turn does not free it.
-    A start with the holder's own request id already reconciled above; here a new
-    request id for an occupied seat is refused naming the holder, and a start that
-    says it replaces the holder retires it first, in the same call, by rule 8. Only
-    an archived or vanished holder frees the seat. An unreadable holder refuses as
-    the host being unreachable, never as free.
-    """
+    from agents_remember.cli.role_pipeline_dispatch import (  # noqa: PLC0415
+        reconcile_pipeline_leaf_occupancy,
+    )
+    from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+        is_guided_pipeline_receipt,
+    )
 
+    if is_guided_pipeline_receipt(current):
+        return reconcile_pipeline_leaf_occupancy(config, path, current, replacement)
     if is_deferred_held_receipt(current):
         return _reconcile_deferred_held_leaf(config, path, current, replacement)
+    return _reconcile_host_leaf_occupancy(config, path, current, replacement)
+
+
+def _reconcile_host_leaf_occupancy(
+    config: McpRuntimeConfig,
+    path: Path,
+    current: dict[str, Any],
+    replacement: _Replacement,
+) -> JSONResponse | None:
     holder = _recorded_agent_id(current)
     if holder is None:
         if str(current.get("status")) in {"starting", "unknown"}:
@@ -507,6 +517,12 @@ def _refresh_execution(
 
 
 def read_execution_agent(config: McpRuntimeConfig, receipt: dict[str, Any]) -> AgentReading | None:
+    from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+        is_guided_pipeline_receipt,
+    )
+
+    if is_guided_pipeline_receipt(receipt):
+        return None
     agent_id = _recorded_agent_id(receipt)
     return host_port().read_seat(config, agent_id) if agent_id is not None else None
 
@@ -514,6 +530,14 @@ def read_execution_agent(config: McpRuntimeConfig, receipt: dict[str, Any]) -> A
 def apply_execution_reading(
     path: Path, receipt: dict[str, Any], reading: AgentReading | None
 ) -> dict[str, Any]:
+    from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+        is_guided_pipeline_receipt,
+        reconcile_running_pipeline_receipt,
+    )
+
+    if reading is None and is_guided_pipeline_receipt(receipt):
+        settled = reconcile_running_pipeline_receipt(path, receipt)
+        return _public_execution(settled)
     return _public_execution(receipt) if reading is None else _apply_reading(path, receipt, reading)
 
 

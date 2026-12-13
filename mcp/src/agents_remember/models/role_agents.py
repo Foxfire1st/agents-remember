@@ -110,7 +110,9 @@ class RoleMessageCall:
     withdraw_held_message_id: str | None = None
 
 
-RoleStartStatus = Literal["running", "held", "rejected", "unknown", "refused"]
+RoleStartStatus = Literal[
+    "running", "held", "completed", "failed", "rejected", "unknown", "refused"
+]
 RoleStartRefusal = Literal[
     "caller-has-no-binding",
     "no-paseo-runtime-configured",
@@ -137,6 +139,7 @@ RoleMessageRefusal = Literal[
     "recipient-archived",
     "recipient-ambiguous",
     "recipient-cannot-be-resumed",
+    "seat-lost",
     "scope-check-failed",
     "caller-has-no-binding",
     "no-paseo-runtime-configured",
@@ -251,7 +254,7 @@ class RoleMessageResponse(ToolResponse):
     recipientAgentId: str | None = None
     candidateAgentIds: list[str] | None = None
     senderLine: str | None = None
-    taken: Literal["started", "steered", "replaced"] | None = None
+    taken: Literal["started", "steered", "replaced", "acknowledged-pass"] | None = None
     resumed: bool | None = None
     text: str | None = None
     textTruncated: bool | None = None
