@@ -134,8 +134,10 @@ A [judgment row](../concepts.md#judgment-row) is one entry of a history file
 A judgment history has a row kind for each subject it judges. An `onboarding_trace` row judges
 one card or route overview as `updated` or `no_impact`. A `membership` row with the disposition
 `no_family` records that a new invariant belongs to no family. A `record` row judges a decision,
-incident, assumption, limitation, failure mode, scenario, diagnostic or term record as `changed`,
-`retired` or `no_impact`.
+incident, assumption, limitation, failure mode, scenario, diagnostic, term, weakness (`WKN-`) or
+dependent (`DPD-`) record as `changed`, `retired` or `no_impact`; for a dependent (`DPD-`) record,
+it also admits the deferral dispositions `deferred`, `re_deferred` and `deferral_lifted` (with
+optional `deferralIds` and no `effect`).
 
 A family row with the disposition `changed` carries an effect label: `restore`, `clarify`,
 `introduce`, `strengthen`, `weaken`, `replace`, `split`, `merge` or `retire`. The label says how
@@ -253,8 +255,9 @@ kind: `touched_invariant` and `stale_invariant` for invariants, `reached_family`
 `family_route_condition` for families and their routes, `unexplained_hunk` and `unexplained_file`
 for source changes that no knowledge explains, `onboarding_trace` for cards and route overviews,
 `unassigned_invariant`, `touched_record`, `reconsideration_candidate`, `planned_untouched` for a
-declared planned effect that the change did not meet, `link_target`, `weakness_anchor` and
-`changed_document`. An unreadable input makes the run `incomplete`, rather
+declared planned effect that the change did not meet, `link_target`, `weakness_anchor`,
+`changed_document`, and `consolidation_target` for each family or invariant listed or reached by a
+consolidation task's `consolidationList`. An unreadable input makes the run `incomplete`, rather
 than implying an empty worklist.
 
 A record link whose code target the task removed raises a `link_target` item. No row answers this

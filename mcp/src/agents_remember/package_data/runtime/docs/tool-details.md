@@ -502,12 +502,17 @@ pre-archive refusals, nothing is archived; `outside-scope`, `agent-in-turn`, and
 `See skill://agents-remember/skills/l-01-agent-lifecycles/reference/coordination/shared/seat-recovery.md#retire-child-scope-and-active-turns.`
 to `detail`.
 
-Successful retirement archives the agent without a turn, records the caller, reason and time,
-settles waiting held messages as undelivered in `heldStoreClosures` and `heldMessageLines`, and
-unlinks the held-message store (never delivering them to the archived agent). A repeat for an
-already retired agent leaves the retirement record unchanged and settles and unlinks any leftover
-held-message store file if one still exists. Set `interrupt_turn=true` to retire a seat in a turn
-or with running subagents.
+Successful retirement archives a host-created agent without a turn, records the caller, reason and
+time, settles waiting held messages as undelivered in `heldStoreClosures` and `heldMessageLines`,
+and unlinks the held-message store (never delivering them to the archived agent). An uncreated
+deferred held seat (`status: "held"`, `hostAgentExists: false`) retires on disk without contacting
+the host, recording the retirement and settling and unlinking any held-message store. A native
+guided-pipeline Curator seat likewise retires without a Paseo chat: if its detached process is
+still running, retirement refuses with `agent-in-turn` unless `interrupt_turn=true`, then stops the
+verified process and archives any tracked inner `host_seat` seats before recording the retirement.
+A repeat for an already retired agent leaves the retirement record unchanged and settles and
+unlinks any leftover held-message store file if one still exists. Set `interrupt_turn=true` to
+retire a seat in a turn, with running subagents, or with a running guided-pipeline process.
 
 If `retire-record-failed` reports a confirmed host archive, the seat is already archived. Repeat
 the identical call to finish the receipt and settle and unlink its held-message store.
@@ -535,9 +540,14 @@ feature values as any start of its role does: pass them
 for each role in `worker`, `consolidator`, `reviewer` and `curator` (`agent`, `model`, `effort`,
 `featureValues`).
 
-The Worker or the Consolidator opens at once. The Reviewer and the Curator are held: each exists on
-the host, is reached by its role and the task's document reference, and has taken no
-turn, with its handover written when the role agent is prepared. reviewer_message is
+The Worker or the Consolidator opens at once. The Reviewer and the Curator are held: each is
+reserved on disk without creating a host agent yet (`hostAgentExists: false`), is reached by its
+role and the task's document reference, and has taken no turn, with its handover (or, for a
+`"curator-pipeline"` Curator, its `pipelineLaunchSpec`) written when the seat is prepared. On the
+first qualifying message, Agents Remember opens the seat: for a Paseo-hosted seat it creates the
+agent on the host for its first turn, and for a `"curator-pipeline"` Curator it verifies Reviewer
+code-review `PASS` intake and spawns the detached pipeline process directly without creating a host
+chat or turn. `reviewer_message` is
 the Reviewer's first work: carried, the Reviewer opens at once with its handover
 and that message. When an opening message (or a held seat's opening batch) exceeds
 `orchestration.roleMessageLimit` (default 1,000 characters), the full text is written

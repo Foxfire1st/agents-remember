@@ -14,9 +14,10 @@ the page [Install](README.md) names them for every harness.
    names the workspace root, the coordination root and your code repositories.
 3. **Start the dashboard.** Run `agents-remember dashboard` and open the address it prints, by
    default `http://127.0.0.1:8765/`.
-4. **Start Bootstrap from the dashboard.** Choose the role Bootstrap in the role launcher and
-   press "Start". [Role agents on this harness](#role-agents-on-this-harness) says what the start
-   does with Pi.
+4. **Start Bootstrap from the dashboard.** Choose the role Bootstrap in the role launcher. On a
+   machine where the host does not run yet, the launcher installs and starts it first and then
+   shows its harness, model, effort and mode choices. Choose them and press "Start".
+   [Role agents on this harness](#role-agents-on-this-harness) says what the start does with Pi.
 
 ## Role agents on this harness
 
@@ -30,8 +31,10 @@ role launcher's agent selector chooses it for the chat it starts. The host offer
 What this section says of role agents on Pi follows from the code of Agents Remember and of the
 host; it was not tried with a role agent on Pi.
 
-A machine where the host does not run yet lists no harness. The first Bootstrap start then takes
-the host's default harness and model; once the host runs, the launcher lists Pi and its models.
+On a machine where the host does not run yet, choosing Bootstrap in the role launcher installs and
+starts the host first and waits for its catalog (or refuses if the catalog does not answer). Once
+the host answers, the launcher lists Pi and its models so the first Bootstrap start uses the
+harness and model you choose.
 
 ## What this harness needs
 

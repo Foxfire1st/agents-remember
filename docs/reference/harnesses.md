@@ -11,9 +11,11 @@ Related pages: [Settings Reference](settings-json.md) describes the four setting
 ## What a harness is
 
 A harness is a coding-agent program: Claude Code, Codex, Hermes or Pi. Agents Remember meets a
-harness in one place: the host (Paseo) runs each role agent as a chat of a harness. Agents Remember
-registers no tool server in a harness, and a chat of your own outside Agents Remember calls none of
-its tools. The host's catalog names the harnesses it can start, their models and their efforts. The
+harness in one place: the host (Paseo) runs each interactive role agent as a chat of a harness (a
+Curator configured with the user-layer `"curator-pipeline"` harness runs the guided curation
+pipeline instead; see [Settings Reference](settings-json.md#orchestrationcuratorpipeline)). Agents
+Remember registers no tool server in a harness, and a chat of your own outside Agents Remember
+calls none of its tools. The host's catalog names the harnesses it can start, their models and their efforts. The
 role launcher of the dashboard shows that catalog, and `agents-remember paseo status` lists its
 [host providers](../concepts.md#host-provider) under `providers`. Whether a harness of an id
 exists is the host's answer.
@@ -67,7 +69,12 @@ family `orchestration.harnesses` adds ids; it is keyed by id:
 `orchestration.spawn.harness` names the harness of every role whose row names none. The loader
 accepts a built-in id or an id that `orchestration.harnesses` adds, and refuses another value.
 The `harness` of a role row is not checked against these ids. A start checks it against the
-host's catalog, so a role row may name any harness for which the host has a host provider.
+host's catalog, so an ordinary role row may name any harness for which the host has a host
+provider. For `curator` in the user settings file only (`orchestration.roles.curator.harness` or
+`orchestration.rolesPerLevel.<level>.curator.harness`), the synthetic id `"curator-pipeline"` is
+also admitted outside the host catalog and resolves its `model` against
+`orchestration.curatorPipeline.profiles`; it is refused on other roles, in
+`orchestration.harnesses`, in `orchestration.spawn.harness`, and in repository settings.
 
 ## The role settings
 
@@ -99,7 +106,7 @@ them. A key that the loader does not know is refused, and the refusal names the 
 
 | Key | What it sets at a start | Layer |
 | --- | --- | --- |
-| `harness` | the harness that runs the role agent, by its harness id | both |
+| `harness` | the harness that runs the role agent, by its harness id | both (synthetic `"curator-pipeline"` for `curator` in the user settings file only) |
 | `model` | the model of that harness | both |
 | `effort` | the thinking option of that model | both |
 | `serviceTier` | the speed selection of the model: the value of the feature `service_tier` | both |
@@ -144,6 +151,9 @@ the role row. Across both files the order is, strongest first:
 3. the role row of the repository file;
 4. the role row of the user settings file.
 
+When the user settings file sets `curator` to `"curator-pipeline"`, repository-layer `curator`
+overrides do not override that selection.
+
 ### The order of choices at a start
 
 A start takes each choice from the first source that names it:
@@ -177,10 +187,12 @@ Without a user settings file and without a repository file, these values hold:
 | `orchestration.roleMessageLimit` | 1,000 characters |
 | `orchestration.loops.defaults.maxRounds` | 5 review rounds |
 
-A Bootstrap role agent takes the harness and model the role launcher names, or, when the launcher
-lists none because the host does not run yet, the host's default. When the host has no host
-provider for the chosen harness, the start is refused; `agents-remember paseo status` shows which
-providers are available.
+On a machine where the host does not run yet, choosing Bootstrap in the role launcher provisions
+and starts the host and waits for its catalog (refusing if the catalog does not answer in time),
+then lists the host's harnesses and models. A Bootstrap role agent takes the harness and model you
+choose in the role launcher, or the host's default if a start leaves them unset. When the host has
+no host provider for the chosen harness, the start is refused; `agents-remember paseo status` shows
+which providers are available.
 
 ### Step-up
 
@@ -217,6 +229,7 @@ This user settings file loads as it stands:
       "architect": { "model": "opus", "effort": "high" },
       "worker": {
         "harness": "codex",
+        "model": "gpt-5",
         "effort": "high",
         "stepUp": { "harness": "claude", "model": "opus", "afterTries": 2 }
       },
@@ -237,15 +250,17 @@ This user settings file loads as it stands:
 It sets these launches, where neither a start nor the host profile of a role names another
 choice:
 
-- The Worker runs on `codex`. Every other role runs on `claude`, except Bootstrap, which takes the
-  harness the role launcher names, or the host's default when it names none.
+- The Worker runs on `codex` with the model `gpt-5` and the effort `high`. Every other role
+  defaults to `claude` via `orchestration.spawn.harness` (including Bootstrap, after the role
+  launcher provisions the host if it is not running yet, unless the start chooses another harness).
 - The Architect takes the model `opus` with the effort `high`.
 - The Worker steps up to `claude` with the model `opus` after two rounds of code review that
   left findings.
 - The Reviewer takes the model `sonnet`, the effort `high` and the mode `default`, and receives
   the note with its role capsule.
 - The Curator takes the model `sonnet`.
-- The Investigator, the Orchestrator and the Manager take the host's default model for `claude`.
+- The Investigator, the Orchestrator, the Manager and Bootstrap take the host's default model for
+  `claude`.
 
 The model and effort names are examples. A start refuses a name that the host's catalog does not
 offer for the harness.

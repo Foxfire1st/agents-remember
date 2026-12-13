@@ -84,8 +84,8 @@ The keys of Agents Remember stand in the user settings file. That file can be re
     `"extends": "acp"` harnesses (such as `antigravity-acp` and `opencode`) still use
     `featureValues.auto_accept`. Agents Remember passes a named mode to the host as named.
   - Who: you state `mode` in user settings. Agents Remember sends it with the start, so the first
-    turn already runs with it. A repository's settings file that states `mode` or `featureValues`
-    is refused.
+    turn already runs with it. A repository's settings file that states `mode` or any
+    `featureValues` entry other than `service_tier` and `fast_mode` is refused.
   - Checked: the keys, mode mapping, and feature-override refusal in Agents Remember and Paseo
     0.17.4 (`builtin-plugins/hermes-provider/server/provider.ts` and `legacy-modes.ts`) with Hermes
     v0.23.6.
