@@ -134,10 +134,11 @@ def _refuse_pipeline_open_failed(
 
     receipt = getattr(send.recipient, "receipt", None)
     if not isinstance(receipt, dict):
-        receipt = _read_receipt(ref.receipt_path) if ref.receipt_path.is_file() else None
-    if is_guided_pipeline_receipt(receipt) or (
-        receipt is None and "guided" in str(drain.get("detail") or "").lower()
-    ):
+        try:
+            receipt = _read_receipt(ref.receipt_path)
+        except HTTPException:
+            receipt = None
+    if is_guided_pipeline_receipt(receipt):
         raise _Refused(
             "host-unreachable",
             str(drain.get("detail") or "Failed to open held guided-pipeline Curator seat."),
