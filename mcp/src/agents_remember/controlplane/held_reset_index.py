@@ -135,3 +135,10 @@ class HeldResetIndex:
                     "UPDATE due SET next_attempt=? WHERE agent=? AND generation=?",
                     (retry_at.timestamp(), *identity),
                 )
+
+    def remove(self, agent_id: str) -> None:
+        """Delete any reset entry for a superseded seat id after its successor is scheduled."""
+        if not self.path.exists():
+            return
+        with self._writer() as connection:
+            connection.execute("DELETE FROM due WHERE agent=?", (agent_id,))

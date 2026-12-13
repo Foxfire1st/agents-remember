@@ -16,7 +16,13 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from agents_remember.cli.role_held_migration import (
+    has_pending_migration,
+    preview_held_store_migration,
+)
 from agents_remember.cli.role_held_store import (
+    PENDING_RETRY,
+    PENDING_RETRY_AGENT_ID,
     held_seat_ref,
     preview_held_store_settlement,
     settle_held_store,
@@ -85,10 +91,24 @@ def _pending_creation(receipt: dict[str, Any]) -> bool:
     saved = receipt.get("leafArchive")
     if isinstance(saved, dict) and isinstance(saved.get("creationPending"), bool):
         return saved["creationPending"]
-    return receipt.get("heldOpenPending") is True or (
-        receipt.get("status") in {"starting", "unknown"}
-        and receipt.get("leafCreateEntered") is True
+    return (
+        receipt.get("heldOpenPending") is True
+        or isinstance(receipt.get(PENDING_RETRY_AGENT_ID), str)
+        or (
+            receipt.get("status") in {"starting", "unknown"}
+            and receipt.get("leafCreateEntered") is True
+        )
     )
+
+
+def _target_pending_creation(receipt: dict[str, Any], agent_id: str) -> bool:
+    saved = receipt.get("leafArchive")
+    if isinstance(saved, dict) and saved.get("creationPending") is False:
+        return False
+    retry_id = receipt.get(PENDING_RETRY_AGENT_ID)
+    if isinstance(retry_id, str) and retry_id:
+        return agent_id == retry_id
+    return agent_id == receipt.get("agentId") and _pending_creation(receipt)
 
 
 def _is_uncreated_deferred_held(receipt: dict[str, Any], agent_id: str) -> bool:
@@ -161,6 +181,75 @@ def _settle_refused_targets(
     return settled
 
 
+def _refusal_targets(current: dict[str, Any], retried_agent_id: str | None) -> list[str]:
+    targets = [str(current["agentId"])]
+    for extra in (retried_agent_id, current.get(PENDING_RETRY_AGENT_ID)):
+        if isinstance(extra, str) and extra and extra not in targets:
+            targets.append(extra)
+    return targets
+
+
+def _compact_refused_outcomes(
+    outcomes: dict[str, Any], own_agent_id: str, targets: list[str]
+) -> dict[str, Any]:
+    """Keep ``leafArchive.outcomes`` within the 2-target ceiling without dropping owed debt."""
+    if len(outcomes) <= 2:
+        return outcomes
+    kept: dict[str, Any] = {}
+    for target in (
+        *(t for t, row in outcomes.items() if row.get("state") == "owed"),
+        own_agent_id,
+        *targets,
+        *outcomes.keys(),
+    ):
+        if target in outcomes and target not in kept:
+            kept[target] = outcomes[target]
+            if len(kept) == 2 and all(
+                row.get("state") != "owed" or key in kept for key, row in outcomes.items()
+            ):
+                break
+    return kept
+
+
+def _apply_refused_outcomes(
+    current: dict[str, Any],
+    targets: list[str],
+    settled_outcomes: dict[str, dict[str, Any]],
+) -> bool:
+    archive = dict(current["leafArchive"])
+    outcomes = dict(archive.get("outcomes", {}))
+    for target, outcome in settled_outcomes.items():
+        if outcomes.get(target, {}).get("state") != "archived":
+            outcomes[target] = {**outcome, "at": _now_iso()}
+    own_owed = any(outcomes[target]["state"] == "owed" for target in targets)
+    if not own_owed:
+        current["hostAgentExists"] = any(
+            outcomes[target]["state"] == "archived" for target in targets
+        )
+    outcomes = _compact_refused_outcomes(outcomes, str(current["agentId"]), targets)
+    archive.update(outcomes=outcomes, startRefused=True)
+    current["leafArchive"] = archive
+    # Keep the saved call for a same-ID reconciliation of archive uncertainty, never creation.
+    current.update(
+        status="unknown" if own_owed else "rejected",
+        detail="The leaf is closing; this prepared start is refused. "
+        + ("Its agent archive remains owed." if own_owed else "Its agent is archived or gone."),
+        canRevive=False,
+        updatedAt=_now_iso(),
+    )
+    if not own_owed:
+        current.pop("replayRequest", None)
+        current.pop(PENDING_RETRY_AGENT_ID, None)
+        current.pop(PENDING_RETRY, None)
+    head = current.get("pendingArchiveAgentId")
+    owed = [target for target, row in outcomes.items() if row.get("state") == "owed"]
+    if owed:
+        current["pendingArchiveAgentId"] = head if head in owed else owed[0]
+    else:
+        current.pop("pendingArchiveAgentId", None)
+    return own_owed
+
+
 def refuse_retired_start(
     config: McpRuntimeConfig,
     path: Path,
@@ -177,53 +266,24 @@ def refuse_retired_start(
         archive = dict(current["leafArchive"])
         pending = (
             archive.get("creationPending") is True
-            and (current.get("leafCreateEntered") is True or current.get("heldOpenPending") is True)
+            and (
+                current.get("leafCreateEntered") is True
+                or current.get("heldOpenPending") is True
+                or isinstance(current.get(PENDING_RETRY_AGENT_ID), str)
+            )
             and not creation_returned
         )
         archive.update(startRefused=True, creationPending=pending)
         current["leafArchive"] = archive
         _write_receipt(path, current, archive_update=True)
         saved_outcomes = dict(archive.get("outcomes", {}))
-    targets = [current["agentId"]]
-    if (
-        isinstance(retried_agent_id, str)
-        and retried_agent_id
-        and retried_agent_id != current["agentId"]
-    ):
-        targets.append(retried_agent_id)
+    targets = _refusal_targets(current, retried_agent_id)
     settled_outcomes = _settle_refused_targets(
         config, current, saved_outcomes, targets, pending=pending
     )
     with exclusive_file_lock(path, "role execution receipt"):
         current = _same_request_receipt(path, receipt)
-        archive = dict(current["leafArchive"])
-        outcomes = dict(archive.get("outcomes", {}))
-        for target, outcome in settled_outcomes.items():
-            if outcomes.get(target, {}).get("state") != "archived":
-                outcomes[target] = {**outcome, "at": _now_iso()}
-        archive.update(outcomes=outcomes, startRefused=True)
-        current["leafArchive"] = archive
-        own_owed = any(outcomes[target]["state"] == "owed" for target in targets)
-        if not own_owed:
-            current["hostAgentExists"] = any(
-                outcomes[target]["state"] == "archived" for target in targets
-            )
-        # Keep the saved call for a same-ID reconciliation of archive uncertainty, never creation.
-        current.update(
-            status="unknown" if own_owed else "rejected",
-            detail="The leaf is closing; this prepared start is refused. "
-            + ("Its agent archive remains owed." if own_owed else "Its agent is archived or gone."),
-            canRevive=False,
-            updatedAt=_now_iso(),
-        )
-        if not own_owed:
-            current.pop("replayRequest", None)
-        head = current.get("pendingArchiveAgentId")
-        owed = [target for target, row in outcomes.items() if row.get("state") == "owed"]
-        if owed:
-            current["pendingArchiveAgentId"] = head if head in owed else owed[0]
-        else:
-            current.pop("pendingArchiveAgentId", None)
+        own_owed = _apply_refused_outcomes(current, targets, settled_outcomes)
         _write_receipt(path, current, archive_update=True)
         if not own_owed:
             return settle_retirement(path, current, _TASK_FINISHED_RETIREMENT).receipt
@@ -285,7 +345,7 @@ class ArchiveAttempt:
         targets, outcomes = recorded
         for agent_id in targets:
             state = outcomes.get(agent_id, {}).get("state")
-            pending_creation = agent_id == receipt["agentId"] and _pending_creation(receipt)
+            pending_creation = _target_pending_creation(receipt, agent_id)
             if (
                 state == "archived"
                 or (state == "gone" and not pending_creation)
@@ -295,6 +355,7 @@ class ArchiveAttempt:
             if (
                 state == "owed"
                 or agent_id == receipt.get("pendingArchiveAgentId")
+                or agent_id == receipt.get(PENDING_RETRY_AGENT_ID)
                 or _leaf_is_closing(receipt)
                 or pending_creation
             ):
@@ -318,6 +379,75 @@ class ArchiveAttempt:
             outcome = {"state": "owed", "reason": reason}
         self.report["owed"].append({**self._target_row(path, receipt, agent_id), **outcome})
 
+    def _optional_target_uuid(
+        self, path: Path, receipt: dict[str, Any], key: str, reason: str
+    ) -> tuple[bool, str | None]:
+        raw = receipt.get(key)
+        parsed = _uuid(raw)
+        if raw is not None and parsed is None:
+            self.report["leftAlone"].append({"recordPath": str(path), "reason": reason})
+            return False, None
+        return True, parsed
+
+    def _validate_saved_outcomes(
+        self, path: Path, saved: Any, targets: list[str], max_targets: int
+    ) -> dict[str, Any] | None:
+        if (
+            not isinstance(saved, dict)
+            or len(saved) > max_targets
+            or any(not isinstance(value, dict) for value in saved.values())
+        ):
+            self.report["leftAlone"].append(
+                {"recordPath": str(path), "reason": "The archive settlement record is malformed."}
+            )
+            return None
+        if (
+            any(_uuid(agent_id) is None for agent_id in saved)
+            or len(set(targets) | set(saved)) > max_targets
+        ):
+            self.report["leftAlone"].append(
+                {
+                    "recordPath": str(path),
+                    "reason": "The receipt has conflicting archive targets; only its own agent and one predecessor may be named.",
+                }
+            )
+            return None
+        return dict(saved)
+
+    def _extract_receipt_targets(
+        self, path: Path, receipt: dict[str, Any]
+    ) -> tuple[list[str], int] | None:
+        own = _uuid(receipt.get("agentId"))
+        if own is None:
+            self.report["leftAlone"].append(
+                {"recordPath": str(path), "reason": "The launch record has no minted agent ID."}
+            )
+            return None
+        ok_pending, pending = self._optional_target_uuid(
+            path, receipt, "pendingArchiveAgentId", "The pending archive ID is not a minted UUID."
+        )
+        ok_retry, retry = (
+            self._optional_target_uuid(
+                path, receipt, PENDING_RETRY_AGENT_ID, "The pending retry ID is not a minted UUID."
+            )
+            if ok_pending
+            else (False, None)
+        )
+        if not ok_pending or not ok_retry:
+            return None
+        targets = [pending, own] if pending and pending != own else [own]
+        if retry and retry not in targets:
+            targets.append(retry)
+        if len(targets) > 2:
+            self.report["leftAlone"].append(
+                {
+                    "recordPath": str(path),
+                    "reason": "The receipt has conflicting archive targets; only its own agent and one predecessor may be named.",
+                }
+            )
+            return None
+        return targets, 2
+
     def _recorded_targets(
         self, path: Path, receipt: dict[str, Any]
     ) -> tuple[list[str], dict[str, Any]] | None:
@@ -330,42 +460,17 @@ class ArchiveAttempt:
                     "reason": "The launch selection conflicts with its task-scoped reader binding.",
                 }
             )
-            return
-        own = _uuid(receipt.get("agentId"))
-        if own is None:
-            self.report["leftAlone"].append(
-                {"recordPath": str(path), "reason": "The launch record has no minted agent ID."}
-            )
-            return
-        pending_raw = receipt.get("pendingArchiveAgentId")
-        pending = _uuid(pending_raw)
-        if pending_raw is not None and pending is None:
-            self.report["leftAlone"].append(
-                {"recordPath": str(path), "reason": "The pending archive ID is not a minted UUID."}
-            )
-            return
-        targets = [pending, own] if pending and pending != own else [own]
+            return None
+        extracted = self._extract_receipt_targets(path, receipt)
+        if extracted is None:
+            return None
+        targets, max_targets = extracted
         archive = receipt.get("leafArchive")
         saved = archive.get("outcomes", {}) if isinstance(archive, dict) else {}
-        if (
-            not isinstance(saved, dict)
-            or len(saved) > 2
-            or any(not isinstance(value, dict) for value in saved.values())
-        ):
-            self.report["leftAlone"].append(
-                {"recordPath": str(path), "reason": "The archive settlement record is malformed."}
-            )
-            return
-        if any(_uuid(agent_id) is None for agent_id in saved) or len(set(targets) | set(saved)) > 2:
-            self.report["leftAlone"].append(
-                {
-                    "recordPath": str(path),
-                    "reason": "The receipt has conflicting archive targets; only its own agent and one predecessor may be named.",
-                }
-            )
-            return
-        outcomes = dict(saved)
-        targets.extend(agent_id for agent_id in saved if agent_id not in targets)
+        outcomes = self._validate_saved_outcomes(path, saved, targets, max_targets)
+        if outcomes is None:
+            return None
+        targets.extend(agent_id for agent_id in outcomes if agent_id not in targets)
         return targets, outcomes
 
     @staticmethod
@@ -382,7 +487,7 @@ class ArchiveAttempt:
     ) -> str | None:
         row = self._target_row(path, receipt, agent_id)
         prior = outcomes.get(agent_id, {})
-        pending_creation = agent_id == receipt["agentId"] and _pending_creation(receipt)
+        pending_creation = _target_pending_creation(receipt, agent_id)
         if prior.get("state") == "archived" or (
             prior.get("state") == "gone" and not pending_creation
         ):
@@ -529,6 +634,23 @@ class ArchiveAttempt:
 class LeafAgentArchive:
     config: McpRuntimeConfig
 
+    def _reconcile_migrations(
+        self,
+        records: list[tuple[Path, dict[str, Any], dict[str, str]]],
+        known: set[str],
+        report: dict[str, Any],
+    ) -> list[tuple[Path, dict[str, Any], dict[str, str]]]:
+        for path, receipt, _selection in records:
+            if not has_pending_migration(receipt):
+                continue
+            try:
+                preview = preview_held_store_migration(held_seat_ref(path, receipt))
+                if preview is not None:
+                    known.add(preview[0])
+            except (OSError, ValueError, HTTPException) as error:
+                _record_blocker(report, path, error, receipt.get("agentId"))
+        return records
+
     def archive(
         self,
         contract: WorktreeContract,
@@ -544,6 +666,7 @@ class LeafAgentArchive:
 
         records = list(self._records(contract, task_ref, report))
         known = {str(receipt.get("agentId")) for _, receipt, _ in records}
+        records = self._reconcile_migrations(records, known, report)
         _check_unowned_stores(contract.worktree_group, known, report)
         if check_census is not None:
             check_census()
@@ -654,10 +777,10 @@ def _check_unowned_stores(group: Path, known: set[str], report: dict[str, Any]) 
         return
     for path in sorted(folder.glob("*.json")):
         agent_id = _uuid(path.stem)
-        if agent_id is None or agent_id in known or path.is_symlink():
+        if agent_id is None or agent_id in known:
             continue
         try:
-            if not path.is_file():
+            if path.is_symlink() or not path.is_file():
                 raise AuthorityError("The unowned held-message path is not a regular file.")
             store = _read_store_file(path, agent_id)
             if store["messages"] or store.get("pendingLines") or store.get("deliveryClaim"):

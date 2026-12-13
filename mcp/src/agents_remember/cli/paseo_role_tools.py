@@ -30,7 +30,6 @@ import logging
 import uuid
 from collections.abc import Mapping
 from contextlib import suppress
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -80,22 +79,26 @@ from agents_remember.cli.provider_limit_drain import provider_limit_hold
 from agents_remember.cli.role_activity import resume_role_agent
 from agents_remember.cli.role_deferred_held import (
     is_deferred_held_receipt,
-    opened_held_seat_answer,
+)
+from agents_remember.cli.role_held_answers import (
+    _MessageSend,
+    answer_post_drain_hold,
+    held_readback,
+    held_refusal,
+    name_replacement,
 )
 from agents_remember.cli.role_held_messages import (
     MAX_HELD_PER_RECIPIENT,
     HeldMessage,
     HeldMessageCommitted,
     HeldStoreFull,
-    _read_store_counts,
-    apply_drain_to_receipt,
     delivery_record,
     drain_held,
     message_send,
-    sender_terminal_lines,
     waiting_total,
     withdraw_message,
 )
+from agents_remember.cli.role_held_migration import has_pending_migration
 from agents_remember.cli.role_held_store import (
     HeldSeatClosed,
     HeldSeatRef,
@@ -168,25 +171,9 @@ logger = logging.getLogger(__name__)
 # class the send below catches.
 
 
-@dataclass(frozen=True, slots=True)
-class _MessageSend:
-    """One message send: who sends what to whom, and what the sender takes along.
-
-    ``located`` is the recipient's receipt path, receipt and working folder, or None
-    when the recipient has no receipt with a store (then nothing can be held for it).
-    ``filed`` is the filed message's record (path, SHA-256, message id, folder, the
-    recipient's role and task, the text limit), or None when the message was held
-    before it could be filed.
-    """
-
-    config: McpRuntimeConfig
-    call: RoleMessageCall
-    sender: StartingAgent
-    recipient: _Recipient
-    located: tuple[Path, dict[str, Any], str] | None
-    withdrawn: str | None
-    collection: dict[str, Any] | None
-    filed: dict[str, Any] | None = None
+_held_refusal = held_refusal
+_name_replacement = name_replacement
+_held_readback = held_readback
 
 
 # ---------------------------------------------------------------------------------------------
@@ -419,7 +406,9 @@ def _deliver_or_hold(send: _MessageSend) -> dict[str, Any]:
         )
     if located is not None and located[1].get("status") == "held":
         return _hold_for_seat(send, reason="held-seat-unopened")
-    if located is not None and waiting_total(located[2], send.recipient.agent_id) > 0:
+    if located is not None and (
+        has_pending_migration(located[1]) or waiting_total(located[2], send.recipient.agent_id) > 0
+    ):
         # Nothing overtakes (MIK-R100 rule 4b): while anything is held for the
         # recipient, a further message is held behind it, even when the host
         # could take it at that moment.
@@ -449,22 +438,6 @@ def _deliver_or_hold(send: _MessageSend) -> dict[str, Any]:
                 attempted_message_id=_filed_message_id(send),
             )
         raise
-
-
-def _name_replacement(result: dict[str, Any], taken: str | None) -> None:
-    """Name a replaced running turn plainly, the gap v2 rule 2 states in its text.
-
-    A provider known to steer may still have its turn replaced at that moment, and a turn may
-    begin between the read and the send. The delivery is real either way, and the answer says
-    so rather than reporting a delivery that hides what happened to the turn.
-    """
-
-    if taken == "replaced":
-        result["taken"] = "replaced"
-        result["warning"] = (
-            "The Paseo runtime replaced the recipient's running turn to take the message: the "
-            "message is delivered, and that turn did not continue because it was cancelled."
-        )
 
 
 def _host_reports_a_turn(config: McpRuntimeConfig, agent_id: str) -> bool:
@@ -568,228 +541,9 @@ def _hold_for_seat(  # noqa: PLR0913 -- each fact of the wait rides the take, pe
         drain = drain_held(send.config, path, _receipt)
     except Exception as error:
         drain = {"outcome": "drain-failed", "detail": str(error)}
-    outcome = str(drain.get("outcome") or "")
-    progress = _answer_finished_hold(send, taken, drain, ref)
-    if progress is not None:
-        return progress
-    drain_permission = drain.get("permission")
-    final_reason = (
-        reason if outcome in {"still-held", "drain-failed", "nothing-waiting"} else outcome
+    return answer_post_drain_hold(
+        send, taken, drain, ref, reason=reason, permission=permission, detail=detail
     )
-    if final_reason == "permission-pending" and reason == "permission-pending":
-        # Rule 4a names the permission as the refused send named it: the send met the
-        # prompt first, so its naming (or "not supplied") stands over the drain's.
-        final_permission = permission
-    else:
-        final_permission = drain_permission if isinstance(drain_permission, str) else permission
-    return _held_answer(
-        send,
-        taken,
-        reason=final_reason,
-        permission=final_permission,
-        detail=str(drain.get("detail") or "") or detail,
-    )
-
-
-def _answer_finished_hold(
-    send: _MessageSend, taken: dict[str, Any], drain: dict[str, Any], ref: HeldSeatRef
-) -> dict[str, Any] | None:
-    outcome = drain.get("outcome")
-    apply_drain_to_receipt(ref.receipt_path, drain, expected=ref)
-    if outcome in {"delivered", "opened"}:
-        return _held_then_delivered(send, taken, drain)
-    if outcome == "partially-delivered":
-        return _held_partial_progress(send, taken, drain)
-    if outcome in {"recipient-gone", "recipient-archived"}:
-        raise _archived(send.recipient.agent_id)
-    if outcome == "recipient-generation-closed":
-        raise HeldSeatClosed(ref.agent_id, "generation-changed")
-    if outcome == "permission-pending" and send.call.wait:
-        return _held_wait_permission(send, drain)
-    return None
-
-
-def _trigger_delivery(drain: dict[str, Any], taken: dict[str, Any]) -> dict[str, Any]:
-    """The split part carrying the triggering message; the last part as fallback."""
-
-    deliveries = [
-        delivery for delivery in drain.get("deliveries", []) if isinstance(delivery, dict)
-    ]
-    mine = taken.get("heldMessageId")
-    for delivery in deliveries:
-        if mine in (delivery.get("ids") or []):
-            return delivery
-    return deliveries[-1] if deliveries else {}
-
-
-def _held_partial_progress(
-    send: _MessageSend, taken: dict[str, Any], drain: dict[str, Any]
-) -> dict[str, Any]:
-    """The held answer when only some waiting messages fit the host's admission.
-
-    The delivered parts are recorded; the rest stay held with fresh counts, and
-    nothing has to be sent again.
-    """
-
-    located = send.located
-    assert located is not None, "held for a recipient without a store"
-    mine, total = _read_store_counts(located[2], send.recipient.agent_id, send.sender.agent_id)
-    fresh = {**taken, "waitingMine": mine, "waitingTotal": total}
-    permission = drain.get("permission")
-    return _held_answer(
-        send,
-        fresh,
-        reason="still-held",
-        permission=permission if isinstance(permission, str) else None,
-        detail=str(drain.get("detail") or ""),
-    )
-
-
-def _held_then_delivered(
-    send: _MessageSend, taken: dict[str, Any], drain: dict[str, Any]
-) -> dict[str, Any]:
-    """The answer when a drain delivered everything held, this message with it."""
-
-    line = sender_line(send.sender)
-    taken_word: Any = None
-    turn_id: Any = None
-    message_id: Any = None
-    result: dict[str, Any]
-    if drain.get("outcome") == "opened":
-        result = opened_held_seat_answer(drain, send.recipient.agent_id, line)
-    else:
-        delivery = _trigger_delivery(drain, taken)
-        taken_word = delivery.get("taken")
-        turn_id = delivery.get("turnId")
-        message_id = delivery.get("messageId")
-        result = {
-            "ok": True,
-            "status": "accepted",
-            "detail": str(
-                drain.get("detail") or "The held messages were delivered in one delivery."
-            ),
-            "recipientAgentId": send.recipient.agent_id,
-            "senderLine": line,
-            "taken": "steered" if taken_word == "steered" else "started",
-        }
-        _name_replacement(result, taken_word)
-    if send.collection is not None:
-        result["reportCollection"] = send.collection
-    if send.withdrawn is not None:
-        result["withdrawnHeldMessageId"] = send.withdrawn
-    if send.call.wait and drain.get("outcome") == "delivered" and isinstance(message_id, str):
-        result.update(
-            wait_for_turn(
-                send.config,
-                SentMessage(
-                    send.recipient.agent_id,
-                    message_id,
-                    turn_id if isinstance(turn_id, str) else None,
-                    steered=taken_word == "steered",
-                ),
-                min(max(1, send.call.timeout_seconds), MAX_WAIT_SECONDS),
-            )
-        )
-    return result
-
-
-def _held_wait_permission(send: _MessageSend, drain: dict[str, Any]) -> dict[str, Any]:
-    """A wait on a held message answers permission-pending as today (rule 4a)."""
-
-    name = drain.get("permission")
-    permission = name if isinstance(name, str) and name else "a tool"
-    result: dict[str, Any] = {
-        "ok": True,
-        "status": "permission-pending",
-        "detail": (
-            f"Agent {send.recipient.agent_id} waits for a permission decision: {permission}. "
-            "The message stays held and is delivered when the prompt is answered; "
-            "the reply is read later."
-        ),
-        "recipientAgentId": send.recipient.agent_id,
-        "senderLine": sender_line(send.sender),
-        "permission": permission,
-    }
-    if send.collection is not None:
-        result["reportCollection"] = send.collection
-    if send.withdrawn is not None:
-        result["withdrawnHeldMessageId"] = send.withdrawn
-    located = send.located
-    assert located is not None, "held for a recipient without a store"
-    result.update(_held_readback(located[0], send.sender.agent_id))
-    return result
-
-
-def _held_answer(
-    send: _MessageSend,
-    taken: dict[str, Any],
-    *,
-    reason: str,
-    permission: str | None,
-    detail: str,
-) -> dict[str, Any]:
-    """The held answer: what waits, why, and what the sender has waiting (rules 4a/4b)."""
-
-    why = {
-        "held-seat-unopened": "the seat is held and takes its first turn with its first message",
-        "held-behind-waiting": "earlier messages still wait for the recipient",
-        "start-unfinished": "the recipient's start has not finished",
-        "permission-pending": "the recipient waits for a permission decision",
-        "recipient-in-turn": "the recipient is in a turn the host cannot write into",
-        "host-unreachable": "the Paseo runtime did not answer; the message is held, not lost",
-        PROVIDER_LIMIT_REASON: "the recipient's provider usage limit holds it",
-    }.get(reason, detail or reason)
-    if reason == "permission-pending":
-        # Rule 4a names the permission as the host names it, or "not supplied":
-        # the reading's fallback word for an unnamed prompt counts as unnamed.
-        if permission and permission != "a tool":
-            why = f"the recipient waits for a permission decision ({permission})"
-        else:
-            why = "the recipient waits for a permission decision (not supplied)"
-            permission = None
-    result: dict[str, Any] = {
-        "ok": True,
-        "status": "held",
-        "detail": (
-            f"The message is held for agent {send.recipient.agent_id}: {why}. It is delivered "
-            "when the recipient can be written to, in the order it was taken; nothing has "
-            "to be sent again." + (f" The last delivery attempt said: {detail}" if detail else "")
-        ),
-        "recipientAgentId": send.recipient.agent_id,
-        "senderLine": sender_line(send.sender),
-        "heldReason": reason,
-        "heldMessageId": taken.get("heldMessageId"),
-        "waitingMine": taken.get("waitingMine"),
-        "waitingTotal": taken.get("waitingTotal"),
-    }
-    if send.filed is not None:
-        result["messageFile"] = send.filed["path"]
-        result["messageFileSha256"] = send.filed["sha256"]
-    if permission:
-        result["permission"] = permission
-    else:
-        result["permission"] = None
-    if reason == PROVIDER_LIMIT_REASON:
-        # MIK-R190 rule 9: the answer repeats the reset time the waiting row carries --
-        # the row was written by this take, so the answer and the store agree. A later
-        # limit-file read only adds the sentence explaining it.
-        limit = provider_limit_hold(send.config, send.recipient.agent_id)
-        result["limitedUntil"] = taken.get("limitedUntil") or (
-            limit["limitedUntil"] if limit is not None else None
-        )
-        if limit is not None:
-            result["detail"] = f"{result['detail']} {limit['detail']}"
-    if send.withdrawn is not None:
-        result["withdrawnHeldMessageId"] = send.withdrawn
-    if send.collection is not None:
-        result["reportCollection"] = send.collection
-    located = send.located
-    assert located is not None, "held for a recipient without a store"
-    result.update(_held_readback(located[0], send.sender.agent_id))
-    # waitingMine/Total from the take stay authoritative over a recount race.
-    result["waitingMine"] = taken.get("waitingMine")
-    result["waitingTotal"] = taken.get("waitingTotal")
-    return result
 
 
 def _refusal_answer(
@@ -805,7 +559,11 @@ def _refusal_answer(
         result["nextAction"] = with_refusal_reference(
             result["nextAction"], "role-message-recipient-archived"
         )
-    if sender is not None and refused.refusal in {"recipient-archived", "recipient-not-found"}:
+    if sender is not None and refused.refusal in {
+        "recipient-archived",
+        "recipient-not-found",
+        "seat-lost",
+    }:
         result.update(_held_readback(_refusal_receipt_path(config, call, refused), sender.agent_id))
     return result
 
@@ -844,36 +602,6 @@ def _refusal_receipt_path(
     except (ValidationError, ValueError, HTTPException):
         return None
     return path if path.is_file() else None
-
-
-def _held_readback(path: Path | None, sender_agent_id: str) -> dict[str, Any]:
-    """What a sender reads about its held messages: its waiting ends and terminal lines.
-
-    Empty readback adds no key: an ordinary delivery answers exactly as it did.
-    """
-
-    if path is None:
-        return {}
-    try:
-        current = _read_receipt(path)
-    except HTTPException:
-        return {}
-    if current is None:
-        return {}
-    recent = sender_terminal_lines(current, sender_agent_id)
-    return {"recentTerminal": recent} if recent else {}
-
-
-def _held_refusal(error: HeldSeatClosed) -> _Refused:
-    return _Refused(
-        "recipient-archived",
-        str(error),
-        with_refusal_reference(
-            "Address the current role execution.",
-            "role-message-recipient-archived",
-        ),
-        recipientAgentId=error.agent_id,
-    )
 
 
 def _note_waiting(ref: HeldSeatRef, total: int) -> None:
