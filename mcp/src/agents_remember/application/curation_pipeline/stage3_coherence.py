@@ -30,9 +30,10 @@ _VALID_CURATOR_DISPOSITIONS = frozenset(CURATOR_DISPOSITIONS)
 class _CoherenceEnv:
     changed_mem: list[str]
     summaries: dict[str, Any]
+    attempt_round: int = 1
 
 
-def _run_coherence(ctx: _Stage3Context) -> None:
+def _run_coherence(ctx: _Stage3Context, *, attempt_round: int = 1) -> None:
     prep = ctx.bridge.curator_coherence(
         {"action": "prepare", "contract_path": str(ctx.cfg.contract_path)}
     )
@@ -47,6 +48,7 @@ def _run_coherence(ctx: _Stage3Context) -> None:
                 k: v.get("disposition") for k, v in ctx.stage2.invariant_outcomes.items()
             },
         },
+        attempt_round=attempt_round,
     )
     judgments = _judge_coherence_batches(ctx, candidates, coh)
     ctx.result.coherence_judgments = len(judgments)
@@ -244,11 +246,18 @@ def _publish_coherence(
     judgments: list[dict[str, Any]],
     binding: str,
 ) -> dict[str, Any]:
+    attempt_round = coh.attempt_round
+    first_attempt = (
+        "curated-attempt-1" if attempt_round <= 1 else f"curated-attempt-r{attempt_round}"
+    )
+    retry_attempt = (
+        "curated-attempt-2" if attempt_round <= 1 else f"curated-attempt-r{attempt_round}-retry"
+    )
     req = {
         "action": "publish",
         "contract_path": str(ctx.cfg.contract_path),
         "semantic_requirement_revision": f"{ctx.stage0.leaf_id}@v1",
-        "delivery_attempt": "curated-attempt-1",
+        "delivery_attempt": first_attempt,
         "expected_prepared_binding_digest": binding,
         "judgments": judgments,
     }
@@ -257,7 +266,7 @@ def _publish_coherence(
         return reply
     repaired = _repair_publish_refusal(ctx, coh, candidates, judgments, reply)
     retry = ctx.bridge.curator_coherence(
-        {**req, "delivery_attempt": "curated-attempt-2", "judgments": repaired}
+        {**req, "delivery_attempt": retry_attempt, "judgments": repaired}
     )
     if not retry.get("ok"):
         raise HarnessAbort(

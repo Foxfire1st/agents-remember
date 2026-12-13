@@ -78,6 +78,18 @@ def _validate_assigned_membership(tid: str, ans: Mapping[str, Any]) -> str | Non
             f"assigned entry {tid!r} requires a family record in records[] adding {tid!r} "
             "to fields.members"
         )
+    if any(
+        isinstance(r, Mapping)
+        and str(r.get("kind") or "").lower() == "family"
+        and isinstance(r.get("fields"), Mapping)
+        and bool(str(r["fields"].get("guarantee") or "").strip())
+        for r in (ans.get("records") or ())
+    ):
+        return (
+            f"assigned entry {tid!r} must only append {tid!r} to FAM-*.fields.members; "
+            "put any fields.guarantee rewrite on the FAM-* item itself with "
+            "disposition='changed' (MIK-R06 rule 3)"
+        )
     return None
 
 
@@ -184,6 +196,16 @@ def _family_effect(ans: Mapping[str, Any], raw_row: Any) -> str:
     return str(ans.get("effect") or "").strip()
 
 
+def _family_record_changes_guarantee(records: Any, tid: str) -> bool:
+    return any(
+        isinstance(r, Mapping)
+        and str(r.get("id") or "").strip() == tid
+        and isinstance(r.get("fields"), Mapping)
+        and bool(str(r["fields"].get("guarantee") or "").strip())
+        for r in (records or ())
+    )
+
+
 def _validate_family_reply(item: Mapping[str, Any], ans: Mapping[str, Any]) -> str | None:
     tid = str(item.get("id") or "").strip()
     if not tid:
@@ -193,6 +215,12 @@ def _validate_family_reply(item: Mapping[str, Any], ans: Mapping[str, Any]) -> s
         return _validate_membership_reply(tid, disp, ans)
     if disp not in _VALID_FAMILY_ROW_DISPS:
         return f"invalid family disposition {disp!r}; expected one of {sorted(_VALID_FAMILY_ROW_DISPS)}"
+    if disp == "assigned" and _family_record_changes_guarantee(ans.get("records"), tid):
+        return (
+            f"family {tid!r} updates fields.guarantee in records[], so disposition must be "
+            f"'changed' with an admitted 'effect' in {sorted(_VALID_FAMILY_EFFECTS)} "
+            "(MIK-R06 rule 3), not 'assigned'"
+        )
     raw_row = ans.get("history_row")
     if not isinstance(raw_row, Mapping):
         return f"family {tid!r} requires a non-null object history_row"

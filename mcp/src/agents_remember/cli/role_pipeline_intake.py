@@ -14,7 +14,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any
 
 from fastapi import HTTPException
@@ -27,7 +26,6 @@ from agents_remember.application.task_docs.task_doc_route_review import (
 from agents_remember.canvas.explainer_binding import EXPLAINER_BINDING_ENV
 from agents_remember.cli.role_pipeline_seat import (
     GUIDED_PIPELINE_EXECUTION_KIND,
-    is_guided_pipeline_receipt,
     spawn_pipeline_execution,
 )
 from agents_remember.kernel.file_lock import exclusive_file_lock
@@ -36,7 +34,6 @@ from agents_remember.models.role_agents import RoleMessageCall
 from agents_remember.models.role_launcher import RoleSelection
 from agents_remember.models.task_document_ref import TaskDocumentRef
 from agents_remember.tasks.document_refs import TaskDocumentTopology
-from agents_remember.worktrees.modules.git import worktree_candidate_tree
 from agents_remember.worktrees.worktree_contract import WorktreeContract, load_contract
 
 INTAKE_REVIEWER_CHECKED = "reviewer-checked"
@@ -209,13 +206,27 @@ def _extract_verdict_tokens(text: str) -> list[str]:
     return tokens
 
 
+_ROUND_SECTION_HEADING_RE = re.compile(r"^#{1,3}\s+.*\bround\s+\d+\b", re.IGNORECASE)
+
+
+def _latest_round_section(text: str) -> str:
+    """Return the latest explicit ``Round N`` section of a cumulative verdict file, else full text."""
+    lines = text.splitlines()
+    starts = [
+        idx for idx, line in enumerate(lines) if _ROUND_SECTION_HEADING_RE.match(line.strip())
+    ]
+    if len(starts) <= 1:
+        return text
+    return "\n".join(lines[starts[-1] :])
+
+
 def verdict_file_declares_pass(path: Path) -> bool:
-    """Return True only when authoritative verdict declaration lines explicitly declare PASS."""
+    """Return True only when the latest round section explicitly declares PASS (no same-round BLOCK)."""
     try:
         text = path.read_text(encoding="utf-8")
     except OSError:
         return False
-    tokens = _extract_verdict_tokens(text)
+    tokens = _extract_verdict_tokens(_latest_round_section(text))
     if not tokens:
         return False
     return all(token.startswith("PASS") for token in tokens)
@@ -888,89 +899,12 @@ def _pending_delivery(
     }
 
 
-def _require_completed_reviewer_sender(
-    config: McpRuntimeConfig,
-    sender: Any,
-    recipient_receipt: dict[str, Any],
-) -> tuple[str, str, TaskDocumentRef]:
-    from agents_remember.cli.role_message_delivery import _Refused  # noqa: PLC0415
-
-    status = str(recipient_receipt.get("status") or "")
-    agent_id = str(recipient_receipt.get("agentId") or "")
-    if status != "completed":
-        raise _Refused(
-            "recipient-busy" if status in {"starting", "running"} else "scope-check-failed",
-            f"Guided-pipeline Curator {agent_id} is {status!r} and does not accept free-text messages.",
-            "Wait for completion or inspect the canonical summary report via Result.",
-            recipientAgentId=agent_id,
-        )
-    selection = recipient_receipt.get("selection")
-    if not isinstance(selection, Mapping) or not isinstance(selection.get("taskDocumentRef"), dict):
-        raise _Refused(
-            "scope-check-failed",
-            "Guided-pipeline Curator receipt lacks a leaf taskDocumentRef.",
-            "Inspect the receipt before retrying.",
-            recipientAgentId=agent_id,
-        )
-    reviewer_pair = live_leaf_seat_receipt(config, selection, "reviewer")
-    reviewer_id = _receipt_holder_id(reviewer_pair[1]) if reviewer_pair else None
-    sender_id = getattr(sender, "agent_id", None)
-    if reviewer_id is None or sender_id != reviewer_id:
-        raise _Refused(
-            "scope-check-failed",
-            "Only the leaf's current live Reviewer may deliver a canonical memory PASS notice "
-            "to a completed guided-pipeline Curator.",
-            "Have the leaf Reviewer record canonical memoryReviewState and send the PASS notice.",
-            recipientAgentId=agent_id,
-        )
-    return agent_id, str(sender_id), TaskDocumentRef.model_validate(selection["taskDocumentRef"])
-
-
 def _live_memory_tree_for_receipt(receipt: Mapping[str, Any]) -> str | None:
-    spec = receipt.get("pipelineLaunchSpec")
-    contract_path = spec.get("contractPath") if isinstance(spec, Mapping) else None
-    if not isinstance(contract_path, str) or not contract_path:
-        return None
-    try:
-        contract = load_contract(Path(contract_path))
-        if contract.memory_worktree is None or not contract.memory_worktree.is_dir():
-            return None
-        with TemporaryDirectory(prefix="ar-mem-pass-tree-") as tmp:
-            return worktree_candidate_tree(contract.memory_worktree, Path(tmp) / "idx")
-    except Exception:
-        return None
+    from agents_remember.cli.role_pipeline_repair import (  # noqa: PLC0415
+        _live_memory_tree_for_receipt as _impl,
+    )
 
-
-def _verify_memory_verdict_ref(
-    recipient_receipt: Mapping[str, Any],
-    latest: Any,
-    task_dir: Path,
-    agent_id: str,
-) -> None:
-    from agents_remember.cli.role_message_delivery import _Refused  # noqa: PLC0415
-
-    verdict_ref = getattr(latest, "verdictRef", None)
-    if not isinstance(verdict_ref, str) or not verdict_ref.strip():
-        raise _Refused(
-            "scope-check-failed",
-            "Canonical memoryReviewState lacks a usable verdictRef.",
-            "Record verdictRef with task_doc(record_review) before notifying Curator.",
-            recipientAgentId=agent_id,
-        )
-    spec = recipient_receipt.get("pipelineLaunchSpec")
-    contract_raw = spec.get("contractPath") if isinstance(spec, Mapping) else None
-    if isinstance(contract_raw, str) and contract_raw:
-        verdict_file = resolve_verdict_file(
-            verdict_ref, load_contract(Path(contract_raw)), task_dir
-        )
-        if verdict_file is None or not verdict_file_declares_pass(verdict_file):
-            raise _Refused(
-                "scope-check-failed",
-                f"Canonical memoryReviewState verdictRef {verdict_ref!r} is missing or does not "
-                "declare PASS.",
-                "Publish an explicit PASS memory review verdict file before notifying Curator.",
-                recipientAgentId=agent_id,
-            )
+    return _impl(receipt)
 
 
 def _verify_memory_tree_match(
@@ -978,27 +912,11 @@ def _verify_memory_tree_match(
     latest: Any,
     agent_id: str,
 ) -> None:
-    from agents_remember.cli.role_message_delivery import _Refused  # noqa: PLC0415
+    from agents_remember.cli.role_pipeline_repair import (  # noqa: PLC0415
+        _verify_memory_tree_match as _impl,
+    )
 
-    outcome = recipient_receipt.get("pipelineOutcome")
-    expected_tree = outcome.get("memoryTree") if isinstance(outcome, Mapping) else None
-    if not expected_tree or expected_tree == "unreadable" or latest.memoryTree != expected_tree:
-        raise _Refused(
-            "scope-check-failed",
-            f"Canonical memoryReviewState tree ({latest.memoryTree!r}) does not match the "
-            f"Curator candidate memory tree ({expected_tree!r}); stale PASS refused.",
-            "Record memory review against the exact candidate memory tree SHA.",
-            recipientAgentId=agent_id,
-        )
-    live_tree = _live_memory_tree_for_receipt(recipient_receipt)
-    if not live_tree or live_tree != expected_tree:
-        raise _Refused(
-            "scope-check-failed",
-            f"Live memory worktree ({live_tree!r}) could not be verified equal to the reviewed "
-            f"candidate tree ({expected_tree!r}); PASS refused.",
-            "Ensure the leaf memory worktree is readable and matches the reviewed candidate tree.",
-            recipientAgentId=agent_id,
-        )
+    _impl(recipient_receipt, latest, agent_id)
 
 
 def _verify_memory_pass_round(
@@ -1006,45 +924,11 @@ def _verify_memory_pass_round(
     sender: Any,
     recipient_receipt: dict[str, Any],
 ) -> tuple[str, str, Any, str]:
-    from agents_remember.cli.role_message_delivery import _Refused  # noqa: PLC0415
-
-    agent_id, sender_id, task_ref = _require_completed_reviewer_sender(
-        config, sender, recipient_receipt
+    from agents_remember.cli.role_pipeline_repair import (  # noqa: PLC0415
+        _verify_memory_pass_round as _impl,
     )
-    resolved = TaskDocumentTopology(Path(config.coordination_root)).resolve(task_ref)
-    mem_state = resolved.document.memoryReviewState
-    if mem_state is None or not mem_state.recordedRounds:
-        raise _Refused(
-            "scope-check-failed",
-            "Canonical memoryReviewState has no recorded memory review round.",
-            "Record the memory review verdict with task_doc(record_review) before notifying Curator.",
-            recipientAgentId=agent_id,
-        )
-    if mem_state.pending or mem_state.remainingFindingIds:
-        raise _Refused(
-            "scope-check-failed",
-            "Canonical memoryReviewState is pending or still has open findings; cannot acknowledge PASS.",
-            "Close the active memory review round before sending a PASS notice.",
-            recipientAgentId=agent_id,
-        )
-    latest = mem_state.recordedRounds[-1]
-    verdict = (latest.verdict or "").strip().lower()
-    if (
-        latest.kind != "memory"
-        or latest.findingsRemain is True
-        or verdict not in {"pass", "pass-with-notes"}
-    ):
-        raise _Refused(
-            "scope-check-failed",
-            f"Latest memory review round {latest.round} is not a clean PASS "
-            f"(verdict={latest.verdict!r}, findingsRemain={latest.findingsRemain}); "
-            "free-text or non-PASS messages are refused on this seat.",
-            "Record a canonical PASS or pass-with-notes memory review round, or replace the seat.",
-            recipientAgentId=agent_id,
-        )
-    _verify_memory_verdict_ref(recipient_receipt, latest, resolved.path.parent, agent_id)
-    _verify_memory_tree_match(recipient_receipt, latest, agent_id)
-    return agent_id, sender_id, latest, verdict
+
+    return _impl(config, sender, recipient_receipt)
 
 
 def handle_pipeline_role_message(
@@ -1056,104 +940,17 @@ def handle_pipeline_role_message(
 ) -> dict[str, Any]:
     """Handle ``role_message`` addressed to a non-held guided-pipeline Curator seat.
 
-    Refuses free-text or unauthorized messages before filing. Accepts a verified
-    Reviewer memory PASS matching canonical ``memoryReviewState`` (``pass`` or
-    ``pass-with-notes``) and the exact candidate memory tree SHA once, without claiming
-    ``closeout-ready`` (which stays strictly Reviewer-owned).
+    Delegates to :mod:`agents_remember.cli.role_pipeline_repair` so canonical
+    Reviewer memory BLOCK and PASS handling live together while keeping this
+    intake module compact.
     """
-    from agents_remember.cli.role_launch_receipts import (  # noqa: PLC0415
-        _leaf_is_closing,
-        _write_receipt,
+    from agents_remember.cli.role_pipeline_repair import (  # noqa: PLC0415
+        handle_pipeline_completed_message,
     )
-    from agents_remember.cli.role_message_delivery import _Refused  # noqa: PLC0415
 
-    if not is_guided_pipeline_receipt(recipient_receipt):
-        raise ValueError("handle_pipeline_role_message requires a guided-pipeline receipt")
-    agent_id, sender_id, latest, verdict = _verify_memory_pass_round(
-        config, sender, recipient_receipt
+    return handle_pipeline_completed_message(
+        config, call, sender, recipient_path, recipient_receipt
     )
-    expected_req = recipient_receipt.get("requestId")
-    with exclusive_file_lock(recipient_path, "role execution receipt"):
-        if not recipient_path.is_file():
-            from agents_remember.cli.paseo_role_recipients import _archived  # noqa: PLC0415
-
-            raise _archived(agent_id)
-        current = json.loads(recipient_path.read_text(encoding="utf-8"))
-        if (
-            current.get("requestId") != expected_req
-            or current.get("agentId") != agent_id
-            or _leaf_is_closing(current)
-            or isinstance(current.get("retiredBy"), dict)
-            or str(current.get("status") or "") != "completed"
-        ):
-            raise _Refused(
-                "scope-check-failed",
-                f"Guided-pipeline Curator {agent_id} changed, closed, or retired before PASS "
-                "acknowledgement could be recorded.",
-                "Inspect the leaf's current Curator receipt before retrying.",
-                recipientAgentId=agent_id,
-            )
-        prior_ack = current.get("passAcknowledged")
-        if (
-            isinstance(prior_ack, Mapping)
-            and prior_ack.get("round") == latest.round
-            and prior_ack.get("memoryTree") == latest.memoryTree
-        ):
-            raise _Refused(
-                "scope-check-failed",
-                f"Memory PASS round {latest.round} for tree {latest.memoryTree} was already "
-                "acknowledged on this guided-pipeline Curator seat.",
-                "Reviewer owns closeout-ready reporting after Final checks.",
-                recipientAgentId=agent_id,
-            )
-        now = _now_iso()
-        current["passAcknowledged"] = {
-            "round": latest.round,
-            "verdict": verdict,
-            "memoryTree": latest.memoryTree,
-            "verdictRef": latest.verdictRef,
-            "by": sender_id,
-            "at": now,
-            "text": call.text,
-        }
-        current["updatedAt"] = now
-        _write_receipt(recipient_path, current)
-        _append_pass_acknowledgement_to_report(current)
-    return {
-        "ok": True,
-        "status": "accepted",
-        "recipientAgentId": agent_id,
-        "detail": (
-            f"Guided-pipeline Curator acknowledged canonical memory {verdict} "
-            f"(round {latest.round}, tree {latest.memoryTree}). Reviewer owns closeout-ready reporting."
-        ),
-        "taken": "acknowledged-pass",
-    }
-
-
-def _append_pass_acknowledgement_to_report(receipt: Mapping[str, Any]) -> None:
-    report = receipt.get("report")
-    canonical = report.get("canonicalPath") if isinstance(report, Mapping) else None
-    ack = receipt.get("passAcknowledged")
-    if not isinstance(canonical, str) or not isinstance(ack, Mapping):
-        return
-    path = Path(canonical)
-    if not path.is_file():
-        return
-    section = (
-        "\n\n## Memory Review PASS Acknowledged\n\n"
-        f"- Round: `{ack['round']}`\n"
-        f"- Verdict: `{ack['verdict']}`\n"
-        f"- Candidate memory tree: `{ack['memoryTree']}`\n"
-        f"- Verdict ref: `{ack.get('verdictRef') or 'none'}`\n"
-        f"- Verified by Reviewer: `{ack['by']}` at `{ack['at']}`\n"
-        "- Note: Reviewer retains sole authority to report `closeout-ready` after Final checks.\n"
-    )
-    try:
-        existing = path.read_text(encoding="utf-8")
-        path.write_text(existing + section, encoding="utf-8")
-    except OSError:
-        pass
 
 
 def _now_iso() -> str:

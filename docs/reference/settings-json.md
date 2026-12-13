@@ -904,30 +904,34 @@ or answers `sync-commit-check-failed` while leaving the staged merge intact.
 
 ### orchestration.curatorPipeline
 
-`orchestration.curatorPipeline` names the model backends that `agents-remember curate` uses for
-one leaf's guided curation. The block belongs to the user settings file only: the settings file
-that the tool server reads refuses it, and a repository settings file that holds it refuses the
-load. Every run of `curate` reads the block, so a changed profile holds for the next run without
-a restart. An unknown key in the block or in a profile refuses the load, and the message names
-the file.
+`orchestration.curatorPipeline` names the model backends that `agents-remember curate` and guided-pipeline
+Curator seats (`orchestration.roles.curator.harness = "curator-pipeline"`, with `model` naming an exact
+profile key) use for one leaf's guided curation. Both blocks belong to the user settings file only: the
+settings file that the tool server reads refuses `curatorPipeline`, a repository settings file that holds
+`curatorPipeline` or `"curator-pipeline"` refuses the load, and repository-layer `roles.curator` overrides
+cannot hijack a user-configured `"curator-pipeline"` Curator. Every run reads the block, so a changed
+profile holds for the next run without a restart. Verify a profile read-only before running with
+`agents-remember curate --check [--profile <name>] [--config <path>]`. An unknown key in the block or in
+a profile refuses the load, and the message names the file.
 
 | Key | Meaning |
 | --- | --- |
 | `defaultProfile` | The profile a run uses when `--profile` names none. It must name a profile of `profiles`; a name that is absent refuses the load and lists the known profiles. |
-| `profiles` | An object keyed by profile name. Every profile states its `kind`; an unknown kind refuses the load. |
+| `profiles` | An object keyed by exact profile name. Every profile states its `kind`; an unknown kind refuses the load. |
 
 A profile is one of two kinds.
 
-`host_seat` runs each model call on a seat of a harness through the host and the subscription
-that the harness already uses. It needs no API key, and the host must hold the named harness.
-By default (`reuseSession: true`) it keeps one seat across the leaf run, sends the system
-contract and leaf diff once, rotates proactively to a fresh seat before the harness's compaction
-threshold, and archives the seat when the run ends; `reuseSession: false` starts one seat per
+`host_seat` runs each model call on a seat through the host and the subscription that the harness already
+uses. It needs no API key, and the host must hold the named harness. On pinned Paseo `0.17.4`, per-launch
+tool-server exclusion is verified for `claude` only; `codex`, ACP harnesses, and `pi` are refused
+fail-closed before any mutation. By default (`reuseSession: true`) it keeps one seat across the leaf run,
+sends the system contract and leaf diff once, rotates proactively to a fresh seat before the harness's
+compaction threshold, and archives the seat when the run ends; `reuseSession: false` starts one seat per
 call.
 
 | Key | Meaning |
 | --- | --- |
-| `harness` | Required. The harness id of the seat, such as `claude`, `codex` or `hermes`. |
+| `harness` | Required. On pinned Paseo `0.17.4`, `claude` is the only supported `host_seat` harness (per-launch server exclusion is verified for `claude` only). |
 | `maxContext` | Required. The context window in tokens, used to size prompts and trigger proactive seat rotation before compaction. |
 | `model`, `effort` | The model and effort that the host's catalog offers. Absent leaves the harness's default. |
 | `maxTokens` | The completion bound in tokens. |

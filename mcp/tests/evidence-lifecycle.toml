@@ -244,6 +244,8 @@ consumers = [
   "mcp/tests/test_curation_pipeline_backends.py",
   "mcp/tests/test_curation_pipeline_core.py",
   "mcp/tests/test_curation_pipeline_regressions.py",
+  "mcp/tests/test_curation_pipeline_review_repair.py",
+  "mcp/tests/test_curation_pipeline_scoped_repair.py",
   "mcp/tests/test_curation_pipeline_settings.py",
   "mcp/tests/test_curation_pipeline_stage1_cards.py",
   "mcp/tests/test_curation_pipeline_stage1_guards.py",
@@ -1293,6 +1295,25 @@ consumers = [
   "mcp/tests/test_converted_onboarding_drift.py",
   "mcp/tests/test_converted_onboarding_drift_leaf_route.py",
   "mcp/tests/test_empty_onboarding_readers.py",
+]
+
+[[artifact]]
+path = "mcp/tests/curation_pipeline_repair_fixtures.py"
+kind = "shared-support"
+authority = "internal-canonical"
+owner = "mcp/tests/curation_pipeline_repair_fixtures.py"
+category = "unit-regression"
+fidelity = "in-process"
+cadence = "affected"
+source_version_or_generator = "in-process git worktree, checkpoint, and isolated knowledge impact fixtures for L5 review-repair tests"
+introduced_by = "261210-GCP-L5"
+lifetime = "permanent"
+permanence_rationale = "Shared temp-world and checkpoint builders consumed by both split L5 review-repair contract test modules."
+replacement_contract = "node:mcp/tests/test_curation_pipeline_review_repair.py::CurationPipelineReviewRepairTests::test_post_mqc_checkpoint_roundtrip_and_live_tree_drift_guards"
+consumer_scope = "exact"
+consumers = [
+  "mcp/tests/test_curation_pipeline_review_repair.py",
+  "mcp/tests/test_curation_pipeline_scoped_repair.py",
 ]
 
 [[artifact]]
@@ -2971,6 +2992,8 @@ consumers = [
   "mcp/tests/test_curation_pipeline_backends.py",
   "mcp/tests/test_curation_pipeline_core.py",
   "mcp/tests/test_curation_pipeline_regressions.py",
+  "mcp/tests/test_curation_pipeline_review_repair.py",
+  "mcp/tests/test_curation_pipeline_scoped_repair.py",
   "mcp/tests/test_curation_pipeline_settings.py",
   "mcp/tests/test_curation_pipeline_stage1_cards.py",
   "mcp/tests/test_curation_pipeline_stage1_guards.py",

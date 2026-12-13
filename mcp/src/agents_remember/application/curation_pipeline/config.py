@@ -45,6 +45,9 @@ class StopReason(StrEnum):
     CLOSED = "closed"
     REPAIR_EXHAUSTED = "repair_exhausted"
     MQC_REPAIR_EXHAUSTED = "mqc_repair_exhausted"
+    REPAIR_NO_PROGRESS = "repair_no_progress"
+    REPAIR_TARGET_VIOLATION = "repair_target_violation"
+    CHECKPOINT_DRIFT = "checkpoint_drift"
     SLICE_OVERFLOW = "slice_overflow"
     UNMAPPED_WORKLIST_KIND = "unmapped_worklist_kind"
     SCHEMA_OR_REGISTRY_DRIFT = "schema_or_registry_drift"
@@ -64,6 +67,9 @@ MODEL_STOP_WORDS: Final[dict[StopReason, str]] = {
     StopReason.PERMISSION_REFUSED: "permission_refused",
     StopReason.REPAIR_EXHAUSTED: "gate_failed",
     StopReason.MQC_REPAIR_EXHAUSTED: "gate_failed",
+    StopReason.REPAIR_NO_PROGRESS: "repair_no_progress",
+    StopReason.REPAIR_TARGET_VIOLATION: "repair_target_violation",
+    StopReason.CHECKPOINT_DRIFT: "checkpoint_drift",
     StopReason.UNMAPPED_WORKLIST_KIND: "gate_failed",
 }
 

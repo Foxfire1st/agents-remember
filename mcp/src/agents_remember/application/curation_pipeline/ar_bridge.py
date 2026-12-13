@@ -44,6 +44,14 @@ from agents_remember.application.memory_tools import (
     route_index_refresh_tool,
 )
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig, load_config
+from agents_remember.memory_quality.knowledge_validator.shared_parses import CallParsePool
+from agents_remember.memory_quality.knowledge_validator.trees import (
+    CodeDirectory,
+    KnowledgeTreeReadError,
+    knowledge_tree_from_directory,
+    knowledge_tree_from_git,
+)
+from agents_remember.memory_quality.knowledge_validator.validator import validate_tree
 from agents_remember.memory_quality.reference_anchors import REPAIR_JUDGMENT, census_for_memory
 from agents_remember.models.lifecycles.curator_coherence import CuratorCoherenceRequest
 from agents_remember.models.memory import MemoryQualitySyncRequest
@@ -264,6 +272,47 @@ class InProcessARBridge:
                 ) from error
         finally:
             self.stats.record("memory_quality_check", time.monotonic() - started)
+
+    def knowledge_integrity_check(self) -> dict[str, Any]:
+        """Run ``validate_tree`` in-process over the leaf memory worktree against base + code."""
+        started = time.monotonic()
+        try:
+            bases: list[Any] = []
+            if self.contract.memory_base_commit:
+                bases.append(
+                    knowledge_tree_from_git(
+                        self.cfg.memory_root,
+                        self.contract.memory_base_commit,
+                        label=f"base {self.contract.memory_base_commit}",
+                    )
+                )
+            tree = knowledge_tree_from_directory(self.cfg.memory_root)
+            pool = CallParsePool()
+            report = validate_tree(
+                tree,
+                bases=bases,
+                code=CodeDirectory(label=self.cfg.code_root.as_posix(), root=self.cfg.code_root),
+                shared_parses=pool,
+            )
+        except (OSError, KnowledgeTreeReadError, ValueError) as error:
+            return {
+                "ok": False,
+                "state": "refused",
+                "refusalCount": 1,
+                "reportCount": 0,
+                "detail": str(error),
+                "violations": [],
+            }
+        finally:
+            self.stats.record("knowledge_integrity_check", time.monotonic() - started)
+        listed = [*report.refusals, *report.reports]
+        return {
+            "ok": report.ok and len(report.refusals) == 0,
+            "state": "reported",
+            "refusalCount": len(report.refusals),
+            "reportCount": len(report.reports),
+            "violations": [v.to_document() for v in listed],
+        }
 
     def curator_coherence(self, request: dict[str, Any]) -> dict[str, Any]:
         """Execute one coherence action (prepare / publish / validate) through the canonical route."""

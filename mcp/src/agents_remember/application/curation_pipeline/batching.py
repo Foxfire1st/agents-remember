@@ -339,6 +339,7 @@ class BatchModelClient:
     system_prompt: str
     shared_prefix: str = ""
     strip_roots: tuple[str, ...] = ()
+    call_id_prefix: str = ""
     calls: list[CallRecord] = field(default_factory=list)
     telemetry: BatchRunTelemetry = field(default_factory=BatchRunTelemetry)
 
@@ -353,6 +354,20 @@ class BatchModelClient:
     @property
     def max_items_per_batch(self) -> int:
         return self.backend.max_items_per_batch
+
+    def _abort_failed_result(self, phase: str, slice_label: str, result: Any) -> None:
+        err = result.error or "backend_error"
+        if err == "permission_refused" or result.tool_calls_detected:
+            raise HarnessAbort(StopReason.PERMISSION_REFUSED, f"{phase}:{slice_label}: {err}")
+        if err.startswith("slice_overflow"):
+            self.telemetry.slice_overflows += 1
+            raise HarnessAbort(StopReason.SLICE_OVERFLOW, f"{phase}:{slice_label}: {err}")
+        if err == "json_invalid":
+            raise HarnessAbort(
+                StopReason.LLM_SCHEMA_INVALID,
+                f"{phase}:{slice_label}: invalid JSON ({result.json_error_detail})",
+            )
+        raise HarnessAbort(StopReason.BACKEND_ERROR, f"{phase}:{slice_label}: {err}")
 
     def call_json(
         self,
@@ -376,7 +391,7 @@ class BatchModelClient:
                 f"prompt_budget {budget} (system={sys_tok}, shared_prefix={prefix_tok}, "
                 f"user={user_tok}, profile={self.backend.profile_fingerprint()})",
             )
-        call_id = f"call-{len(self.calls) + 1:04d}"
+        call_id = f"{self.call_id_prefix}call-{len(self.calls) + 1:04d}"
         prompt_sha = hashlib.sha256(
             f"{self.system_prompt}\n---\n{prefix}\n---\n{user_prompt}".encode()
         ).hexdigest()
@@ -394,18 +409,7 @@ class BatchModelClient:
         )
         result = self.backend.complete_json(request)
         if not result.ok:
-            err = result.error or "backend_error"
-            if err == "permission_refused" or result.tool_calls_detected:
-                raise HarnessAbort(StopReason.PERMISSION_REFUSED, f"{phase}:{slice_label}: {err}")
-            if err.startswith("slice_overflow"):
-                self.telemetry.slice_overflows += 1
-                raise HarnessAbort(StopReason.SLICE_OVERFLOW, f"{phase}:{slice_label}: {err}")
-            if err == "json_invalid":
-                raise HarnessAbort(
-                    StopReason.LLM_SCHEMA_INVALID,
-                    f"{phase}:{slice_label}: invalid JSON ({result.json_error_detail})",
-                )
-            raise HarnessAbort(StopReason.BACKEND_ERROR, f"{phase}:{slice_label}: {err}")
+            self._abort_failed_result(phase, slice_label, result)
         parsed = result.parsed_json
         if not isinstance(parsed, dict):
             raise HarnessAbort(

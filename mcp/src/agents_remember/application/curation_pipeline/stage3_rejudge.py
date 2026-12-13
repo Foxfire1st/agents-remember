@@ -60,6 +60,7 @@ class _Stage3Context:
     draft: HandoffDraft
     provenance: ProvenanceLedger
     result: Stage3Result
+    prior_logged_call_ids: frozenset[str] = frozenset()
 
     @property
     def strip_roots(self) -> tuple[str, ...]:
@@ -67,7 +68,7 @@ class _Stage3Context:
 
     @property
     def logged_ids(self) -> set[str]:
-        return {c.call_id for c in self.client.calls}
+        return set(self.prior_logged_call_ids) | {c.call_id for c in self.client.calls}
 
 
 @dataclass(frozen=True, slots=True)

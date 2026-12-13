@@ -24,6 +24,12 @@ from .assembler import HandoffDraft, ProvenanceLedger, write_strict_handoff
 from .batching import BatchModelClient
 from .config import MODEL_STOP_WORDS, HarnessAbort, PipelineConfig, StopReason
 from .lease import TerminationRequested
+from .post_mqc_checkpoint import (
+    CheckpointBuildInputs,
+    build_post_mqc_checkpoint,
+    capture_live_tree,
+    write_post_mqc_checkpoint,
+)
 from .prompts import build_system_contract, contract_sha256
 from .stage0_prep import run_stage0
 from .stage1_cards import Stage1Inputs, run_stage1
@@ -44,6 +50,7 @@ class CurationRunResult:
     llm_calls_path: str = ""
     provenance_path: str = ""
     handoff_path: str = ""
+    checkpoint_path: str = ""
     phases: dict[str, Any] = field(default_factory=dict)
     counts: dict[str, int] = field(default_factory=dict)
     detail: str = ""
@@ -72,6 +79,8 @@ class CurationRunResult:
             "counts": self.counts,
             "detail": self.detail,
         }
+        if self.checkpoint_path:
+            doc["checkpointPath"] = self.checkpoint_path
         if self.handoff_delivered is not None:
             doc["handoffDelivered"] = self.handoff_delivered
         return doc
@@ -174,6 +183,39 @@ def _execute_stages(env: _StageExecEnv) -> None:
             "coherenceJudgments": s3.coherence_judgments,
         }
     )
+    code_tree = (
+        capture_live_tree(env.cfg.code_root)
+        if (env.cfg.code_root / ".git").exists()
+        else "unreadable"
+    )
+    memory_tree = (
+        capture_live_tree(env.cfg.memory_root)
+        if (env.cfg.memory_root / ".git").exists()
+        else "unreadable"
+    )
+    ckpt = build_post_mqc_checkpoint(
+        CheckpointBuildInputs(
+            round_num=1,
+            run_id=env.result.run_id,
+            contract_path=env.cfg.contract_path,
+            code_root=env.cfg.code_root,
+            memory_root=env.cfg.memory_root,
+            stage0=s0,
+            stage1=s1,
+            stage2=s2,
+            draft=env.draft,
+            provenance=env.provenance,
+            logged_call_ids=[c.call_id for c in env.client.calls],
+            stage_summaries={
+                "stage1": dict(env.phases.get("stage1_cards") or {}),
+                "stage2": dict(env.phases.get("stage2_knowledge") or {}),
+                "stage3": dict(env.phases.get("stage3_publish") or {}),
+            },
+            code_tree_id=code_tree,
+            memory_tree_id=memory_tree,
+        )
+    )
+    env.result.checkpoint_path = write_post_mqc_checkpoint(env.cfg.out_dir, ckpt).as_posix()
 
 
 def run_curation_pipeline(
@@ -260,30 +302,43 @@ def _reconcile_finalize_status(result: CurationRunResult, owed_seats: tuple[str,
         )
 
 
-def _finalize_run(env: _StageExecEnv, out: OutputPaths) -> None:
-    """Isolate profile fingerprinting, client close, and provenance flush so each always runs."""
-    env.result.computation_ok = bool(env.result.ok)
+@dataclass(frozen=True, slots=True)
+class _FinalizeState:
+    cfg: PipelineConfig
+    bridge: InProcessARBridge
+    backend: CurationModelBackend
+    client: BatchModelClient
+    draft: HandoffDraft
+    provenance: ProvenanceLedger
+    result: CurationRunResult
+    prior_logged_call_ids: frozenset[str] = frozenset()
+
+
+def _finalize_repair_run(state: _FinalizeState, out: OutputPaths) -> None:
+    """Shared finalizer for scoped review-repair runs (supports cross-process call provenance)."""
+    state.result.computation_ok = bool(state.result.ok)
     try:
-        profile_fp = env.backend.profile_fingerprint()
+        profile_fp = state.backend.profile_fingerprint()
     except Exception as exc:
         profile_fp = {"error": f"{type(exc).__name__}: {exc}"}
     close_ok = True
     try:
-        env.client.close()
+        state.client.close()
     except Exception as exc:
         close_ok = False
-        env.result.phases["closeError"] = f"{type(exc).__name__}: {exc}"
-    owed_seats = tuple(getattr(env.backend, "owed_seat_ids", ()))
-    env.result.inner_seats_archived = close_ok and not owed_seats
+        state.result.phases["closeError"] = f"{type(exc).__name__}: {exc}"
+    owed_seats = tuple(getattr(state.backend, "owed_seat_ids", ()))
+    state.result.inner_seats_archived = close_ok and not owed_seats
     bundle = _FlushBundle(
-        cfg=env.cfg,
+        cfg=state.cfg,
         out=out,
-        client=env.client,
-        draft=env.draft,
-        provenance=env.provenance,
-        bridge_stats=env.bridge.stats.summary(),
+        client=state.client,
+        draft=state.draft,
+        provenance=state.provenance,
+        bridge_stats=state.bridge.stats.summary(),
         profile_fingerprint=profile_fp,
-        result=env.result,
+        result=state.result,
+        prior_logged_call_ids=state.prior_logged_call_ids,
     )
     flush_ok = True
     try:
@@ -292,9 +347,25 @@ def _finalize_run(env: _StageExecEnv, out: OutputPaths) -> None:
             flush_ok = False
     except Exception as exc:
         flush_ok = False
-        env.result.phases["flushError"] = f"{type(exc).__name__}: {exc}"
-    env.result.evidence_flushed = flush_ok
-    _reconcile_finalize_status(env.result, owed_seats)
+        state.result.phases["flushError"] = f"{type(exc).__name__}: {exc}"
+    state.result.evidence_flushed = flush_ok
+    _reconcile_finalize_status(state.result, owed_seats)
+
+
+def _finalize_run(env: _StageExecEnv, out: OutputPaths) -> None:
+    """Isolate profile fingerprinting, client close, and provenance flush so each always runs."""
+    _finalize_repair_run(
+        _FinalizeState(
+            cfg=env.cfg,
+            bridge=env.bridge,
+            backend=env.backend,
+            client=env.client,
+            draft=env.draft,
+            provenance=env.provenance,
+            result=env.result,
+        ),
+        out,
+    )
 
 
 def _timed(phases: dict[str, Any], name: str, action: Any) -> Any:
@@ -314,14 +385,16 @@ class _FlushBundle:
     bridge_stats: dict[str, Any]
     profile_fingerprint: dict[str, Any]
     result: CurationRunResult
+    prior_logged_call_ids: frozenset[str] = frozenset()
 
 
 def _write_handoff_if_needed(bundle: _FlushBundle) -> str | None:
     out, draft, provenance, client = bundle.out, bundle.draft, bundle.provenance, bundle.client
     if out.handoff.exists() or not (draft.entries or draft.records or draft.history):
         return None
+    logged = set(bundle.prior_logged_call_ids) | {c.call_id for c in client.calls}
     try:
-        write_strict_handoff(out.handoff, draft, provenance, {c.call_id for c in client.calls})
+        write_strict_handoff(out.handoff, draft, provenance, logged)
     except HarnessAbort as abort:
         return abort.detail
     return None

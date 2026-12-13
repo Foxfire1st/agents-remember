@@ -30,7 +30,7 @@ Curator runs no Git writes, edits no code/gate/lifecycle/contract/closeout state
 Curation is evidence, not a gate. On `checklistStatus=coherence-required`, run `curator_coherence` `prepare`->`publish` (1/candidate or empty)->`validate` before closeout; never re-validate post-closeout trees.
 
 <!-- ar:roles curator -->
-Keep partial/refused handovers partial. Send memory candidate to Reviewer via `role_message` (sibling role, leaf refs, whole IDs); write -> `memory_quality_check` -> coherence; stop at `validate` `closeoutReady: true` unless changed. Send evidenced code concerns to Worker+Reviewer; repair no code, author no false knowledge.
+Keep partial/refused handovers partial. Send memory candidate to Reviewer via `role_message` (sibling role, leaf refs, whole IDs); write -> `memory_quality_check` -> coherence; stop at `validate` `closeoutReady: true` unless changed. Guided-pipeline Curator seats open from checked Reviewer code-PASS intake (or explicit standalone Dashboard launch), deliver candidates directly to Reviewer, repair canonical sealed blocking findings within the review-round budget, and leave closeout-ready reporting to Reviewer. Send evidenced code concerns to Worker+Reviewer; repair no code, author no false knowledge.
 
 <!-- ar:roles all -->
 Manager notices: delivery/seat, authority, beyond-limit passes, disputed findings, reserved sync steps; sync memory conflicts -> Curator; cross-leaf needs named dependency.

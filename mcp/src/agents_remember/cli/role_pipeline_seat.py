@@ -292,6 +292,7 @@ def spawn_pipeline_execution(
     receipt_path: Path,
     *,
     publish_identity: Callable[[dict[str, Any]], None],
+    repair_verdict_path: Path | None = None,
     timeout_seconds: float = _SPAWN_HANDSHAKE_TIMEOUT_SECONDS,
     python_executable: str | None = None,
 ) -> dict[str, Any]:
@@ -307,6 +308,11 @@ def spawn_pipeline_execution(
             "_curate-execution",
             "--receipt",
             receipt_path.resolve().as_posix(),
+            *(
+                ["--repair-verdict", repair_verdict_path.resolve().as_posix()]
+                if repair_verdict_path is not None
+                else []
+            ),
             "--daemonize",
             "--id-fd",
             str(id_w),

@@ -6187,30 +6187,30 @@
       "capsules": {
         "architect/orientation": 1017,
         "architect/planning": 931,
-        "architect/review": 714,
+        "architect/review": 716,
         "architect/coordination": 970,
         "architect/authorized-closeout": 892,
         "architect/recovery": 747,
         "orchestrator/orientation": 950,
         "orchestrator/planning": 678,
-        "orchestrator/review": 658,
+        "orchestrator/review": 660,
         "orchestrator/coordination": 925,
         "orchestrator/authorized-closeout": 847,
         "orchestrator/recovery": 702,
-        "manager/orientation": 1007,
-        "manager/review": 715,
-        "manager/curation": 727,
-        "manager/coordination": 1025,
-        "manager/authorized-closeout": 904,
-        "manager/recovery": 759,
+        "manager/orientation": 1043,
+        "manager/review": 753,
+        "manager/curation": 763,
+        "manager/coordination": 1061,
+        "manager/authorized-closeout": 940,
+        "manager/recovery": 795,
         "worker/orientation": 533,
         "worker/implementation": 258,
         "worker/recovery": 281,
-        "curator/orientation": 659,
-        "curator/curation": 456,
-        "curator/recovery": 379,
+        "curator/orientation": 689,
+        "curator/curation": 520,
+        "curator/recovery": 409,
         "reviewer/orientation": 647,
-        "reviewer/review": 486,
+        "reviewer/review": 511,
         "reviewer/recovery": 395,
         "consolidator/orientation": 682,
         "consolidator/recovery": 430,
@@ -6254,7 +6254,7 @@
         "reference/curator/repository-foundation.md": 388,
         "reference/curator/worklist.md": 788,
         "reference/instruction-shortfall-review.md": 514,
-        "reference/knowledge/commands.md": 2744,
+        "reference/knowledge/commands.md": 2743,
         "reference/knowledge/serving-build.md": 355,
         "reference/knowledge/use.md": 1542,
         "reference/message-handover.md": 314,
@@ -6419,8 +6419,8 @@
         "sha256": "f5ed794eb187e6e70dcf3823c12fcc41108c76df57b41a1bf2ad7103e27b8429"
       },
       "skills/l-01-agent-lifecycles/operations/curation.md": {
-        "size_words": 288,
-        "sha256": "2e35fb6e5cafbf96ad2a0ae509deaf5dc927caa58b162dd2c86cdc74255b5e18"
+        "size_words": 322,
+        "sha256": "7ec1b64d97ed610195230930050b411c44ea76435b63d80e46c2075a7c3662a1"
       },
       "skills/l-01-agent-lifecycles/operations/implementation.md": {
         "size_words": 127,
@@ -6439,8 +6439,8 @@
         "sha256": "fece846df49e0dce8225ee1a65b71b20abf0689bad75558882217a09b0fc146d"
       },
       "skills/l-01-agent-lifecycles/operations/review.md": {
-        "size_words": 285,
-        "sha256": "ba4a13841a23d297cc8d32f1ca51ce110f724b7dcdd866e5b53da78eacb0508f"
+        "size_words": 310,
+        "sha256": "d15032126f5f41052b5a561748a2a69eb6bd5cb73afad785d5ae382def63bcdb"
       },
       "skills/l-01-agent-lifecycles/pointer-actions-derived.json": {
         "size_words": 621,
@@ -6571,8 +6571,8 @@
         "sha256": "445d398f29d81662c2c82584b04d96cdf7ff23a3b758880f092a9cf0e286a703"
       },
       "skills/l-01-agent-lifecycles/reference/knowledge/commands.md": {
-        "size_words": 2744,
-        "sha256": "06d8a9fa056421e791fd0f38781afe6574d0ccccbb00fb925e33f4812b6a2e4f"
+        "size_words": 2743,
+        "sha256": "826f61f9e727b26b487c043e58db5c1e5b8ab45dffd2812f51f279ddba0132b6"
       },
       "skills/l-01-agent-lifecycles/reference/knowledge/serving-build.md": {
         "size_words": 355,
@@ -6647,16 +6647,16 @@
         "sha256": "55089946596c80e4a8c8de417adac29f9a29f725ece80996414d01ea8b8a0bb8"
       },
       "skills/l-01-agent-lifecycles/roles/curator.md": {
-        "size_words": 274,
-        "sha256": "7ddd56a84c161c0f8d55bbb22e54c17e94ef223d3a0460a5a85d76ed3e069934"
+        "size_words": 304,
+        "sha256": "5770bb8aa601f579483e9ef4ee36fa41dacdddb98d4381d70e18822b21905297"
       },
       "skills/l-01-agent-lifecycles/roles/investigator.md": {
         "size_words": 228,
         "sha256": "57513bfaba4538a0f891156b7348891b59e82c86176237f114471cb5148220c8"
       },
       "skills/l-01-agent-lifecycles/roles/manager.md": {
-        "size_words": 628,
-        "sha256": "07ad8dd7b7321f81fc37f3cf1eb559a6d3ebb5f7e63c8d960f83cc02da3b216a"
+        "size_words": 664,
+        "sha256": "caa6e71283697d0f00e695e140786b6a766d742b969d0000fe40967407d2e04e"
       },
       "skills/l-01-agent-lifecycles/roles/orchestrator.md": {
         "size_words": 570,
@@ -6753,12 +6753,12 @@
       "operations/closeout.md": "sha256:862076e2d3db41e62171c2f7ba2bd29c09a82c3df538d18ae5292763fc9e1697",
       "operations/consolidation.md": "sha256:df9f114047aadc00e286e0602fcbdbc80714e4032b055dd7f925ea7694b0c00d",
       "operations/coordination.md": "sha256:f5ed794eb187e6e70dcf3823c12fcc41108c76df57b41a1bf2ad7103e27b8429",
-      "operations/curation.md": "sha256:2e35fb6e5cafbf96ad2a0ae509deaf5dc927caa58b162dd2c86cdc74255b5e18",
+      "operations/curation.md": "sha256:7ec1b64d97ed610195230930050b411c44ea76435b63d80e46c2075a7c3662a1",
       "operations/implementation.md": "sha256:e7bb29395b15f82a02ba00329159ac22b85193c5ccd8127ac8475a6b02eb8d52",
       "operations/orientation.md": "sha256:7eeb6d6038c807e2dd5a72a5d9512a4ebc78ed2e95b45e21aba044daf8efc5d5",
       "operations/planning.md": "sha256:5547e457584e1695b15765bb3fcf040d8a7de9977963babdf5577ebac695d901",
       "operations/recovery.md": "sha256:fece846df49e0dce8225ee1a65b71b20abf0689bad75558882217a09b0fc146d",
-      "operations/review.md": "sha256:ba4a13841a23d297cc8d32f1ca51ce110f724b7dcdd866e5b53da78eacb0508f",
+      "operations/review.md": "sha256:d15032126f5f41052b5a561748a2a69eb6bd5cb73afad785d5ae382def63bcdb",
       "reference/bootstrap/failure-states.md": "sha256:6e78e0368bea8f3894fc4be894fda8ae9fb5e94955e967dac963f1c0b5ee89f4",
       "reference/bootstrap/foundation-state.md": "sha256:e8273f95fb816c142bfa5711a9887fe639fc0e5fa4f7eb4da685f1a645e5b3d6",
       "reference/consolidation-pass.md": "sha256:ef40509fa29d94ce0e997b0b5b337e8fc281523b6234d4dd8787606029e6856b",
@@ -6789,7 +6789,7 @@
       "reference/curator/repository-foundation.md": "sha256:cedcdbd5cf960e1ec08e535abc2e8d739e43963cb736ad9bbcb1faed388ca748",
       "reference/curator/worklist.md": "sha256:deb53d456a86a0ad14ea1532cffa5f8655af9bbc6d388a843f21c30584a74ecc",
       "reference/instruction-shortfall-review.md": "sha256:445d398f29d81662c2c82584b04d96cdf7ff23a3b758880f092a9cf0e286a703",
-      "reference/knowledge/commands.md": "sha256:06d8a9fa056421e791fd0f38781afe6574d0ccccbb00fb925e33f4812b6a2e4f",
+      "reference/knowledge/commands.md": "sha256:826f61f9e727b26b487c043e58db5c1e5b8ab45dffd2812f51f279ddba0132b6",
       "reference/knowledge/serving-build.md": "sha256:79a1761a40073452f21a7fb4927a350ea1b9988b4fe3899cc47b2995b9028ea1",
       "reference/knowledge/use.md": "sha256:d10dfade47047df714e56672f135daaf2eb66632ed4fdbb34b156a95f558fca0",
       "reference/message-handover.md": "sha256:12f9b61c2bf425072d2de5cae97279cefbf5b8d10a12751964c00489d51d22dc",
@@ -6806,9 +6806,9 @@
       "roles/architect.md": "sha256:bd0005d8fd93fc642f8fb01d0125f64c5fb886eb54213c139fbf3710fdd5953c",
       "roles/bootstrap.md": "sha256:292b937834bdb9186cc4f70c74a2530c61145ba90ec03909a86395ca3c3a762c",
       "roles/consolidator.md": "sha256:55089946596c80e4a8c8de417adac29f9a29f725ece80996414d01ea8b8a0bb8",
-      "roles/curator.md": "sha256:7ddd56a84c161c0f8d55bbb22e54c17e94ef223d3a0460a5a85d76ed3e069934",
+      "roles/curator.md": "sha256:5770bb8aa601f579483e9ef4ee36fa41dacdddb98d4381d70e18822b21905297",
       "roles/investigator.md": "sha256:57513bfaba4538a0f891156b7348891b59e82c86176237f114471cb5148220c8",
-      "roles/manager.md": "sha256:07ad8dd7b7321f81fc37f3cf1eb559a6d3ebb5f7e63c8d960f83cc02da3b216a",
+      "roles/manager.md": "sha256:caa6e71283697d0f00e695e140786b6a766d742b969d0000fe40967407d2e04e",
       "roles/orchestrator.md": "sha256:35061894452db0bee7830d570ee580a92a91cbd7e7c770bee4280c220fd323c9",
       "roles/reviewer.md": "sha256:0408094e521fc337742a73527f1be200aedd8f0c3a765c55de7c572bd0426b7f",
       "roles/worker.md": "sha256:1c7ddee0218a8b19e29ec2c199708d9b0e7b3175c86cb27b69cd4c89d18f0d39",

@@ -14,7 +14,7 @@ Leaf task doc only. Open briefs (`read_ar_files`/`context_packet`: `task_context
 
 Keep producer fields (no re-judge), Curator `null`, require passing `handoff-check`. Write `onboarding/`+`knowledge/` via one writer (`knowledge_write` or serving-build CLI `--commit`/`commit: true`; missing writer != correct-input refusal); never edit derived indexes. Withdraw falsified claims; discoveries use `capture-candidate`, never current intent.
 
-Product sets status (`retired`; decisions own). One Curator writer lane (no helper writers); own placement, admission, meaning, checks and handover.
+Product sets status (`retired`; decisions own). One Curator writer lane (no helper writers); own placement, admission, meaning, checks and handover. Guided-pipeline seats open from checked Reviewer code-PASS intake, deliver directly to Reviewer, repair canonical sealed blocking findings within the review-round budget, leave closeout-ready to Reviewer, and require `replaces_agent_id` for replacement.
 
 ## Boundaries
 
