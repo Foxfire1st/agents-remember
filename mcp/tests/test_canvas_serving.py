@@ -20,6 +20,9 @@ One case per boundary the routes own:
 from __future__ import annotations
 
 import asyncio
+import tempfile
+import unittest
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -37,6 +40,7 @@ from agents_remember.serving.write_guard import (
     host_refusal,
 )
 from canvas_host_test_support import (
+    ASSETS,
     FRAME,
     LEAF,
     REPO,
@@ -610,3 +614,133 @@ def test_one_large_asgi_chunk_copies_only_the_body_limit(monkeypatch, size):
     result = asyncio.run(canvas_module._bounded_raw(request))
     assert len(result) == canvas_module.MAX_REQUEST_BYTES + 1
     assert copied == [canvas_module.MAX_REQUEST_BYTES + 1]
+
+
+class PageAssetRangeTests(unittest.TestCase):
+    """HTTP byte-range handling on ``page_asset`` preserves session, containment, and policy headers."""
+
+    def _assert_security_headers(
+        self,
+        headers: Mapping[str, str],
+        *,
+        media_type: str,
+        expect_csp: bool = False,
+    ) -> None:
+        self.assertEqual(headers["accept-ranges"], "bytes")
+        self.assertEqual(headers["x-content-type-options"], "nosniff")
+        self.assertEqual(headers["referrer-policy"], "no-referrer")
+        self.assertEqual(headers["cache-control"], "private, max-age=31536000, immutable")
+        self.assertEqual(headers["access-control-allow-origin"], "*")
+        self.assertEqual(headers["cross-origin-resource-policy"], "cross-origin")
+        self.assertTrue(headers["content-type"].startswith(media_type))
+        if expect_csp:
+            self.assertEqual(headers["content-security-policy"], "default-src 'none'; sandbox")
+
+    def _check_full_and_empty_responses(
+        self, client: TestClient, page_url: str, clip: bytes
+    ) -> None:
+        for label, req_headers in (("absent", {}), ("blank", {"range": "   "})):
+            with self.subTest(case=f"full-200-{label}"):
+                response = client.get(f"{page_url}clip.mp4", headers=req_headers)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.content, clip)
+                self.assertEqual(response.headers["content-length"], str(len(clip)))
+                self.assertNotIn("content-range", response.headers)
+                self._assert_security_headers(response.headers, media_type="video/mp4")
+
+        with self.subTest(case="empty-200"):
+            empty_full = client.get(f"{page_url}empty.mp4")
+            self.assertEqual(empty_full.status_code, 200)
+            self.assertEqual(empty_full.content, b"")
+            self.assertEqual(empty_full.headers["content-length"], "0")
+            self.assertNotIn("content-range", empty_full.headers)
+            self._assert_security_headers(empty_full.headers, media_type="video/mp4")
+
+        with self.subTest(case="empty-416"):
+            empty_range = client.get(f"{page_url}empty.mp4", headers={"range": "bytes=0-0"})
+            self.assertEqual(empty_range.status_code, 416)
+            self.assertEqual(empty_range.content, b"")
+            self.assertEqual(empty_range.headers["content-range"], "bytes */0")
+            self.assertEqual(empty_range.headers["content-length"], "0")
+            self._assert_security_headers(empty_range.headers, media_type="video/mp4")
+
+    def _check_partial_responses(self, client: TestClient, page_url: str, svg: bytes) -> None:
+        cases = (
+            ("bounded", "bytes=2-5", b"2345", "bytes 2-5/10"),
+            ("open-ended", "bytes=4-", b"456789", "bytes 4-9/10"),
+            ("suffix", "bytes=-4", b"6789", "bytes 6-9/10"),
+            ("clamped-end", "bytes=4-999", b"456789", "bytes 4-9/10"),
+        )
+        for label, range_header, expected_body, expected_range in cases:
+            with self.subTest(case=f"partial-206-{label}"):
+                response = client.get(f"{page_url}clip.mp4", headers={"range": range_header})
+                self.assertEqual(response.status_code, 206)
+                self.assertEqual(response.content, expected_body)
+                self.assertEqual(response.headers["content-range"], expected_range)
+                self.assertEqual(response.headers["content-length"], str(len(expected_body)))
+                self._assert_security_headers(response.headers, media_type="video/mp4")
+
+        with self.subTest(case="partial-206-svg-csp"):
+            svg_partial = client.get(f"{page_url}img/mark.svg", headers={"range": "bytes=0-3"})
+            self.assertEqual(svg_partial.status_code, 206)
+            self.assertEqual(svg_partial.content, svg[:4])
+            self.assertEqual(svg_partial.headers["content-range"], f"bytes 0-3/{len(svg)}")
+            self.assertEqual(svg_partial.headers["content-length"], "4")
+            self._assert_security_headers(
+                svg_partial.headers, media_type="image/svg+xml", expect_csp=True
+            )
+
+    def _check_unsatisfiable_and_precondition_responses(
+        self, client: TestClient, page_url: str, svg: bytes
+    ) -> None:
+        for label, range_header in (
+            ("oob", "bytes=999-"),
+            ("inverted", "bytes=5-2"),
+            ("multi-range", "bytes=0-1,2-3"),
+            ("bad-unit", "items=0-1"),
+        ):
+            with self.subTest(case=f"unsatisfiable-416-{label}"):
+                response = client.get(f"{page_url}clip.mp4", headers={"range": range_header})
+                self.assertEqual(response.status_code, 416)
+                self.assertEqual(response.content, b"")
+                self.assertEqual(response.headers["content-range"], "bytes */10")
+                self.assertEqual(response.headers["content-length"], "0")
+                self._assert_security_headers(response.headers, media_type="video/mp4")
+
+        with self.subTest(case="unsatisfiable-416-svg-csp"):
+            svg_oob = client.get(f"{page_url}img/mark.svg", headers={"range": "bytes=999-"})
+            self.assertEqual(svg_oob.status_code, 416)
+            self.assertEqual(svg_oob.content, b"")
+            self.assertEqual(svg_oob.headers["content-range"], f"bytes */{len(svg)}")
+            self.assertEqual(svg_oob.headers["content-length"], "0")
+            self._assert_security_headers(
+                svg_oob.headers, media_type="image/svg+xml", expect_csp=True
+            )
+
+        with self.subTest(case="missing-asset-404-before-range"):
+            missing = client.get(f"{page_url}missing.mp4", headers={"range": "bytes=999-"})
+            self.assertEqual(missing.status_code, 404)
+            self.assertNotIn("content-range", missing.headers)
+            self.assertEqual(missing.json()["reason"], "asset-unavailable")
+
+        with self.subTest(case="invalid-session-410-before-range"):
+            unknown = client.get(
+                "/canvas/page/unknown-session/clip.mp4", headers={"range": "bytes=0-1"}
+            )
+            self.assertEqual(unknown.status_code, 410)
+            self.assertNotIn("content-range", unknown.headers)
+            self.assertEqual(unknown.json()["reason"], "unknown-session")
+
+    def test_page_asset_http_byte_ranges(self) -> None:
+        """Full 200, partial 206, unsatisfiable 416, empty assets, and 404/410 precedence."""
+
+        clip = b"0123456789"
+        svg = ASSETS["img/mark.svg"]
+        assets = {**ASSETS, "clip.mp4": clip, "empty.mp4": b""}
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            client, _hosts, root = _client(Path(tmp_dir))
+            publish(root, record(), request="req-range", page=PageContent(assets=assets))
+            page_url = str(_open(client)["pageUrl"])
+            self._check_full_and_empty_responses(client, page_url, clip)
+            self._check_partial_responses(client, page_url, svg)
+            self._check_unsatisfiable_and_precondition_responses(client, page_url, svg)

@@ -69,6 +69,7 @@ from agents_remember.canvas.sessions import CanvasSession, SessionBinding, Sessi
 from agents_remember.kernel.authority import require_repo
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.models.knowledge.review_frame import FrameLimits
+from agents_remember.serving.media import RangeNotSatisfiable, parse_range
 from agents_remember.serving.review_trees import ReviewTreesPort, ReviewTreesQuery
 
 __all__ = [
@@ -535,10 +536,23 @@ def page_asset(hosts: CanvasHosts, request: Request) -> Response:
         payload = open_asset(scope, session.revision, path)
     except (PathRefused, FrameRefused, ValueError) as error:
         return _refusal("asset-unavailable", str(error), status=404)
-    return Response(
-        content=payload,
-        headers=asset_headers(_asset_media_type(scope, session.revision, path)),
-    )
+    total = len(payload)
+    headers = asset_headers(_asset_media_type(scope, session.revision, path))
+    headers["Accept-Ranges"] = "bytes"
+    try:
+        span = parse_range(request.headers.get("range"), total)
+    except RangeNotSatisfiable:
+        headers["Content-Range"] = f"bytes */{total}"
+        headers["Content-Length"] = "0"
+        return Response(content=b"", status_code=416, headers=headers)
+    if span is not None:
+        start, end = span
+        chunk = payload[start : end + 1]
+        headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+        headers["Content-Length"] = str(len(chunk))
+        return Response(content=chunk, status_code=206, headers=headers)
+    headers["Content-Length"] = str(total)
+    return Response(content=payload, status_code=200, headers=headers)
 
 
 def _superseded(hosts: CanvasHosts, session: CanvasSession) -> str | None:
