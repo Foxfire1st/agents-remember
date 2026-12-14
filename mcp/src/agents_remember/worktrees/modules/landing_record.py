@@ -58,7 +58,7 @@ def record_landed_integration(
         ContractCells(integration_status="checkpointed", stale_entries=stale_entries or None)
         if checkpoint
         else ContractCells(
-            integration_status="completed", cleanup="pending", stale_entries=stale_entries or None
+            integration_status="completed", cleanup="pending", stale_entries=stale_entries
         )
     )
     updated = amend_contract(

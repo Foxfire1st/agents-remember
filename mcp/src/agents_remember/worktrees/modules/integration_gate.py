@@ -15,11 +15,16 @@ from agents_remember.worktrees.integration.integration_ref_transaction import (
     IntegratedCommits,
     IntegrationSources,
 )
+from agents_remember.worktrees.integration.landing_debt.format import (
+    bound_unstructured_refusal,
+    rule_totals_dict,
+)
 from agents_remember.worktrees.integration.master_review_gate import blocked_integration_payload
 from agents_remember.worktrees.knowledge_gate import (
     GateProbeError,
+    LandingGateOutcome,
     converted_memory,
-    landing_gate_refusal,
+    landing_gate_verdict,
     leaf_cutover_refusal,
     master_document_base,
 )
@@ -30,40 +35,76 @@ from agents_remember.worktrees.series_closeout import landed_chain_refusal
 from agents_remember.worktrees.services import LandingGateRequest
 from agents_remember.worktrees.worktree_contract import WorktreeContract
 
-__all__ = ["integration_gate_block"]
+__all__ = ["integration_gate_block", "integration_gate_check"]
 
 
-def integration_gate_block(
+def _integration_gate_refusal_result(
+    contract: WorktreeContract,
+    refusal: str,
+    outcome: LandingGateOutcome | None,
+    *,
+    verdict_is_blocker: bool,
+    inherited_open: tuple[str, ...],
+) -> WorktreeCommandResult:
+    bounded_detail, was_bounded = (
+        (refusal, False) if verdict_is_blocker else bound_unstructured_refusal(refusal)
+    )
+    summary_line = bounded_detail.splitlines()[0] if bounded_detail.splitlines() else bounded_detail
+    # Keep summary single-line and nextStep compact so MCP wire projection does not duplicate
+    # refusal text across summary, detail, and next.summary and overflow SHAPED_TOOL_BOUNDS (L93-R3).
+    extra: dict[str, object] = {
+        "code": "knowledge-gate-refused",
+        "summary": summary_line,
+        "nextStep": {"summary": "Resolve the knowledge-gate findings and retry."},
+        "detail": bounded_detail,
+    }
+    if was_bounded:
+        extra["fullDetail"] = refusal
+    if verdict_is_blocker and outcome is not None and outcome.verdict is not None:
+        extra["findings"] = [finding.to_dict() for finding in outcome.verdict.findings]
+        extra["ruleTotals"] = rule_totals_dict(
+            outcome.verdict.findings, outcome.verdict.stale_documents
+        )
+    if inherited_open:
+        extra["inheritedOpenHistory"] = list(inherited_open)
+    # A refusal alters neither the contract nor any file (MIK-R52 F02): the payload projects
+    # the blocked decision in memory without persisting it, and the pair judgment above never
+    # writes the recomputed worklist.
+    return WorktreeCommandResult(
+        2,
+        blocked_integration_payload(
+            contract,
+            "knowledge-gate-refused",
+            refusal,
+            persist=False,
+            developer_decision_required=False,
+            **extra,
+        ),
+    )
+
+
+def integration_gate_check(
     contract: WorktreeContract,
     args: WorktreeArgs,  # noqa: ARG001 - route args kept for interface stability; a refusal writes nothing in preview or apply (F02)
     commits: IntegratedCommits,
     sources: IntegrationSources,
     *,
     operation: str,
-) -> WorktreeCommandResult | None:
-    """MIK-R09 rule 4: a master or checkpoint landing waits for valid, current knowledge.
-
-    The validator runs on the master's memory commit against the parent line's memory tip, and
-    every entry at a path the master's net code diff changed must not be stale at its code commit.
-    The landing chain proof (MIK-R52 rule 4) follows: the final landing requires every
-    non-abandoned canonical leaf landed, while a checkpoint proves the chain over the leaves that
-    have landed. A leaf's integration judges its closeout pair once more (MIK-R52 rule 3). Preview
-    and apply refuse alike. Unconverted memory is not gated; the cutover lock refuses it instead -- for a
-    leaf's integration as well -- once the repository holds converted memory (MIK-R09 rule 6). A
-    contract that carries the removed mode never reaches the gate: the route entry refuses it with
-    the opt-out refusal first (MIK-R50 R4a), and this function refuses it itself for a direct
-    caller (MIK-R50 R4b).
-    """
+) -> tuple[WorktreeCommandResult | None, tuple[str, ...]]:
+    """Evaluate the mandatory integration gate and return ``(block_result, inherited_open_history)``."""
 
     if contract.memory_mode != "external" or contract.memory_repo_path is None:
         if contract.memory_mode != "external":
-            return opt_out_refusal_result(contract, operation)
-        return None
+            return opt_out_refusal_result(contract, operation), ()
+        return None, ()
+    outcome: LandingGateOutcome | None = None
+    inherited_open: tuple[str, ...] = ()
+    verdict_is_blocker = False
     if contract.kind != "series":
         refusal = _leaf_landing_lock(contract, commits, sources)
     else:
         master_end = operation != "worktree_checkpoint_landing"
-        refusal = landing_gate_refusal(
+        outcome = landing_gate_verdict(
             LandingGateRequest(
                 memory_repository=contract.memory_repo_path,
                 memory_commit=commits.memory_content,
@@ -86,6 +127,14 @@ def integration_gate_block(
                 ),
             )
         )
+        if outcome.verdict is not None:
+            inherited_open = outcome.verdict.inherited_open_history
+        refusal = outcome.combined_refusal(commits.memory_content)
+        verdict_is_blocker = (
+            outcome.hard_refusal is None
+            and outcome.verdict is not None
+            and bool(outcome.verdict.findings)
+        )
         if refusal is None:
             # MIK-R52 rule 4: the master's line holds only judged leaf publications and what
             # came from its parent line. The final landing proves the full chain; a checkpoint
@@ -95,20 +144,33 @@ def integration_gate_block(
                 contract, commits, require_all=operation != "worktree_checkpoint_landing"
             )
     if refusal is None:
-        return None
-    # A refusal alters neither the contract nor any file (MIK-R52 F02): the payload projects
-    # the blocked decision in memory without persisting it, and the pair judgment above never
-    # writes the recomputed worklist.
-    return WorktreeCommandResult(
-        2,
-        blocked_integration_payload(
+        return None, inherited_open
+    return (
+        _integration_gate_refusal_result(
             contract,
-            "knowledge-gate-refused",
             refusal,
-            persist=False,
-            developer_decision_required=False,
+            outcome,
+            verdict_is_blocker=verdict_is_blocker,
+            inherited_open=inherited_open,
         ),
+        inherited_open,
     )
+
+
+def integration_gate_block(
+    contract: WorktreeContract,
+    args: WorktreeArgs,
+    commits: IntegratedCommits,
+    sources: IntegrationSources,
+    *,
+    operation: str,
+) -> WorktreeCommandResult | None:
+    """MIK-R09 rule 4: a master or checkpoint landing waits for valid, current knowledge."""
+
+    blocked, _inherited = integration_gate_check(
+        contract, args, commits, sources, operation=operation
+    )
+    return blocked
 
 
 def _series_chain_refusal(

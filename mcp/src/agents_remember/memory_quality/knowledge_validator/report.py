@@ -42,6 +42,7 @@ class ValidationReport:
 
     candidate: str
     violations: tuple[Violation, ...]
+    inherited_open_history: tuple[str, ...] = ()
 
     @property
     def refusals(self) -> tuple[Violation, ...]:
@@ -59,13 +60,16 @@ class ValidationReport:
         return "\n".join(violation.render() for violation in self.violations)
 
     def to_document(self) -> dict[str, Any]:
-        return {
+        doc: dict[str, Any] = {
             "candidate": self.candidate,
             "ok": self.ok,
             "refusalCount": len(self.refusals),
             "reportCount": len(self.reports),
             "violations": [violation.to_document() for violation in self.violations],
         }
+        if self.inherited_open_history:
+            doc["inheritedOpenHistory"] = list(self.inherited_open_history)
+        return doc
 
 
 class KnowledgeValidationError(ValueError):

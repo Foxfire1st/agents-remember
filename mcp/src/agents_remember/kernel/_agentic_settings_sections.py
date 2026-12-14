@@ -495,11 +495,11 @@ def _parse_landing(raw: object, *, source: str) -> LandingSettings:
 
 
 def _parse_quality_gate(raw: object, *, source: str) -> QualityGateSettings:
-    """``orchestration.qualityGate``: the full gate's memory cap in bytes.
+    """``orchestration.qualityGate``: full-gate memory cap and user-layer masterFullCheck toggle.
 
-    Absent -> executor runtime-managed RAM and swap. Executor identity belongs to the
-    repository certification profile. Unknown keys fail loud like every other orchestration
-    family; a null at the family key is refused by
+    Absent -> executor runtime-managed RAM and swap and ``masterFullCheck=False``. Executor
+    identity belongs to the repository certification profile. Unknown keys fail loud like every
+    other orchestration family; a null at the family key is refused by
     :func:`_refuse_null_families` before this parser runs.
     """
     if raw is None:
@@ -513,4 +513,15 @@ def _parse_quality_gate(raw: object, *, source: str) -> QualityGateSettings:
             "orchestration.qualityGate.memoryCapBytes",
             source,
         )
-    return QualityGateSettings(memory_cap_bytes=memory_cap_bytes)
+    master_full_check = False
+    if "masterFullCheck" in block:
+        raw_toggle = block["masterFullCheck"]
+        if not isinstance(raw_toggle, bool):
+            raise AgenticSettingsError(
+                f"orchestration.qualityGate.masterFullCheck must be a boolean: {source}"
+            )
+        master_full_check = raw_toggle
+    return QualityGateSettings(
+        memory_cap_bytes=memory_cap_bytes,
+        master_full_check=master_full_check,
+    )

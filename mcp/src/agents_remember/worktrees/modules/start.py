@@ -32,6 +32,9 @@ from agents_remember.worktrees.integration.integration_branch_authority import (
     require_ordinary_worktree,
     require_parent_series,
 )
+from agents_remember.worktrees.integration.landing_debt.unrecorded import (
+    unrecorded_landing_refusal,
+)
 from agents_remember.worktrees.integration.lifecycle.lifecycle_operation_location import (
     LifecycleOperationLocationError,
     require_matching_lifecycle_operation_location,
@@ -725,6 +728,9 @@ def _preflighted_contract(
 
     The returned contract remains bound to the source tips from its ordinary build.
     """
+    unrecorded = unrecorded_landing_refusal(contract, operation="worktree_start")
+    if unrecorded is not None:
+        return unrecorded
     lineage_block = _parent_lineage_start_block(
         context, contract, args, preview_parent=preview_parent
     )

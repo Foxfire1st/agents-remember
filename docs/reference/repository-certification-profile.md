@@ -27,6 +27,15 @@ describes both steps.
 
 A repository without a profile therefore closes out and lands like every other repository.
 
+When user-layer `orchestration.qualityGate.masterFullCheck` is set to `true` in the
+[user settings file](settings-json.md#orchestrationqualitygate), pre-PR master verification opts
+into full-mode certification through `python -m agents_remember.cli.master_full_check --contract <series-contract.md>`.
+That producer clones the committed master code commit into an isolated temporary checkout, runs
+Dagger with selection purpose `closeout` and mode `full` (forwarding `memoryCapBytes` when
+configured, with no host fallback), retains the certifying manifest, result, and report under the
+series's outside scratch (`master-full-check/`), and writes an atomic attestation verified read-only
+by `worktree_integrate` (`dry_run=true`) and the repository `pre-push` hooks.
+
 In the repository of Agents Remember, a contributor asks for a run with the command that
 [Certification](https://github.com/Foxfire1st/agents-remember/blob/main/CONTRIBUTING.md#certification)
 gives. The command names the profile file, the mode `targeted` or `full`, and the commit that the

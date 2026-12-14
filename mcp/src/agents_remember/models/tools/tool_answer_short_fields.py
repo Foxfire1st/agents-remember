@@ -58,7 +58,26 @@ _DECLARED_FIELDS = {
         "state",
         "next",
         "staleEntries.count",
+        "staleDocuments.count",
         "staleEntries.record",
+    ),
+    ("worktree_record_landing", False): (
+        "state",
+        "code",
+        "summary",
+        "ruleTotals",
+    ),
+    ("worktree_integrate", False): (
+        "state",
+        "code",
+        "summary",
+        "ruleTotals",
+    ),
+    ("worktree_checkpoint_landing", False): (
+        "state",
+        "code",
+        "summary",
+        "ruleTotals",
     ),
 }
 _OUTCOME_AND_ACTION_FIELDS = frozenset({"state", "status", "next", "next.summary", "nextAction"})
@@ -93,27 +112,44 @@ def _field_value(name: str, source: Mapping[str, object]) -> object:
     return value
 
 
+_INT_DECLARED_FIELDS = frozenset(
+    {
+        "staleEntries.count",
+        "staleDocuments.count",
+        "problemCount",
+        "violationCount",
+        "curatorActionableCount",
+    }
+)
+
+
+def _is_rule_totals(value: object) -> bool:
+    return (
+        isinstance(value, dict)
+        and type(value.get("totalFindings")) is int
+        and isinstance(value.get("byCode"), dict)
+        and all(
+            isinstance(key, str) and type(count) is int for key, count in value["byCode"].items()
+        )
+    )
+
+
 def _has_declared_type(name: str, value: object) -> bool:
     if name == "counts":
         return isinstance(value, dict) and all(
             isinstance(key, str) and type(count) is int for key, count in value.items()
         )
+    if name == "ruleTotals":
+        return _is_rule_totals(value)
     if name in ("bases", "staleEntries.record"):
         return isinstance(value, list) and all(isinstance(base, str) for base in value)
-    if name in (
-        "staleEntries.count",
-        "problemCount",
-        "violationCount",
-        "curatorActionableCount",
-    ):
+    if name in _INT_DECLARED_FIELDS:
         return type(value) is int
     if name == "next":
         return isinstance(value, dict) and all(
             isinstance(value.get(key), str) and value[key] for key in ("summary", "tool")
         )
-    if name in ("git.repairAttempted", "closeoutReady"):
-        return isinstance(value, bool)
-    return isinstance(value, str)
+    return isinstance(value, bool if name in ("git.repairAttempted", "closeoutReady") else str)
 
 
 def _declared_value(name: str, whole_result: Mapping[str, object]) -> object:
@@ -137,9 +173,11 @@ def declared_short_fields(
     ok = answer.get("ok")
     if not isinstance(ok, bool):
         return ()
-    if tool_name == "worktree_record_landing" and whole_result.get("state") not in (
-        "recorded",
-        "would-record",
+    if (
+        tool_name == "worktree_record_landing"
+        and ok
+        and whole_result.get("state")
+        not in ("recorded", "would-record", "already-recorded", "checkpointed")
     ):
         return ()
     return tuple(

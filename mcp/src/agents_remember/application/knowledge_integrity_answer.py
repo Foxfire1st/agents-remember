@@ -9,12 +9,20 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from agents_remember.application.tool_inline_summaries import (
     compact_validation_violation,
     enrich_validation_by_rule,
 )
+from agents_remember.kernel.git_command import (
+    GIT_METADATA_TIMEOUT_SECONDS,
+    GitRunnerOptions,
+    run_git_bytes,
+)
+from agents_remember.models.knowledge_files.converted_reviews import is_converted_reviews_path
+from agents_remember.models.knowledge_files.history import is_open_history
 from agents_remember.models.tools.tool_answer import (
     ENVELOPE_STRIPPED_FIELDS,
     TOOL_ANSWER_STATUS_ENTRY_MAX,
@@ -115,13 +123,58 @@ def _bounded_validation(validation: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _inherited_open_history(memory_root: Path, base_commit: str) -> list[str]:
+    """Return base-unchanged open history paths in ``memory_root`` against ``base_commit`` (L93-R2)."""
+
+    history_dir = memory_root / "knowledge" / "history"
+    if not history_dir.is_dir() or not base_commit:
+        return []
+    open_candidates: list[tuple[str, bytes]] = []
+    for candidate in sorted(history_dir.glob("*.json")):
+        rel = f"knowledge/history/{candidate.name}"
+        if is_converted_reviews_path(rel) or not candidate.is_file():
+            continue
+        try:
+            raw = candidate.read_bytes()
+        except OSError:
+            continue
+        if is_open_history(raw):
+            open_candidates.append((rel, raw))
+    if not open_candidates:
+        return []
+    inherited: list[str] = []
+    for rel, raw in open_candidates:
+        shown = run_git_bytes(
+            memory_root,
+            ["show", f"{base_commit}:{rel}"],
+            GitRunnerOptions(timeout=GIT_METADATA_TIMEOUT_SECONDS),
+        )
+        if shown.returncode == 0 and shown.stdout == raw:
+            inherited.append(rel)
+    return inherited
+
+
 def integrity_answer(full: Mapping[str, Any]) -> dict[str, Any]:
     """Project one integrity-check whole result into its compact inline answer."""
+    inherited: list[str] = []
+    if (
+        full.get("state") == "reported"
+        and "inheritedOpenHistory" not in full
+        and isinstance(full.get("memoryRoot"), str)
+        and isinstance(full.get("bases"), list)
+        and full["bases"]
+        and isinstance(full["bases"][0], str)
+    ):
+        inherited = _inherited_open_history(Path(full["memoryRoot"]), full["bases"][0])
+        if inherited and isinstance(full, dict):
+            full["inheritedOpenHistory"] = inherited
     answer = {
         key: value
         for key, value in full.items()
         if key not in ENVELOPE_STRIPPED_FIELDS and value is not None
     }
+    if inherited and "inheritedOpenHistory" not in answer:
+        answer["inheritedOpenHistory"] = inherited
     routes = full.get("routes")
     if isinstance(routes, list):
         answer["routes"] = summarize_routes(routes)

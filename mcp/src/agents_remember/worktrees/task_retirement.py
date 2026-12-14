@@ -32,8 +32,12 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from agents_remember.models.task_retirement import PostLandingDebt
 from agents_remember.tasks.document_refs import ResolvedTaskDocument
 from agents_remember.tasks.task_paths import leaf_enclosure_path, slugify
+from agents_remember.worktrees.integration.landing_debt.sidecar import (
+    post_landing_debt_for_retirement,
+)
 from agents_remember.worktrees.integration.lifecycle.lifecycle_operation_location import (
     inspect_lifecycle_operation_locator,
 )
@@ -85,6 +89,7 @@ class RetirementReadiness:
 
     evidence: tuple[tuple[Path, bytes], ...]
     facts: tuple[str, ...]
+    post_landing_debt: PostLandingDebt | None = None
 
 
 @dataclass
@@ -97,6 +102,7 @@ class _Survey:
     open_work: list[str] = field(default_factory=list)
     # The master's own line and the line it lands on, on either side: never a leaf's branch.
     own_lines: set[str] = field(default_factory=set)
+    post_landing_debt: PostLandingDebt | None = None
 
     def name(self, path: Path) -> str:
         """A contract as the operator knows it: by its place in the master's folder."""
@@ -136,7 +142,11 @@ def require_master_retirement_ready(scope: MasterRetirementScope) -> RetirementR
     facts = survey.facts[:_MAX_FACTS]
     if len(survey.facts) > _MAX_FACTS:
         facts.append(f"{len(survey.facts) - _MAX_FACTS} further facts are not listed")
-    return RetirementReadiness(tuple(survey.evidence), tuple(facts))
+    return RetirementReadiness(
+        tuple(survey.evidence),
+        tuple(facts),
+        post_landing_debt=survey.post_landing_debt,
+    )
 
 
 def _survey_contract(survey: _Survey, path: Path, *, own: bool) -> None:
@@ -151,6 +161,18 @@ def _survey_contract(survey: _Survey, path: Path, *, own: bool) -> None:
             f"master {scope.task_root.name!r} cannot read contract {path}: {exc}; repair that file before task_doc.retire_master"
         ) from exc
     who = "the master's own contract" if own else f"leaf {contract.leaf_id or path.parent.name!r}"
+    if own:
+        try:
+            debt, debt_evidence = post_landing_debt_for_retirement(contract)
+        except (OSError, ValueError) as exc:
+            raise ContractError(
+                f"master {scope.task_root.name!r} cannot read post-landing debt sidecar: {exc}; "
+                "repair that file before task_doc.retire_master"
+            ) from exc
+        if debt is not None:
+            survey.post_landing_debt = debt
+        if debt_evidence is not None:
+            survey.evidence.append(debt_evidence)
     _note_recorded_identity(survey, contract, path, who, own=own)
     tools_can_act = _survey_operations(survey, contract, path)
     before = len(survey.open_work)

@@ -430,6 +430,8 @@ the next call without a restart.
 | `orchestration.roleMessageLimit` | accepted | every `role_message` call |
 | `orchestration.landing.commitCheckTimeoutSeconds` | accepted | every landing and continued code-sync commit check |
 | `orchestration.curatorPipeline` | refused, with the user settings file named | every run of `agents-remember curate` |
+| `orchestration.qualityGate.masterFullCheck` | refused, with the user settings file named | pre-PR `worktree_integrate` (`dry_run=true`), local closed series `worktree_integrate`, master full-check producer, and `pre-push` master verification |
+| `orchestration.qualityGate.memoryCapBytes` | accepted | Dagger full-mode certification |
 
 ### Closing the user's file to writing
 
@@ -978,6 +980,26 @@ complete user settings file:
           "maxContext": 32768
         }
       }
+    }
+  }
+}
+```
+
+### orchestration.qualityGate
+
+`orchestration.qualityGate` configures the optional pre-PR master full-check gate and its container memory bound. An unknown key under `orchestration.qualityGate` refuses the load.
+
+| Key | Type | Default | Layer | Meaning |
+| --- | --- | --- | --- | --- |
+| `masterFullCheck` | boolean (`true` or `false`) | `false` | user settings file only | Enables the isolated Dagger full-mode pre-PR gate on standalone `pull-request` series previews (`worktree_integrate` with `dry_run=true`), local closed series landings, the master full-check producer, and `pre-push` master verification. Setting `masterFullCheck` in `<code-repository>/system/settings.json` refuses the load before merge. Non-boolean values (including `0`, `1`, `"true"`, and `null`) refuse the load. |
+| `memoryCapBytes` | positive whole number or absent | absent | user or repository settings file | Optional memory limit in bytes forwarded to Dagger full-mode certification runs. |
+
+```json
+{
+  "orchestration": {
+    "qualityGate": {
+      "masterFullCheck": true,
+      "memoryCapBytes": 12884901888
     }
   }
 }

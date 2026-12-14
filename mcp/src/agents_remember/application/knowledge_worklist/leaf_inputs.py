@@ -46,3 +46,5 @@ class ExplicitSides:
     """The captured comparison's converted K_B tree; read it without converting again."""
     consolidation: Listing | None = None
     """A consolidation task's list of its pass; ``None`` for every other task."""
+    extra_stale_paths: tuple[str, ...] = ()
+    """Unresolved sync-staled paths propagated from leaf and parent-master sidecars (L92-R4)."""

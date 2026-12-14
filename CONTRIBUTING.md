@@ -351,8 +351,13 @@ and the test catalogs) and the dashboard rail (Panda codegen,
 oxlint, and incremental `tsc -b` with gitignored `*.tsbuildinfo`) run concurrently and print their
 buffered output in fixed order (Python, then dashboard); either rail failing fails the hook.
 
-The pre-push hook passes on the list of pushed refs that Git gives it, for the report only. It
-stages nothing, stashes nothing and does not claim to have checked the pushed commits.
+The pre-push hook first checks any pushed `refs/heads/ar/*` series master branch commit against its
+paired local branch tip and pre-PR attestation via `python -m agents_remember.cli.verify_master_push`
+(leaf branches are untouched; a missing or older verifier fails closed and directs the contributor
+to run `runtime_install` first). It then passes on the list of pushed refs that Git gives it to
+`.githooks/_gate.sh targeted`, staging nothing and stashing nothing. Memory repositories provisioned
+by `memory_init` or `runtime_install` receive a matching `hooks/pre-push` check for their paired
+master memory branches.
 
 ### How the pre-commit hook isolates the staged content
 

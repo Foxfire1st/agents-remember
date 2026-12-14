@@ -59,6 +59,17 @@ class RetirementPlan:
         )
 
 
+def _debt_notice(proof: MasterRetirementProof) -> str:
+    if proof.postLandingDebt is None:
+        return ""
+    debt = proof.postLandingDebt
+    return (
+        f" Carried post-landing knowledge debt (not cleared by retirement; "
+        f"prePrGate={debt.prePrGate}): {debt.staleEntryCount} stale entry(ies), "
+        f"{debt.staleDocumentCount} stale document(s). {debt.repairRoute}"
+    )
+
+
 def preview_answer(
     request: SprintLinkageRequest, plan: RetirementPlan, result: dict[str, Any], folder: Path
 ) -> dict[str, Any]:
@@ -110,7 +121,7 @@ def preview_answer(
         if not changes:
             result["detail"] = (
                 "Nothing would change: the retirement is recorded, the folder is archived and "
-                f"the cleanup is complete. {RESTART_NOTICE}"
+                f"the cleanup is complete. {RESTART_NOTICE}{_debt_notice(plan.proof)}"
             )
     return result
 
@@ -174,6 +185,7 @@ def first_answer(request: SprintLinkageRequest, plan: RetirementPlan) -> dict[st
 
     observed, proof = plan.observed, plan.proof
     archived = plan.state == "folder-archived"
+    debt_notice = _debt_notice(proof)
     result: dict[str, Any] = {
         "ok": True,
         "operation": "task_doc.retire_master",
@@ -182,7 +194,7 @@ def first_answer(request: SprintLinkageRequest, plan: RetirementPlan) -> dict[st
         "masterRef": proof.masterRef.model_dump(mode="json"),
         "retirementState": plan.state,
         "retirementResumed": plan.resumed,
-        "detail": RESTART_NOTICE,
+        "detail": f"{RESTART_NOTICE}{debt_notice}",
         "removedOrchestrates": proof.removedOrchestrates,
         "removedGraphNodes": proof.removedGraphNodes,
         "removedEdges": [edge.model_dump(mode="json") for edge in proof.removedEdges],
@@ -195,8 +207,11 @@ def first_answer(request: SprintLinkageRequest, plan: RetirementPlan) -> dict[st
             "archivePath": observed.archive.as_posix(),
         },
     }
+    if proof.postLandingDebt is not None:
+        result["postLandingDebt"] = proof.postLandingDebt.model_dump(mode="json")
     if plan.owner is None:
-        result["retirementProof"] = proof.model_dump(mode="json")
+        exclude = {"postLandingDebt"} if proof.postLandingDebt is None else None
+        result["retirementProof"] = proof.model_dump(mode="json", exclude=exclude)
         return result
     assert plan.row is not None
     result["sprintTaskDocumentRef"] = plan.owner.ref.model_dump(mode="json")

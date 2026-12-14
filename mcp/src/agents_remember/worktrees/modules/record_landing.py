@@ -30,7 +30,9 @@ master: the route records exactly as it did. On a converted line an unreadable c
 from __future__ import annotations
 
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from agents_remember.worktrees.cutover_lock import (
     FIRST_CONVERSION_COMMAND,
@@ -43,6 +45,23 @@ from agents_remember.worktrees.disabled_memory import (
     opt_out_detail_for_contract,
     opt_out_refusal_result,
 )
+from agents_remember.worktrees.integration.landing_debt.format import (
+    bound_unstructured_refusal,
+    rule_totals_dict,
+)
+from agents_remember.worktrees.integration.landing_debt.sidecar import (
+    DEFAULT_REPAIR_ROUTE,
+    DebtCaptureSpec,
+    build_debt_record,
+    clear_post_landing_debt,
+    matching_post_landing_debt,
+    record_partial_landing,
+    stage_post_landing_debt,
+    verify_pre_pr_attestation,
+)
+from agents_remember.worktrees.integration.landing_debt.unrecorded import (
+    is_master_final_completed,
+)
 from agents_remember.worktrees.integration.standalone_pr_landing import (
     CONTRACT_ABANDONED_CODE,
     PR_STRATEGY,
@@ -53,7 +72,7 @@ from agents_remember.worktrees.knowledge_gate import (
     closed_out_memory,
     converted_memory,
     landing_document_answer,
-    landing_gate_refusal,
+    landing_gate_verdict,
     landing_history_refusal,
     leaf_cutover_refusal,
     master_document_base,
@@ -62,6 +81,7 @@ from agents_remember.worktrees.landing_briefs import refresh_recorded_landing_me
 from agents_remember.worktrees.modules.args import WorktreeArgs
 from agents_remember.worktrees.modules.closeout_external import leaf_pair_refusal
 from agents_remember.worktrees.modules.git import (
+    branch_commit,
     branch_exists,
     is_ancestor,
     local_branch_ref,
@@ -78,11 +98,47 @@ from agents_remember.worktrees.modules.state_refusals import (
     state_refusal_result,
 )
 from agents_remember.worktrees.series_closeout import landed_chain_refusal
-from agents_remember.worktrees.services import LandingGateRequest
+from agents_remember.worktrees.services import (
+    LandingGateRequest,
+    LandingGateVerdict,
+)
 from agents_remember.worktrees.worktree_contract import (
     WorktreeContract,
     load_contract,
 )
+
+
+@dataclass(frozen=True)
+class _RecordedGateEvaluation:
+    """Typed gate result for ``record_landing`` keeping hard vetoes separate from debt."""
+
+    refusal: str | None = None
+    verdict: LandingGateVerdict | None = None
+    debt_only: bool = False
+    verdict_is_blocker: bool = False
+
+
+@dataclass(frozen=True)
+class _RecordPreconditions:
+    """Evaluated preconditions before any write on ``record_landing``."""
+
+    refusal: WorktreeCommandResult | None = None
+    targets: tuple[str, ...] = ()
+    verdict: LandingGateVerdict | None = None
+    debt_only: bool = False
+    debt_record: dict[str, Any] | None = None
+
+
+def _memory_landing_targets(contract: WorktreeContract) -> tuple[str, ...]:
+    """The external-memory branches a landed memory commit may legitimately reach."""
+
+    repo = contract.memory_repo_path
+    if contract.memory_mode != "external" or repo is None:
+        return ()
+    targets = [contract.memory_source_branch]
+    if branch_exists(repo, "main") and "main" not in targets:
+        targets.append("main")
+    return tuple(target for target in targets if target and branch_exists(repo, target))
 
 
 def _landing_targets(contract: WorktreeContract) -> tuple[str, ...]:
@@ -138,90 +194,124 @@ def _unnamed_memory_commit_refusal(converted: bool) -> str | None:
     )
 
 
-def _knowledge_gate_refusal(
-    contract: WorktreeContract, code_commit: str, memory_commit: str
+def _gate_mode_refusal(
+    contract: WorktreeContract,
+    repository: Path,
+    memory_commit: str,
 ) -> str | None:
-    """MIK-R09 rule 3 over the landed memory commit; ``None`` for unconverted memory.
-
-    A contract that carries the removed mode never reaches the gate's reads:
-    the route entry refuses it with the opt-out refusal first (MIK-R50 R4a),
-    and this function refuses it itself for a direct caller (MIK-R50 R4b).
-
-    A leaf's landed pair is judged by MIK-R52 rule 1 (:func:`_leaf_pair_recorded_refusal`); every
-    other contract keeps the validator and the closed check below.
-    """
-
-    repository = contract.memory_repo_path
-    if contract.memory_mode != "external":
-        return opt_out_detail_for_contract(contract, "worktree_record_landing")
-    if repository is None:
-        return None
     line = _line_converted(contract, repository)
     if isinstance(line, str):
         return line
     if not line:
-        # Unconverted memory: nothing more is read, exactly as before this master -- unless the
-        # landed commit itself is converted, when the judged landing below decides (L148 landed
-        # behaviour, sealed L46-R1-B04). The helper names an unreadable probe by its error,
-        # never collapsing it, and otherwise refuses with the cutover lock (MIK-R09 rule 6).
         refused = _unconverted_line_landing_refusal(contract, repository, memory_commit)
         if refused is not None:
             return refused
     if not memory_commit:
         return _unnamed_memory_commit_refusal(line)
-    return _judged_landing_refusal(contract, code_commit, memory_commit)
+    return None
 
 
-def _judged_landing_refusal(
-    contract: WorktreeContract, code_commit: str, memory_commit: str
-) -> str | None:
-    """The gate judgment after the marker probe and naming checks pass.
-
-    A leaf's landed pair is judged by MIK-R52 rule 1 (:func:`_leaf_pair_recorded_refusal`); a
-    master's recorded landing runs the validator, the net staleness check, the landing chain
-    proof and rule 5 (MIK-R52 rule 4, :func:`_master_recorded_refusal`).
-    """
-
-    if contract.kind == "leaf":
-        return _leaf_pair_recorded_refusal(contract, code_commit, memory_commit)
-    return _master_recorded_refusal(contract, code_commit, memory_commit)
-
-
-def _master_recorded_refusal(
-    contract: WorktreeContract, code_commit: str, memory_commit: str
-) -> str | None:
-    """Judge a master's recorded landing: validator, staleness, chain proof, rule 5 (rule 4).
-
-    The validator runs as today; the net staleness check of MIK-R09 rule 4 takes the code base
-    from the series contract's ``code_base_commit`` and judges at the contract's recorded code
-    commit when the landed commit contains it, otherwise at the landed commit. The landing chain
-    proof runs over the leaves that have landed, up to the landed commits rather than the branch
-    tips. Rule 5 follows inside the gate. Unconverted lines keep the prior behavior (MIK-R46):
-    the validator only.
-    """
+def _evaluate_knowledge_gate(
+    contract: WorktreeContract,
+    code_commit: str,
+    memory_commit: str,
+    *,
+    checkpoint: bool = False,
+) -> _RecordedGateEvaluation:
+    """MIK-R09 rule 3 & L93-R3/R4 typed gate evaluation over the landed pair."""
 
     repository = contract.memory_repo_path
-    assert repository is not None
-    request = _landing_request(contract, repository, code_commit, memory_commit)
-    if isinstance(request, str):
-        return request
-    refusal = landing_gate_refusal(request)
-    if refusal is not None and not _stale_only_findings(refusal.splitlines()):
-        return refusal
-    # Stale debt may be recorded only after the independent landing-chain proof also passes.
+    if contract.memory_mode != "external":
+        return _RecordedGateEvaluation(
+            refusal=opt_out_detail_for_contract(contract, "worktree_record_landing")
+        )
+    if repository is None:
+        return _RecordedGateEvaluation()
+    mode_refusal = _gate_mode_refusal(contract, repository, memory_commit)
+    if mode_refusal is not None:
+        return _RecordedGateEvaluation(refusal=mode_refusal)
+    if contract.kind == "leaf":
+        return _RecordedGateEvaluation(
+            refusal=_leaf_pair_recorded_refusal(contract, code_commit, memory_commit)
+        )
+    return _master_recorded_evaluation(contract, code_commit, memory_commit, checkpoint=checkpoint)
+
+
+def _knowledge_gate_refusal(
+    contract: WorktreeContract, code_commit: str, memory_commit: str
+) -> str | None:
+    """MIK-R09 rule 3 over the landed memory commit; ``None`` for unconverted memory."""
+
+    evaluation = _evaluate_knowledge_gate(contract, code_commit, memory_commit)
+    return evaluation.refusal
+
+
+def _master_chain_or_conversion_refusal(
+    contract: WorktreeContract,
+    repository: Path,
+    *,
+    code_commit: str,
+    memory_commit: str,
+    fallback_refusal: str | None,
+) -> str | None:
     try:
         converted = converted_memory(repository, memory_commit, contract.memory_base_commit)
     except GateProbeError as error:
         return str(error)
     if not converted:
-        return refusal
-    chain_refusal = landed_chain_refusal(
+        return fallback_refusal
+    return landed_chain_refusal(
         contract,
         code_tip=code_commit,
         memory_tip=memory_commit,
         require_all=False,
     )
-    return chain_refusal or refusal
+
+
+def _master_recorded_evaluation(
+    contract: WorktreeContract,
+    code_commit: str,
+    memory_commit: str,
+    *,
+    checkpoint: bool = False,
+) -> _RecordedGateEvaluation:
+    """Judge a master's recorded landing with typed validator/gate/chain separation (L93-R3/R4)."""
+
+    repository = contract.memory_repo_path
+    assert repository is not None
+    request = _landing_request(
+        contract, repository, code_commit, memory_commit, master_end=not checkpoint
+    )
+    if isinstance(request, str):
+        return _RecordedGateEvaluation(refusal=request)
+    outcome = landing_gate_verdict(request)
+    verdict = outcome.verdict
+    if outcome.hard_refusal is not None or (
+        verdict is not None and verdict.findings and not verdict.is_debt_only
+    ):
+        return _RecordedGateEvaluation(
+            refusal=outcome.combined_refusal(memory_commit),
+            verdict=verdict,
+            verdict_is_blocker=outcome.hard_refusal is None
+            and verdict is not None
+            and bool(verdict.findings),
+        )
+    # Post-landing debt may be recorded only after the independent landing-chain proof passes.
+    post_refusal = _master_chain_or_conversion_refusal(
+        contract,
+        repository,
+        code_commit=code_commit,
+        memory_commit=memory_commit,
+        fallback_refusal=outcome.combined_refusal(memory_commit),
+    )
+    if post_refusal is not None:
+        return _RecordedGateEvaluation(
+            refusal=post_refusal,
+            verdict=verdict,
+            verdict_is_blocker=False,
+        )
+    debt_only = verdict is not None and verdict.is_debt_only
+    return _RecordedGateEvaluation(refusal=None, verdict=verdict, debt_only=debt_only)
 
 
 def _judged_master_code(contract: WorktreeContract, code_commit: str) -> str:
@@ -388,7 +478,12 @@ def _legacy_format_next_step(
 
 
 def _landing_request(
-    contract: WorktreeContract, repository: Path, code_commit: str, memory_commit: str
+    contract: WorktreeContract,
+    repository: Path,
+    code_commit: str,
+    memory_commit: str,
+    *,
+    master_end: bool | None = None,
 ) -> LandingGateRequest | str:
     """The gate's request over the landed memory commit, or why that commit cannot be read."""
 
@@ -397,39 +492,28 @@ def _landing_request(
     except (RuntimeError, subprocess.SubprocessError) as error:
         return f"record_landing refused: the landed memory commit cannot be read: {error}"
     landed, *made_on = parents.split()
-    # The comparison base is the parent line the task last synced from, so every record the task
-    # introduced -- in however many of its own commits -- is judged new (MIK-R27, carried from L27).
-    # Without a recorded base the first parent is that line, even when the landed commit is a merge:
-    # its second parent is the merged side, which the merge itself judged. Handing both parents in
-    # would make this publication look like a sync merge, and a sync merge reports rule-5 findings
-    # instead of refusing them (MIK-R198 rule 7) -- a landing of unchanged memory must still refuse.
     bases = (contract.memory_base_commit,) if contract.memory_base_commit else tuple(made_on[:1])
-    # Only a closeout the contract records freezes a history file (L09 review R1, finding 1): the
-    # commit that closeout made is judged as the closeout judged it, with what it was made on
-    # frozen. A commit made by any other hand -- a child of it, a merge made afterwards -- freezes
-    # nothing, so every row of the leaf is checked against the landed tree (L37 review R5-1).
     recorded = landed in closed_out_memory(contract)
     try:
         code = _judged_master_code(contract, code_commit)
     except (RuntimeError, subprocess.SubprocessError) as error:
         return f"record_landing refused: the landed code commit cannot be read: {error}"
     is_series = contract.kind == "series"
+    effective_master_end = is_series if master_end is None else (is_series and master_end)
     return LandingGateRequest(
         memory_repository=repository,
         memory_commit=memory_commit,
         memory_bases=bases,
         code_repository=contract.code_repo_path,
         code_commit=code,
-        # MIK-R52 rule 4: the recorded landing judges net staleness from the series contract's
-        # code base, at the recorded code commit when the landed commit contains it.
         code_base=contract.code_base_commit or None,
         leaf_owner=(contract.leaf_id or contract.task_name) if contract.kind == "leaf" else None,
         frozen=tuple(made_on) if recorded else (),
         series_contract=contract.contract_path.as_posix(),
-        master_end=is_series,
+        master_end=effective_master_end,
         document_base=(
             master_document_base(contract, code_commit=code, memory_commit=memory_commit)
-            if is_series
+            if effective_master_end
             else None
         ),
     )
@@ -444,65 +528,56 @@ def _identity_payload(contract: WorktreeContract) -> dict[str, str]:
     }
 
 
-def _stale_key(finding: str) -> str:
-    """``"<path>#<entry id>"`` for one finding line, as the contract record keeps it."""
+def _gate_refusal_result(
+    contract: WorktreeContract,
+    evaluation: _RecordedGateEvaluation,
+) -> WorktreeCommandResult:
+    """Build the refusal response preserving full structured findings and rule totals (L93-R3)."""
 
-    text = finding.removeprefix("- ")
-    path, _, rest = text.partition(": [")
-    after = rest.partition("] ")[2]
-    entry = after.partition(" of ")[0]
-    return f"{path}#{entry}"
-
-
-def _stale_answer(findings: list[str]) -> dict[str, object]:
-    """The stale entries a recorded landing keeps, named in its answer.
-
-    The work is already on its source line, so the record names the debt instead of refusing: the
-    count, the entries' own sentences, and the one remedy the gate names for them.
-    """
-
-    return {
-        "count": len(findings),
-        "entries": findings,
-        "record": [_stale_key(one) for one in findings],
-        "remedy": (
-            "a knowledge-maintenance leaf re-anchors each entry; this record keeps them until it "
-            "does, and the cleanup guard reads this record as landed"
-        ),
-    }
-
-
-def _stale_only_findings(lines: list[str]) -> list[str]:
-    """The stale-entry findings of a refusal that names nothing else, or ``[]``.
-
-    A gate refusal is a header line, one ``- <path>: [<code>] <message>`` line per finding, and a
-    ``- ... and N more`` line when it is truncated. Only a refusal whose every finding is a stale
-    entry, and whose findings are all shown, can be kept as debt: anything else refuses as before.
-    """
-
-    # Deferred: the gate layer imports this module's own gate entry points.
-    from agents_remember.application.knowledge_gate.landing import (  # noqa: PLC0415
-        STALE_AT_LANDING,
+    assert evaluation.refusal is not None
+    gate_refusal = evaluation.refusal
+    bounded_detail, was_bounded = (
+        (gate_refusal, False)
+        if evaluation.verdict_is_blocker
+        else bound_unstructured_refusal(gate_refusal)
     )
+    lines = bounded_detail.splitlines()
+    if is_legacy_format_refusal(gate_refusal):
+        code = "legacy-format"
+        case = gate_refusal.case if isinstance(gate_refusal, LegacyFormatRefusal) else None
+        memory_root = contract.memory_worktree or contract.memory_repo_path
+        next_step = _legacy_format_next_step(
+            contract_path=contract.contract_path.as_posix(),
+            memory_root=memory_root.as_posix() if memory_root is not None else "",
+            code_repo=contract.code_repo_path.as_posix(),
+            case=case,
+        )
+    else:
+        code = "knowledge-gate-refused"
+        next_step = None
+    refusal = state_refusal_result(
+        contract,
+        state="refused",
+        code=code,
+        error=lines[0] if lines else bounded_detail,
+        next=next_step,
+    )
+    payload: dict[str, object] = {**refusal.payload, "detail": bounded_detail}
+    if was_bounded:
+        payload["fullDetail"] = gate_refusal
+    verdict = evaluation.verdict
+    if evaluation.verdict_is_blocker and verdict is not None and verdict.findings:
+        payload["findings"] = [finding.to_dict() for finding in verdict.findings]
+        payload["ruleTotals"] = rule_totals_dict(verdict.findings, verdict.stale_documents)
+    if verdict is not None and verdict.inherited_open_history:
+        payload["inheritedOpenHistory"] = list(verdict.inherited_open_history)
+    return WorktreeCommandResult(refusal.returncode, payload)
 
-    findings = [line for line in lines if line.startswith("- ")]
-    if not findings or any(line.startswith("- ...") for line in findings):
-        return []
-    if not all(f"[{STALE_AT_LANDING}]" in line for line in findings):
-        return []
-    return findings
 
-
-def _record_preconditions(
+def _reachability_refusal(
     contract: WorktreeContract, commit: str, memory_commit: str
-) -> tuple[WorktreeCommandResult | None, list[str], list[str]]:
-    """The commit, target and gate preconditions before the first write.
-
-    Returns the refusal where one fails -- the check's own sentence, answered
-    instead of raised (MIK-R111 rule 7) -- else ``None``, plus the verified
-    landing targets the record claims, plus the named stale-entry debt that remains
-    after every other admission check passes.
-    """
+) -> tuple[WorktreeCommandResult | None, tuple[str, ...]]:
+    """Verify both code target reachability and external-memory target reachability (L93-R4)."""
 
     if not commit:
         return (
@@ -515,8 +590,7 @@ def _record_preconditions(
                     "landed on the protected branch"
                 ),
             ),
-            [],
-            [],
+            (),
         )
     targets = _landing_targets(contract)
     if not targets:
@@ -531,8 +605,7 @@ def _record_preconditions(
                     "landing cannot be verified"
                 ),
             ),
-            [],
-            [],
+            (),
         )
     if not any(is_ancestor(contract.code_repo_path, commit, target) for target in targets):
         return (
@@ -546,68 +619,179 @@ def _record_preconditions(
                     "then record the commit it landed."
                 ),
             ),
-            [],
-            [],
+            (),
         )
-    gate_refusal = _knowledge_gate_refusal(contract, commit, memory_commit)
-    stale: list[str] = []
-    if gate_refusal is not None:
-        lines = gate_refusal.splitlines()
-        named = _stale_only_findings(lines)
-        if named and contract.kind != "leaf":
-            # Reachability and the independent chain proof passed. Stale entries alone cannot
-            # undo a landing already on its source line, so the answer and record keep the debt.
-            stale = named
-            gate_refusal = None
-    if gate_refusal is not None:
-        lines = gate_refusal.splitlines()
-        # Architect ruling L111-A-LEGACY-FORMAT (R6): a legacy-format refusal of a
-        # packet tool is answered with the code legacy-format; a validator refusal
-        # keeps its own carrier code (its nonlegacy fact is not relabeled). Ruling
-        # L111-THE-NEXT-STEP (R11): the next step follows the probe case value made
-        # once where the probe ran — sync where a line holds converted memory, the
-        # filled first-conversion command where the repository holds none (a
-        # summary-only step; no tool is invented for a CLI conversion), no step
-        # where the probe could not say. Ruling L111-THE-CASE-IS-A-VALUE (R12): the
-        # case is read from the value, never from the sentence or any text.
-        if is_legacy_format_refusal(gate_refusal):
-            code = "legacy-format"
-            case = gate_refusal.case if isinstance(gate_refusal, LegacyFormatRefusal) else None
-            memory_root = contract.memory_worktree or contract.memory_repo_path
-            next_step = _legacy_format_next_step(
-                contract_path=contract.contract_path.as_posix(),
-                memory_root=memory_root.as_posix() if memory_root is not None else "",
-                code_repo=contract.code_repo_path.as_posix(),
-                case=case,
+    if (
+        contract.memory_mode == "external"
+        and contract.memory_repo_path is not None
+        and memory_commit
+    ):
+        mem_targets = _memory_landing_targets(contract)
+        if not mem_targets:
+            return (
+                state_refusal_result(
+                    contract,
+                    state="refused",
+                    code="landing-target-missing",
+                    error=(
+                        "record_landing refused: neither the recorded memory source branch "
+                        f"{contract.memory_source_branch!r} nor a local default branch exists "
+                        "in the external memory repository, so the memory landing cannot be verified"
+                    ),
+                ),
+                (),
             )
-        else:
-            code = "knowledge-gate-refused"
-            next_step = None
-        refusal = state_refusal_result(
-            contract,
-            state="refused",
-            code=code,
-            error=lines[0] if lines else gate_refusal,
-            next=next_step,
+        if not any(
+            is_ancestor(contract.memory_repo_path, memory_commit, target) for target in mem_targets
+        ):
+            return (
+                state_refusal_result(
+                    contract,
+                    state="refused",
+                    code="commit-not-on-landing-target",
+                    error=(
+                        f"record_landing refused: memory commit {memory_commit} is not reachable "
+                        f"from any memory landing target ({', '.join(mem_targets)}). Pull the "
+                        "memory target branch locally after the merge, then record the commit it landed."
+                    ),
+                ),
+                (),
+            )
+    return None, targets
+
+
+def _record_preconditions(
+    contract: WorktreeContract,
+    commit: str,
+    memory_commit: str,
+    *,
+    checkpoint: bool = False,
+) -> _RecordPreconditions:
+    """Verify commit reachability, gate verdict, chain proof, and typed debt capture (L93-R3/R4)."""
+
+    reach_refusal, targets = _reachability_refusal(contract, commit, memory_commit)
+    if reach_refusal is not None:
+        return _RecordPreconditions(refusal=reach_refusal)
+    evaluation = _evaluate_knowledge_gate(contract, commit, memory_commit, checkpoint=checkpoint)
+    if evaluation.refusal is not None:
+        return _RecordPreconditions(refusal=_gate_refusal_result(contract, evaluation))
+    debt_record: dict[str, Any] | None = None
+    verdict = evaluation.verdict
+    if (
+        not checkpoint
+        and evaluation.debt_only
+        and verdict is not None
+        and contract.kind == "series"
+    ):
+        pre_pr_gate = verify_pre_pr_attestation(
+            contract, code_commit=commit, memory_commit=memory_commit
         )
-        return (
-            WorktreeCommandResult(
-                refusal.returncode,
-                {**refusal.payload, "detail": gate_refusal[:8192]},
+        debt_record = build_debt_record(
+            DebtCaptureSpec(
+                code_commit=commit,
+                memory_commit=memory_commit,
+                code_base=contract.code_base_commit,
+                memory_base=contract.memory_base_commit,
+                stale_entries=verdict.stale_entries,
+                stale_documents=verdict.stale_documents,
+                pre_pr_gate=pre_pr_gate,
+                repair_route=DEFAULT_REPAIR_ROUTE,
+                inherited_open_history=verdict.inherited_open_history,
+            )
+        )
+    return _RecordPreconditions(
+        targets=targets,
+        verdict=verdict,
+        debt_only=evaluation.debt_only,
+        debt_record=debt_record,
+    )
+
+
+def _debt_payload_fields(
+    debt_record: dict[str, Any] | None,
+    verdict: LandingGateVerdict | None,
+) -> dict[str, object]:
+    """Extract consistent ``staleEntries``, ``staleDocuments``, and ``inheritedOpenHistory`` fields."""
+
+    fields: dict[str, object] = {}
+    if debt_record is not None:
+        if isinstance(debt_record.get("staleEntriesAnswer"), dict):
+            fields["staleEntries"] = debt_record["staleEntriesAnswer"]
+        if isinstance(debt_record.get("staleDocumentsAnswer"), dict):
+            fields["staleDocuments"] = debt_record["staleDocumentsAnswer"]
+        inherited = debt_record.get("inheritedOpenHistory")
+        if isinstance(inherited, list) and inherited:
+            fields["inheritedOpenHistory"] = list(inherited)
+        return fields
+    if verdict is not None:
+        if verdict.stale_documents is not None and verdict.stale_documents.answer is not None:
+            fields["staleDocuments"] = verdict.stale_documents.answer
+        if verdict.inherited_open_history:
+            fields["inheritedOpenHistory"] = list(verdict.inherited_open_history)
+    return fields
+
+
+def _already_recorded_result(
+    contract: WorktreeContract,
+    payload: dict[str, str],
+    *,
+    checkpointed: bool,
+) -> WorktreeCommandResult:
+    """Reconcile an already-recorded landing with any staged post-landing debt sidecar."""
+
+    stored_debt = matching_post_landing_debt(
+        contract,
+        code_commit=contract.integrated_code_commit,
+        memory_commit=contract.integrated_memory_content_commit,
+    )
+    debt_fields = _debt_payload_fields(stored_debt, None)
+    return WorktreeCommandResult(
+        0,
+        {
+            **payload,
+            "state": "already-recorded",
+            "integrationStrategy": contract.integration_strategy,
+            "landedCodeCommit": contract.integrated_code_commit,
+            **debt_fields,
+            "summary": (
+                "This contract already records a checkpointed integration "
+                f"(strategy {contract.integration_strategy!r}). The series is still open and "
+                "cleanup is deliberately not pending, so the pull-request route has nothing "
+                "to record; pass checkpoint=True to acknowledge a newer partial landing on a "
+                "standing master, or complete the series through worktree_integrate."
+                if checkpointed
+                else "This contract already records a completed integration "
+                f"(strategy {contract.integration_strategy!r}); nothing to record."
             ),
-            [],
-            [],
-        )
-    return None, list(targets), stale
+        },
+    )
 
 
-def record_landing_result(args: WorktreeArgs) -> WorktreeCommandResult:
-    if not args.approved and not args.dry_run:
-        raise RuntimeError("recording a landing requires explicit developer approval")
-    assert args.contract_path is not None
-    contract = load_contract(args.contract_path)
+def _series_work_tips(
+    contract: WorktreeContract, commit: str, memory_commit: str
+) -> tuple[str, str]:
+    try:
+        code_tip = branch_commit(contract.code_repo_path, contract.code_work_branch)
+    except RuntimeError:
+        code_tip = commit
+    memory_tip = memory_commit
+    if contract.memory_mode == "external" and contract.memory_repo_path is not None:
+        try:
+            memory_tip = branch_commit(contract.memory_repo_path, contract.memory_work_branch)
+        except RuntimeError:
+            memory_tip = memory_commit
+    return code_tip, memory_tip
+
+
+def _early_record_state(
+    contract: WorktreeContract,
+    args: WorktreeArgs,
+    payload: dict[str, str],
+    *,
+    commit: str,
+    memory_commit: str,
+) -> WorktreeCommandResult | None:
     if is_disabled_contract(contract):
-        # A contract that carries the removed mode never records a landing (MIK-R50 R4a).
         return opt_out_refusal_result(contract, "worktree_record_landing")
     abandoned_reason = abandoned_contract_reason(contract)
     if abandoned_reason is not None:
@@ -617,94 +801,185 @@ def record_landing_result(args: WorktreeArgs) -> WorktreeCommandResult:
             code=CONTRACT_ABANDONED_CODE,
             error=abandoned_reason,
         )
-    payload = _identity_payload(contract)
-    # A checkpointed contract has already recorded a landing, so it is "already recorded" too --
-    # and it must be, because the full-record path below writes ``completed`` plus
-    # ``cleanup="pending"``, which is exactly what ``worktree_cleanup`` requires. Letting the pull
-    # request route take that path would silently revoke the checkpoint's guarantee that a series
-    # landed while still open never becomes reclaimable. Completion stays on ``worktree_integrate``,
-    # which reaches it only once the series is genuinely terminal.
-    if contract.integration_status in {"completed", "checkpointed"}:
-        checkpointed = contract.integration_status == "checkpointed"
-        return WorktreeCommandResult(
-            0,
-            {
-                **payload,
-                "state": "already-recorded",
-                "integrationStrategy": contract.integration_strategy,
-                "landedCodeCommit": contract.integrated_code_commit,
-                "summary": (
-                    "This contract already records a checkpointed integration "
-                    f"(strategy {contract.integration_strategy!r}). The series is still open and "
-                    "cleanup is deliberately not pending, so the pull-request route has nothing "
-                    "to record; the series completes through worktree_integrate."
-                    if checkpointed
-                    else "This contract already records a completed integration "
-                    f"(strategy {contract.integration_strategy!r}); nothing to record."
-                ),
-            },
+    if contract.integration_status == "completed":
+        return _already_recorded_result(contract, payload, checkpointed=False)
+    if contract.integration_status == "checkpointed" and _checkpointed_is_already_recorded(
+        contract, args, commit=commit, memory_commit=memory_commit
+    ):
+        return _already_recorded_result(contract, payload, checkpointed=True)
+    if args.checkpoint and contract.kind != "series":
+        return state_refusal_result(
+            contract,
+            state="refused",
+            code="contract-not-a-series",
+            error="checkpoint=True partial-landing acknowledgement applies only to series contracts",
         )
-    commit = args.landed_code_commit.strip()
-    refusal, claimed, stale = _record_preconditions(
-        contract, commit, args.landed_memory_content_commit.strip()
+    return None
+
+
+def _checkpointed_is_already_recorded(
+    contract: WorktreeContract,
+    args: WorktreeArgs,
+    *,
+    commit: str,
+    memory_commit: str,
+) -> bool:
+    same_pair = (
+        bool(commit)
+        and commit == contract.integrated_code_commit
+        and memory_commit == contract.integrated_memory_content_commit
     )
-    if refusal is not None:
-        return refusal
-    if args.dry_run:
-        return WorktreeCommandResult(
-            0,
-            {
-                **payload,
-                "state": "would-record",
-                "landedCodeCommit": commit,
-                "landingTargets": claimed,
-                **({"staleEntries": _stale_answer(stale)} if stale else {}),
-                "summary": f"Would record {commit} as landed on {', '.join(claimed)}.",
-            },
+    if args.checkpoint:
+        return same_pair
+    return not (contract.kind == "series" and is_master_final_completed(contract) and bool(commit))
+
+
+def _publish_recorded_landing(
+    contract: WorktreeContract,
+    args: WorktreeArgs,
+    preconditions: _RecordPreconditions,
+    *,
+    commit: str,
+    memory_commit: str,
+) -> WorktreeCommandResult:
+    debt_fields = _debt_payload_fields(preconditions.debt_record, preconditions.verdict)
+    stale_keys: tuple[str, ...] = ()
+    if preconditions.debt_record is not None and preconditions.verdict is not None:
+        stale_keys = tuple(entry.key for entry in preconditions.verdict.stale_entries)
+        # Stage and fsync post-landing-debt.json BEFORE publishing integration_status="completed"
+        # so an interruption on either side of landing_record.py reconciles cleanly (L93-R4).
+        stage_post_landing_debt(
+            contract,
+            DebtCaptureSpec(
+                code_commit=commit,
+                memory_commit=memory_commit,
+                code_base=contract.code_base_commit,
+                memory_base=contract.memory_base_commit,
+                stale_entries=preconditions.verdict.stale_entries,
+                stale_documents=preconditions.verdict.stale_documents,
+                pre_pr_gate=preconditions.debt_record["prePrGate"],
+                repair_route=preconditions.debt_record["repairRoute"],
+                inherited_open_history=preconditions.verdict.inherited_open_history,
+            ),
+        )
+    elif not args.checkpoint:
+        # Remove any stale sidecar from an earlier crash or partial checkpoint before publishing
+        # a clean final landing (L93-R4).
+        clear_post_landing_debt(contract)
+    elif preconditions.verdict is not None and preconditions.verdict.stale_entries:
+        stale_keys = tuple(entry.key for entry in preconditions.verdict.stale_entries)
+    if args.checkpoint:
+        # Stage partial-landings.json BEFORE publishing integration_status="checkpointed" so a
+        # crash between contract publication and ack recording never splits merge-commit state.
+        code_tip, memory_tip = _series_work_tips(contract, commit, memory_commit)
+        record_partial_landing(
+            contract,
+            code_commit=commit,
+            memory_commit=memory_commit,
+            code_tip=code_tip,
+            memory_tip=memory_tip,
         )
     updated = record_landed_integration(
         contract,
         landed=LandedIntegration(
             strategy=PR_STRATEGY,
             code_commit=commit,
-            memory_content_commit=args.landed_memory_content_commit.strip(),
+            memory_content_commit=memory_commit,
         ),
-        stale_entries=tuple(_stale_key(one) for one in stale),
+        checkpoint=args.checkpoint,
+        stale_entries=stale_keys,
     )
-    # The integration result says whether the landing is empty (MIK-R61 rule 1), as the
-    # ordinary integration route does; named only when empty.
+    return _recorded_success_result(
+        contract,
+        updated,
+        args,
+        preconditions=preconditions,
+        debt_fields=debt_fields,
+    )
+
+
+def _recorded_success_result(
+    contract: WorktreeContract,
+    updated: WorktreeContract,
+    args: WorktreeArgs,
+    *,
+    preconditions: _RecordPreconditions,
+    debt_fields: dict[str, object],
+) -> WorktreeCommandResult:
+    commit = args.landed_code_commit.strip()
+    memory_commit = args.landed_memory_content_commit.strip()
     empty_landing = commit == contract.code_base_commit and (
-        contract.memory_mode != "external"
-        or args.landed_memory_content_commit.strip() == contract.memory_base_commit
+        contract.memory_mode != "external" or memory_commit == contract.memory_base_commit
     )
     recorded_payload: dict[str, object] = {
         **_identity_payload(updated),
-        "state": "recorded",
+        "state": "checkpointed" if args.checkpoint else "recorded",
         "integrationStrategy": updated.integration_strategy,
         "landedCodeCommit": commit,
-        "landingTargets": claimed,
+        "landingTargets": list(preconditions.targets),
         **({"emptyLanding": True} if empty_landing else {}),
-        **({"staleEntries": _stale_answer(stale)} if stale else {}),
+        **debt_fields,
         "summary": (
-            f"Recorded integration of {commit} on {', '.join(claimed)} via the pull-request "
-            "route. Cleanup and the series abandon guard now read this work as landed."
+            f"Recorded partial integration of {commit} on {', '.join(preconditions.targets)} "
+            "via the pull-request route; the standing master remains open."
+            if args.checkpoint
+            else f"Recorded integration of {commit} on {', '.join(preconditions.targets)} via the "
+            "pull-request route. Cleanup and the series abandon guard now read this work as landed."
         ),
     }
-    # MIK-R124 rule 4: the answer names how many documents this landing made stale and how to read
-    # them -- one field, absent when none moved, never a refusal of the landing.
-    documents = landing_document_answer(
-        updated,
-        code_commit=commit,
-        memory_commit=args.landed_memory_content_commit.strip(),
-        master_end=contract.kind == "series",
-    )
-    if documents is not None:
-        recorded_payload["staleDocuments"] = documents
+    if "staleDocuments" not in recorded_payload:
+        documents = landing_document_answer(
+            updated,
+            code_commit=commit,
+            memory_commit=memory_commit,
+            master_end=contract.kind == "series" and not args.checkpoint,
+        )
+        if documents is not None:
+            recorded_payload["staleDocuments"] = documents
     briefs_problem = refresh_recorded_landing_memory_briefs(
         updated,
         code_commit=commit,
-        memory_commit=args.landed_memory_content_commit.strip(),
+        memory_commit=memory_commit,
     )
     if briefs_problem is not None:
         recorded_payload["briefsProblem"] = briefs_problem
     return WorktreeCommandResult(0, recorded_payload)
+
+
+def record_landing_result(args: WorktreeArgs) -> WorktreeCommandResult:
+    if not args.approved and not args.dry_run:
+        raise RuntimeError("recording a landing requires explicit developer approval")
+    assert args.contract_path is not None
+    contract = load_contract(args.contract_path)
+    payload = _identity_payload(contract)
+    commit = args.landed_code_commit.strip()
+    memory_commit = args.landed_memory_content_commit.strip()
+    early = _early_record_state(contract, args, payload, commit=commit, memory_commit=memory_commit)
+    if early is not None:
+        return early
+    preconditions = _record_preconditions(
+        contract, commit, memory_commit, checkpoint=args.checkpoint
+    )
+    if preconditions.refusal is not None:
+        return preconditions.refusal
+    if args.dry_run:
+        debt_fields = _debt_payload_fields(preconditions.debt_record, preconditions.verdict)
+        return WorktreeCommandResult(
+            0,
+            {
+                **payload,
+                "state": "would-record",
+                "landedCodeCommit": commit,
+                "landingTargets": list(preconditions.targets),
+                **debt_fields,
+                "summary": (
+                    f"Would record partial landing {commit} on {', '.join(preconditions.targets)} "
+                    "(standing master stays open)."
+                    if args.checkpoint
+                    else f"Would record {commit} as landed on {', '.join(preconditions.targets)}."
+                ),
+            },
+        )
+    return _publish_recorded_landing(
+        contract, args, preconditions, commit=commit, memory_commit=memory_commit
+    )

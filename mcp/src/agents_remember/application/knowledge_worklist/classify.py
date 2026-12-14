@@ -154,6 +154,20 @@ class Classifier:
             self._done[entry_id] = found
         return found
 
+    def is_stale_at_base(self, entry_id: str) -> bool:
+        """Whether ``entry_id`` is stale at ``(B, K_B)``, without recording it in ``_done`` (L92-R4)."""
+
+        indexed = self.base.entries.get(entry_id)
+        if indexed is None:
+            return False
+        anchor = indexed.entry.anchor
+        base_blob = self.code.base().get(indexed.path)
+        if anchor.blob == base_blob:
+            return False
+        locator = anchor.locator.to_document()
+        at_base = self._resolve(indexed.path, locator, anchor.blob, base_blob, side="base")
+        return at_base is None or at_base.content != anchor.content
+
     def prepare(self, entry_ids: Iterable[str]) -> None:
         """Read ahead what classifying these entries reads, and search ahead for their binders.
 

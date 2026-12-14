@@ -207,6 +207,8 @@ landing and the full `memory_quality_check` run with the rule
 Authoring and a sync merge report that anchor debt for repair instead of waiving it; the
 publication that follows still refuses it. An anchor carried at a path that the task deleted
 refuses in the same way and also answers `R22.6-carried-stale`, the rule for a carried anchor at a path that is gone; a sync merge only reports it. <!-- docs-check: identifier: the product prints this code -->
+An unclosed crossing history file (`closed: false`) is refused by `R93-crossing-closed` at every commit, fast-forward, merge, and base-free integrity check unless it is byte-identical in the target base (the first base only) or is the single active journal-owned crossing file inside a parked `.sync/memory` worktree (completed with `worktree_sync` using `resolution_action: "continue"`).
+A `worktree_sync` that introduces stale realization or proof entries persists them to `<enclosure>/sync-stale-entries.json` and surfaces them in `memoryRepairDebt.staleEntries` for follow-up leaf worklists; syncing from a repository default branch whose local tip is ahead of or diverged from its configured Git upstream refuses before mutation with `sync-source-unpushed`.
 
 
 ## `citation_fix`

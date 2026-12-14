@@ -18,6 +18,25 @@ class RetirementEdgeSelection(BaseModel):
     successor: TaskDocumentRef | SprintExecutionEndpoint
 
 
+class PostLandingDebt(BaseModel):
+    """Structured post-merge knowledge debt carried from record_landing into retirement (L93-R4)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    codeCommit: str = Field(min_length=1, max_length=128)
+    memoryContentCommit: str = Field(default="", max_length=128)
+    codeBase: str = Field(default="", max_length=128)
+    memoryBase: str = Field(default="", max_length=128)
+    prePrGate: Literal["passed", "bypassed"] = "bypassed"
+    staleEntries: list[str] = Field(default_factory=list, max_length=2048)
+    staleEntryCount: int = Field(default=0, ge=0)
+    staleDocuments: list[str] = Field(default_factory=list, max_length=2048)
+    staleDocumentCount: int = Field(default=0, ge=0)
+    refusedSinceBase: list[str] = Field(default_factory=list, max_length=2048)
+    refusedByOwnLeaf: dict[str, list[str]] = Field(default_factory=dict)
+    repairRoute: str = Field(min_length=1, max_length=1024)
+
+
 class MasterRetirementProof(BaseModel):
     """The one record of a master's retirement, and what a repeated request is compared with.
 
@@ -41,6 +60,9 @@ class MasterRetirementProof(BaseModel):
     # What the readiness found and left as it is when the retirement was admitted: branches and
     # worktrees that stay in place, and contract cells it could not interpret.
     readinessFacts: list[str] = Field(default_factory=list, max_length=1024)
+    # Post-merge knowledge debt staged by worktree_record_landing and carried unchanged into
+    # retirement (never cleared or forgiven by retirement; omitted when debt-free).
+    postLandingDebt: PostLandingDebt | None = None
 
     @field_validator("reason")
     @classmethod

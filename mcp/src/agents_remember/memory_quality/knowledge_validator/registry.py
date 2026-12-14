@@ -410,6 +410,9 @@ class ValidationContext:
     it is frozen and historical exactly like one closed in a base, and the leaf's later rows go to
     its next attempt file (L37 ruling of 2026-10-01T17:17:07, B)."""
     artifacts: ValidationArtifacts | None = None
+    exempt_open_crossing: str | None = None
+    """Repository-relative path of the single active journal-owned open crossing file when
+    validating a parked ``.sync/memory`` resolution worktree (L93-R1)."""
 
     @property
     def closed_before(self) -> tuple[KnowledgeTree, ...]:

@@ -38,6 +38,7 @@ class WorktreeArgs:
     code_repository_name: str | None = None
     code_repository_root: Path | None = None
     certification_profile: Path | None = None
+    landing_workflow: str | None = None
     coordination_root: Path | None = None
     workspace_root: Path | None = None
     topology: Topology | None = None
@@ -75,6 +76,7 @@ class WorktreeArgs:
     # (see ``modules.landing_record`` for the one writer they feed).
     landed_code_commit: str = ""
     landed_memory_content_commit: str = ""
+    checkpoint: bool = False
 
     # Gate enforcement policy
     gate_policy: GatePolicy = DEFAULT_GATE_POLICY

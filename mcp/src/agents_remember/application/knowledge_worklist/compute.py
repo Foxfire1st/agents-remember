@@ -184,6 +184,8 @@ class WorklistInputs:
     """Where requirement endpoints' owning tasks live (MIK-R14); ``None`` resolves none."""
     consolidation: Listing | None = None
     """A consolidation task's list of its pass; ``None`` for every other task."""
+    extra_stale_paths: tuple[str, ...] = ()
+    """Unresolved sync-staled paths propagated from leaf and parent-master sidecars (L92-R4)."""
 
 
 @dataclass(frozen=True)
@@ -390,7 +392,7 @@ class _Run:
         """Steps 1-4: classify, compare the knowledge sides, reach families, classify members."""
 
         base = self.inputs.base
-        self._classify(classifier, self._first_entries(changed_paths))
+        self._classify(classifier, self._first_entries(changed_paths, classifier))
         knowledge = knowledge_changes(base, self.inputs.candidate, classifier)
         # A re-anchored entry whose class covers it (definition 7) raises that class's item, so an
         # entry classified only to decide the re-anchor joins the classified set when it does.
@@ -413,15 +415,20 @@ class _Run:
         )
         return knowledge, self._touched(knowledge), reached, self._stale()
 
-    def _first_entries(self, changed_paths: set[str]) -> list[str]:
-        """Step 1's entries: those at a changed path, or every K_B entry in maintenance scope."""
+    def _first_entries(self, changed_paths: set[str], classifier: Classifier) -> list[str]:
+        """Step 1's entries: changed paths plus still-stale propagated sync-debt paths (L92-R4)."""
 
         base = self.inputs.base
         if self.inputs.maintenance_scope:
             return sorted(base.entries)
-        return sorted(
-            entry for path in changed_paths for entry in base.entries_by_path.get(path, ())
-        )
+        entries = {entry for path in changed_paths for entry in base.entries_by_path.get(path, ())}
+        for path in self.inputs.extra_stale_paths:
+            if path in changed_paths:
+                continue
+            for entry in base.entries_by_path.get(path, ()):
+                if classifier.is_stale_at_base(entry):
+                    entries.add(entry)
+        return sorted(entries)
 
     def _stale(self) -> list[str]:
         return sorted(

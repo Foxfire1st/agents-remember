@@ -237,6 +237,7 @@ class TaskDocResponse(ToolResponse):
     retirementResumed: bool | None = None
     retirementState: str | None = None
     readinessFacts: list[str] | None = Field(default=None, max_length=1024)
+    postLandingDebt: dict[str, Any] | None = None
     replacedLegacyRow: dict[str, Any] | None = None
     wouldChange: list[str] | None = Field(default=None, max_length=16)
     wouldWrite: list[str] | None = Field(default=None, max_length=16)

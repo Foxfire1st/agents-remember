@@ -100,6 +100,7 @@ from agents_remember.worktrees.sync_transaction_results import (
 from agents_remember.worktrees.sync_transaction_sources import (
     moved_source_sides,
     resolve_sync_sources,
+    unpushed_default_source_refusal,
 )
 from agents_remember.worktrees.sync_transaction_state import (
     SyncJournalReadError,
@@ -299,6 +300,21 @@ def _admit_and_run(
             "The repository-default source cannot be resolved; nothing moved.",
             fetch,
             detail=str(error),
+        )
+    unpushed = unpushed_default_source_refusal(
+        contract,
+        selection,
+        skip_memory=args.memory_sync_choice == "skip-memory",
+    )
+    if unpushed is not None:
+        summary, detail = unpushed
+        return command_result(
+            2,
+            "sync-source-unpushed",
+            summary,
+            fetch,
+            code="sync-source-unpushed",
+            detail=detail,
         )
     code = side_record(contract, "code", selection.code_tip, selection.code_branch)
     memory = (

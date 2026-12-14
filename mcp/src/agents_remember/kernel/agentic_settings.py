@@ -395,6 +395,14 @@ def _refuse_repository_role_authority(raw: dict[str, Any], path: Path) -> None:
             f"orchestration.curatorPipeline is user-layer only; remove it from {path} and "
             f"configure the user's settings at {user_agentic_settings_path()}"
         )
+    quality_gate = raw.get("qualityGate")
+    if isinstance(quality_gate, dict) and "masterFullCheck" in quality_gate:
+        # L92-R1: a repository branch must never disarm or override the user's master full-check
+        # gate toggle; refuse it before layer merge.
+        raise AgenticSettingsError(
+            f"orchestration.qualityGate.masterFullCheck is user-layer only; remove it from "
+            f"{path} and configure the user's settings at {user_agentic_settings_path()}"
+        )
     families = [("orchestration.roles", raw.get("roles", {}))]
     families.extend(
         (f"orchestration.rolesPerLevel.{level}", roles)

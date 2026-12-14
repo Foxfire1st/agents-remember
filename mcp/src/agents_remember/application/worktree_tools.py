@@ -69,6 +69,7 @@ from agents_remember.worktrees.integration.lifecycle.lifecycle_operation_request
 from agents_remember.worktrees.integration.lifecycle.lifecycle_operation_store import (
     LifecycleOperationReadError,
 )
+from agents_remember.worktrees.publication_admission import landing_workflow
 from agents_remember.worktrees.sync_transaction_state import observe_sync_operation
 from agents_remember.worktrees.worktree_contract import (
     WorktreeContract,
@@ -378,7 +379,12 @@ def worktree_integrate_tool(
             operation="worktree_integrate",
         )
     confined_contract = configured.contract_path
+    repo = config.repositories.get(configured.contract.repo_name)
+    workflow = landing_workflow(configured.contract)
     args = git_worktree_manager.WorktreeArgs(
+        code_repository_name=configured.contract.repo_name,
+        certification_profile=repo.certification_profile if repo is not None else None,
+        landing_workflow=workflow,
         contract_path=confined_contract,
         strategy=strategy,
         approved=not dry_run,
@@ -488,6 +494,7 @@ def worktree_record_landing_tool(
     contract_path: str,
     landed: LandedCommits,
     dry_run: bool = False,
+    checkpoint: bool = False,
 ) -> dict[str, Any]:
     """Record a landing the remote already performed (the pull-request route).
 
@@ -512,6 +519,7 @@ def worktree_record_landing_tool(
         dry_run=dry_run,
         landed_code_commit=landed.code,
         landed_memory_content_commit=landed.memory_content,
+        checkpoint=checkpoint,
         gate_policy=config.orchestration.gate_policy,
     )
     return _worktree_result(

@@ -64,18 +64,28 @@ from agents_remember.models.knowledge_files.documents import (
     history_path,
     owner_history_attempt,
 )
-from agents_remember.models.knowledge_files.history import is_closed_history
+from agents_remember.models.knowledge_files.history import is_closed_history, is_open_history
 from agents_remember.models.lifecycles.operation import LifecycleOperationRecord
 from agents_remember.tasks.document_refs import TaskDocumentRefError
 from agents_remember.worktrees.integration.direct_landing.direct_landing_operation import (
     direct_landing_store,
 )
+from agents_remember.worktrees.integration.landing_debt.format import format_landing_refusal
 from agents_remember.worktrees.integration.lifecycle.lifecycle_operation_store import (
     LifecycleOperationReadError,
 )
 from agents_remember.worktrees.queue.closeout_queue import CloseoutQueueError
 from agents_remember.worktrees.series_leaf_contracts import exact_atomic_leaf_contracts
-from agents_remember.worktrees.services import LandingGateRequest
+from agents_remember.worktrees.services import (
+    DEPENDENTS_STALE_CODE,
+    STALE_AT_LANDING_CODE,
+    UNVERIFIABLE_AT_LANDING_CODE,
+    LandingGateFinding,
+    LandingGateRequest,
+    LandingGateVerdict,
+    StaleDocumentsDebt,
+    StaleEntryDebt,
+)
 from agents_remember.worktrees.worktree_contract import (
     ContractError,
     WorktreeContract,
@@ -89,16 +99,17 @@ __all__ = [
     "_changed_paths",
     "document_staleness",
     "landing_refusal",
+    "landing_verdict",
     "net_stale_entries",
     "resolve_history_owners",
 ]
 
-STALE_AT_LANDING = "knowledge-stale-at-landing"
-UNVERIFIABLE_AT_LANDING = "knowledge-unverifiable-at-landing"
+STALE_AT_LANDING = STALE_AT_LANDING_CODE
+UNVERIFIABLE_AT_LANDING = UNVERIFIABLE_AT_LANDING_CODE
 HISTORY_NOT_CLOSED = "knowledge-history-not-closed"
 HISTORY_UNOWNED = "knowledge-history-unowned"
 HISTORY_NOT_IDENTICAL = "knowledge-history-not-identical"
-DEPENDENTS_STALE = "knowledge-dependents-stale-at-master-end"
+DEPENDENTS_STALE = DEPENDENTS_STALE_CODE
 
 
 def _git(repository: Path, *args: str) -> str | None:
@@ -110,46 +121,66 @@ def _git(repository: Path, *args: str) -> str | None:
     )
 
 
-def landing_refusal(request: LandingGateRequest) -> str | None:
-    """Why this landing is refused, or ``None``: every finding is named."""
+def _to_landing_finding(finding: GateFinding) -> LandingGateFinding:
+    return LandingGateFinding(code=finding.code, path=finding.path, message=finding.message)
+
+
+def _documents_debt(staleness: DocumentStaleness, *, master_end: bool) -> StaleDocumentsDebt:
+    return StaleDocumentsDebt(
+        count=staleness.count,
+        documents=staleness.documents,
+        refused_since_base=staleness.made_stale_since_base,
+        refused_by_own_leaf=staleness.made_stale_by_leaf_ids,
+        already_stale=staleness.already_stale,
+        repaired_on_parent=staleness.repaired_on_parent,
+        uncomputable=staleness.uncomputable,
+        unverifiable=staleness.unverifiable,
+        answer=staleness.answer(name_already_stale=master_end),
+    )
+
+
+def landing_verdict(request: LandingGateRequest) -> LandingGateVerdict:
+    """Typed landing gate verdict separating findings, typed debt, and inherited open history."""
 
     try:
-        findings = _findings(request)
+        return _evaluate_verdict(request)
     except subprocess.SubprocessError as error:
-        findings = [
-            GateFinding(
-                RUN_INCOMPLETE,
-                "git",
-                f"a Git call failed or timed out ({type(error).__name__}: {error}); the landing "
-                "is blocked until the trees can be read",
-            )
-        ]
-    if not findings:
-        return None
-    lines = [
-        f"the mandatory invariant gate (MIK-R09) refuses this landing of memory commit "
-        f"{request.memory_commit}: {len(findings)} finding(s)"
-    ]
-    lines += [
-        f"- {finding.path or '-'}: [{finding.code}] {finding.message}" for finding in findings
-    ]
-    if any(finding.code in (STALE_AT_LANDING, UNVERIFIABLE_AT_LANDING) for finding in findings):
-        lines.append(
-            "The remedy for stale entries is a knowledge-maintenance leaf within this master "
-            "(knowledgeMaintenanceScope: true) whose rows and re-anchors make them current."
+        finding = LandingGateFinding(
+            RUN_INCOMPLETE,
+            "git",
+            f"a Git call failed or timed out ({type(error).__name__}: {error}); the landing "
+            "is blocked until the trees can be read",
         )
-    return "\n".join(lines)
+        return LandingGateVerdict(findings=(finding,))
 
 
-def _findings(request: LandingGateRequest) -> list[GateFinding]:
+def landing_refusal(request: LandingGateRequest) -> str | None:
+    """Why this landing is refused, or ``None``: formatted rule-grouped without silent truncation."""
+
+    verdict = landing_verdict(request)
+    if not verdict.findings:
+        return None
+    return format_landing_refusal(
+        request.memory_commit,
+        verdict.findings,
+        stale_documents=verdict.stale_documents,
+    )
+
+
+def _evaluate_verdict(request: LandingGateRequest) -> LandingGateVerdict:
     findings: list[GateFinding] = []
+    stale_entries: list[StaleEntryDebt] = []
+    inherited_open: tuple[str, ...] = ()
+    stale_documents: StaleDocumentsDebt | None = None
     if request.leaf_owner:
         findings += _history_closed(request)
     if request.code_base:
-        findings += net_stale_entries(request)
+        entry_findings, stale_entries = _net_stale_entries_detailed(request)
+        findings += entry_findings
     if request.series_contract is not None and request.leaf_owner is None:
         try:
-            findings += _master_history_ownership(request)
+            owner_findings, inherited_open = _master_history_ownership_check(request)
+            findings += owner_findings
         except (RuntimeError, subprocess.SubprocessError) as error:
             findings.append(
                 GateFinding(
@@ -164,6 +195,7 @@ def _findings(request: LandingGateRequest) -> list[GateFinding]:
         # read only what the change can move (rule 3's last clause). A checkpoint reports debt and
         # refuses nothing for it: the master is not finished yet (F10).
         staleness = document_staleness(request, full=request.master_end)
+        stale_documents = _documents_debt(staleness, master_end=request.master_end)
         if staleness.uncomputable is not None and request.master_end:
             findings.append(
                 GateFinding(
@@ -192,7 +224,12 @@ def _findings(request: LandingGateRequest) -> list[GateFinding]:
                     staleness.refusal_message(),
                 )
             )
-    return findings
+    return LandingGateVerdict(
+        findings=tuple(_to_landing_finding(one) for one in findings),
+        stale_entries=tuple(stale_entries),
+        stale_documents=stale_documents,
+        inherited_open_history=inherited_open,
+    )
 
 
 def _history_closed(request: LandingGateRequest) -> list[GateFinding]:
@@ -251,6 +288,78 @@ def _latest_history_path(request: LandingGateRequest) -> str | GateFinding:
     return attempts[max(attempts)] if attempts else history_path(request.leaf_owner)
 
 
+def _resolve_stale_check_inputs(
+    request: LandingGateRequest,
+    tree: str,
+    *,
+    candidate: KnowledgeSide | None,
+    code: OpenedCodeTree | None,
+) -> tuple[KnowledgeSide, OpenedCodeTree] | GateFinding:
+    if candidate is not None:
+        side = candidate
+    else:
+        try:
+            side = KnowledgeSide.from_snapshot(
+                "K_C", git_tree_snapshot(request.memory_repository, request.memory_commit)
+            )
+        except (KnowledgeSideUnreadable, MemoryTreeError, OSError, ValueError) as error:
+            return _unreadable("K_C", f"{type(error).__name__}: {error}")
+    if (
+        code is not None
+        and code.problem is None
+        and code.tree is not None
+        and code.tree.tree in (tree, request.code_commit)
+        and code.tree.repository.resolve() == request.code_repository.resolve()
+    ):
+        return side, code
+    resolved_code = open_code_tree(CodeTree(request.code_repository, tree))
+    if resolved_code.problem is not None:
+        return _unreadable("C", resolved_code.problem)
+    return side, resolved_code
+
+
+def _net_stale_entries_detailed(
+    request: LandingGateRequest,
+    *,
+    merge: bool = True,
+    candidate: KnowledgeSide | None = None,
+    code: OpenedCodeTree | None = None,
+) -> tuple[list[GateFinding], list[StaleEntryDebt]]:
+    """Every entry at a path the net code diff changed, returning findings and typed stale debt."""
+
+    net = _net_diff(request, merge=merge)
+    if isinstance(net, GateFinding):
+        return [net], []
+    changed, tree = net
+    resolved = _resolve_stale_check_inputs(request, tree, candidate=candidate, code=code)
+    if isinstance(resolved, GateFinding):
+        return [resolved], []
+    side, resolved_code = resolved
+    context = GateContext(owner=None, history=None, candidate=side, code=resolved_code)
+    findings: list[GateFinding] = []
+    stale_entries: list[StaleEntryDebt] = []
+    try:
+        for path in changed:
+            for entry_id in side.entries_by_path.get(path, ()):
+                observed = context.entry_state(entry_id)
+                if observed is None or observed.state == "current":
+                    continue
+                finding = _not_current(request, path, entry_id, observed)
+                findings.append(finding)
+                if observed.state == "stale":
+                    stale_entries.append(
+                        StaleEntryDebt(
+                            path=path,
+                            entry_id=entry_id,
+                            invariant_id=observed.invariant,
+                            message=finding.message,
+                        )
+                    )
+        return findings, stale_entries
+    except GitReadFailed as error:  # a failed or timed-out read blocks, as an unreadable input
+        return [_unreadable("git", f"a Git read failed at the master's code commit: {error}")], []
+
+
 def net_stale_entries(
     request: LandingGateRequest,
     *,
@@ -266,42 +375,10 @@ def net_stale_entries(
     recorded base, and a leaf closeout refuses exactly as the master's landing does.
     """
 
-    net = _net_diff(request, merge=merge)
-    if isinstance(net, GateFinding):
-        return [net]
-    changed, tree = net
-    if candidate is not None:
-        side = candidate
-    else:
-        try:
-            side = KnowledgeSide.from_snapshot(
-                "K_C", git_tree_snapshot(request.memory_repository, request.memory_commit)
-            )
-        except (KnowledgeSideUnreadable, MemoryTreeError, OSError, ValueError) as error:
-            return [_unreadable("K_C", f"{type(error).__name__}: {error}")]
-    if (
-        code is not None
-        and code.problem is None
-        and code.tree is not None
-        and code.tree.tree in (tree, request.code_commit)
-        and code.tree.repository.resolve() == request.code_repository.resolve()
-    ):
-        resolved_code = code
-    else:
-        resolved_code = open_code_tree(CodeTree(request.code_repository, tree))
-        if resolved_code.problem is not None:
-            return [_unreadable("C", resolved_code.problem)]
-    context = GateContext(owner=None, history=None, candidate=side, code=resolved_code)
-    try:
-        return [
-            _not_current(request, path, entry_id, observed)
-            for path in changed
-            for entry_id in side.entries_by_path.get(path, ())
-            if (observed := context.entry_state(entry_id)) is not None
-            and observed.state != "current"
-        ]
-    except GitReadFailed as error:  # a failed or timed-out read blocks, as an unreadable input
-        return [_unreadable("git", f"a Git read failed at the master's code commit: {error}")]
+    findings, _stale = _net_stale_entries_detailed(
+        request, merge=merge, candidate=candidate, code=code
+    )
+    return findings
 
 
 def _net_diff(
@@ -697,31 +774,42 @@ class _HistoryOwner:
     commit: str  # the recorded publication commit the bytes are compared with
 
 
-def _master_history_ownership(request: LandingGateRequest) -> list[GateFinding]:
-    """MIK-R52 rule 5: every newly closed history file is closed, owned and identical.
+def _master_history_ownership_check(
+    request: LandingGateRequest,
+) -> tuple[list[GateFinding], tuple[str, ...]]:
+    """MIK-R52 rule 5 & L93-R2: check newly closed history and track untouched open base history.
 
-    Every history file that the landed memory commit holds and no base holds closed must be
-    closed, name an owner the master accounts for, and be byte-identical to the same path in the
-    owner's recorded publication. Each failing file is one finding with its reason.
+    A history file still ``closed: false`` in the landed commit and byte-identical to ``bases[0]``
+    is excluded from ``newly_closed`` and returned as non-refusing ``inherited_open_history``.
+    New, modified, or newly closed history files remain strictly judged for ownership and exact
+    byte-identity.
     """
 
     assert request.series_contract is not None
     listed = _listed_history_blobs(request)
     if isinstance(listed, GateFinding):
-        return [listed]
+        return [listed], ()
     landed_ids, bases, blobs = listed
-    # Only newly closed files need an owner: a base that already holds a file closed freezes it.
-    # Masters with no new history files never read the contract or the journal here. The
-    # converted review facts lie beside the history files but are none: no owner closes them.
-    newly_closed = [
-        path
-        for path in sorted(landed_ids)
-        if path.endswith(".json")
-        and not is_converted_reviews_path(path)
-        and not any(path in base and is_closed_history(blobs.get(base[path])) for base in bases)
-    ]
+    target_base = bases[0] if bases else {}
+    newly_closed: list[str] = []
+    inherited_open: list[str] = []
+    for path in sorted(landed_ids):
+        if not path.endswith(".json") or is_converted_reviews_path(path):
+            continue
+        if any(path in base and is_closed_history(blobs.get(base[path])) for base in bases):
+            continue
+        landed_bytes = blobs.get(landed_ids[path])
+        if (
+            landed_bytes is not None
+            and is_open_history(landed_bytes)
+            and path in target_base
+            and blobs.get(target_base[path]) == landed_bytes
+        ):
+            inherited_open.append(path)
+            continue
+        newly_closed.append(path)
     if not newly_closed:
-        return []
+        return [], tuple(inherited_open)
     try:
         series = load_contract(Path(request.series_contract))
     except (ContractError, OSError, ValueError) as error:
@@ -732,11 +820,18 @@ def _master_history_ownership(request: LandingGateRequest) -> list[GateFinding]:
                 f"the series contract cannot be read ({type(error).__name__}: {error}); the "
                 "landing is blocked until its enclosures can be accounted for",
             )
-        ]
+        ], tuple(inherited_open)
     owners = resolve_history_owners(request, series, newly_closed)
     if isinstance(owners, GateFinding):
-        return [owners]
+        return [owners], tuple(inherited_open)
     findings: list[GateFinding] = []
     for path in newly_closed:
         findings += _owned_history_finding(request, owners, path, blobs.get(landed_ids[path]))
+    return findings, tuple(inherited_open)
+
+
+def _master_history_ownership(request: LandingGateRequest) -> list[GateFinding]:
+    """MIK-R52 rule 5: every newly closed history file is closed, owned and identical."""
+
+    findings, _inherited = _master_history_ownership_check(request)
     return findings
