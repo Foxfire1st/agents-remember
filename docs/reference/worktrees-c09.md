@@ -299,22 +299,47 @@ When a landing makes documents stale, the answer of `worktree_integrate`,
 field holds `state` (`uncomputable`) and `detail` instead. When the state of some documents cannot
 be established, it holds `state` (`unverifiable`) and `detail` beside `count` and `documents`. An
 ordinary landing is not refused for stale documents or for a state it could not read. Only the
-landing that finishes a master is refused: with `knowledge-dependents-stale-at-master-end` while a
-document that this master made stale is still stale, and with `knowledge-worklist-incomplete` or
+pre-merge landing (`worktree_integrate`) that finishes a master is refused with
+`knowledge-dependents-stale-at-master-end` while a document that this master made stale is still
+stale, and every master-ending landing is refused with `knowledge-worklist-incomplete` or
 `knowledge-unverifiable-at-landing` when that state could not be computed or established.
 
-A master's recorded landing is not refused for stale knowledge entries either. When the landing
-chain's own proof passes and the only findings are entries that a changed path left stale, the
-whole answer of `worktree_record_landing` carries the stale-entry count, the findings' sentences,
-their record IDs and the remedy. A cut answer considers the landing state, the next step's
-sentence and tool, `staleEntries.count` and up to 20 IDs in `staleEntries.record` in that order,
-keeping each as it fits. If the IDs do not fit, the answer names `staleEntries.record` in
-`cut.omittedFields` when the omission fits. Otherwise, the omitted field contributes only to
-`droppedFields`. The named detail file keeps the complete stale-entry record. The worktree
-contract keeps the entries as the master's debt, and a cleanup
-that refuses because the integration is incomplete names
-`worktree_record_landing` as its next step. A leaf closeout and an ordinary landing still refuse
-such an entry; see
+A master's recorded landing (`worktree_record_landing`) verifies reachability on both the code
+landing target and, when external memory is configured, the external-memory landing target.
+Pre-merge `worktree_integrate` and leaf `worktree_record_landing` hard-refuse every knowledge-gate
+finding. On a final master's recorded landing, when the knowledge validator, the landing chain's
+own proof, and both target reachabilities pass and every remaining finding is post-landing debt
+(stale knowledge entries and/or stale dependent documents), `worktree_record_landing` stages a
+durable debt file (`post-landing-debt.json`, recording whether a pre-PR attestation matched and
+naming the repair route) beside the contract before publishing `completed` status. The whole answer
+carries both `staleEntries` and `staleDocuments` consistently across preview, apply, and
+`already-recorded` retries. A cut answer considers the landing state, the next step's sentence and
+tool, `staleEntries.count`, `staleDocuments.count` and up to 20 IDs in `staleEntries.record` in
+that order, keeping each as it fits. If the IDs do not fit, the answer names `staleEntries.record`
+in `cut.omittedFields` when the omission fits. Otherwise, the omitted field contributes only to
+`droppedFields`. The named detail file keeps the complete debt record and findings. The worktree
+contract keeps the stale entry keys, and `task_doc` `retire_master` carries structured
+`postLandingDebt` unchanged into the retirement proof and answer; retirement never clears or
+forgives debt. A cleanup that refuses because the integration is incomplete names
+`worktree_record_landing` as its next step.
+
+Knowledge-gate refusals group findings by rule code instead of silently truncating the tail: the
+header states the total count and each rule code's count (including stale document counts),
+structural and rare blockers appear before bulk stale-entry findings, at least the first finding of
+each distinct rule code is shown, and omitted entries emit an explicit pointer to the complete
+findings in the log file. Untouched open history files already byte-identical in the target base
+are surfaced in non-refusing `inheritedOpenHistory` rather than causing a refusal.
+
+When a completed master's paired code and memory branches are strictly ahead of their recorded base
+and already reachable from the remote default branch while the contract is not yet recorded as
+`completed`, subsequent `worktree_sync`, `worktree_start`, and `worktree_integrate` calls refuse
+with `landing-unrecorded` and point to `worktree_record_landing`. An ongoing standing master that
+still has non-abandoned planned or in-progress leaves never requires a terminal `completed` record:
+`worktree_sync` remains allowed to advance its base, and `worktree_record_landing` with
+`checkpoint: true` records a durable nonterminal partial-landing acknowledgement while keeping the
+master open for later leaves; starting or integrating a new leaf refuses with `landing-unrecorded`
+until the merged partial increment is synced or acknowledged. A leaf closeout and an ordinary
+landing still refuse stale entries; see
 [Knowledge System](knowledge-system.md#worklist-validator-and-gate).
 
 ## Terminal Cleanup

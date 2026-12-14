@@ -6,12 +6,13 @@ from dataclasses import dataclass
 
 from agents_remember.application.knowledge_gate.direct import direct_source, direct_verdict
 from agents_remember.application.knowledge_gate.gate import evaluate_leaf_gate
-from agents_remember.application.knowledge_gate.landing import landing_refusal
+from agents_remember.application.knowledge_gate.landing import landing_refusal, landing_verdict
 from agents_remember.worktrees.services import (
     CandidateTrees,
     DirectGateSource,
     DirectGateVerdict,
     LandingGateRequest,
+    LandingGateVerdict,
 )
 from agents_remember.worktrees.worktree_contract import WorktreeContract
 
@@ -69,3 +70,6 @@ class KnowledgeGate:
 
     def landing_refusal(self, request: LandingGateRequest) -> str | None:
         return landing_refusal(request)
+
+    def landing_verdict(self, request: LandingGateRequest) -> LandingGateVerdict:
+        return landing_verdict(request)

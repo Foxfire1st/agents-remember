@@ -215,6 +215,7 @@ class KnowledgeIntegrityCheckResponse(ToolResponse):
     # The leaf's latest MIK-R08 worklist, when the caller named a leaf (``contractPath``).
     worklistState: Literal["present", "absent", "unreadable"] | None = None
     worklist: dict[str, Any] | None = None
+    inheritedOpenHistory: list[str] | None = None
 
 
 class KnowledgeWriteResponse(ToolResponse):

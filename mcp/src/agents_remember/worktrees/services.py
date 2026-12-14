@@ -262,6 +262,79 @@ class CandidateTrees:
     memory_commit: str | None = None
 
 
+STALE_AT_LANDING_CODE = "knowledge-stale-at-landing"
+UNVERIFIABLE_AT_LANDING_CODE = "knowledge-unverifiable-at-landing"
+DEPENDENTS_STALE_CODE = "knowledge-dependents-stale-at-master-end"
+POST_LANDING_DEBT_CODES: frozenset[str] = frozenset({STALE_AT_LANDING_CODE, DEPENDENTS_STALE_CODE})
+
+
+@dataclass(frozen=True)
+class LandingGateFinding:
+    """One structured finding emitted by the landing knowledge gate (L93-R3)."""
+
+    code: str
+    path: str
+    message: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {"code": self.code, "path": self.path, "message": self.message}
+
+
+@dataclass(frozen=True)
+class StaleEntryDebt:
+    """One stale realization or proof entry carried as post-landing debt (L93-R3/R4)."""
+
+    path: str
+    entry_id: str
+    invariant_id: str
+    message: str
+
+    @property
+    def key(self) -> str:
+        return f"{self.path}#{self.entry_id}"
+
+    @property
+    def line(self) -> str:
+        return f"- {self.path}: [{STALE_AT_LANDING_CODE}] {self.message}"
+
+
+@dataclass(frozen=True)
+class StaleDocumentsDebt:
+    """Structured dependent-document staleness summary carried out of DocumentStaleness (L93-R3)."""
+
+    count: int
+    documents: tuple[str, ...]
+    refused_since_base: tuple[str, ...] = ()
+    refused_by_own_leaf: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    already_stale: tuple[str, ...] = ()
+    repaired_on_parent: tuple[str, ...] = ()
+    uncomputable: str | None = None
+    unverifiable: tuple[str, ...] = ()
+    answer: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class LandingGateVerdict:
+    """Typed landing knowledge-gate verdict separating findings, debt, and diagnostics (L93-R3)."""
+
+    findings: tuple[LandingGateFinding, ...] = ()
+    stale_entries: tuple[StaleEntryDebt, ...] = ()
+    stale_documents: StaleDocumentsDebt | None = None
+    inherited_open_history: tuple[str, ...] = ()
+
+    @property
+    def has_non_debt_findings(self) -> bool:
+        return any(finding.code not in POST_LANDING_DEBT_CODES for finding in self.findings)
+
+    @property
+    def is_debt_only(self) -> bool:
+        if not self.findings or self.has_non_debt_findings:
+            return False
+        return self.stale_documents is None or (
+            self.stale_documents.uncomputable is None and not self.stale_documents.unverifiable
+        )
+
+
 class KnowledgeGatePort(Protocol):
     """MIK-R09: the mandatory invariant gate at every route that commits or lands memory.
 
@@ -298,6 +371,8 @@ class KnowledgeGatePort(Protocol):
     ) -> DirectGateVerdict: ...
 
     def landing_refusal(self, request: LandingGateRequest) -> str | None: ...
+
+    def landing_verdict(self, request: LandingGateRequest) -> LandingGateVerdict: ...
 
 
 @dataclass(frozen=True)
@@ -369,6 +444,10 @@ class LeafAgentArchivePort(Protocol):
 
 
 __all__ = [
+    "DEPENDENTS_STALE_CODE",
+    "POST_LANDING_DEBT_CODES",
+    "STALE_AT_LANDING_CODE",
+    "UNVERIFIABLE_AT_LANDING_CODE",
     "CertificationMemoryRailsPort",
     "CitationGuardPort",
     "CrossingPlanView",
@@ -380,10 +459,14 @@ __all__ = [
     "KnowledgeGatePort",
     "KnowledgeValidationPort",
     "KnowledgeWorklistPort",
+    "LandingGateFinding",
     "LandingGateRequest",
+    "LandingGateVerdict",
     "MemoryQualityPort",
     "ReviewArtifactCleanupPort",
     "ReviewArtifactCleanupRequest",
+    "StaleDocumentsDebt",
+    "StaleEntryDebt",
     "TerminalCommit",
     "TerminalGuard",
     "WorktreeServices",

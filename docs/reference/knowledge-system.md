@@ -317,6 +317,16 @@ Two of the rules concern links and routes. A link from a record to code must nam
 directory of the paired code tree (`R22.6-link-target-path`). A family lists no route inside <!-- docs-check: identifier: the product prints this code -->
 another of its routes (`R04.1-nested-routes`). <!-- docs-check: identifier: the product prints this code -->
 
+A crossing history file must be closed (`closed: true`) before publication (`R93-crossing-closed`).
+The rule reports inside the writer and refuses at every commit, fast-forward, merge, and
+base-free integrity check unless the open crossing file is already byte-identical in the target
+comparison base (the first base only, never an incoming sync commit) or is the single active
+journal-owned crossing file inside a parked `.sync/memory` conflict-resolution worktree (finished
+by calling `worktree_sync` with `resolution_action: "continue"`). At master landing, an untouched
+open history file already byte-identical in the target base is excluded from newly closed
+ownership refusal and surfaced in non-refusing `inheritedOpenHistory`; new, modified, or newly
+closed history files remain strictly checked for closure, ownership, and byte-identity.
+
 Three rules run only where a task is published: at closeout, at a direct landing
 (`direct_landing`) and at a recorded landing (`worktree_record_landing`, which records a commit
 that the landing target already holds). They refuse an overview that is out of order, and the refusal names the file and the
@@ -334,19 +344,24 @@ refusal is `knowledge-gate-refused` with findings.
 The landing of a task judges the closed-out pair again. The closeout judges the currentness of
 the entries at the paths the task's own code diff changed, exactly as the master's landing does.
 Master and checkpoint landing validate their selected memory commit against the parent line and
-check current realizations at paths changed by the master's net code diff. A master's recorded
-landing keeps an entry at such a path as the master's debt instead of refusing, when the landing
-chain's own proof passes and that stale entry is its only finding; [Worktrees And
-Closeout](worktrees-c09.md) tells that answer and the cleanup that follows it. The gate itself has
-no waiver. A clean structural report does not supply a missing semantic judgment or
+check current realizations at paths changed by the master's net code diff. Pre-merge
+`worktree_integrate` and leaf `worktree_record_landing` hard-refuse all findings. On a final
+master's recorded landing (`worktree_record_landing`), when the validator, the landing chain's own
+proof, and both code and external-memory reachabilities pass and every remaining finding is
+post-landing debt (stale entries and/or stale dependent documents), the tool stages the debt
+durably beside the contract before recording the landing, and `task_doc` `retire_master` carries it
+unchanged into the retirement proof without clearing it; [Worktrees And Closeout](worktrees-c09.md)
+describes that answer, the rule-grouped refusal format, and the cleanup that follows it. The gate
+itself has no waiver. A clean structural report does not supply a missing semantic judgment or
 a validated [coherence record](../concepts.md#coherence-record), the record that the Curator
 publishes with the tool `curator_coherence`.
 
 A landing also derives from the dependent records which documents it made stale. It reports them
-in `staleDocuments` of its answer and is not refused for them. Only the landing that finishes a
-master is refused, with `knowledge-dependents-stale-at-master-end`, while a document that this
-master made stale is still stale. The remedy is a task of that master that changes the document
-or confirms it.
+in `staleDocuments` of its answer and is not refused for them. Only the pre-merge landing
+(`worktree_integrate`) that finishes a master is refused, with
+`knowledge-dependents-stale-at-master-end`, while a document that this master made stale is still
+stale (whereas post-merge `worktree_record_landing` stages and carries that debt as described
+above). The remedy is a task of that master that changes the document or confirms it.
 
 A run of `memory_quality_check` on a task writes its whole result to the log file that its answer
 names under `log`. That result carries these compact blocks when their worklist/gate applies. The

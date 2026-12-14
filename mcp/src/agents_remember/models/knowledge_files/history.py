@@ -837,6 +837,26 @@ def is_closed_history(data: bytes | None) -> bool:
     )
 
 
+def is_open_history(data: bytes | None) -> bool:
+    """Answer whether ``data`` is a valid ``ar-history/v1`` document whose ``closed`` is ``false``.
+
+    Malformed JSON or documents of another schema return ``False`` so corrupt files are never
+    misclassified as inherited open history (L93-R2).
+    """
+
+    if data is None:
+        return False
+    try:
+        document = parse_json(data.decode("utf-8"))
+    except (UnicodeDecodeError, CanonicalFormatError):
+        return False
+    return (
+        isinstance(document, dict)
+        and document.get("schema") == HISTORY_SCHEMA
+        and document.get("closed") is False
+    )
+
+
 def frozen_history_violation(bases: Iterable[bytes | None], candidate: bytes | None) -> bool:
     """Answer whether a history file closed on some base side differs in the candidate.
 

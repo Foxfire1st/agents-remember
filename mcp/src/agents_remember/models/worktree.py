@@ -386,7 +386,8 @@ class WorktreeCommandResponse(FlexibleToolResponse):
     outsideScratchReconcile: dict[str, Any] | None = None
     source_lineage: SourceLineageProjection | None = None
     status: str | None = None
-    detail: str | None = Field(default=None, max_length=8192)
+    # Unbounded on the validated model so durable tool logging runs before inline shaping (L93-R3).
+    detail: str | None = None
     invalidFields: list[CloseoutInvalidField] | None = None
     resolvedPlan: ResolvedCloseoutPlan | None = None
     correctedCall: CloseoutCorrectedCall | None = None

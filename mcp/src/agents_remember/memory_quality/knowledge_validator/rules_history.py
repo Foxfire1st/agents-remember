@@ -114,8 +114,10 @@ __all__ = [
     "FAMILY_JUDGMENTS_RULE",
     "HISTORY_ROWS_MERGED_RULE",
     "HISTORY_ROWS_RULE",
+    "OPEN_CROSSING_RULE",
     "check_family_judgments",
     "check_history_rows",
+    "check_open_crossings",
     "checked_history_files",
 ]
 
@@ -443,6 +445,40 @@ def check_family_judgments(context: ValidationContext) -> Iterator[Finding]:
                 )
 
 
+def check_open_crossings(context: ValidationContext) -> Iterator[Finding]:
+    """Refuse any unclosed crossing history file unless carried unchanged or journal-owned (L93-R1).
+
+    Only ``bases[0]`` (the authoritative pre-publication target base) may exempt an already-present
+    byte-identical open crossing: incoming commits in ``bases[1:]`` on a sync fast-forward or
+    2-parent merge never exempt an incoming open crossing. Inside a parked ``.sync/memory``
+    worktree during conflict resolution, only the single active journal-owned crossing path named
+    by ``context.exempt_open_crossing`` is exempted.
+    """
+
+    if context.conversion:
+        return
+    target_base = context.bases[0] if context.bases else None
+    for path, history in context.parsed.histories:
+        if history.crossing is None or history.closed:
+            continue
+        cand_bytes = context.candidate.get(path)
+        if (
+            target_base is not None
+            and cand_bytes is not None
+            and target_base.get(path) == cand_bytes
+        ):
+            continue
+        if context.exempt_open_crossing is not None and path == context.exempt_open_crossing:
+            continue
+        yield Finding(
+            path,
+            "closed",
+            f"crossing history {path} (crossing {history.crossing}) is not closed (closed: false); "
+            "close it before publication — if resolving a sync conflict in a parked .sync/memory "
+            "worktree, complete the sync with worktree_sync(resolution_action='continue')",
+        )
+
+
 HISTORY_ROWS_RULE = register_rule(
     ValidationRule(
         "R09-history-rows",
@@ -467,5 +503,15 @@ FAMILY_JUDGMENTS_RULE = register_rule(
         "MIK-R48",
         "new and edited family judgments retain authored effect and actual own revision",
         check_family_judgments,
+    )
+)
+OPEN_CROSSING_RULE = register_rule(
+    ValidationRule(
+        "R93-crossing-closed",
+        "BUG-R93",
+        "crossing history files must be closed before publication",
+        check_open_crossings,
+        writer_reports=True,
+        merge_reports=False,
     )
 )

@@ -182,10 +182,13 @@ LANDING_KEPT_KEYS: dict[str, frozenset[str]] = {
     "worktree_integrate": frozenset(
         {
             "state",
+            "detail",
             "integrated_code_commit",
             "integrated_memory_content_commit",
             "strategy",
             "staleDocuments",
+            "inheritedOpenHistory",
+            "ruleTotals",
             "briefsProblem",
             "gateId",
             "handover_gate",
@@ -207,6 +210,8 @@ LANDING_KEPT_KEYS: dict[str, frozenset[str]] = {
             "integrated_memory_content_commit",
             "gateId",
             "staleDocuments",
+            "inheritedOpenHistory",
+            "ruleTotals",
             "briefsProblem",
             "handover_gate",
             "contractPath",
@@ -221,10 +226,13 @@ LANDING_KEPT_KEYS: dict[str, frozenset[str]] = {
     "worktree_record_landing": frozenset(
         {
             "state",
+            "detail",
             "landedCodeCommit",
             "landingTargets",
             "staleDocuments",
             "staleEntries",
+            "inheritedOpenHistory",
+            "ruleTotals",
             "briefsProblem",
             "integrationStrategy",
             "contractPath",
@@ -379,6 +387,12 @@ def project_landing_answer(
     if not whole.get("ok", True) and whole.get("code") != "raised":
         # Admission tables and duplicated investigation/guidance stay in the
         # whole log, not in the refusal's code, sentence and executable step.
+        # Knowledge-gate refusals keep their rule-grouped `detail` so every
+        # distinct rule code and its log pointer stay visible (L93-R3).
+        keep_gate_detail = (
+            whole.get("code") == "knowledge-gate-refused"
+            or whole.get("state") == "knowledge-gate-refused"
+        )
         for key in (
             "admission",
             "detail",
@@ -389,11 +403,10 @@ def project_landing_answer(
             "statusAction",
             "atomicSeriesActivation",
         ):
-            if key == "detail" and not (
-                isinstance(whole.get("summary"), str) and whole["summary"].strip()
+            if key == "detail" and (
+                keep_gate_detail
+                or not (isinstance(whole.get("summary"), str) and whole["summary"].strip())
             ):
-                # Some producers (direct_landing) already use detail as their
-                # one reason slot. Keep it when there is no summary to keep.
                 continue
             answer.pop(key, None)
     _strip_redundant_answer_addresses(answer)
@@ -634,6 +647,7 @@ _TASK_DOC_WRITE_KEPT = frozenset(
         "nextArgs",
         "nextRequiredArgs",
         "retirementState",
+        "postLandingDebt",
         "archiveState",
         "masterSync",
         "inputFile",
@@ -693,6 +707,8 @@ def _project_task_doc_dry(whole: dict[str, Any]) -> dict[str, Any]:
             answer[location_key] = whole[location_key]
     if whole.get("alignmentSweep") is not None:
         answer["alignmentSweep"] = whole["alignmentSweep"]
+    if whole.get("postLandingDebt") is not None:
+        answer["postLandingDebt"] = whole["postLandingDebt"]
     return answer
 
 

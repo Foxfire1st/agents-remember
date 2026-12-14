@@ -488,6 +488,7 @@ def worktree_record_landing_tool(
     contract_path: str,
     landed: LandedCommits,
     dry_run: bool = False,
+    checkpoint: bool = False,
 ) -> dict[str, Any]:
     """Record a landing the remote already performed (the pull-request route).
 
@@ -512,6 +513,7 @@ def worktree_record_landing_tool(
         dry_run=dry_run,
         landed_code_commit=landed.code,
         landed_memory_content_commit=landed.memory_content,
+        checkpoint=checkpoint,
         gate_policy=config.orchestration.gate_policy,
     )
     return _worktree_result(

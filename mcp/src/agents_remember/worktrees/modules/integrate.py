@@ -40,6 +40,9 @@ from agents_remember.worktrees.integration.integration_ref_transaction import (
 from agents_remember.worktrees.integration.integration_resolution_handoff import (
     integration_resolution_required,
 )
+from agents_remember.worktrees.integration.landing_debt.unrecorded import (
+    unrecorded_landing_refusal,
+)
 from agents_remember.worktrees.integration.master_review_gate import (
     blocked_integration_payload,
 )
@@ -58,7 +61,7 @@ from agents_remember.worktrees.modules.guidance import (
     next_guidance,
     status_payload,
 )
-from agents_remember.worktrees.modules.integration_gate import integration_gate_block
+from agents_remember.worktrees.modules.integration_gate import integration_gate_check
 from agents_remember.worktrees.modules.integration_preflight_results import (
     atomic_landing_blocked_result,
 )
@@ -707,6 +710,9 @@ def integrate_result(
     if is_disabled_contract(contract):
         # A contract that carries the removed mode never integrates (MIK-R50 R4a).
         return opt_out_refusal_result(contract, "worktree_integrate")
+    unrecorded = unrecorded_landing_refusal(contract, operation="worktree_integrate")
+    if unrecorded is not None:
+        return unrecorded
     if contract.kind == "series":
         require_series_contract_authority(contract, operation="worktree_integrate")
     else:
@@ -854,7 +860,7 @@ def _handover_or_apply_integration(
             reason=guard.reason,
         )
 
-    blocked = integration_gate_block(
+    blocked, inherited_open = integration_gate_check(
         contract,
         args,
         _route_commits(contract, checkpoint),
@@ -879,16 +885,29 @@ def _handover_or_apply_integration(
             handover_warning=handover_warning,
         )
         if checkpoint is not None:
-            return _checkpoint_dry_run_result(contract, args, checkpoint, preview=preview)
-        return _dry_run_result(contract, args, sources, preview=preview)
+            result = _checkpoint_dry_run_result(contract, args, checkpoint, preview=preview)
+        else:
+            result = _dry_run_result(contract, args, sources, preview=preview)
+        if inherited_open:
+            return WorktreeCommandResult(
+                result.returncode,
+                {**result.payload, "inheritedOpenHistory": list(inherited_open)},
+            )
+        return result
 
-    return _apply_integration(
+    result = _apply_integration(
         contract,
         args,
         sources,
         handover_warning=handover_warning,
         checkpoint=checkpoint,
     )
+    if inherited_open and result.returncode == 0:
+        return WorktreeCommandResult(
+            result.returncode,
+            {**result.payload, "inheritedOpenHistory": list(inherited_open)},
+        )
+    return result
 
 
 def _apply_integration(

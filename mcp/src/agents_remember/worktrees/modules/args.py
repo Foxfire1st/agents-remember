@@ -75,6 +75,7 @@ class WorktreeArgs:
     # (see ``modules.landing_record`` for the one writer they feed).
     landed_code_commit: str = ""
     landed_memory_content_commit: str = ""
+    checkpoint: bool = False
 
     # Gate enforcement policy
     gate_policy: GatePolicy = DEFAULT_GATE_POLICY

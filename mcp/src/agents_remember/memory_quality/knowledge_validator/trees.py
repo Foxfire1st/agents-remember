@@ -65,6 +65,7 @@ class KnowledgeTree:
 
     label: str
     files: Mapping[str, bytes]
+    source_directory: Path | None = None
 
     @property
     def converted(self) -> bool:
@@ -230,7 +231,11 @@ def knowledge_tree_from_directory(root: Path, *, label: str | None = None) -> Kn
                 relative = full.relative_to(root).as_posix()
                 if is_knowledge_path(relative) and full.is_file():
                     files[relative] = full.read_bytes()
-    return KnowledgeTree(label=label or root.as_posix(), files=files)
+    return KnowledgeTree(
+        label=label or root.as_posix(),
+        files=files,
+        source_directory=root.resolve(),
+    )
 
 
 def _resolve_tree(repository: Path, treeish: str) -> str:

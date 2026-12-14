@@ -240,7 +240,7 @@ def _admit_fresh(
         observed.archive_ref,
         payload,
         observed.master_source,
-        readiness.facts if readiness is not None else (),
+        readiness,
     )
     if owner is None:
         if payload.removeEdges:
@@ -545,7 +545,8 @@ def _record_on_sprint(
 def _record_in_folder(stored: Path, proof: MasterRetirementProof) -> None:
     """Transition *record*, without a sprint: the proof goes into the folder that will move."""
 
-    atomic_write_text(stored, proof.model_dump_json(indent=2) + "\n")
+    exclude = {"postLandingDebt"} if proof.postLandingDebt is None else None
+    atomic_write_text(stored, proof.model_dump_json(indent=2, exclude=exclude) + "\n")
 
 
 def _archive_folder(request: SprintLinkageRequest, observed: Observed) -> None:

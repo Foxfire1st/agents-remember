@@ -34,12 +34,16 @@ from agents_remember.models.tools.tool_answer import (
     bound_for,
     next_from_next_step,
 )
+from agents_remember.worktrees.integration.landing_debt.format import stale_entries_answer
 from agents_remember.worktrees.modules import record_landing as record_owner
-from agents_remember.worktrees.modules.models import WorktreeCommandResult
-from agents_remember.worktrees.modules.record_landing import (
-    _stale_answer,
-    _stale_key,
-    _stale_only_findings,
+from agents_remember.worktrees.modules.record_landing import _RecordPreconditions
+from agents_remember.worktrees.services import (
+    DEPENDENTS_STALE_CODE,
+    STALE_AT_LANDING_CODE,
+    LandingGateFinding,
+    LandingGateVerdict,
+    StaleDocumentsDebt,
+    StaleEntryDebt,
 )
 from agents_remember.worktrees.worktree_contract import (
     WorktreeContract,
@@ -52,47 +56,55 @@ from test_record_landing import _commit_on, _fixture, _synced
 
 from mcp import Client
 
-STALE = "knowledge-stale-at-landing"
-HEADER = (
-    "the mandatory invariant gate (MIK-R09) refuses: 2 finding(s) for MASTER; each needs an "
-    "authored row, a readable input or a valid tree (no waiver exists)"
-)
-FIRST = (
-    "- pkg/a.py: [knowledge-stale-at-landing] RLZ-A00001 of INV-AAAAAA is stale at the master's "
-    "code commit " + "a" * 40 + " (the anchor's blob is not the file's); the master's net diff "
+STALE = STALE_AT_LANDING_CODE
+FIRST_MSG = (
+    "RLZ-A00001 of INV-AAAAAA is stale at the master's code commit "
+    + "a" * 40
+    + " (the anchor's blob is not the file's); the master's net diff "
     "changed its path and no row and re-anchor made it current"
 )
-SECOND = (
-    "- pkg/b.py: [knowledge-stale-at-landing] RLZ-B00001 of INV-BBBBBB is stale at the master's "
-    "code commit " + "a" * 40 + " (the anchor's blob is not the file's); the master's net diff "
+SECOND_MSG = (
+    "RLZ-B00001 of INV-BBBBBB is stale at the master's code commit "
+    + "a" * 40
+    + " (the anchor's blob is not the file's); the master's net diff "
     "changed its path and no row and re-anchor made it current"
 )
+FIRST_ENTRY = StaleEntryDebt("pkg/a.py", "RLZ-A00001", "INV-AAAAAA", FIRST_MSG)
+SECOND_ENTRY = StaleEntryDebt("pkg/b.py", "RLZ-B00001", "INV-BBBBBB", SECOND_MSG)
 
 
 def test_a_stale_only_refusal_is_recognised_and_no_other_is() -> None:
-    lines = [HEADER, FIRST, SECOND]
-    assert _stale_only_findings(lines) == [FIRST, SECOND]
+    f1 = LandingGateFinding(STALE_AT_LANDING_CODE, FIRST_ENTRY.path, FIRST_ENTRY.message)
+    f2 = LandingGateFinding(STALE_AT_LANDING_CODE, SECOND_ENTRY.path, SECOND_ENTRY.message)
+    dep = LandingGateFinding(DEPENDENTS_STALE_CODE, "dependents", "docs/a.md stale")
+    assert LandingGateVerdict(
+        findings=(f1, f2), stale_entries=(FIRST_ENTRY, SECOND_ENTRY)
+    ).is_debt_only
+    assert LandingGateVerdict(
+        findings=(f1, dep),
+        stale_entries=(FIRST_ENTRY,),
+        stale_documents=StaleDocumentsDebt(count=1, documents=("docs/a.md",)),
+    ).is_debt_only
 
-    # One finding of another kind makes it a refusal again.
-    mixed = [HEADER, FIRST, "- pkg/a.py: [R22.3-markers] the marker is missing"]
-    assert _stale_only_findings(mixed) == []
+    # One finding of another kind makes it a hard refusal again.
+    other = LandingGateFinding("R22.3-markers", "pkg/a.py", "the marker is missing")
+    assert not LandingGateVerdict(findings=(f1, other), stale_entries=(FIRST_ENTRY,)).is_debt_only
 
-    # A truncated refusal cannot prove the rest is stale.
-    truncated = [HEADER, FIRST, "- ... and 3 more"]
-    assert _stale_only_findings(truncated) == []
-
-    # Findings alone, with no header, still parse; no findings at all is no refusal.
-    assert _stale_only_findings([FIRST]) == [FIRST]
-    assert _stale_only_findings([HEADER]) == []
+    # Uncomputable or unverifiable document staleness is never debt-only.
+    assert not LandingGateVerdict(
+        findings=(f1,),
+        stale_entries=(FIRST_ENTRY,),
+        stale_documents=StaleDocumentsDebt(count=0, documents=(), uncomputable="missing"),
+    ).is_debt_only
+    assert not LandingGateVerdict(findings=()).is_debt_only
 
 
 def test_the_answer_and_the_record_keep_the_same_entries() -> None:
-    lines = [HEADER, FIRST, SECOND]
-    answer = _stale_answer(lines[1:])
+    answer = stale_entries_answer([FIRST_ENTRY, SECOND_ENTRY])
     assert answer["count"] == 2
     assert answer["record"] == ["pkg/a.py#RLZ-A00001", "pkg/b.py#RLZ-B00001"]
     assert "knowledge-maintenance leaf" in str(answer["remedy"])
-    assert _stale_key(FIRST) == "pkg/a.py#RLZ-A00001"
+    assert FIRST_ENTRY.key == "pkg/a.py#RLZ-A00001"
 
     with tempfile.TemporaryDirectory() as tmp:
         contract = _fixture(Path(tmp))
@@ -133,23 +145,41 @@ def test_the_record_landing_tool_names_the_entries_it_keeps(tmp_path: Path, dry_
     assert memory is not None
     request = record_owner._landing_request(contract, memory, landed, landed_memory)
     assert not isinstance(request, str), request
-    findings = record_owner.landing_gate_refusal(request)
-    assert findings is not None
-    debt = _stale_only_findings(findings.splitlines())
-    assert len(debt) == 1, findings
+    outcome = record_owner.landing_gate_verdict(request)
+    assert outcome.hard_refusal is None
+    assert outcome.verdict is not None and outcome.verdict.is_debt_only
+    assert len(outcome.verdict.stale_entries) == 1
+    captured_verdict = outcome.verdict
     contract = _synced(tmp_path, contract)
     original_preconditions = record_owner._record_preconditions
 
     def with_debt(
-        current: WorktreeContract, code_commit: str, memory_commit: str
-    ) -> tuple[WorktreeCommandResult | None, list[str], list[str]]:
-        refusal, targets, current_debt = original_preconditions(current, code_commit, memory_commit)
-        assert refusal is None, refusal
-        assert targets
-        assert current_debt == []
-        # Carry the gate's actual debt across the boundary after sync clears the net diff.
-        # Admission and chain checks still run; this case proves answer and record transport.
-        return refusal, targets, debt
+        current: WorktreeContract,
+        code_commit: str,
+        memory_commit: str,
+        *,
+        checkpoint: bool = False,
+    ) -> _RecordPreconditions:
+        pre = original_preconditions(current, code_commit, memory_commit, checkpoint=checkpoint)
+        assert pre.refusal is None, pre.refusal
+        assert pre.targets
+        debt_record = record_owner.build_debt_record(
+            record_owner.DebtCaptureSpec(
+                code_commit=code_commit,
+                memory_commit=memory_commit,
+                code_base=current.code_base_commit,
+                memory_base=current.memory_base_commit,
+                stale_entries=captured_verdict.stale_entries,
+                stale_documents=captured_verdict.stale_documents,
+                pre_pr_gate="bypassed",
+            )
+        )
+        return _RecordPreconditions(
+            targets=pre.targets,
+            verdict=captured_verdict,
+            debt_only=True,
+            debt_record=debt_record,
+        )
 
     config = load_config(contract.code_repo_path.parent / "settings.json")
     arguments = {"contract_path": str(contract.contract_path), "dry_run": dry_run}
@@ -168,12 +198,17 @@ def test_the_record_landing_tool_names_the_entries_it_keeps(tmp_path: Path, dry_
     saved = json.loads(Path(answer["log"]).read_text(encoding="utf-8"))
     state = "would-record" if dry_run else "recorded"
     assert saved["state"] == state
-    assert saved["staleEntries"] == _stale_answer(debt)
+    expected_entries = stale_entries_answer(
+        captured_verdict.stale_entries,
+        pre_pr_gate="bypassed",
+        repair_route=record_owner.DEFAULT_REPAIR_ROUTE,
+    )
+    assert saved["staleEntries"] == expected_entries
     assert saved["nextStep"]["nextTool"] == (
         "worktree_status" if dry_run else "lifecycle_finalize_task"
     )
     _assert_delivered_landing_fields(answer, saved)
-    keys = [_stale_key(entry) for entry in debt]
+    keys = [entry.key for entry in captured_verdict.stale_entries]
     assert keys == ["base.txt#RLZ-A00001"]
     stored = load_contract(contract.contract_path)
     assert stored.stale_entries == (() if dry_run else tuple(keys))
@@ -213,7 +248,7 @@ def _assert_delivered_landing_fields(answer: dict[str, Any], whole: dict[str, An
 @pytest.mark.parametrize("state", ["would-record", "recorded"])
 @pytest.mark.parametrize("delivery", ["whole", "ids", "named-omission", "count-only", "no-next"])
 def test_record_landing_answer_shapes_fit_the_controlled_locator(state: str, delivery: str) -> None:
-    debt = _stale_answer(_findings_for_delivery(delivery))
+    debt = stale_entries_answer(_entries_for_delivery(delivery))
     whole = {
         "ok": True,
         "state": state,
@@ -243,17 +278,28 @@ def test_record_landing_answer_shapes_fit_the_controlled_locator(state: str, del
     _assert_id_delivery(answer, debt, delivery)
 
 
-def _findings_for_delivery(delivery: str) -> list[str]:
+def _entries_for_delivery(delivery: str) -> list[StaleEntryDebt]:
     if delivery == "whole":
-        return [FIRST]
+        return [FIRST_ENTRY]
     if delivery == "ids":
         # A long finding forces a cut without enlarging its ID.
-        return [FIRST + " different source lines;" * 250]
-    findings = [FIRST]
+        return [
+            StaleEntryDebt(
+                FIRST_ENTRY.path,
+                FIRST_ENTRY.entry_id,
+                FIRST_ENTRY.invariant_id,
+                FIRST_ENTRY.message + " different source lines;" * 250,
+            )
+        ]
+    entries = [FIRST_ENTRY]
     for index in range(TOOL_ANSWER_LIST_MAX + 1):
         path = f"{index}-" + "1234567890" * 16 + ".txt"
-        findings.append(FIRST.replace("pkg/a.py", path, 1))
-    return findings
+        entries.append(
+            StaleEntryDebt(
+                path, FIRST_ENTRY.entry_id, FIRST_ENTRY.invariant_id, FIRST_ENTRY.message
+            )
+        )
+    return entries
 
 
 def _next_step_for_state(state: str) -> dict[str, str]:

@@ -104,6 +104,7 @@ def validate_tree(  # noqa: PLR0913 -- conversion_debt names the converted check
     conversion_debt: bool = False,
     leaf_publication: bool | LeafCommit = False,
     shared_parses: CallParsePool | None = None,
+    exempt_open_crossing: str | None = None,
 ) -> ValidationReport:
     """Validate ``candidate`` with every registered rule.
 
@@ -144,6 +145,7 @@ def validate_tree(  # noqa: PLR0913 -- conversion_debt names the converted check
         leaf_publication=bool(leaf_publication),
         frozen=leaf_publication.frozen if isinstance(leaf_publication, LeafCommit) else (),
         shared_parses=shared_parses,
+        exempt_open_crossing=exempt_open_crossing,
     )
     violations = [
         Violation(
@@ -156,7 +158,28 @@ def validate_tree(  # noqa: PLR0913 -- conversion_debt names the converted check
         for rule in registered_rules()
         for finding in rule.check(context)
     ]
-    return ValidationReport(candidate=candidate.label, violations=tuple(sorted(violations)))
+    inherited_open = _inherited_open_history(context)
+    return ValidationReport(
+        candidate=candidate.label,
+        violations=tuple(sorted(violations)),
+        inherited_open_history=inherited_open,
+    )
+
+
+def _inherited_open_history(context: ValidationContext) -> tuple[str, ...]:
+    """Base-unchanged open history files carried forward from ``bases[0]`` (L93-R2)."""
+
+    if not context.bases:
+        return ()
+    target_base = context.bases[0]
+    found = [
+        path
+        for path, history in context.parsed.histories
+        if not history.closed
+        and (cand_bytes := context.candidate.get(path)) is not None
+        and target_base.get(path) == cand_bytes
+    ]
+    return tuple(sorted(found))
 
 
 def validation_applies(candidate: KnowledgeTree, bases: Sequence[KnowledgeTree]) -> bool:

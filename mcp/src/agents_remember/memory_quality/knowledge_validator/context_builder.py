@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 from agents_remember.memory_quality.knowledge_census.checks import check_censuses
 from agents_remember.memory_quality.knowledge_census.files import CensusTree, read_censuses
@@ -55,7 +56,7 @@ from agents_remember.memory_quality.knowledge_validator.rules_routes import _bas
 from agents_remember.memory_quality.knowledge_validator.shared_parses import CallParsePool
 from agents_remember.memory_quality.knowledge_validator.trees import CodeTree, KnowledgeTree
 from agents_remember.models.knowledge_files.canonical import CanonicalFormatError
-from agents_remember.models.knowledge_files.documents import parse_history_document
+from agents_remember.models.knowledge_files.documents import history_path, parse_history_document
 from agents_remember.models.knowledge_files.history import (
     HistoryFile,
     InvariantRow,
@@ -76,6 +77,11 @@ from agents_remember.models.knowledge_files.shapes import (
     UnresolvedTarget,
 )
 from agents_remember.models.knowledge_files.sidecars import FileSidecar, RealizationEntry
+from agents_remember.worktrees.sync_transaction_state import (
+    SyncJournalReadError,
+    SyncOperationRecord,
+    SyncOperationStore,
+)
 
 
 @dataclass(frozen=True)
@@ -499,6 +505,31 @@ def _missing_markdown_sidecars(parsed: ParsedTree) -> list[SidecarFile]:
     ]
 
 
+def _parked_sync_crossing_path(directory: Path | None) -> str | None:
+    """Return the single active journal-owned crossing history path for a parked sync worktree."""
+
+    if directory is None or directory.name != "memory" or directory.parent.name != ".sync":
+        return None
+    worktree_group = directory.parent.parent
+    try:
+        record = SyncOperationStore(worktree_group).read()
+    except (SyncJournalReadError, OSError, ValueError):
+        return None
+    if (
+        not isinstance(record, SyncOperationRecord)
+        or record.phase != "memory-resolution-required"
+        or record.memory is None
+        or not record.memory.crossingHistoryOwner
+    ):
+        return None
+    try:
+        if Path(record.memory.worktree).resolve() != directory.resolve():
+            return None
+    except OSError:
+        return None
+    return history_path(record.memory.crossingHistoryOwner)
+
+
 def build_validation_context(  # noqa: PLR0913 -- mirrors validate_tree inputs plus frozen trees
     candidate: KnowledgeTree,
     *,
@@ -509,6 +540,7 @@ def build_validation_context(  # noqa: PLR0913 -- mirrors validate_tree inputs p
     leaf_publication: bool = False,
     frozen: tuple[KnowledgeTree, ...] = (),
     shared_parses: CallParsePool | None = None,
+    exempt_open_crossing: str | None = None,
 ) -> ValidationContext:
     """Assemble one immutable :class:`ValidationContext` with per-call single-parse reuse."""
 
@@ -569,6 +601,11 @@ def build_validation_context(  # noqa: PLR0913 -- mirrors validate_tree inputs p
             None if code is None else pool.observations_for(candidate, parsed.sidecars, code)
         ),
     )
+    resolved_exempt = (
+        exempt_open_crossing
+        if exempt_open_crossing is not None
+        else _parked_sync_crossing_path(candidate.source_directory)
+    )
     return ValidationContext(
         candidate=candidate,
         parsed=parsed,
@@ -579,6 +616,7 @@ def build_validation_context(  # noqa: PLR0913 -- mirrors validate_tree inputs p
         leaf_publication=leaf_publication,
         frozen=frozen,
         artifacts=artifacts,
+        exempt_open_crossing=resolved_exempt,
     )
 
 

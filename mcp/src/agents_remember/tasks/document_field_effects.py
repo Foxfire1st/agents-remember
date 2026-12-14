@@ -21,7 +21,11 @@ from agents_remember.models.task_intent import (
     MissingTaskIntent,
     TaskIntentIdentity,
 )
-from agents_remember.models.task_retirement import MasterRetirementProof, RetirementEdgeSelection
+from agents_remember.models.task_retirement import (
+    MasterRetirementProof,
+    PostLandingDebt,
+    RetirementEdgeSelection,
+)
 
 from .consolidation_list import ConsolidationList
 from .document import (
@@ -358,6 +362,21 @@ TASK_DOCUMENT_FIELD_EFFECTS: dict[type[BaseModel], dict[str, FieldEffects]] = {
         "masterJsonSha256": AUDIT,
         "masterMarkdownSha256": AUDIT,
         "readinessFacts": AUDIT,
+        "postLandingDebt": AUDIT,
+    },
+    PostLandingDebt: {
+        "codeCommit": AUDIT,
+        "memoryContentCommit": AUDIT,
+        "codeBase": AUDIT,
+        "memoryBase": AUDIT,
+        "prePrGate": AUDIT,
+        "staleEntries": AUDIT,
+        "staleEntryCount": AUDIT,
+        "staleDocuments": AUDIT,
+        "staleDocumentCount": AUDIT,
+        "refusedSinceBase": AUDIT,
+        "refusedByOwnLeaf": AUDIT,
+        "repairRoute": AUDIT,
     },
     RetirementEdgeSelection: {"predecessor": AUDIT, "successor": AUDIT},
     SubTaskRef: {

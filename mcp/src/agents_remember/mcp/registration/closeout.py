@@ -153,8 +153,9 @@ def _register_integration_command_tools(server: MCPServer[Any], config: McpRunti
         landed_code_commit: str,
         landed_memory_content_commit: str = "",
         dry_run: bool = False,
+        checkpoint: bool = False,
     ) -> dict[str, Any]:
-        """Record a commit already on the landing target. States: recorded, already-recorded, would-record, blocked. Docs: docs/reference/mcp-tools.md."""
+        """Record a commit already on the landing target (checkpoint=True acknowledges a standing master's partial landing without closing it). States: recorded, already-recorded, would-record, checkpointed, blocked. Docs: docs/reference/mcp-tools.md."""
         return tools.worktree_record_landing_payload(
             config,
             contract_path,
@@ -163,6 +164,7 @@ def _register_integration_command_tools(server: MCPServer[Any], config: McpRunti
                 memory_content=landed_memory_content_commit,
             ),
             dry_run=dry_run,
+            checkpoint=checkpoint,
         )
 
     @server.tool()

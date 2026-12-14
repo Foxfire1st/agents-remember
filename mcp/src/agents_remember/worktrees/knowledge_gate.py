@@ -61,6 +61,7 @@ from agents_remember.worktrees.disabled_memory import (
     is_disabled_contract,
     opt_out_detail_for_contract,
 )
+from agents_remember.worktrees.integration.landing_debt.format import format_landing_refusal
 from agents_remember.worktrees.knowledge_validation import (
     LayoutProbeError,
     PairedCode,
@@ -74,6 +75,7 @@ from agents_remember.worktrees.services import (
     DirectGateVerdict,
     KnowledgeGatePort,
     LandingGateRequest,
+    LandingGateVerdict,
     LeafPublication,
     worktree_services,
 )
@@ -83,6 +85,7 @@ __all__ = [
     "GATE_UNBOUND",
     "ClosingReceiptError",
     "HistoryClosing",
+    "LandingGateOutcome",
     "checkout_memory_converted",
     "close_owner_history",
     "closed_out_memory",
@@ -94,6 +97,7 @@ __all__ = [
     "keep_direct_closing",
     "landing_document_answer",
     "landing_gate_refusal",
+    "landing_gate_verdict",
     "landing_history_refusal",
     "latest_owner_history",
     "leaf_cutover_refusal",
@@ -316,6 +320,66 @@ def direct_gate_source(
     )
 
 
+@dataclass(frozen=True)
+class LandingGateOutcome:
+    """Combined landing gate evaluation keeping validator refusals strictly separate from debt.
+
+    ``hard_refusal`` carries any cutover-lock, unbound-gate, probe-error, or ``memory_commit_refusal``
+    validator failure. Validator refusals never enter ``verdict`` and therefore can never be
+    converted to post-landing debt (L93-R3).
+    """
+
+    hard_refusal: str | None = None
+    verdict: LandingGateVerdict | None = None
+
+    def combined_refusal(self, memory_commit: str) -> str | None:
+        parts: list[str] = []
+        if self.hard_refusal is not None:
+            parts.append(self.hard_refusal)
+        if self.verdict is not None and self.verdict.findings:
+            parts.append(
+                format_landing_refusal(
+                    memory_commit,
+                    self.verdict.findings,
+                    stale_documents=self.verdict.stale_documents,
+                )
+            )
+        return "\n".join(parts) if parts else None
+
+
+def landing_gate_verdict(request: LandingGateRequest) -> LandingGateOutcome:
+    """Evaluate the landing validator (hard veto) and typed gate verdict separately (L93-R3)."""
+
+    try:
+        if not converted_memory(
+            request.memory_repository, request.memory_commit, *request.memory_bases
+        ):
+            return LandingGateOutcome(
+                hard_refusal=cutover_lock_refusal(
+                    request.memory_repository,
+                    operation="the landing",
+                    line=f"the landed memory commit {request.memory_commit}",
+                )
+            )
+    except GateProbeError as error:
+        return LandingGateOutcome(hard_refusal=str(error))
+    port = _port()
+    if port is None:
+        return LandingGateOutcome(hard_refusal=GATE_UNBOUND)
+    publication: bool | LeafPublication = bool(request.leaf_owner) and LeafPublication(
+        request.memory_commit, tuple(request.memory_bases), frozen=request.frozen
+    )
+    validator_refusal = memory_commit_refusal(
+        memory_repository=request.memory_repository,
+        candidate_tree=request.memory_commit,
+        bases=request.memory_bases,
+        paired_code=PairedCode(repository=request.code_repository, commit=request.code_commit),
+        leaf_publication=publication,
+    )
+    verdict = port.landing_verdict(request)
+    return LandingGateOutcome(hard_refusal=validator_refusal, verdict=verdict)
+
+
 def landing_gate_refusal(request: LandingGateRequest) -> str | None:
     """The gate over a landing (master, checkpoint or recorded); ``None`` when it passes.
 
@@ -325,37 +389,7 @@ def landing_gate_refusal(request: LandingGateRequest) -> str | None:
     (record landing) and the master's net staleness (rule 4). Every refusal is named.
     """
 
-    try:
-        if not converted_memory(
-            request.memory_repository, request.memory_commit, *request.memory_bases
-        ):
-            return cutover_lock_refusal(
-                request.memory_repository,
-                operation="the landing",
-                line=f"the landed memory commit {request.memory_commit}",
-            )
-    except GateProbeError as error:
-        return str(error)
-    port = _port()
-    if port is None:
-        return GATE_UNBOUND
-    # A leaf's landed commit is judged as its closeout judged it: only what an earlier recorded
-    # closeout of the same leaf closed is frozen (L37 ruling B), which the request names.
-    publication: bool | LeafPublication = bool(request.leaf_owner) and LeafPublication(
-        request.memory_commit, tuple(request.memory_bases), frozen=request.frozen
-    )
-    refusals = [
-        memory_commit_refusal(
-            memory_repository=request.memory_repository,
-            candidate_tree=request.memory_commit,
-            bases=request.memory_bases,
-            paired_code=PairedCode(repository=request.code_repository, commit=request.code_commit),
-            leaf_publication=publication,
-        ),
-        port.landing_refusal(request),
-    ]
-    named = [refusal for refusal in refusals if refusal is not None]
-    return "\n".join(named) if named else None
+    return landing_gate_verdict(request).combined_refusal(request.memory_commit)
 
 
 def master_document_base(

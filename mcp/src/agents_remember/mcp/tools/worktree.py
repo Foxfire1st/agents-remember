@@ -297,6 +297,7 @@ def worktree_record_landing_payload(
     *,
     landed: LandedCommits,
     dry_run: bool = False,
+    checkpoint: bool = False,
 ) -> dict[str, Any]:
     return _tool_payload(
         "worktree_record_landing",
@@ -305,6 +306,7 @@ def worktree_record_landing_payload(
             contract_path=contract_path,
             landed=landed,
             dry_run=dry_run,
+            checkpoint=checkpoint,
         ),
     )
 

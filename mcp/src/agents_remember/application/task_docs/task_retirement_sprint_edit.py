@@ -13,7 +13,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from agents_remember.models.task_document_ref import TaskDocumentRef
-from agents_remember.models.task_retirement import MasterRetirementProof, RetirementEdgeSelection
+from agents_remember.models.task_retirement import (
+    MasterRetirementProof,
+    RetirementEdgeSelection,
+)
 from agents_remember.tasks import (
     SprintExecutionEdge,
     SprintExecutionEndpoint,
@@ -23,6 +26,7 @@ from agents_remember.tasks import (
 )
 from agents_remember.tasks.document_refs import ResolvedTaskDocument, TaskDocumentTopology
 from agents_remember.tasks.sprint_rows import master_rows
+from agents_remember.worktrees.task_retirement import RetirementReadiness
 
 from .task_execution_graph_mutations import remove_retired_master_edges
 from .task_execution_topology import ExecutionTopologyError, verify_sprint_judgment_ids
@@ -44,7 +48,7 @@ def new_proof(
     archive_ref: TaskDocumentRef,
     payload: RetireMasterPayload,
     master_source: TaskDocSourceSnapshot,
-    readiness_facts: Sequence[str],
+    readiness: RetirementReadiness | None,
 ) -> MasterRetirementProof:
     """The record of a retirement that edits no sprint; the sprint edit fills in what it removed."""
 
@@ -60,7 +64,8 @@ def new_proof(
         affirmedEdges=payload.removeEdges,
         masterJsonSha256=digest(master_source.json_bytes),
         masterMarkdownSha256=optional_digest(master_source.markdown_bytes),
-        readinessFacts=list(readiness_facts),
+        readinessFacts=list(readiness.facts) if readiness is not None else [],
+        postLandingDebt=readiness.post_landing_debt if readiness is not None else None,
     )
 
 
