@@ -284,7 +284,13 @@ validator, chain proof, and both reachabilities pass and whose only remaining fi
 entries and/or stale dependent documents stages them durably as post-landing debt (carried forward
 unchanged into `task_doc` `retire_master`) and lands. While a completed master's merged landing
 stays unrecorded, subsequent `worktree_sync`, `worktree_start`, and `worktree_integrate` calls
-refuse with `landing-unrecorded`. The validated
+refuse with `landing-unrecorded`. Before pushing a standalone `pull-request` master (`final` or
+`checkpoint`), produce its attestation with `python -m agents_remember.cli.master_full_check`,
+confirm readiness read-only with `worktree_integrate` (`dry_run=true`), push through the paired
+code and memory `pre-push` hooks, and revalidate both remote PR head/base pairs together right
+before merge. When `worktree_sync` introduces stale realization or proof entries, it persists them
+beside the contract (`sync-stale-entries.json`) and surfaces them in `memoryRepairDebt.staleEntries`
+so the next leaf worklist repairs them. The validated
 [coherence record](concepts.md#coherence-record) remains a separate readiness requirement.
 
 For file formats, commands and the read-only check of a

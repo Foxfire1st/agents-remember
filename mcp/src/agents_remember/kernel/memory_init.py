@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import shlex
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +23,142 @@ DEFAULT_BRANCH_CONFIG_KEY = "agents-remember.defaultBranch"
 LAYOUT_MARKER_RELATIVE = ("knowledge", "layout.json")
 LAYOUT_MARKER_TEXT = '{\n  "conversion": "1",\n  "schema": "ar-memory-layout/v2"\n}\n'
 LEGACY_DATABASE_NAME = "knowledge.sqlite"
+MEMORY_PRE_PUSH_HOOK_MARKER = "# agents-remember-managed: memory-pre-push-v1"
+
+
+def _memory_pre_push_hook_script(provisioned_python: str) -> str:
+    quoted_py = shlex.quote(provisioned_python)
+    return (
+        "#!/usr/bin/env sh\n"
+        f"{MEMORY_PRE_PUSH_HOOK_MARKER}\n"
+        "# Mechanical pre-push verification for AR series master memory branches (L92-R3).\n"
+        "\n"
+        'repo_root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)" || exit 1\n'
+        'push_updates="$(cat)" || {\n'
+        '  echo "[pre-push] could not read Git\'s ref-update stream" >&2\n'
+        "  exit 1\n"
+        "}\n"
+        "\n"
+        "_resolve_verify_python() {\n"
+        '  if [ -n "${AR_VERIFY_PYTHON:-}" ]; then\n'
+        "    printf '%s\\n' \"$AR_VERIFY_PYTHON\"\n"
+        "    return 0\n"
+        "  fi\n"
+        f"  provisioned={quoted_py}\n"
+        '  if [ -x "$provisioned" ]; then\n'
+        "    printf '%s\\n' \"$provisioned\"\n"
+        "    return 0\n"
+        "  fi\n"
+        '  ar_cli="$(command -v agents-remember 2>/dev/null || true)"\n'
+        '  if [ -n "$ar_cli" ] && [ -r "$ar_cli" ]; then\n'
+        '    shebang="$(head -n 1 "$ar_cli" 2>/dev/null || true)"\n'
+        '    case "$shebang" in\n'
+        "      '#!'*)\n"
+        '        cand="${shebang#\\#!}"\n'
+        "        cand=\"$(printf '%s' \"$cand\" | awk '{print $1}')\"\n"
+        '        if [ -x "$cand" ]; then\n'
+        "          printf '%s\\n' \"$cand\"\n"
+        "          return 0\n"
+        "        fi\n"
+        "        ;;\n"
+        "    esac\n"
+        "  fi\n"
+        "  command -v python3 2>/dev/null || true\n"
+        "}\n"
+        "\n"
+        "checked_verifier=0\n"
+        'verify_py=""\n'
+        "printf '%s\\n' \"$push_updates\" | while IFS=' ' read -r local_ref local_oid remote_ref remote_oid; do\n"
+        '  [ -n "${local_ref:-}" ] || continue\n'
+        '  [ "$local_ref" = "(delete)" ] && continue\n'
+        '  case "${local_oid:-}" in\n'
+        "    ''|0000000000000000000000000000000000000000|0000000000000000000000000000000000000000000000000000000000000000)\n"
+        "      continue\n"
+        "      ;;\n"
+        "  esac\n"
+        '  target_branch=""\n'
+        '  case "${remote_ref:-}" in\n'
+        '    refs/heads/ar/*) target_branch="${remote_ref#refs/heads/}" ;;\n'
+        "  esac\n"
+        '  if [ -z "$target_branch" ]; then\n'
+        '    case "$local_ref" in\n'
+        '      refs/heads/ar/*) target_branch="${local_ref#refs/heads/}" ;;\n'
+        "    esac\n"
+        "  fi\n"
+        '  [ -n "$target_branch" ] || continue\n'
+        "\n"
+        '  if [ "$checked_verifier" -eq 0 ]; then\n'
+        '    verify_py="$(_resolve_verify_python)"\n'
+        '    if [ -z "$verify_py" ] || ! [ -x "$verify_py" ]; then\n'
+        "      echo \"[pre-push] refused: master push verifier (agents_remember.cli.verify_master_push) is unavailable (python not found: '${verify_py:-none}'). Run runtime_install first before pushing a master branch.\" >&2\n"
+        "      exit 2\n"
+        "    fi\n"
+        '    if ! "$verify_py" -c "import agents_remember.cli.verify_master_push" >/dev/null 2>&1; then\n'
+        "      installed_ver=\"$(\"$verify_py\" -c \"import agents_remember; print(getattr(agents_remember, '__version__', 'unknown'))\" 2>/dev/null || printf 'not-installed')\"\n"
+        '      echo "[pre-push] refused: master push verifier (agents_remember.cli.verify_master_push) is unavailable in $verify_py (installed agents_remember: $installed_ver). Run runtime_install first to install or upgrade Agents Remember before pushing a master branch." >&2\n'
+        "      exit 2\n"
+        "    fi\n"
+        "    checked_verifier=1\n"
+        "  fi\n"
+        "\n"
+        '  "$verify_py" -m agents_remember.cli.verify_master_push \\\n'
+        '    --repo "$repo_root" \\\n'
+        '    --branch "$target_branch" \\\n'
+        '    --commit "$local_oid" || exit $?\n'
+        "done\n"
+    )
+
+
+def _existing_hook_state(hook_path: Path, desired: str) -> str | None:
+    if not (hook_path.exists() or hook_path.is_symlink()):
+        return None
+    if hook_path.is_symlink():
+        return "custom-hook-preserved"
+    try:
+        existing = hook_path.read_text(encoding="utf-8")
+    except OSError:
+        return "custom-hook-preserved"
+    if MEMORY_PRE_PUSH_HOOK_MARKER not in existing:
+        return "custom-hook-preserved"
+    if existing == desired and os.access(hook_path, os.X_OK):
+        return "unchanged"
+    return None
+
+
+def provision_memory_pre_push_hook(
+    memory_root: Path,
+    *,
+    dry_run: bool = False,
+    python_executable: str | None = None,
+) -> dict[str, Any]:
+    """Install or refresh the AR-managed ``pre-push`` hook in a memory repository (L92-R3)."""
+
+    if not (memory_root / ".git").exists():
+        return {"state": "not-a-git-repo", "path": None}
+    git_dir_result = run_git(memory_root, ["rev-parse", "--git-common-dir"])
+    if git_dir_result.returncode == 0 and git_dir_result.stdout.strip():
+        raw_git_dir = Path(git_dir_result.stdout.strip())
+        git_dir = raw_git_dir if raw_git_dir.is_absolute() else (memory_root / raw_git_dir)
+    else:
+        git_dir = memory_root / ".git"
+    hook_path = git_dir / "hooks" / "pre-push"
+    desired = _memory_pre_push_hook_script(python_executable or sys.executable)
+    preserved = _existing_hook_state(hook_path, desired)
+    if preserved is not None:
+        return {"state": preserved, "path": hook_path.as_posix()}
+    if dry_run:
+        return {"state": "would-install", "path": hook_path.as_posix()}
+    hook_path.parent.mkdir(parents=True, exist_ok=True)
+    hook_path.write_text(desired, encoding="utf-8")
+    os.chmod(hook_path, 0o755)
+    return {"state": "installed", "path": hook_path.as_posix()}
+
+
+def _maybe_provision_hook(
+    git: dict[str, Any], memory_root: Path, *, initialize_git: bool, dry_run: bool
+) -> None:
+    if initialize_git and (memory_root / ".git").exists():
+        git["prePushHook"] = provision_memory_pre_push_hook(memory_root, dry_run=dry_run)
 
 
 def _holds_legacy_memory(memory_root: Path) -> bool:
@@ -214,47 +353,7 @@ def _git_init_result(
     return git
 
 
-def initialize_memory(
-    config: McpRuntimeConfig,
-    *,
-    repo_id: str,
-    dry_run: bool = False,
-    initialize_git: bool = True,
-    initial_branch: str | None = None,
-) -> dict[str, Any]:
-    """Scaffold a repository's memory root, founded on one named branch.
-
-    ``initial_branch`` names the code branch the memory is the foundation *of* — the
-    branch memory content will be verified against. Omitted, it defaults to the code
-    repository's currently checked-out branch; when neither is available the call refuses
-    instead of inventing ``main``, because the branch it records is the authority baseline
-    adoption and every later worktree entry point compare against.
-    """
-
-    repo = config.repositories.get(repo_id)
-    if repo is None:
-        allowed = ", ".join(config.allowed_repo_ids) or "<none>"
-        raise ValueError(f"repo_id {repo_id!r} is not allowed by MCP settings; allowed: {allowed}")
-    if repo.memory_root is None:
-        raise ValueError(f"repo_id {repo_id!r} does not have an external memory root")
-
-    # The coordinator scaffold is the thing a memory root lives inside. Git would happily
-    # create the whole path -- `git init` makes missing parents -- so an absent coordination
-    # root would silently produce a memory repository somewhere the developer never meant,
-    # under a path nothing else in the product reads. Refuse it here and name the skill that
-    # owns creating it. An existing coordination root that is a file, not a directory, is the
-    # same condition seen from the other side.
-    if not config.coordination_root.is_dir():
-        raise ValueError(
-            f"coordination root {config.coordination_root.as_posix()} does not exist or is not "
-            f"a directory, so repo_id {repo_id!r} has no workspace to initialize memory in; "
-            "run runtime_install to create the coordinator scaffold first (the "
-            "install and onboarding guide in docs/getting-started.md owns that sequence)"
-        )
-
-    resolved_branch, branch_source = _resolved_initial_branch(repo.path, initial_branch)
-
-    memory_root = repo.memory_root
+def _memory_layout_plan(memory_root: Path, repo_id: str) -> tuple[list[Path], dict[Path, str], str]:
     paths = [
         memory_root,
         memory_root / "system",
@@ -280,6 +379,44 @@ def initialize_memory(
         paths.append(marker.parent)
         files[marker] = LAYOUT_MARKER_TEXT
         files[memory_root / ".gitignore"] = BRIEFS_IGNORE_TEXT
+    return paths, files, layout
+
+
+def initialize_memory(
+    config: McpRuntimeConfig,
+    *,
+    repo_id: str,
+    dry_run: bool = False,
+    initialize_git: bool = True,
+    initial_branch: str | None = None,
+) -> dict[str, Any]:
+    """Scaffold a repository's memory root, founded on one named branch.
+
+    ``initial_branch`` names the code branch the memory is the foundation *of* — the
+    branch memory content will be verified against. Omitted, it defaults to the code
+    repository's currently checked-out branch; when neither is available the call refuses
+    instead of inventing ``main``, because the branch it records is the authority baseline
+    adoption and every later worktree entry point compare against.
+    """
+
+    repo = config.repositories.get(repo_id)
+    if repo is None:
+        allowed = ", ".join(config.allowed_repo_ids) or "<none>"
+        raise ValueError(f"repo_id {repo_id!r} is not allowed by MCP settings; allowed: {allowed}")
+    if repo.memory_root is None:
+        raise ValueError(f"repo_id {repo_id!r} does not have an external memory root")
+
+    if not config.coordination_root.is_dir():
+        raise ValueError(
+            f"coordination root {config.coordination_root.as_posix()} does not exist or is not "
+            f"a directory, so repo_id {repo_id!r} has no workspace to initialize memory in; "
+            "run runtime_install to create the coordinator scaffold first (the "
+            "install and onboarding guide in docs/getting-started.md owns that sequence)"
+        )
+
+    resolved_branch, branch_source = _resolved_initial_branch(repo.path, initial_branch)
+    memory_root = repo.memory_root
+    paths, files, layout = _memory_layout_plan(memory_root, repo_id)
 
     created_dirs = _create_missing_dirs([memory_root], dry_run=dry_run)
     git = _git_init_result(
@@ -307,6 +444,7 @@ def initialize_memory(
     created_files = _create_missing_files(files, dry_run=dry_run)
     if layout == "created" and not dry_run:
         ignore_briefs(memory_root)
+    _maybe_provision_hook(git, memory_root, initialize_git=initialize_git, dry_run=dry_run)
 
     result: dict[str, Any] = {
         "ok": True,

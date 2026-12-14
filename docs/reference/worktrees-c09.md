@@ -342,6 +342,33 @@ until the merged partial increment is synced or acknowledged. A leaf closeout an
 landing still refuse stale entries; see
 [Knowledge System](knowledge-system.md#worklist-validator-and-gate).
 
+### Pre-PR master gate and sync debt propagation
+
+On a standalone `pull-request` series, `worktree_integrate` with `dry_run: true` runs a pure
+read-only pre-PR check without writing to the worktree, contract, or scratch. It requires clean
+series worktrees and zero active unintegrated leaf enclosures, resolves `releaseIntent` (`final`
+when every non-abandoned leaf is integrated, otherwise `checkpoint`), validates paired code and
+memory ancestry without running `git fetch`, runs the knowledge gate, and checks whether user-layer
+`orchestration.qualityGate.masterFullCheck` is enabled. When disabled, it returns
+`masterFullCheck: {enabled: false, state: "disabled"}` while still enforcing the knowledge gate.
+When enabled, it requires a configured `repositories.<id>.certificationProfile` and a matching
+full-mode attestation produced by `python -m agents_remember.cli.master_full_check` under the
+series's outside scratch (`master-full-check/`); a `checkpoint` attestation never satisfies a
+`final` release. On a local closed series, `worktree_integrate` enforces the same toggle.
+
+When `worktree_sync` targets a repository's default branch (either `sync_source="repository-default"`
+or a contract-line sync whose source branch is the repository default) and that branch configures a
+Git upstream, local commits ahead of or diverged from upstream on either the code or memory side
+refuse before mutating the worktree with `sync-source-unpushed`. Repositories without a configured
+upstream remain allowed.
+
+After a sync completes, `worktree_sync` evaluates code and memory-only (`onboarding/<path>.json`)
+changes against the synced base for stale realization and proof entries, persists unresolved entries
+atomically to `<enclosure>/sync-stale-entries.json` (preserving prior unresolved entries across
+`already-current` or `skip` syncs), surfaces them in `memoryRepairDebt.staleEntries` (capped inline
+with the full list in the detail log), and feeds them into fresh follow-up leaf worklists until
+repaired and current at the leaf's base pair.
+
 ## Terminal Cleanup
 
 The enclosure contains canonical live evidence, so final cleanup cannot delete it merely

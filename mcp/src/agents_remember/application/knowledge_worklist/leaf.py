@@ -102,6 +102,9 @@ from agents_remember.memory_quality.knowledge_validator.trees import (
 )
 from agents_remember.models.knowledge_files.documents import KNOWLEDGE_ROOT, LAYOUT_MARKER_PATH
 from agents_remember.tasks.leaf_decisions import LeafDocumentUnresolved, strict_leaf_doc
+from agents_remember.worktrees.integration.sync_debt.stale_entries import (
+    stale_entry_paths_for_leaf,
+)
 from agents_remember.worktrees.knowledge_validation import LayoutProbeError, has_layout_marker
 from agents_remember.worktrees.modules.git import worktree_candidate_tree
 from agents_remember.worktrees.services import CandidateTrees
@@ -411,6 +414,7 @@ def _worklist_for_sides_resolved(
             coverage=resolved.coverage,
             coordination_root=sides.coordination_root,
             consolidation=sides.consolidation,
+            extra_stale_paths=sides.extra_stale_paths,
         )
     )
     return document, resolved
@@ -516,11 +520,29 @@ def _leaf_document(
             Incomplete("leaf task document", str(error)), owner=owner, pairing=None
         )
     assert contract.memory_worktree is not None
+    effective_code_base = contract.code_base_commit if base is None else base.code
+    code_head = (
+        _git(contract.code_worktree, "rev-parse", "--verify", "--quiet", "HEAD")
+        if contract.code_worktree.exists()
+        else None
+    )
+    memory_head = (
+        candidate.memory_commit
+        if candidate is not None
+        else _git(contract.memory_worktree, "rev-parse", "--verify", "--quiet", "HEAD")
+    )
+    extra_stale_paths = stale_entry_paths_for_leaf(
+        contract,
+        code_base=effective_code_base,
+        memory_base=memory_base,
+        code_head=code_head,
+        memory_head=memory_head,
+    )
     return worklist_over(
         contract,
         ExplicitSides(
             code_repository=contract.code_repo_path,
-            base=contract.code_base_commit if base is None else base.code,
+            base=effective_code_base,
             memory_repository=memory_repository,
             memory_base=memory_base,
             memory_candidate=contract.memory_worktree if candidate is None else candidate.memory,
@@ -533,6 +555,7 @@ def _leaf_document(
             coordination_root=contract.coordination_root,
             held_base_tree=None if base is None else base.read_tree,
             consolidation=consolidation,
+            extra_stale_paths=extra_stale_paths,
         ),
     )
 

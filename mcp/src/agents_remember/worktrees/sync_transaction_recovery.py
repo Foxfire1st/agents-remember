@@ -8,6 +8,9 @@ from pathlib import Path
 
 from agents_remember.kernel.git_command import run_git
 from agents_remember.models.worktree import SyncSide
+from agents_remember.worktrees.integration.sync_debt.stale_entries import (
+    evaluate_and_persist_sync_stale_entries,
+)
 from agents_remember.worktrees.modules.args import WorktreeArgs
 from agents_remember.worktrees.modules.git import head_commit, is_ancestor
 from agents_remember.worktrees.modules.models import WorktreeCommandResult
@@ -101,6 +104,7 @@ def finalize_sync(
     _retire_restored_stashes(record)
     remove_temporary_worktrees(record)
     delete_authority(record)
+    evaluate_and_persist_sync_stale_entries(current, record)
     result = completed_sync_result(current, record, fetch)
     briefs_problem = refresh_synced_memory_briefs(record, current.coordination_root)
     if briefs_problem is not None:

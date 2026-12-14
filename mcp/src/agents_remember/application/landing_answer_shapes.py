@@ -119,6 +119,8 @@ LANDING_KEPT_KEYS: dict[str, frozenset[str]] = {
             "sources",
             # Parked authoring a resolution dropped: totals, per-class counts and report path.
             "omissions",
+            # Reported memory repair debt (validator rules + sync-staled RLZ-*/PRF-* entries, L92-R4).
+            "memoryRepairDebt",
             "nextTool",
             "nextArgs",
             "nextOperation",
@@ -192,6 +194,10 @@ LANDING_KEPT_KEYS: dict[str, frozenset[str]] = {
             "briefsProblem",
             "gateId",
             "handover_gate",
+            "prePrPreview",
+            "releaseIntent",
+            "knowledgeGate",
+            "masterFullCheck",
             "contract_path",
             "nextTool",
             "nextArgs",
@@ -390,7 +396,13 @@ def project_landing_answer(
         # Knowledge-gate refusals keep their rule-grouped `detail` so every
         # distinct rule code and its log pointer stay visible (L93-R3).
         keep_gate_detail = (
-            whole.get("code") == "knowledge-gate-refused"
+            whole.get("code")
+            in {
+                "knowledge-gate-refused",
+                "master-full-check-not-attested",
+                "master-full-check-unconfigured",
+                "master-full-check-failed",
+            }
             or whole.get("state") == "knowledge-gate-refused"
         )
         for key in (
@@ -409,12 +421,26 @@ def project_landing_answer(
             ):
                 continue
             answer.pop(key, None)
+    _attach_pre_pr_integrate_keys(tool_name, whole, answer)
     _strip_redundant_answer_addresses(answer)
     if tool_name == "worktree_closeout_preview":
         _trim_preview_commit_locations(answer)
     if tool_name == "worktree_sync":
         _bound_sync_resolution(answer)
+        _bound_sync_repair_debt(answer)
     return answer
+
+
+def _attach_pre_pr_integrate_keys(
+    tool_name: str, whole: dict[str, Any], answer: dict[str, Any]
+) -> None:
+    if tool_name != "worktree_integrate":
+        return
+    if whole.get("prePrPreview") is not True and whole.get("masterFullCheck") is None:
+        return
+    for pair_key in ("codeCommit", "memoryContentCommit", "codeTree", "memoryTree"):
+        if pair_key in whole:
+            answer[pair_key] = whole[pair_key]
 
 
 def _refusal_envelope(answer: dict[str, Any], whole: dict[str, Any]) -> None:
@@ -468,6 +494,22 @@ def _strip_redundant_answer_addresses(answer: dict[str, Any]) -> None:
 
 
 _SYNC_RESOLUTION_FILES_MAX = 5
+_SYNC_STALE_ENTRIES_MAX = 10
+
+
+def _bound_sync_repair_debt(answer: dict[str, Any]) -> None:
+    """Cap ``memoryRepairDebt.staleEntries`` inline while preserving the full list in the log."""
+    debt = answer.get("memoryRepairDebt")
+    if not isinstance(debt, dict):
+        return
+    entries = debt.get("staleEntries")
+    if not isinstance(entries, list) or len(entries) <= _SYNC_STALE_ENTRIES_MAX:
+        return
+    bounded = dict(debt)
+    bounded["staleEntries"] = entries[:_SYNC_STALE_ENTRIES_MAX]
+    bounded["staleEntryCount"] = len(entries)
+    bounded["staleEntriesTruncated"] = True
+    answer["memoryRepairDebt"] = bounded
 
 
 def _bound_sync_resolution(answer: dict[str, Any]) -> None:

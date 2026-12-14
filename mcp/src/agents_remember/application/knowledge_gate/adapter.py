@@ -7,12 +7,15 @@ from dataclasses import dataclass
 from agents_remember.application.knowledge_gate.direct import direct_source, direct_verdict
 from agents_remember.application.knowledge_gate.gate import evaluate_leaf_gate
 from agents_remember.application.knowledge_gate.landing import landing_refusal, landing_verdict
+from agents_remember.application.knowledge_gate.sync_stale import evaluate_sync_stale_entries
 from agents_remember.worktrees.services import (
     CandidateTrees,
     DirectGateSource,
     DirectGateVerdict,
     LandingGateRequest,
     LandingGateVerdict,
+    SyncStaleEntriesResult,
+    SyncStaleEntryRequest,
 )
 from agents_remember.worktrees.worktree_contract import WorktreeContract
 
@@ -73,3 +76,6 @@ class KnowledgeGate:
 
     def landing_verdict(self, request: LandingGateRequest) -> LandingGateVerdict:
         return landing_verdict(request)
+
+    def sync_stale_entries(self, request: SyncStaleEntryRequest) -> SyncStaleEntriesResult:
+        return evaluate_sync_stale_entries(request)

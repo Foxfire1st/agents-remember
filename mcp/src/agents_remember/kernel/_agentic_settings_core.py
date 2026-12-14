@@ -124,7 +124,7 @@ KNOWN_GATE_DELEGATION_FIELDS = frozenset({"policy", "kinds", "requireReviewerVer
 KNOWN_GATE_POLICY_KIND_FIELDS = frozenset({"role", "requireReviewerVerdict"})
 # Optional hard cap for the full Dagger quality gate. When absent, the container runtime's
 # host RAM and swap own pressure response; this scalar remains for constrained lifecycle runs.
-KNOWN_QUALITY_GATE_FIELDS = frozenset({"memoryCapBytes"})
+KNOWN_QUALITY_GATE_FIELDS = frozenset({"memoryCapBytes", "masterFullCheck"})
 KNOWN_LOOPS_FIELDS = frozenset({"defaults", "perLevel", "perMaster"})
 KNOWN_LOOP_DEFAULTS_FIELDS = frozenset({"maxRounds", "reviewerReuse", "complexity"})
 KNOWN_LOOP_COMPLEXITY_FIELDS = frozenset({"fullLoopAt", "builderAt"})
@@ -468,14 +468,17 @@ class LandingSettings:
 
 @dataclass(frozen=True)
 class QualityGateSettings:
-    """``orchestration.qualityGate`` -- the full quality gate's resource knobs.
+    """``orchestration.qualityGate`` -- the full quality gate's resource and pre-PR knobs.
 
     The repository profile owns its executor adapter. ``memory_cap_bytes=None`` leaves
     the full adapter under its runtime's host-managed RAM and swap policy. An explicit
     value is passed through the declared adapter contract. Targeted leaf runs never use it.
+    ``master_full_check`` is user-layer only and defaults to ``False``; when ``True``,
+    pre-PR and final master landings require an attested isolated Dagger full run (L92-R1).
     """
 
     memory_cap_bytes: int | None = None
+    master_full_check: bool = False
 
 
 @dataclass(frozen=True)

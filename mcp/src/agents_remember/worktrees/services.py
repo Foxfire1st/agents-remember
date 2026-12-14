@@ -335,6 +335,48 @@ class LandingGateVerdict:
         )
 
 
+@dataclass(frozen=True)
+class SyncStaleEntryRequest:
+    """Inputs for evaluating RLZ-*/PRF-* entry currentness on a finalized sync pair (L92-R4)."""
+
+    memory_repository: Path
+    memory_commit: str
+    memory_bases: tuple[str, ...]
+    code_repository: Path
+    code_commit: str
+    code_bases: tuple[str, ...] = ()
+    extra_paths: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SyncStaleEntryItem:
+    """One sync-staled or unverifiable RLZ-*/PRF-* entry (L92-R4)."""
+
+    entry_id: str
+    invariant: str
+    path: str
+    state: Literal["stale", "unverifiable"]
+    reason: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "entryId": self.entry_id,
+            "invariant": self.invariant,
+            "path": self.path,
+            "state": self.state,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class SyncStaleEntriesResult:
+    """Typed sync-time RLZ-*/PRF-* evaluation distinguishing unreadable from zero debt (L92-R4)."""
+
+    evaluated: bool
+    entries: tuple[SyncStaleEntryItem, ...] = ()
+    unreadable_reason: str | None = None
+
+
 class KnowledgeGatePort(Protocol):
     """MIK-R09: the mandatory invariant gate at every route that commits or lands memory.
 
@@ -373,6 +415,8 @@ class KnowledgeGatePort(Protocol):
     def landing_refusal(self, request: LandingGateRequest) -> str | None: ...
 
     def landing_verdict(self, request: LandingGateRequest) -> LandingGateVerdict: ...
+
+    def sync_stale_entries(self, request: SyncStaleEntryRequest) -> SyncStaleEntriesResult: ...
 
 
 @dataclass(frozen=True)
@@ -467,6 +511,9 @@ __all__ = [
     "ReviewArtifactCleanupRequest",
     "StaleDocumentsDebt",
     "StaleEntryDebt",
+    "SyncStaleEntriesResult",
+    "SyncStaleEntryItem",
+    "SyncStaleEntryRequest",
     "TerminalCommit",
     "TerminalGuard",
     "WorktreeServices",

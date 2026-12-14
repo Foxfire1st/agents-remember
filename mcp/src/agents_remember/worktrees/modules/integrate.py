@@ -74,6 +74,12 @@ from agents_remember.worktrees.modules.landing_record import (
     record_landed_integration,
 )
 from agents_remember.worktrees.modules.models import WorktreeCommandResult
+from agents_remember.worktrees.modules.quality.master_full_check import (
+    LocalSeriesGateInput,
+    local_series_master_full_check_gate,
+    pre_pr_master_preview,
+    should_route_standalone_pr_preview,
+)
 from agents_remember.worktrees.modules.state_refusals import (
     _integrate_state_refusal,
     closeout_queue_refusal,
@@ -715,6 +721,8 @@ def integrate_result(
         return unrecorded
     if contract.kind == "series":
         require_series_contract_authority(contract, operation="worktree_integrate")
+        if should_route_standalone_pr_preview(contract, args):
+            return pre_pr_master_preview(contract, args)
     else:
         require_ordinary_worktree(contract, operation="worktree_integrate")
     integration_targets(contract)
@@ -873,27 +881,35 @@ def _handover_or_apply_integration(
         return blocked
 
     # Preview and apply prove the same accepted memory ancestry before promising a landing.
-    _require_memory_ancestry(
-        contract,
-        _route_commits(contract, checkpoint),
-        sources,
-    )
+    commits = _route_commits(contract, checkpoint)
+    _require_memory_ancestry(contract, commits, sources)
+
+    master_full_check_info: dict[str, object] | None = None
+    if contract.kind == "series" and checkpoint is None:
+        mfc_blocked, master_full_check_info = local_series_master_full_check_gate(
+            contract,
+            args,
+            LocalSeriesGateInput(
+                code_commit=commits.code,
+                memory_commit=commits.memory_content,
+                code_base=sources.current_code_source,
+                memory_base=sources.current_memory_source,
+                dry_run=args.dry_run,
+            ),
+        )
+        if mfc_blocked is not None:
+            return mfc_blocked
 
     if args.dry_run:
-        preview = IntegratePreview(
-            guard=guard,
-            handover_warning=handover_warning,
+        preview = IntegratePreview(guard=guard, handover_warning=handover_warning)
+        result = (
+            _checkpoint_dry_run_result(contract, args, checkpoint, preview=preview)
+            if checkpoint is not None
+            else _dry_run_result(contract, args, sources, preview=preview)
         )
-        if checkpoint is not None:
-            result = _checkpoint_dry_run_result(contract, args, checkpoint, preview=preview)
-        else:
-            result = _dry_run_result(contract, args, sources, preview=preview)
-        if inherited_open:
-            return WorktreeCommandResult(
-                result.returncode,
-                {**result.payload, "inheritedOpenHistory": list(inherited_open)},
-            )
-        return result
+        return _attach_integration_extras(
+            result, inherited_open=inherited_open, master_full_check=master_full_check_info
+        )
 
     result = _apply_integration(
         contract,
@@ -902,12 +918,25 @@ def _handover_or_apply_integration(
         handover_warning=handover_warning,
         checkpoint=checkpoint,
     )
-    if inherited_open and result.returncode == 0:
-        return WorktreeCommandResult(
-            result.returncode,
-            {**result.payload, "inheritedOpenHistory": list(inherited_open)},
-        )
-    return result
+    return _attach_integration_extras(
+        result, inherited_open=inherited_open, master_full_check=master_full_check_info
+    )
+
+
+def _attach_integration_extras(
+    result: WorktreeCommandResult,
+    *,
+    inherited_open: tuple[str, ...],
+    master_full_check: dict[str, object] | None,
+) -> WorktreeCommandResult:
+    if result.returncode != 0 or (not inherited_open and master_full_check is None):
+        return result
+    payload = dict(result.payload)
+    if inherited_open:
+        payload["inheritedOpenHistory"] = list(inherited_open)
+    if master_full_check is not None:
+        payload["masterFullCheck"] = master_full_check
+    return WorktreeCommandResult(result.returncode, payload)
 
 
 def _apply_integration(

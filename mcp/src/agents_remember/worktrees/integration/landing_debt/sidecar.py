@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from agents_remember.kernel.agentic_settings import load_agentic_settings
 from agents_remember.kernel.git_command import (
     GIT_METADATA_TIMEOUT_SECONDS,
     GitRunnerOptions,
@@ -21,6 +22,10 @@ from agents_remember.kernel.git_command import (
 from agents_remember.models.task_retirement import PostLandingDebt
 from agents_remember.worktrees.integration.landing_debt.format import stale_entries_answer
 from agents_remember.worktrees.modules.git import is_ancestor
+from agents_remember.worktrees.modules.quality.master_full_check_attestation import (
+    MASTER_FULL_CHECK_ATTESTATION_SCHEMA,
+    iter_outside_scratch_attestations,
+)
 from agents_remember.worktrees.services import StaleDocumentsDebt, StaleEntryDebt
 from agents_remember.worktrees.worktree_contract import WorktreeContract
 
@@ -192,6 +197,22 @@ def verify_pre_pr_attestation(
     for path in candidates:
         raw = _read_attestation_dict(path)
         if raw is not None and _attestation_matches_contract(
+            contract, raw, code_commit=code_commit, memory_commit=memory_commit
+        ):
+            return "passed"
+    require_full = load_agentic_settings(
+        contract.coordination_root, contract.code_repo_path
+    ).quality_gate.master_full_check
+    for raw in iter_outside_scratch_attestations(contract):
+        if (
+            raw.get("schema") != MASTER_FULL_CHECK_ATTESTATION_SCHEMA
+            or raw.get("verdict") != "pass"
+            or raw.get("releaseIntent") != "final"
+        ):
+            continue
+        if require_full and raw.get("mode") != "full":
+            continue
+        if _attestation_matches_contract(
             contract, raw, code_commit=code_commit, memory_commit=memory_commit
         ):
             return "passed"

@@ -39,6 +39,7 @@ from agents_remember.kernel.agentic_settings import (
     require_user_agentic_settings_path,
     user_agentic_settings_path,
 )
+from agents_remember.kernel.memory_init import provision_memory_pre_push_hook
 from agents_remember.kernel.primitives.gate_vocab import STORED_GATE_WAY_OUT
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 
@@ -706,6 +707,12 @@ def install_runtime_from_config(
     ensure_gitignore_entry(
         config.workspace_root / ".gitignore", ".agents-remember/role-executions/", summary, dry_run
     )
+    memory_hooks: dict[str, dict[str, Any]] = {}
+    for repo_id, repo_scope in sorted(config.repositories.items()):
+        if repo_scope.memory_root is not None and (repo_scope.memory_root / ".git").exists():
+            memory_hooks[repo_id] = provision_memory_pre_push_hook(
+                repo_scope.memory_root, dry_run=dry_run
+            )
     payload: dict[str, Any] = {
         "ok": True,
         "operation": "runtime_install",
@@ -721,6 +728,8 @@ def install_runtime_from_config(
             "removedPaths": summary.removed_paths,
         },
     }
+    if memory_hooks:
+        payload["memoryPrePushHooks"] = memory_hooks
     # MIK-R113 rule 5: the install names the stores of removed parts it found, once, and
     # deletes none of them.
     if summary.removed_part_stores:
