@@ -21,6 +21,7 @@ from agents_remember.worktrees.modules.git import (
     branch_commit,
     is_ancestor,
     repository_identity,
+    require_ancestor,
     require_git,
     worktree_dirty,
 )
@@ -33,11 +34,15 @@ from agents_remember.worktrees.queue.closeout_recovery import MemoryCloseoutOutc
 from agents_remember.worktrees.scheduling_mode import effective_execution_nature
 from agents_remember.worktrees.series_leaf_contracts import exact_atomic_leaf_contracts
 from agents_remember.worktrees.series_merge_admission import (
+    _CutoffPartition,
     _leaf_points,
     _merge_admission,
+    _MergeAdmission,
+    _partition_cutoff_prefix,
     _require_admitted_step,
     _SpineStep,
     _sync_entry_pairs,
+    _verified_checkpoint_base_cutoff,
 )
 from agents_remember.worktrees.task_resolver import leaf_enclosure_path
 from agents_remember.worktrees.worktree_contract import (
@@ -269,7 +274,12 @@ def _exact_atomic_landing_chain(series: WorktreeContract) -> list[WorktreeContra
 
 
 def landed_chain_refusal(
-    series: WorktreeContract, *, code_tip: str, memory_tip: str, require_all: bool
+    series: WorktreeContract,
+    *,
+    code_tip: str,
+    memory_tip: str,
+    require_all: bool,
+    checkpoint: bool = False,
 ) -> str | None:
     """Prove the landed leaves form one exact chain up to the given tips (MIK-R52 rule 4).
 
@@ -278,6 +288,12 @@ def landed_chain_refusal(
     leaf may hold only its base and reconciled parent positions. The final landing requires every
     non-abandoned canonical leaf landed (``require_all``). The recorded landing proves the chain
     up to the landed commits, not up to the branch tips, which may be gone.
+
+    When ``checkpoint=True`` (explicitly threaded by checkpoint callers, never inferred from
+    ``require_all=False``), a paired upstream-verified contract base cutoff ``B`` skips re-proving
+    historical steps strictly inside the covered prefix while still proving the full incoming
+    interval above ``B`` separately on each side (L97-R1, L97-R2, L97-R3). ``checkpoint=False``
+    always runs the full historical chain proof unchanged.
 
     ``None`` when the chain proves; otherwise the refusal naming the foreign commits, the
     unlanded leaves, or the unreadable input. Nothing is moved. A Git read that fails or times out
@@ -308,11 +324,9 @@ def landed_chain_refusal(
                 "then retry"
             )
     try:
-        ordered, _empty = _order_nonempty_and_prove_empties(series, landed, verify_landed=False)
-        _require_chain_origin(series, ordered)
-        _require_landing_spine_side(series, ordered, side="code", tip=code_tip)
-        if series.memory_mode == "external":
-            _require_landing_spine_side(series, ordered, side="memory", tip=memory_tip)
+        _prove_landed_chain(
+            series, landed, code_tip=code_tip, memory_tip=memory_tip, checkpoint=checkpoint
+        )
     except (
         CloseoutQueueError,
         ContractError,
@@ -323,6 +337,34 @@ def landed_chain_refusal(
     ) as error:
         return str(error)
     return None
+
+
+def _prove_landed_chain(
+    series: WorktreeContract,
+    landed: dict[str, WorktreeContract],
+    *,
+    code_tip: str,
+    memory_tip: str,
+    checkpoint: bool,
+) -> None:
+    """Prove the landed-leaf chain, applying verified base cutoff B only when ``checkpoint=True``."""
+
+    ordered, _empty = _order_nonempty_and_prove_empties(series, landed, verify_landed=False)
+    cutoff = (
+        _verified_checkpoint_base_cutoff(series, code_tip=code_tip, memory_tip=memory_tip)
+        if checkpoint
+        else None
+    )
+    partition = _partition_cutoff_prefix(series, ordered, cutoff) if cutoff is not None else None
+    if partition is None:
+        _require_chain_origin(series, ordered)
+        _require_landing_spine_side(series, ordered, side="code", tip=code_tip)
+        if series.memory_mode == "external":
+            _require_landing_spine_side(series, ordered, side="memory", tip=memory_tip)
+        return
+    _require_cutoff_spine_side(series, partition, side="code", tip=code_tip)
+    if series.memory_mode == "external":
+        _require_cutoff_spine_side(series, partition, side="memory", tip=memory_tip)
 
 
 def _require_readable_tip(repository: Path, tip: str, side: str) -> None:
@@ -818,6 +860,98 @@ def _require_landing_spine_side(
                 f"the recorded base {recorded_base}; restore the ref or correct the master's "
                 f"recorded {side} base in its series-contract.md, then retry closeout",
             )
+        _require_admitted_step(
+            repository,
+            landings[-1],
+            tip,
+            _SpineStep(side, "the series ref", task_id),
+            admission,
+        )
+
+
+def _require_cutoff_entry_boundary(
+    series: WorktreeContract,
+    partition: _CutoffPartition,
+    *,
+    base: str,
+    side: str,
+    admission: _MergeAdmission,
+) -> None:
+    """Prove entry into ``pending[0]`` on one side: explicit step 0 from B or straddling proof."""
+
+    first_pending = partition.pending[0]
+    repository = series.code_repo_path if side == "code" else _memory_repository(series)
+    recorded_base = series.code_base_commit if side == "code" else series.memory_base_commit
+    cutoff_base = partition.cutoff.for_side(side)
+    step = _SpineStep(side, f"atomic leaf {first_pending.leaf_id!r}", series.task_id)
+    if require_ancestor(
+        repository,
+        cutoff_base,
+        base,
+        what=f"cutoff {side} base {cutoff_base} against leaf {first_pending.leaf_id!r} base {base}",
+    ):
+        # L97-R3: explicitly prove step 0 from verified cutoff B into pending[0].base.
+        _require_admitted_step(repository, cutoff_base, base, step, admission)
+        return
+    if partition.historical:
+        last_landings, _last_bases = _leaf_points([partition.historical[-1]], side=side)
+        _require_admitted_step(repository, last_landings[0], base, step, admission)
+        return
+    leg = _Leg(side=side, leaf_id=first_pending.leaf_id)
+    if series.sync_log:
+        origin = _series_pre_sync_base(series)[0 if side == "code" else 1]
+        _require_same_line(repository, base, origin, leg)
+    elif base != recorded_base:
+        _require_chain_origin_on_line(repository, base, recorded_base, leg)
+
+
+def _require_cutoff_spine_side(
+    series: WorktreeContract,
+    partition: _CutoffPartition,
+    *,
+    side: str,
+    tip: str,
+) -> None:
+    """Prove one side of a checkpoint spine from the upstream-verified cutoff B to tip (L97-R3)."""
+
+    pending = list(partition.pending)
+    landings, bases, _recorded_base, repository, _branch = _spine_facts(series, pending, side=side)
+    cutoff_base = partition.cutoff.for_side(side)
+    admission = _merge_admission(series, partition.all_ordered, side=side, cutoff_base=cutoff_base)
+    task_id = series.task_id
+    if not pending:
+        _require_admitted_step(
+            repository,
+            cutoff_base,
+            tip,
+            _SpineStep(side, "the series ref", task_id),
+            admission,
+        )
+        return
+    for index, leaf in enumerate(pending):
+        if not is_ancestor(repository, landings[index], tip):
+            raise CloseoutQueueError(
+                "atomic-series-leaf-not-landed",
+                f"atomic leaf {leaf.leaf_id!r} has not landed on the exact series {side} ref; "
+                f"land its enclosure on the master's {side} line with worktree_integrate, or "
+                "correct its recorded integration in its series-contract.md, then retry closeout",
+            )
+    _require_cutoff_entry_boundary(
+        series,
+        partition,
+        base=bases[0],
+        side=side,
+        admission=admission,
+    )
+    for index in range(1, len(pending)):
+        _require_admitted_step(
+            repository,
+            landings[index - 1],
+            bases[index],
+            _SpineStep(side, f"atomic leaf {pending[index].leaf_id!r}", task_id),
+            admission,
+        )
+    if tip != landings[-1]:
         _require_admitted_step(
             repository,
             landings[-1],

@@ -356,6 +356,22 @@ full-mode attestation produced by `python -m agents_remember.cli.master_full_che
 series's outside scratch (`master-full-check/`); a `checkpoint` attestation never satisfies a
 `final` release. On a local closed series, `worktree_integrate` enforces the same toggle.
 
+For explicit checkpoint routes (`master_full_check --intent checkpoint`,
+`worktree_checkpoint_landing`, and `worktree_record_landing` with `checkpoint: true`), the
+landing-chain proof may apply a paired upstream-verified base cutoff
+`B = (series.code_base_commit, series.memory_base_commit)` without running `git fetch`: `B` is
+admitted only when both sides are readable, descend into the landing tips, and lie on the verified
+official line (falling back to local `source_branch` only when `branch.<source>.remote` and
+`branch.<source>.merge` are both proven absent; readable off-upstream `B`, broken tracking
+configuration, or a missing tracking ref withholds the cutoff and falls back to the full chain
+proof, while Git read errors refuse directly). Under an active cutoff, covered historical leaves
+must form a validated joint ordered prefix (preserving duplicate nonempty pair rejection and joint
+empty membership), and the incoming interval above `B` is proved separately on each side
+(including explicit step `0` from `B` into the first pending leaf's base and boundary proof for
+straddling leaves, with zero foreign commits or forged merges admitted above `B`). Final and
+recorded-final (`checkpoint: false`) routes never use the cutoff and retain the full historical
+chain proof unchanged.
+
 When `worktree_sync` targets a repository's default branch (either `sync_source="repository-default"`
 or a contract-line sync whose source branch is the repository default) and that branch configures a
 Git upstream, local commits ahead of or diverged from upstream on either the code or memory side
