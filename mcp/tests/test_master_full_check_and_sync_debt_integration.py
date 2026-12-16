@@ -17,8 +17,13 @@ from unittest.mock import patch
 
 import pytest
 from agents_remember.application.knowledge_worklist.leaf import leaf_worklist
+from agents_remember.application.landing_answer_shapes import project_landing_answer
+from agents_remember.application.tool_response import complete_tool_response
 from agents_remember.application.worktree_services import build_default_worktree_services
-from agents_remember.application.worktree_tools import worktree_integrate_tool
+from agents_remember.application.worktree_tools import (
+    worktree_integrate_tool,
+    worktree_sync_tool,
+)
 from agents_remember.certification.repository_profiles import (
     load_repository_profile,
     resolve_repository_profile_selection,
@@ -45,8 +50,10 @@ from agents_remember.models.knowledge_files.documents import (
     LAYOUT_MARKER_PATH,
     file_sidecar_path,
 )
+from agents_remember.models.worktree import SyncResolutionInput
 from agents_remember.tasks import SubTaskRef, write_task_doc
 from agents_remember.worktrees import services as wt_services
+from agents_remember.worktrees.activation.atomic_series_activation import observe_atomic_series
 from agents_remember.worktrees.integration.integration_branch_authority import (
     IntegrationBranchAuthorityError,
 )
@@ -76,6 +83,7 @@ from agents_remember.worktrees.worktree_contract import (
     load_contract,
     write_contract,
 )
+from test_closeout_queue import QueueFixture
 from test_knowledge_closeout_gate import anchor_at, commit, invariant
 from test_task_execution_topology import REPOSITORY, _master
 from test_worktree_support import init_repo
@@ -1062,3 +1070,123 @@ def test_r5_unpushed_default_branch_sync_guard_real_git(tmp_path: Path) -> None:
     res_ok = fixture.sync(sync_source="repository-default", memory_sync_choice="merge-memory")
     assert res_ok.returncode == 0, res_ok.payload
     assert res_ok.payload["state"] == "synced"
+
+
+def _prepare_r95_two_pass_series(
+    tmp_path: Path, src_rel: str
+) -> tuple[WorktreeContract, Any, str, str]:
+    fixture = QueueFixture(tmp_path / "w", atomic_b=True, memory_mode="external")
+    contract = load_contract(fixture.tasks / "master-b" / "series-contract.md")
+    config = load_config(fixture.config_path)
+
+    src_v1 = "def compute():\n    return 1\n"
+    _git(fixture.code, "switch", "-q", contract.code_work_branch)
+    code_c1 = commit(fixture.code, {src_rel: src_v1}, "add service v1 on series branch")
+    anchor_v1 = anchor_at(
+        fixture.code,
+        src_rel,
+        {"kind": "line_range", "start": 1, "end": 2},
+        src_v1.encode("utf-8"),
+    )
+    _git(fixture.code, "switch", "-q", "main")
+    _git(fixture.code, "merge", "--ff-only", code_c1)
+    _git(fixture.memory, "switch", "-q", contract.memory_work_branch)
+    commit(
+        fixture.memory,
+        {
+            "knowledge/invariants/INV-000001-service.json": invariant(
+                "INV-000001", "service returns canonical value"
+            ),
+            f"onboarding/{src_rel}.md": "# service\n",
+            file_sidecar_path(src_rel): _service_sidecar(src_rel, anchor_v1),
+        },
+        "add service v1 knowledge on series branch",
+    )
+    _git(fixture.memory, "switch", "-q", "main")
+
+    # Advance main and super on both code (staling RLZ-000001/PRF-000001) and memory.
+    code_tip = commit(
+        fixture.code,
+        {src_rel: "def compute():\n    return 999\n"},
+        "update service v2 on main",
+    )
+    _git(fixture.code, "branch", "-f", "super", code_tip)
+    mem_tip = commit(
+        fixture.memory,
+        {"docs/upstream-r95.md": "# upstream\n"},
+        "advance memory main",
+    )
+    _git(fixture.memory, "branch", "-f", "super", mem_tip)
+    return load_contract(contract.contract_path), config, code_tip, mem_tip
+
+
+def test_r95_reconciling_repository_default_sync_two_pass_answer_projection(
+    tmp_path: Path,
+) -> None:
+    src_rel = "src/service.py"
+    before, config, code_tip, mem_tip = _prepare_r95_two_pass_series(tmp_path, src_rel)
+    contract_path = before.contract_path
+
+    # Pass 1: repository-default sync keeps contract bases unchanged -> reconciling ok=False + dict code.
+    pass1_raw = worktree_sync_tool(
+        config,
+        contract_path=contract_path.as_posix(),
+        memory_sync_choice="merge-memory",
+        resolution=SyncResolutionInput(source="repository-default"),
+        dry_run=False,
+    )
+    projected1 = project_landing_answer("worktree_sync", pass1_raw)
+    assert projected1 is not None and projected1["ok"] is False, projected1
+    assert projected1["state"] == "atomic-series-source-pair-incomplete", projected1
+    assert isinstance(projected1.get("code"), dict), projected1
+    assert projected1["nextTool"] == "worktree_sync"
+    next_args = projected1["nextArgs"]
+    assert isinstance(next_args, dict)
+    assert next_args["contract_path"] == contract_path.as_posix()
+    assert next_args["dry_run"] is False and "sync_source" not in next_args
+    debt = projected1.get("memoryRepairDebt")
+    assert isinstance(debt, dict), projected1
+    expected_debt_ids = {"RLZ-000001", "PRF-000001"}
+    assert expected_debt_ids.issubset({item["entryId"] for item in debt.get("staleEntries", [])})
+
+    # Full MCP boundary completion (both with debt and uncut without debt) never raises TypeError.
+    pass1_answer = complete_tool_response("worktree_sync", pass1_raw, config=config)
+    assert pass1_answer["ok"] is False, pass1_answer
+    assert pass1_answer["state"] == "atomic-series-source-pair-incomplete", pass1_answer
+    assert pass1_answer["nextTool"] == "worktree_sync"
+    logged_pass1 = json.loads(Path(str(pass1_answer["log"])).read_text(encoding="utf-8"))
+    assert isinstance(logged_pass1.get("code"), dict) and logged_pass1["nextArgs"] == next_args
+    uncut_pass1 = complete_tool_response(
+        "worktree_sync",
+        {k: v for k, v in pass1_raw.items() if k != "memoryRepairDebt"},
+        config=config,
+    )
+    assert uncut_pass1["ok"] is False and isinstance(uncut_pass1.get("code"), dict), uncut_pass1
+    assert uncut_pass1["nextArgs"] == next_args
+
+    mid = load_contract(contract_path)
+    assert (mid.code_base_commit, mid.memory_base_commit) == (
+        before.code_base_commit,
+        before.memory_base_commit,
+    )
+    mid_sidecar = read_sync_stale_entries(contract_path)
+    assert mid_sidecar is not None and src_rel in mid_sidecar["staleEntryPaths"]
+
+    # Pass 2: execute Pass 1's exact retry guidance -> active atomic-series state, zero lost debt.
+    pass2_raw = worktree_sync_tool(
+        config,
+        contract_path=str(next_args["contract_path"]),
+        memory_sync_choice=next_args.get("memory_sync_choice"),
+        dry_run=bool(next_args.get("dry_run", False)),
+    )
+    pass2_answer = complete_tool_response("worktree_sync", pass2_raw, config=config)
+    assert pass2_answer["ok"] is True, pass2_answer
+    assert pass2_answer["state"] in {"synced", "already-current"}, pass2_answer
+    assert pass2_raw["atomicSeriesActivation"]["state"] == "active", pass2_raw
+
+    after = load_contract(contract_path)
+    assert observe_atomic_series(after).state == "active"
+    assert (after.code_base_commit, after.memory_base_commit) == (code_tip, mem_tip)
+    after_sidecar = read_sync_stale_entries(contract_path)
+    assert after_sidecar is not None
+    assert expected_debt_ids.issubset({item["entryId"] for item in after_sidecar["entries"]})

@@ -33,6 +33,16 @@ from agents_remember.models.tools.tool_answer import (
 # framework keys plus the state it reached.
 _REFUSAL_KEYS = frozenset({"state", "code", "error", "blockers"})
 
+# Gate refusal codes whose rule-grouped `detail` stays visible beside `summary` (L93-R3, L95-R1).
+_KEEP_GATE_DETAIL_CODES = frozenset(
+    {
+        "knowledge-gate-refused",
+        "master-full-check-not-attested",
+        "master-full-check-unconfigured",
+        "master-full-check-failed",
+    }
+)
+
 # Kept whole-result keys per tool, beside the framework keys, ``nextStep``
 # and the refusal keys. ``contract_path``/``contractPath`` is the address the
 # caller carries to the next call; the *_status cells are the state a status
@@ -390,19 +400,16 @@ def project_landing_answer(
     allowed = kept | _REFUSAL_KEYS | {"nextStep"} | set(FRAMEWORK_ANSWER_KEYS)
     answer = {key: value for key, value in whole.items() if key in allowed}
     _refusal_envelope(answer, whole)
-    if not whole.get("ok", True) and whole.get("code") != "raised":
+    raw_code = whole.get("code")
+    refusal_code = raw_code if isinstance(raw_code, str) else None
+    if not whole.get("ok", True) and refusal_code != "raised":
         # Admission tables and duplicated investigation/guidance stay in the
         # whole log, not in the refusal's code, sentence and executable step.
         # Knowledge-gate refusals keep their rule-grouped `detail` so every
         # distinct rule code and its log pointer stay visible (L93-R3).
+        # Non-string `code` (e.g. worktree_sync's dict leg) is narrowed before set lookup (L95-R1).
         keep_gate_detail = (
-            whole.get("code")
-            in {
-                "knowledge-gate-refused",
-                "master-full-check-not-attested",
-                "master-full-check-unconfigured",
-                "master-full-check-failed",
-            }
+            refusal_code in _KEEP_GATE_DETAIL_CODES
             or whole.get("state") == "knowledge-gate-refused"
         )
         for key in (

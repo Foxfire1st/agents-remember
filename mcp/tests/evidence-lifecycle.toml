@@ -5754,6 +5754,7 @@ consumers = [
   "mcp/tests/test_leaf_agent_archive.py",
   "mcp/tests/test_legacy_refusal_envelope.py",
   "mcp/tests/test_lifecycle_playthrough_end_to_end.py",
+  "mcp/tests/test_master_full_check_and_sync_debt_integration.py",
   "mcp/tests/test_master_landing_r93_repairs_integration.py",
   "mcp/tests/test_master_retirement_readiness.py",
   "mcp/tests/test_mcp_stdio_transport.py",

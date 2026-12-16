@@ -14,6 +14,10 @@ from unittest.mock import patch
 from agents_remember.application.knowledge_gate.sync_stale import evaluate_sync_stale_entries
 from agents_remember.application.knowledge_worklist.classify import Classifier
 from agents_remember.application.landing_answer_shapes import project_landing_answer
+from agents_remember.application.memory_quality.answer import (
+    _is_worklist_quality_failure,
+    quality_result_answer,
+)
 from agents_remember.cli.verify_master_push import _resolve_runtime_inputs
 from agents_remember.kernel.agentic_settings import (
     KNOWN_ROLE_KNOB_FIELDS,
@@ -225,6 +229,7 @@ class TestMasterFullCheckAndSyncDebtUnit(unittest.TestCase):
             self._assert_cli_verify_precedence_and_profile_fail_closed(root, contract, pair_final)
             self._assert_local_series_gate_behaviors(root, contract)
             self._assert_landing_answer_shapes()
+            self._assert_non_string_code_answer_projection()
 
     def _assert_attestation_lifecycle(
         self,
@@ -353,6 +358,7 @@ class TestMasterFullCheckAndSyncDebtUnit(unittest.TestCase):
                 self.assertIn(key, preview)
 
             for code in (
+                "knowledge-gate-refused",
                 MASTER_FULL_CHECK_NOT_ATTESTED_CODE,
                 MASTER_FULL_CHECK_UNCONFIGURED_CODE,
                 "master-full-check-failed",
@@ -373,6 +379,125 @@ class TestMasterFullCheckAndSyncDebtUnit(unittest.TestCase):
                 self.assertIn("detail", refused)
                 self.assertIn("masterFullCheck", refused)
                 self.assertIn("codeCommit", refused)
+
+    def _assert_non_string_code_answer_projection(self) -> None:
+        stale_debt = {
+            "staleEntries": [
+                {"entryId": f"RLZ-D{i:04d}", "path": f"src/f{i}.py"} for i in range(12)
+            ],
+            "staleEntryCount": 12,
+        }
+        next_args = {"contract_path": "/tmp/c/series-contract.md", "dry_run": False}
+        non_string_codes: tuple[tuple[str, object], ...] = (
+            ("dict", {"plan": "fast-forward", "branch": "ar/master"}),
+            ("list", ["code-leg"]),
+            ("none", None),
+        )
+        for state in (
+            "atomic-series-source-pair-incomplete",
+            "sync-resolution-required",
+            "memory-sync-choice-required",
+        ):
+            for label, raw_code in non_string_codes:
+                with self.subTest(sync_state=state, code_kind=label):
+                    projected = project_landing_answer(
+                        "worktree_sync",
+                        {
+                            "ok": False,
+                            "state": state,
+                            "code": raw_code,
+                            "summary": "Sync pass requires follow-up.",
+                            "detail": "Verbose diagnostic detail.",
+                            "nextTool": "worktree_sync",
+                            "nextArgs": next_args,
+                            "memoryRepairDebt": stale_debt,
+                        },
+                    )
+                    assert projected is not None
+                    self.assertIs(projected["ok"], False)
+                    self.assertEqual(projected["state"], state)
+                    self.assertEqual(projected["code"], raw_code)
+                    if label == "dict":
+                        self.assertIsInstance(projected["code"], dict)
+                    self.assertEqual(projected["nextTool"], "worktree_sync")
+                    self.assertEqual(projected["nextArgs"], next_args)
+                    self.assertNotIn("detail", projected)
+                    debt = projected["memoryRepairDebt"]
+                    self.assertEqual(len(debt["staleEntries"]), 10)
+                    self.assertEqual(debt["staleEntryCount"], 12)
+                    self.assertTrue(debt["staleEntriesTruncated"])
+
+        with self.subTest("state-only-knowledge-gate-refused-raised-and-ok-true"):
+            for raw_code in ({"plan": "fast-forward"}, None):
+                gate_only = project_landing_answer(
+                    "worktree_sync",
+                    {
+                        "ok": False,
+                        "state": "knowledge-gate-refused",
+                        "code": raw_code,
+                        "summary": "Knowledge gate refused.",
+                        "detail": "Rule summary stays visible.",
+                    },
+                )
+                assert gate_only is not None
+                self.assertEqual(gate_only["detail"], "Rule summary stays visible.")
+                self.assertEqual(gate_only["code"], raw_code)
+            raised = project_landing_answer(
+                "worktree_sync",
+                {
+                    "ok": False,
+                    "state": "error",
+                    "code": "raised",
+                    "error": "unexpected failure",
+                    "summary": "Raised.",
+                    "detail": "Stack detail.",
+                },
+            )
+            assert raised is not None
+            self.assertEqual(raised["error"], "unexpected failure")
+            self.assertEqual(raised["detail"], "Stack detail.")
+            ok_true = project_landing_answer(
+                "worktree_sync",
+                {
+                    "ok": True,
+                    "state": "synced",
+                    "code": {"plan": "fast-forward"},
+                    "summary": "Synced.",
+                    "detail": "Kept on ok=True.",
+                },
+            )
+            assert ok_true is not None
+            self.assertEqual(ok_true["code"], {"plan": "fast-forward"})
+            self.assertEqual(ok_true["detail"], "Kept on ok=True.")
+
+        for label, raw_code in non_string_codes:
+            with self.subTest(memory_quality_code_kind=label):
+                self.assertFalse(_is_worklist_quality_failure({}, {"code": raw_code}))
+                self.assertTrue(
+                    _is_worklist_quality_failure(
+                        {"knowledgeWorklist": {"state": "incomplete"}}, {"code": raw_code}
+                    )
+                )
+                self.assertTrue(
+                    _is_worklist_quality_failure(
+                        {"knowledgeGate": {"state": "refused"}}, {"code": raw_code}
+                    )
+                )
+                mq_ans = quality_result_answer(
+                    {"ok": False, "code": raw_code, "checklistStatus": "action-required"}
+                )
+                self.assertIs(mq_ans["ok"], False)
+                self.assertEqual(mq_ans["status"], "failed")
+                self.assertIn("error", mq_ans)
+                self.assertIn("nextAction", mq_ans)
+
+        for str_code in (
+            "action-required",
+            "not-ready",
+            "curator-coherence-knowledge-gate-refused",
+        ):
+            with self.subTest(memory_quality_worklist_code=str_code):
+                self.assertTrue(_is_worklist_quality_failure({}, {"code": str_code}))
 
     def _assert_sidecar_pre_pr_final_and_manifest_integrity(
         self,
