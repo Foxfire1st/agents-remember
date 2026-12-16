@@ -26,7 +26,12 @@ from agents_remember.application.task_docs.task_doc_route_review import (
     TaskDocError,
     review_settings_limit,
 )
+from agents_remember.cli.role_activity import (
+    publish_receipt_role_agent,
+    unpublish_receipt_role_agent,
+)
 from agents_remember.cli.role_pipeline_seat import (
+    apply_observed_pipeline_choices,
     is_guided_pipeline_receipt,
     pipeline_scratch_dir,
     spawn_pipeline_execution,
@@ -436,6 +441,7 @@ class _CompletedMessageCtx:
 
 @dataclass(frozen=True, slots=True)
 class _RepairSpawnCtx:
+    config: McpRuntimeConfig
     recipient_path: Path
     expected_req: Any
     expected_agent: str
@@ -804,7 +810,9 @@ def _spawn_repair_worker(ctx: _RepairSpawnCtx) -> None:
                 f"Guided curation pipeline repairing round {trigger.next_repair_round} "
                 f"({profile_name}, findings={', '.join(trigger.remaining_finding_ids)})."
             )
+            apply_observed_pipeline_choices(latest)
             _write_receipt(recipient_path, latest)
+            publish_receipt_role_agent(ctx.config, latest)
 
     try:
         spawn_pipeline_execution(
@@ -830,6 +838,7 @@ def _spawn_repair_worker(ctx: _RepairSpawnCtx) -> None:
                     latest["updatedAt"] = ts
                     latest["terminalObservedAt"] = ts
                     _write_receipt(recipient_path, latest)
+                    unpublish_receipt_role_agent(ctx.config, expected_agent)
         raise _Refused(
             "scope-check-failed",
             f"spawn_failed: Failed to start guided-pipeline scoped repair worker: {error}",
@@ -915,6 +924,7 @@ def _admit_repair_under_lock(
             f"findings={', '.join(trigger.remaining_finding_ids)})."
         )
         _write_receipt(recipient_path, current)
+        publish_receipt_role_agent(msg.config, current)
     return verdict_json_path, expected_req, expected_gen, profile_name
 
 
@@ -933,6 +943,7 @@ def handle_pipeline_block_message(msg: _CompletedMessageCtx) -> dict[str, Any]:
     )
     _spawn_repair_worker(
         _RepairSpawnCtx(
+            config=msg.config,
             recipient_path=msg.recipient_path,
             expected_req=expected_req,
             expected_agent=msg.agent_id,

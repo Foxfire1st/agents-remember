@@ -9,6 +9,7 @@ record, and the hook in the start answer (best-effort, never failing).
 from __future__ import annotations
 
 import json
+import os
 import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -21,6 +22,10 @@ from agents_remember.cli import paseo_role_registry
 from agents_remember.cli import role_registry_recovery as recovery
 from agents_remember.cli.role_activity import publish_role_agent_for_plugin
 from agents_remember.cli.role_launch_receipts import RECEIPT_SCHEMA
+from agents_remember.cli.role_pipeline_seat import (
+    GUIDED_PIPELINE_EXECUTION_KIND,
+    read_process_identity,
+)
 from agents_remember.controlplane.held_store_discovery import EXECUTIONS_DIRECTORY
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.models.role_launcher import RoleDispatchRequest
@@ -31,6 +36,7 @@ from agents_remember.serving.paseo.paseo_plugin_files import (
     read_role_agents,
     reconcile_role_agents,
     role_agents_path,
+    unpublish_role_agent,
 )
 from agents_remember.serving.paseo.paseo_settings import PaseoRuntimeSettings
 from agents_remember.tasks.document import TaskDocument
@@ -435,6 +441,99 @@ def test_dashboard_heals_from_receipts_before_snapshot_and_does_not_probe_finish
     assert calls == ["role-registry", "role-registry", "host-activity-snapshot"]
     assert answer["registryRecovery"]["exactReads"] == 4
     assert answer["registryRecovery"]["unjudgedAgents"] == 1
+    _assert_detached_allowlist_and_empty_recovery(tmp_path / "detached", monkeypatch)
+
+
+def _write_pipeline_receipt(
+    config: McpRuntimeConfig,
+    agent_id: str,
+    status: str,
+    *,
+    history: bool = False,
+    extra: dict[str, object] | None = None,
+) -> None:
+    base = config.coordination_root / "notes" / "reports" / EXECUTIONS_DIRECTORY
+    folder = base / "history" if history else base
+    folder.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, object] = {
+        "schema": RECEIPT_SCHEMA,
+        "agentId": agent_id,
+        "role": "curator",
+        "status": status,
+        "hostAgentExists": False,
+        "executionKind": GUIDED_PIPELINE_EXECUTION_KIND,
+        "selection": {
+            "role": "curator",
+            "taskDocumentRef": {"repository": "repo", "path": f"master/{agent_id[:8]}.json"},
+        },
+        "report": {"path": f"/reports/{agent_id}.md"},
+        **(extra or {}),
+    }
+    (folder / f"{agent_id}.json").write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _assert_detached_allowlist_and_empty_recovery(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = root / "host"
+    config = runtime_config(root, home)
+    live_proc = read_process_identity(os.getpid())
+    assert live_proc is not None
+    reused_proc = {**live_proc, "startTicks": int(live_proc["startTicks"]) + 999}
+    now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    old_iso = (datetime.now(UTC) - timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
+
+    held_id, start_ok, run_live, comp_id = (str(uuid.uuid4()) for _ in range(4))
+    failed_id, stranded_id, reused_id, stopped_id = (str(uuid.uuid4()) for _ in range(4))
+    rejected_id, retired_id, hist_id, ordinary_starting = (str(uuid.uuid4()) for _ in range(4))
+
+    _write_pipeline_receipt(config, held_id, "held")
+    _write_pipeline_receipt(config, start_ok, "starting", extra={"startingAt": now_iso})
+    _write_pipeline_receipt(config, run_live, "running", extra={"pipelineProcess": live_proc})
+    _write_pipeline_receipt(config, comp_id, "completed")
+    _write_pipeline_receipt(config, failed_id, "failed")
+    _write_pipeline_receipt(config, stranded_id, "starting", extra={"startingAt": old_iso})
+    _write_pipeline_receipt(config, reused_id, "running", extra={"pipelineProcess": reused_proc})
+    _write_pipeline_receipt(config, stopped_id, "stopped")
+    _write_pipeline_receipt(config, rejected_id, "rejected")
+    _write_pipeline_receipt(config, retired_id, "completed", extra={"retiredBy": {"caller": "mgr"}})
+    _write_pipeline_receipt(config, hist_id, "completed", history=True)
+    _receipt(config, ordinary_starting, "ordinary", status="starting")
+
+    facts = recovery.registration_facts(config, set(), True)
+    expected_live = {held_id, start_ok, run_live, comp_id}
+    assert expected_live <= facts.in_flight
+    assert ordinary_starting in facts.in_flight
+    assert getattr(facts, "detached", frozenset()) == expected_live
+    for excluded in (
+        failed_id,
+        stranded_id,
+        reused_id,
+        stopped_id,
+        rejected_id,
+        retired_id,
+        hist_id,
+    ):
+        assert excluded not in facts.in_flight
+        assert excluded not in getattr(facts, "detached", frozenset())
+    assert expected_live.isdisjoint(facts.active)
+
+    # Empty-registry recovery (baseline == {}, missing == set()) heals ONLY live detached seats.
+    monkeypatch.setattr(
+        paseo_role_registry,
+        "bridge_call",
+        lambda _cfg, _cmd, _payload: _host_view(),
+    )
+    res = paseo_role_registry.recover_role_registry(config, recovery.registration_facts)
+    assert res.exactReads == 0
+    assert res.unjudgedAgents == 0
+    assert set(read_role_agents(home)) == expected_live
+    assert ordinary_starting not in read_role_agents(home)
+
+    # unpublish_role_agent removes only exact agent_id and preserves replacement generations.
+    assert unpublish_role_agent(home, held_id) is True
+    assert unpublish_role_agent(home, held_id) is False
+    assert set(read_role_agents(home)) == {start_ok, run_live, comp_id}
 
 
 def test_dashboard_does_not_read_receipts_without_recovery_work(

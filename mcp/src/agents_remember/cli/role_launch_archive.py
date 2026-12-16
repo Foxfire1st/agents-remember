@@ -16,6 +16,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from agents_remember.cli.role_activity import unpublish_receipt_role_agent
 from agents_remember.cli.role_held_migration import (
     has_pending_migration,
     preview_held_store_migration,
@@ -673,7 +674,17 @@ class ArchiveAttempt:
                     return
                 receipt = predecessor_receipt
             if receipt["agentId"] == agent_id:
-                settle_retirement(path, receipt, _TASK_FINISHED_RETIREMENT)
+                settled = settle_retirement(path, receipt, _TASK_FINISHED_RETIREMENT)
+                from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+                    is_guided_pipeline_receipt,
+                )
+
+                if (
+                    settled.state in {"recorded", "already-retired"}
+                    and is_guided_pipeline_receipt(settled.receipt)
+                    and settled.receipt.get("agentId") == agent_id
+                ):
+                    unpublish_receipt_role_agent(self.config, agent_id)
         except (OSError, ValueError, HTTPException) as error:
             reason = str(error.detail) if isinstance(error, HTTPException) else str(error)
             self.report["leftAlone"].append(

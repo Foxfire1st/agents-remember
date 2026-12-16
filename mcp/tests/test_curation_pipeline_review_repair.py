@@ -498,6 +498,12 @@ class CurationPipelineReviewRepairTests(unittest.TestCase):
                 first_verdict_path = spawned[0]
                 first_bytes = first_verdict_path.read_bytes()
                 running_rec = json.loads(cur_path.read_text(encoding="utf-8"))
+                ch = running_rec["choices"]
+                self.assertEqual(
+                    (ch["agent"]["observedValue"], ch["model"]["observedValue"]),
+                    ("curator-pipeline", cur_receipt["pipelineLaunchSpec"]["profileModel"]),
+                )
+                self.assertNotIn("observedValue", ch.get("effort", {}))
                 with self.assertRaises(_Refused):
                     handle_pipeline_role_message(config, call, rev_sender, cur_path, running_rec)
                 self.assertEqual(first_verdict_path.read_bytes(), first_bytes)

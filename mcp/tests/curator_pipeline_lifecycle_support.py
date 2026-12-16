@@ -81,6 +81,7 @@ from agents_remember.models.role_launcher import (
     RoleResultRequest,
     RoleSelection,
 )
+from curator_pipeline_identity_support import run_pipeline_identity_regressions
 from curator_pipeline_routing_support import _setup_temp_env
 from fastapi import HTTPException
 
@@ -865,3 +866,4 @@ def run_pipeline_lifecycle_regressions(case: unittest.TestCase) -> None:
     _check_cross_mode_replace_and_archive_liveness(case)
     _check_held_open_retired_replay_and_races(case)
     _check_provenance_owed_retry_and_lease_order(case)
+    run_pipeline_identity_regressions(case)

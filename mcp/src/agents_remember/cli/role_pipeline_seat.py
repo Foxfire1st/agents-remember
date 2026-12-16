@@ -21,6 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from agents_remember.application.agent_binding import AgentBinding
 from agents_remember.application.curation_pipeline.backends.preflight import (
     SUPPORTED_HOST_SEAT_HARNESS,
     non_claude_host_seat_reason,
@@ -30,6 +31,7 @@ from agents_remember.application.curation_pipeline.lease import (
     RETIRE_SIGTERM_GRACE_SECONDS,
 )
 from agents_remember.application.role_launch_context import RoleLaunchContext
+from agents_remember.canvas.explainer_binding import EXPLAINER_BINDING_ENV
 from agents_remember.cli.role_report_preparation import REPORTS_DIRECTORY
 from agents_remember.errors import HostCallFailure
 from agents_remember.kernel._agentic_settings_core import CURATOR_PIPELINE_HARNESS
@@ -37,6 +39,7 @@ from agents_remember.kernel.agentic_settings import AgenticSettings, CuratorProf
 from agents_remember.kernel.file_lock import exclusive_file_lock
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.models.host.port import host_port
+from agents_remember.models.task_document_ref import TaskDocumentRef
 
 GUIDED_PIPELINE_EXECUTION_KIND = "guided-curation-pipeline"
 RELEASE_BYTE = b"G"
@@ -269,6 +272,130 @@ def stop_pipeline_process(
     return "exited" if after_kill == "exited" else "unknown"
 
 
+def _optional_task_ref(value: object) -> TaskDocumentRef | None:
+    if isinstance(value, TaskDocumentRef):
+        return value
+    if isinstance(value, Mapping):
+        return TaskDocumentRef.model_validate(dict(value))
+    return None
+
+
+def pipeline_receipt_agent_binding(receipt: Mapping[str, Any]) -> AgentBinding:
+    """Build the Curator ``AgentBinding`` carried by a guided-pipeline launch receipt."""
+    selection = receipt.get("selection")
+    sel_dict = dict(selection) if isinstance(selection, Mapping) else {}
+    report = receipt.get("report")
+    report_path = ""
+    if isinstance(report, Mapping):
+        report_path = str(report.get("canonicalPath") or report.get("path") or "")
+    return AgentBinding(
+        agent_id=str(receipt.get("agentId") or ""),
+        role="curator",
+        request_id=str(receipt.get("requestId") or ""),
+        report_path=report_path,
+        sprint_ref=_optional_task_ref(sel_dict.get("sprintDocumentRef")),
+        master_ref=_optional_task_ref(sel_dict.get("masterDocumentRef")),
+        task_ref=_optional_task_ref(sel_dict.get("taskDocumentRef")),
+    )
+
+
+def pipeline_receipt_environment(
+    receipt: Mapping[str, Any], *, base_env: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """Build an isolated child/sender environment bound strictly to ``receipt``'s Curator seat.
+
+    Copies ``os.environ`` (or ``base_env``) without mutating it, overwrites all seven ``AR_*``
+    binding variables, clears ``CLEARED_SEAT_VARIABLES``, and removes ``AR_EXPLAINER_BINDING``.
+    """
+    env = dict(os.environ if base_env is None else base_env)
+    env.pop(EXPLAINER_BINDING_ENV, None)
+    env.update(pipeline_receipt_agent_binding(receipt).environment())
+    return env
+
+
+def pipeline_profile_observed_effort(profile: Any) -> str | None:
+    """Extract explicitly configured non-blank reasoning/seat effort, else ``None``."""
+    if profile is None:
+        return None
+    kind = getattr(profile, "kind", None)
+    if kind == "host_seat":
+        raw = getattr(profile, "effort", None)
+    elif kind == "openai_compatible":
+        extra = getattr(profile, "extra_body", None)
+        raw = extra.get("reasoning_effort") if isinstance(extra, Mapping) else None
+    else:
+        return None
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        return cleaned or None
+    return None
+
+
+def apply_observed_pipeline_choices(receipt: dict[str, Any]) -> None:
+    """Stamp truthful ``choices.*.observedValue`` fields onto a running guided-pipeline receipt."""
+    spec = receipt.get("pipelineLaunchSpec")
+    spec_map = spec if isinstance(spec, Mapping) else {}
+    raw_choices = receipt.get("choices")
+    choices: dict[str, Any] = dict(raw_choices) if isinstance(raw_choices, Mapping) else {}
+
+    raw_agent = choices.get("agent")
+    agent_choice: dict[str, Any] = (
+        dict(raw_agent)
+        if isinstance(raw_agent, Mapping)
+        else {"value": CURATOR_PIPELINE_HARNESS, "source": "our settings"}
+    )
+    agent_choice["observedValue"] = CURATOR_PIPELINE_HARNESS
+    choices["agent"] = agent_choice
+
+    raw_model_spec = spec_map.get("profileModel")
+    resolved_model = (
+        raw_model_spec.strip()
+        if isinstance(raw_model_spec, str) and raw_model_spec.strip()
+        else None
+    )
+    raw_model = choices.get("model")
+    model_choice: dict[str, Any] = (
+        dict(raw_model)
+        if isinstance(raw_model, Mapping)
+        else {"value": receipt.get("pipelineProfile"), "source": "our settings"}
+    )
+    if resolved_model is not None:
+        model_choice["observedValue"] = resolved_model
+    else:
+        model_choice.pop("observedValue", None)
+    choices["model"] = model_choice
+
+    raw_effort_spec = spec_map.get("profileEffort")
+    observed_effort = (
+        raw_effort_spec.strip()
+        if isinstance(raw_effort_spec, str) and raw_effort_spec.strip()
+        else None
+    )
+    raw_effort = choices.get("effort")
+    if observed_effort is not None:
+        effort_choice: dict[str, Any] = (
+            dict(raw_effort)
+            if isinstance(raw_effort, Mapping)
+            else {"value": None, "source": "not applicable"}
+        )
+        effort_choice["observedValue"] = observed_effort
+        choices["effort"] = effort_choice
+    elif isinstance(raw_effort, Mapping):
+        effort_choice = dict(raw_effort)
+        effort_choice.pop("observedValue", None)
+        choices["effort"] = effort_choice
+
+    receipt["choices"] = choices
+
+
+def _read_spawn_receipt(receipt_path: Path) -> Mapping[str, Any]:
+    try:
+        raw = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, Mapping) else {}
+
+
 def _read_pipe_line(fd: int, timeout_seconds: float) -> bytes:
     chunks: list[bytes] = []
     deadline = time.monotonic() + timeout_seconds
@@ -319,8 +446,10 @@ def spawn_pipeline_execution(
             "--go-fd",
             str(go_r),
         ]
+        child_env = pipeline_receipt_environment(_read_spawn_receipt(receipt_path))
         child_proc = subprocess.Popen(
             cmd,
+            env=child_env,
             pass_fds=(id_w, go_r),
             close_fds=True,
             stdin=subprocess.DEVNULL,
@@ -713,6 +842,7 @@ __all__ = [
     "GUIDED_PIPELINE_EXECUTION_KIND",
     "RELEASE_BYTE",
     "InnerSeatArchiveResult",
+    "apply_observed_pipeline_choices",
     "build_curator_pipeline_agent_option",
     "check_process_liveness",
     "current_build_identity",
@@ -722,6 +852,9 @@ __all__ = [
     "pipeline_inner_seat_ids",
     "pipeline_model_options_payload",
     "pipeline_process_liveness",
+    "pipeline_profile_observed_effort",
+    "pipeline_receipt_agent_binding",
+    "pipeline_receipt_environment",
     "pipeline_runner_stderr_path",
     "pipeline_scratch_dir",
     "pipeline_uncertain_seat_ids",

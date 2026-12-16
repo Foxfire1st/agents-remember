@@ -400,6 +400,7 @@ def setup_block_auth_world(root: Path) -> tuple[Any, ...]:
         "pipelineProfile": "LocalQwen",
         "pipelineLaunchSpec": {
             "profileName": "LocalQwen",
+            "profileModel": "qwen3-32b",
             "contractPath": contract.contract_path.as_posix(),
             "worktreeGroup": contract.worktree_group.as_posix(),
         },
@@ -652,8 +653,12 @@ def make_repair_receipt_fixture(
         "schema": "ar-role-execution/v1",
         "requestId": str(uuid.uuid4()),
         "role": "curator",
-        "agentId": "cur-1",
-        "selection": {"role": "curator", "taskDocumentRef": task_ref.model_dump(mode="json")},
+        "agentId": str(uuid.uuid4()),
+        "selection": {
+            "role": "curator",
+            "masterDocumentRef": {"repository": "demo-repo", "path": "261210_demo/task.json"},
+            "taskDocumentRef": task_ref.model_dump(mode="json"),
+        },
         "executionKind": GUIDED_PIPELINE_EXECUTION_KIND,
         "pipelineProfile": "LocalQwen",
         "pipelineLaunchSpec": {

@@ -16,13 +16,14 @@ import json
 import os
 import sys
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from agents_remember.application.agent_binding import read_agent_binding
 from agents_remember.application.curation_pipeline.backends.factory import build_backend
 from agents_remember.application.curation_pipeline.config import (
     PipelineARSettings,
@@ -46,13 +47,19 @@ from agents_remember.application.task_docs.task_doc_route_review import (
     candidate_identity_for_review,
 )
 from agents_remember.application.worktree_services import build_default_worktree_services
+from agents_remember.canvas.explainer_binding import EXPLAINER_BINDING_ENV
+from agents_remember.cli.paseo_role_recipients import is_minted_agent_id
 from agents_remember.cli.role_pipeline_intake import (
     INTAKE_REVIEWER_CHECKED,
     deliver_candidate_to_reviewer,
 )
 from agents_remember.cli.role_pipeline_seat import (
     RELEASE_BYTE,
+    check_process_liveness,
+    is_guided_pipeline_receipt,
     pipeline_inner_seat_ids,
+    pipeline_profile_observed_effort,
+    pipeline_receipt_agent_binding,
     pipeline_runner_stderr_path,
     pipeline_scratch_dir,
     read_process_identity,
@@ -473,6 +480,18 @@ def _verify_profile_identity(profile_name: str, profile: Any, spec: Mapping[str,
             f"Profile {profile_name!r} model drifted "
             f"(expected={spec.get('profileModel')!r}, actual={profile.model!r})."
         )
+    actual_effort = pipeline_profile_observed_effort(profile)
+    if "profileEffort" in spec:
+        expected_effort = spec.get("profileEffort")
+        if not isinstance(expected_effort, str) or actual_effort != expected_effort:
+            raise ValueError(
+                f"Profile {profile_name!r} effort drifted "
+                f"(expected={expected_effort!r}, actual={actual_effort!r})."
+            )
+    elif "profileModel" in spec and actual_effort is not None:
+        raise ValueError(
+            f"Profile {profile_name!r} effort drifted (expected=None, actual={actual_effort!r})."
+        )
 
 
 def _verify_execution_authority(
@@ -739,16 +758,110 @@ def _failure_outcome(
     }
 
 
+@contextlib.contextmanager
+def _bound_curator_environment(receipt: Mapping[str, Any]) -> Iterator[None]:
+    """Bind Curator ``AgentBinding`` env vars and strip ``AR_EXPLAINER_BINDING`` with save/restore."""
+    target_env = pipeline_receipt_agent_binding(receipt).environment()
+    managed_keys = (*target_env.keys(), EXPLAINER_BINDING_ENV)
+    saved = {key: os.environ.get(key) for key in managed_keys}
+    os.environ.update(target_env)
+    os.environ.pop(EXPLAINER_BINDING_ENV, None)
+    try:
+        yield
+    finally:
+        for key, previous in saved.items():
+            if previous is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = previous
+
+
+def _validate_runtime_receipt_binding(
+    receipt: Mapping[str, Any],
+    *,
+    repair_verdict_path: Path | None,
+    daemonized: bool,
+) -> None:
+    if daemonized:
+        proc = receipt.get("pipelineProcess")
+        if (
+            not isinstance(proc, Mapping)
+            or proc.get("pid") != os.getpid()
+            or check_process_liveness(proc) != "alive"
+        ):
+            raise ValueError("Detached child PID does not match published pipelineProcess.")
+    if repair_verdict_path is not None:
+        recorded = receipt.get("repairVerdictPath")
+        if (
+            not isinstance(recorded, str)
+            or not recorded.strip()
+            or Path(recorded).resolve() != repair_verdict_path.resolve()
+        ):
+            raise ValueError("Repair verdict path does not match receipt repairVerdictPath.")
+
+
+def _validate_authorized_receipt_identity(
+    receipt: dict[str, Any],
+    *,
+    repair_verdict_path: Path | None,
+    daemonized: bool,
+) -> None:
+    """Validate receipt and child Curator identity for direct, held, and repair before writes."""
+    from agents_remember.cli.role_launch_receipts import _leaf_is_closing  # noqa: PLC0415
+
+    agent_id = receipt.get("agentId")
+    if (
+        not is_guided_pipeline_receipt(receipt)
+        or receipt.get("role") != "curator"
+        or not isinstance(agent_id, str)
+        or not is_minted_agent_id(agent_id)
+    ):
+        raise ValueError("Receipt does not authorize a guided-pipeline Curator execution.")
+    if _leaf_is_closing(receipt) or isinstance(receipt.get("retiredBy"), dict):
+        raise ValueError("Guided-pipeline Curator receipt is closing or already retired.")
+    if str(receipt.get("status") or "") not in {"starting", "running"}:
+        raise ValueError(
+            f"Guided-pipeline Curator receipt status {receipt.get('status')!r} is not runnable."
+        )
+    verified = read_agent_binding(pipeline_receipt_agent_binding(receipt).environment())
+    if verified is None or verified.role != "curator":
+        raise ValueError("Guided-pipeline Curator receipt failed AgentBinding validation.")
+    _validate_runtime_receipt_binding(
+        receipt, repair_verdict_path=repair_verdict_path, daemonized=daemonized
+    )
+
+
+def _has_authority_mismatch(
+    runtime: McpRuntimeConfig,
+    contract: WorktreeContract,
+    spec: Mapping[str, Any],
+    receipt_path: Path,
+) -> bool:
+    coord_root = runtime.coordination_root.resolve()
+    return (
+        coord_root != Path(spec["coordinationRoot"]).resolve()
+        or contract.coordination_root.resolve() != coord_root
+        or not receipt_path.resolve().is_relative_to(contract.coordination_root.resolve())
+    )
+
+
 def execute_pipeline_receipt(
     receipt_path: Path,
     *,
     repair_verdict_path: Path | None = None,
+    daemonized: bool = False,
 ) -> int:
     """Bind worktree services, acquire shared writer lease, execute curation/repair, and deliver."""
     if declared_execution_mode() is None:
         declare_lifecycle_operation_process()
     bind_worktree_services(build_default_worktree_services())
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    try:
+        _validate_authorized_receipt_identity(
+            receipt, repair_verdict_path=repair_verdict_path, daemonized=daemonized
+        )
+    except ValueError:
+        return 1
     spec = receipt["pipelineLaunchSpec"]
     runtime = load_config(Path(spec["configPath"]))
     contract = load_contract(Path(spec["contractPath"]))
@@ -759,11 +872,7 @@ def execute_pipeline_receipt(
     round_num = int(receipt.get("repairRound") or 1)
     round_dir = pipeline_scratch_dir(contract.worktree_group, _receipt_uuid(receipt), round_num)
     round_dir.mkdir(parents=True, exist_ok=True)
-    if (
-        runtime.coordination_root.resolve() != Path(spec["coordinationRoot"]).resolve()
-        or contract.coordination_root.resolve() != runtime.coordination_root.resolve()
-        or not receipt_path.resolve().is_relative_to(contract.coordination_root.resolve())
-    ):
+    if _has_authority_mismatch(runtime, contract, spec, receipt_path):
         return _record_terminal_failure(
             receipt_path,
             receipt,
@@ -791,44 +900,47 @@ def execute_pipeline_receipt(
                 memory_root,
             ),
         )
-    _record_baseline_memory_tree(receipt_path, receipt, memory_root)
-    with sigterm_guard():
-        try:
-            result, code_tree, memory_tree = _run_bound_pipeline(
-                _BoundPipelineRequest(
-                    receipt_path=receipt_path,
-                    receipt=receipt,
-                    runtime=runtime,
-                    contract=contract,
-                    round_dir=round_dir,
-                    repair_verdict_path=repair_verdict_path,
+    with _bound_curator_environment(receipt):
+        _record_baseline_memory_tree(receipt_path, receipt, memory_root)
+        with sigterm_guard():
+            try:
+                result, code_tree, memory_tree = _run_bound_pipeline(
+                    _BoundPipelineRequest(
+                        receipt_path=receipt_path,
+                        receipt=receipt,
+                        runtime=runtime,
+                        contract=contract,
+                        round_dir=round_dir,
+                        repair_verdict_path=repair_verdict_path,
+                    )
                 )
+            except Exception as error:
+                inner_left = pipeline_inner_seat_ids(
+                    json.loads(receipt_path.read_text(encoding="utf-8"))
+                )
+                return _record_terminal_failure(
+                    receipt_path,
+                    receipt,
+                    report_path,
+                    round_dir,
+                    _failure_outcome(
+                        "backend_error",
+                        f"{type(error).__name__}: {error}",
+                        contract.code_worktree,
+                        memory_root,
+                        inner_archived=not inner_left,
+                    ),
+                )
+            finally:
+                lease.close()
+            outcome, overall_ok = _build_completed_outcome(
+                receipt_path, result, code_tree, memory_tree
             )
-        except Exception as error:
-            inner_left = pipeline_inner_seat_ids(
-                json.loads(receipt_path.read_text(encoding="utf-8"))
+            return _commit_and_deliver(
+                _CommitTarget(receipt_path, receipt, runtime, report_path, round_dir),
+                outcome,
+                overall_ok=overall_ok,
             )
-            return _record_terminal_failure(
-                receipt_path,
-                receipt,
-                report_path,
-                round_dir,
-                _failure_outcome(
-                    "backend_error",
-                    f"{type(error).__name__}: {error}",
-                    contract.code_worktree,
-                    memory_root,
-                    inner_archived=not inner_left,
-                ),
-            )
-        finally:
-            lease.close()
-        outcome, overall_ok = _build_completed_outcome(receipt_path, result, code_tree, memory_tree)
-        return _commit_and_deliver(
-            _CommitTarget(receipt_path, receipt, runtime, report_path, round_dir),
-            outcome,
-            overall_ok=overall_ok,
-        )
 
 
 def _receipt_uuid(receipt: Mapping[str, Any]) -> uuid.UUID:
@@ -850,7 +962,11 @@ def main(argv: list[str] | None = None) -> int:
             args.id_fd, args.go_fd, _stderr_log_for_receipt(resolved_receipt)
         )
     repair_verdict = args.repair_verdict.resolve() if args.repair_verdict is not None else None
-    return execute_pipeline_receipt(resolved_receipt, repair_verdict_path=repair_verdict)
+    return execute_pipeline_receipt(
+        resolved_receipt,
+        repair_verdict_path=repair_verdict,
+        daemonized=bool(args.daemonize),
+    )
 
 
 __all__ = ["COMMAND", "execute_pipeline_receipt", "main"]

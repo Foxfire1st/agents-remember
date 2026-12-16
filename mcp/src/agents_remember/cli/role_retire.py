@@ -15,6 +15,7 @@ from typing import Any
 from agents_remember.application.agent_binding import AgentBinding, read_agent_binding
 from agents_remember.application.role_capsules.refusal_references import with_refusal_reference
 from agents_remember.application.seat_retirement_scope import retirement_scope_refusal
+from agents_remember.cli.role_activity import unpublish_receipt_role_agent
 from agents_remember.cli.role_held_store import held_seat_ref, receipt_is_closed, settle_held_store
 from agents_remember.cli.role_launch_receipts import (
     is_deferred_held_receipt,
@@ -135,6 +136,13 @@ def _retire_seat(
                 raise _RetireTerminal(
                     seat.answer(False, "retire-record-failed", str(error))
                 ) from error
+        if isinstance(receipt.get("retiredBy"), dict):
+            from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+                is_guided_pipeline_receipt,
+            )
+
+            if is_guided_pipeline_receipt(receipt):
+                unpublish_receipt_role_agent(config, seat.agent_id)
         raise _RetireTerminal(_already_retired(seat, receipt))
     return seat
 
@@ -274,6 +282,8 @@ def _retire_pipeline_seat(
             False, "retire-record-failed", f"Could not save the retirement before stop: {error}"
         )
     if held.state != "held":
+        if held.state == "already-retired":
+            unpublish_receipt_role_agent(config, seat.agent_id)
         return (
             _already_retired(seat, held.receipt)
             if held.state == "already-retired"
@@ -287,7 +297,12 @@ def _retire_pipeline_seat(
             "retirement; pass interrupt_turn=True to stop and retire it.",
         )
     blocked = _stop_pipeline_for_retire(config, seat, held.receipt, held_liveness)
-    return blocked if blocked is not None else _finish_retirement(seat, intent, held.receipt)
+    if blocked is not None:
+        return blocked
+    answer = _finish_retirement(seat, intent, held.receipt)
+    if answer.get("ok") is True and answer.get("status") in {"retired", "already-retired"}:
+        unpublish_receipt_role_agent(config, seat.agent_id)
+    return answer
 
 
 def _archive_on_host(config: McpRuntimeConfig, seat: _RetireSeat, intent: Retirement) -> None:

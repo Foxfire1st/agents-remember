@@ -8,7 +8,6 @@ live-Manager fallback), and verifies canonical ``memoryReviewState`` PASS messag
 from __future__ import annotations
 
 import json
-import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -18,14 +17,18 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from agents_remember.application.agent_binding import AgentBinding
 from agents_remember.application.role_launch_context import RoleLaunchContext
 from agents_remember.application.task_docs.task_doc_route_review import (
     candidate_identity_for_review,
 )
-from agents_remember.canvas.explainer_binding import EXPLAINER_BINDING_ENV
+from agents_remember.cli.role_activity import (
+    publish_receipt_role_agent,
+    unpublish_receipt_role_agent,
+)
 from agents_remember.cli.role_pipeline_seat import (
     GUIDED_PIPELINE_EXECUTION_KIND,
+    apply_observed_pipeline_choices,
+    pipeline_receipt_environment,
     spawn_pipeline_execution,
 )
 from agents_remember.kernel.file_lock import exclusive_file_lock
@@ -635,7 +638,9 @@ def _spawn_opened_pipeline(
             latest["detail"] = (
                 f"Guided curation pipeline running ({latest.get('pipelineProfile')})."
             )
+            apply_observed_pipeline_choices(latest)
             write_receipt(batch.path, latest)
+            publish_receipt_role_agent(batch.config, latest)
 
     try:
         spawn_pipeline_execution(batch.path, publish_identity=_publish)
@@ -650,6 +655,7 @@ def _spawn_opened_pipeline(
                 latest["updatedAt"] = now
                 latest["terminalObservedAt"] = now
                 write_receipt(batch.path, latest)
+                unpublish_receipt_role_agent(batch.config, str(expected_agent or ""))
         return {
             "outcome": "open-failed",
             "detail": f"Failed to start guided curation pipeline: {error}",
@@ -693,6 +699,7 @@ def open_held_pipeline_seat(batch: Any) -> dict[str, Any]:
         current["intakeEvidence"] = evidence.to_dict()
         current["updatedAt"] = now_starting
         _write_receipt(batch.path, current)
+        publish_receipt_role_agent(batch.config, current)
     spawn_error = _spawn_opened_pipeline(batch, _write_receipt, _leaf_is_closing)
     if spawn_error is not None:
         _release_claim(batch.ref, batch.claim)
@@ -842,34 +849,8 @@ def _interpret_delivery_answer(
     )
 
 
-def _optional_ref(value: object) -> TaskDocumentRef | None:
-    if isinstance(value, TaskDocumentRef):
-        return value
-    if isinstance(value, Mapping):
-        return TaskDocumentRef.model_validate(dict(value))
-    return None
-
-
 def _curator_sender_environment(receipt: Mapping[str, Any]) -> dict[str, str]:
-    selection = receipt.get("selection")
-    sel_dict = dict(selection) if isinstance(selection, Mapping) else {}
-    report = receipt.get("report")
-    report_path = ""
-    if isinstance(report, Mapping):
-        report_path = str(report.get("canonicalPath") or report.get("path") or "")
-    binding = AgentBinding(
-        agent_id=str(receipt.get("agentId") or ""),
-        role="curator",
-        request_id=str(receipt.get("requestId") or ""),
-        report_path=report_path,
-        sprint_ref=_optional_ref(sel_dict.get("sprintDocumentRef")),
-        master_ref=_optional_ref(sel_dict.get("masterDocumentRef")),
-        task_ref=_optional_ref(sel_dict.get("taskDocumentRef")),
-    )
-    env = dict(os.environ)
-    env.pop(EXPLAINER_BINDING_ENV, None)
-    env.update(binding.environment())
-    return env
+    return pipeline_receipt_environment(receipt)
 
 
 def _pending_delivery(

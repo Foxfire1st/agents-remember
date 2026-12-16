@@ -1067,7 +1067,7 @@ class CuratorPipelineRoutingTests(unittest.TestCase):
                     "requestId": req_id,
                     "role": "curator",
                     "status": "running",
-                    "agentId": "cur-exec-1",
+                    "agentId": str(uuid.uuid4()),
                     "executionKind": GUIDED_PIPELINE_EXECUTION_KIND,
                     "pipelineProfile": "LocalQwen",
                     "intakeMode": INTAKE_STANDALONE_DASHBOARD,

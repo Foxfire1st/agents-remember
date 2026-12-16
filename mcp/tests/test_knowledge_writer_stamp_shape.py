@@ -151,3 +151,44 @@ def test_receipt_values_prefer_the_hosts_observation_and_explain_what_is_missing
     lost = stamp(request, receipt_of_request(tmp_path, "33333333-3333-4333-8333-333333333333"))
     assert (lost.harness, lost.model, lost.effort) == (UNKNOWN, UNKNOWN, UNKNOWN)
     assert set(lost.unknown or {}) == {"harness", "model", "effort"}
+
+    # Detached curator-pipeline receipts carry choices.*.observedValue without a flat agent dict.
+    pipe_seat = "44444444-4444-4444-8444-444444444444"
+    pipe_req = StampRequest(by="agent", role="curator", seat=pipe_seat, owner=owner, at="t")
+    pipe_obs = stamp(
+        pipe_req,
+        {
+            "schema": "ar-role-execution/v1",
+            "requestId": pipe_seat,
+            "role": "curator",
+            "choices": {
+                "agent": {"value": "curator-pipeline", "observedValue": "curator-pipeline"},
+                "model": {"value": "LocalQwen", "observedValue": "qwen3-32b"},
+                "effort": {"value": None, "observedValue": "high"},
+            },
+        },
+    )
+    assert (pipe_obs.harness, pipe_obs.model, pipe_obs.effort) == (
+        "curator-pipeline",
+        "qwen3-32b",
+        "high",
+    )
+    assert pipe_obs.unknown is None
+    pipe_unset = stamp(
+        pipe_req,
+        {
+            "schema": "ar-role-execution/v1",
+            "requestId": pipe_seat,
+            "role": "curator",
+            "choices": {
+                "agent": {"value": "curator-pipeline", "observedValue": "curator-pipeline"},
+                "model": {"value": "CloudAlias"},
+            },
+        },
+    )
+    assert (pipe_unset.harness, pipe_unset.model, pipe_unset.effort) == (
+        "curator-pipeline",
+        UNKNOWN,
+        UNKNOWN,
+    )
+    assert set(pipe_unset.unknown or {}) == {"model", "effort"}

@@ -25,13 +25,19 @@ from agents_remember.application.curation_pipeline.backends.preflight import (
 )
 from agents_remember.application.curation_pipeline.backends.token_gate import compute_prompt_budget
 from agents_remember.application.role_launch_context import RoleLaunchContext, selection_binding
+from agents_remember.cli.role_activity import (
+    publish_receipt_role_agent,
+    unpublish_receipt_role_agent,
+)
 from agents_remember.cli.role_launch_workspace import _resolve_workspace
 from agents_remember.cli.role_pipeline_intake import determine_direct_start_intake
 from agents_remember.cli.role_pipeline_seat import (
     GUIDED_PIPELINE_EXECUTION_KIND,
+    apply_observed_pipeline_choices,
     build_curator_pipeline_agent_option,
     pipeline_canonical_report_path,
     pipeline_process_liveness,
+    pipeline_profile_observed_effort,
     pipeline_runner_stderr_path,
     pipeline_scratch_dir,
     reconcile_running_pipeline_receipt,
@@ -383,6 +389,7 @@ def _build_initial_pipeline_receipt(
     agent_id = str(uuid.uuid4())
     now = _now_iso()
     contract_path = contract.contract_path.resolve()
+    observed_effort = pipeline_profile_observed_effort(profile)
     launch_spec: dict[str, Any] = {
         "profileName": profile_name,
         "profileKind": profile.kind,
@@ -390,6 +397,7 @@ def _build_initial_pipeline_receipt(
             profile.base_url if profile.kind == "openai_compatible" else profile.harness
         ),
         "profileModel": profile.model,
+        **({"profileEffort": observed_effort} if observed_effort is not None else {}),
         "configPath": config.config_path.resolve().as_posix(),
         "contractPath": contract_path.as_posix(),
         "worktreeGroup": contract.worktree_group.resolve().as_posix(),
@@ -441,6 +449,18 @@ def _build_initial_pipeline_receipt(
     }
 
 
+def _write_and_sync_pipeline_registry(
+    config: McpRuntimeConfig, rpath: Path, data: dict[str, Any]
+) -> None:
+    from agents_remember.cli.role_launch_receipts import _write_receipt  # noqa: PLC0415
+
+    _write_receipt(rpath, data)
+    if data.get("status") == "running":
+        publish_receipt_role_agent(config, data)
+    elif data.get("stopReason") == "spawn_failed":
+        unpublish_receipt_role_agent(config, str(data.get("agentId") or ""))
+
+
 def _launch_direct_pipeline_seat(
     path: Path,
     receipt: Mapping[str, Any],
@@ -478,6 +498,7 @@ def _launch_direct_pipeline_seat(
             latest["startedAt"] = ts
             latest["updatedAt"] = ts
             latest["detail"] = f"Guided curation pipeline running ({profile_name}, {intake_mode})."
+            apply_observed_pipeline_choices(latest)
             write_receipt(path, latest)
 
     try:
@@ -663,7 +684,6 @@ def start_pipeline_curator_execution(
     from agents_remember.cli.role_launch_receipts import (  # noqa: PLC0415
         _public_execution,
         _read_receipt,
-        _write_receipt,
     )
     from agents_remember.cli.role_receipt_files import _create_receipt  # noqa: PLC0415
 
@@ -703,6 +723,7 @@ def start_pipeline_curator_execution(
                 status_code=409,
                 detail="Another launch of this AR role selection started at the same moment.",
             )
+        publish_receipt_role_agent(config, receipt)
         return JSONResponse(_public_execution(receipt))
     assert intake_mode is not None and intake_evidence is not None
     receipt["status"] = "starting"
@@ -717,7 +738,14 @@ def start_pipeline_curator_execution(
             status_code=409,
             detail="Another launch of this AR role selection started at the same moment.",
         )
-    _launch_direct_pipeline_seat(start_ctx.path, receipt, profile_name, intake_mode, _write_receipt)
+    publish_receipt_role_agent(config, receipt)
+    _launch_direct_pipeline_seat(
+        start_ctx.path,
+        receipt,
+        profile_name,
+        intake_mode,
+        lambda rpath, data: _write_and_sync_pipeline_registry(config, rpath, data),
+    )
     return JSONResponse(_public_execution(_read_receipt(start_ctx.path) or receipt))
 
 
@@ -807,6 +835,8 @@ def reconcile_pipeline_leaf_occupancy(
         or _leaf_is_closing(current)
         or str(current.get("status")) == "rejected"
     ):
+        if isinstance(current.get("retiredBy"), dict) or str(current.get("status")) == "rejected":
+            unpublish_receipt_role_agent(config, str(current.get("agentId") or ""))
         _archive_receipt(path, current)
         return None
     if str(current.get("status")) in {"starting", "running"}:
@@ -843,6 +873,7 @@ def reconcile_pipeline_leaf_occupancy(
         settled = settle_retirement(path, current, intent)
         if settled.state in {"recorded", "already-retired"}:
             current = settled.receipt
+            unpublish_receipt_role_agent(config, holder)
         _archive_receipt(path, current)
     return None
 
