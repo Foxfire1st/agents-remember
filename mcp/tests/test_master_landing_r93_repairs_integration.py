@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from agents_remember.application import tool_response
+from agents_remember.application import tool_response, worktree_tools
 from agents_remember.application.knowledge_gate.landing import _master_history_ownership_check
 from agents_remember.application.knowledge_writer import WriteReport
 from agents_remember.application.landing_answer_shapes import project_landing_answer
@@ -44,6 +44,10 @@ from agents_remember.worktrees.integration.landing_debt.unrecorded import (
     UNRECORDED_LANDING_CODE,
     unrecorded_landing_refusal,
 )
+from agents_remember.worktrees.integration.sync_debt.stale_entries import (
+    SYNC_STALE_ENTRIES_FILENAME,
+    sync_stale_entries_path,
+)
 from agents_remember.worktrees.knowledge_gate import LandingGateOutcome
 from agents_remember.worktrees.knowledge_validation import PairedCode
 from agents_remember.worktrees.modules import integration_gate as integration_gate_mod
@@ -55,6 +59,7 @@ from agents_remember.worktrees.modules.integrate import integrate_result
 from agents_remember.worktrees.modules.integration_gate import integration_gate_check
 from agents_remember.worktrees.modules.record_landing import record_landing_result
 from agents_remember.worktrees.modules.sync import sync_result
+from agents_remember.worktrees.role_reports import ROLE_REPORT_DIRECTORY
 from agents_remember.worktrees.sync_transaction import _run_side
 from agents_remember.worktrees.sync_transaction_git import (
     SyncKnowledgeValidationError,
@@ -75,12 +80,17 @@ from test_master_landing_retirement_r93_integration import (
     _set_master_leaf_statuses,
     _settings_for,
 )
+from test_memory_verdict_ref import _record_memory_round
 from test_record_landing import _commit_on, _fixture, _synced
 from test_worktree_sync_crossing_history import (
     CONFLICT,
     _confirm_dependent,
     _diverge,
     _seed_dependent,
+)
+from transaction_only_worktree_delivery_test_support import (
+    _apply,
+    _converted_closeout_fixture,
 )
 
 pytestmark = pytest.mark.integration
@@ -716,3 +726,79 @@ def test_r2_corrupt_history_excluded_and_inherited_open_surfaces_on_landings(
     )
     assert projected_rec is not None
     assert projected_rec.get("inheritedOpenHistory") == [_REAL_OPEN_CROSSING_PATH]
+
+
+def test_r96_master_sync_leaf_closeout_review_bound_and_finalize_pass(tmp_path: Path) -> None:
+    """End-to-end: master sync writes .ar-sidecars/sync-stale-entries.json -> leaf closeout binds
+    the review block -> leaf integrate -> lifecycle_finalize_task PASS (L96-R1..L96-R5)."""
+
+    contract, config = _converted_closeout_fixture(tmp_path)
+    series_path = contract.task_root / "series-contract.md"
+    series = load_contract(series_path)
+    assert series.contract_path.parent == contract.task_root
+    assert series.memory_repo_path is not None
+
+    # Advance the series source branch on code + memory and run real worktree_sync on the master.
+    _git(series.code_repo_path, "switch", "-q", series.code_source_branch)
+    commit(series.code_repo_path, {"upstream_sync_note.txt": "master sync\n"}, "upstream code")
+    _git(series.memory_repo_path, "switch", "-q", series.memory_source_branch)
+    commit(
+        series.memory_repo_path,
+        {"docs/upstream_sync_note.md": "# upstream memory\n"},
+        "upstream memory",
+    )
+    synced_master = worktree_tools.worktree_sync_tool(
+        config,
+        contract_path=series.contract_path.as_posix(),
+        memory_sync_choice="merge-memory",
+        dry_run=False,
+    )
+    assert synced_master["ok"], synced_master
+    assert sync_stale_entries_path(series).is_file()
+    assert not (contract.task_root / SYNC_STALE_ENTRIES_FILENAME).exists()
+
+    # Sync leaf onto updated master so closeout source heads match, record memory PASS, close out.
+    synced_leaf = worktree_tools.worktree_sync_tool(
+        config,
+        contract_path=contract.contract_path.as_posix(),
+        memory_sync_choice="merge-memory",
+        dry_run=False,
+    )
+    assert synced_leaf["ok"], synced_leaf
+    contract = load_contract(contract.contract_path)
+
+    rel = "reviewer/r96-e2e/memory-verdict.md"
+    verdict_file = contract.worktree_group / ROLE_REPORT_DIRECTORY / rel
+    verdict_file.parent.mkdir(parents=True, exist_ok=True)
+    verdict_file.write_text("# Memory Review Verdict: PASS\n", encoding="utf-8")
+    recorded = _record_memory_round(config, contract, verdict_ref=verdict_file.as_posix())
+    assert recorded["ok"] is True, recorded
+
+    closed = _apply(config, contract)
+    assert closed["ok"], closed
+    assert contract.memory_worktree is not None
+    history = json.loads(
+        _git(
+            contract.memory_worktree,
+            "show",
+            f"HEAD:knowledge/history/{contract.leaf_id}.json",
+        )
+    )
+    assert history["closed"] is True
+    assert history["review"]["verdictRef"] == f"notes/reports/{rel}"
+
+    integrated = worktree_tools.worktree_integrate_tool(
+        config,
+        contract_path=contract.contract_path.as_posix(),
+        strategy="ff-only",
+        dry_run=False,
+    )
+    assert integrated["ok"], integrated
+
+    finalized = worktree_tools.lifecycle_finalize_task_tool(
+        config,
+        contract_path=contract.contract_path.as_posix(),
+    )
+    assert finalized["ok"], finalized
+    assert sync_stale_entries_path(series).is_file()
+    assert not (contract.task_root / SYNC_STALE_ENTRIES_FILENAME).exists()

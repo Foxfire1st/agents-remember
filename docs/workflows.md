@@ -289,7 +289,7 @@ refuse with `landing-unrecorded`. Before pushing a standalone `pull-request` mas
 confirm readiness read-only with `worktree_integrate` (`dry_run=true`), push through the paired
 code and memory `pre-push` hooks, and revalidate both remote PR head/base pairs together right
 before merge. When `worktree_sync` introduces stale realization or proof entries, it persists them
-beside the contract (`sync-stale-entries.json`) and surfaces them in `memoryRepairDebt.staleEntries`
+under the contract's sidecar directory (`.ar-sidecars/sync-stale-entries.json`) and surfaces them in `memoryRepairDebt.staleEntries`
 so the next leaf worklist repairs them. The validated
 [coherence record](concepts.md#coherence-record) remains a separate readiness requirement.
 

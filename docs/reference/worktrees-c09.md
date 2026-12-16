@@ -310,7 +310,7 @@ Pre-merge `worktree_integrate` and leaf `worktree_record_landing` hard-refuse ev
 finding. On a final master's recorded landing, when the knowledge validator, the landing chain's
 own proof, and both target reachabilities pass and every remaining finding is post-landing debt
 (stale knowledge entries and/or stale dependent documents), `worktree_record_landing` stages a
-durable debt file (`post-landing-debt.json`, recording whether a pre-PR attestation matched and
+durable debt file (`.ar-sidecars/post-landing-debt.json`, recording whether a pre-PR attestation matched and
 naming the repair route) beside the contract before publishing `completed` status. The whole answer
 carries both `staleEntries` and `staleDocuments` consistently across preview, apply, and
 `already-recorded` retries. A cut answer considers the landing state, the next step's sentence and
@@ -364,7 +364,7 @@ upstream remain allowed.
 
 After a sync completes, `worktree_sync` evaluates code and memory-only (`onboarding/<path>.json`)
 changes against the synced base for stale realization and proof entries, persists unresolved entries
-atomically to `<enclosure>/sync-stale-entries.json` (preserving prior unresolved entries across
+atomically to `<contract_dir>/.ar-sidecars/sync-stale-entries.json` (preserving prior unresolved entries across
 `already-current` or `skip` syncs), surfaces them in `memoryRepairDebt.staleEntries` (capped inline
 with the full list in the detail log), and feeds them into fresh follow-up leaf worklists until
 repaired and current at the leaf's base pair.

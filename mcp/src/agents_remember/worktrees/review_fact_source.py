@@ -81,13 +81,14 @@ def owner_review_fact(
     an owner with no such document records no review round.
     """
 
+    topology = TaskDocumentTopology(contract.coordination_root)
     try:
-        ref = TaskDocumentTopology(contract.coordination_root).ref_for_id(
-            contract.repo_name, contract.task_root, owner
-        )
-    except TaskDocumentRefError:
-        return None
-    leaf_json = TaskDocumentTopology(contract.coordination_root).path_for_ref(ref)
+        ref = topology.ref_for_id(contract.repo_name, contract.task_root, owner)
+    except TaskDocumentRefError as exc:
+        if exc.status == "task-document-not-found":
+            return None
+        raise
+    leaf_json = topology.path_for_ref(ref)
     root = memory_root or contract.memory_worktree or contract.memory_repo_path
     return _review_fact(
         leaf_json,
@@ -130,8 +131,16 @@ def _review_fact(
 ) -> ReviewFact | None:
     try:
         document = read_task_doc(leaf_json)
-    except FileNotFoundError:
-        return None
+    except FileNotFoundError as exc:
+        raise TaskDocumentRefError(
+            "task-document-vanished",
+            f"task document disappeared before reading review state: {leaf_json}",
+        ) from exc
+    except (OSError, ValueError) as exc:
+        raise TaskDocumentRefError(
+            "task-document-invalid",
+            f"cannot read task document review state {leaf_json}: {exc}",
+        ) from exc
     round_ = qualifying_round(document.memoryReviewState, closed_tree)
     if round_ is None:
         return None

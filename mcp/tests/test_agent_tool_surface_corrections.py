@@ -140,14 +140,36 @@ def test_only_canonical_positions_are_a_task_document_or_a_contract(tmp_path: Pa
     assert not canonical_task_document_place(
         repo_tasks / "live-task" / "notes" / "reports" / "task.json"
     )
+    assert not canonical_task_document_place(
+        repo_tasks / "live-task" / ".ar-sidecars" / "sync-stale-entries.json"
+    )
+    assert not canonical_task_document_place(repo_tasks / "live-task" / ".hidden.json")
+    assert not canonical_task_document_place(repo_tasks / ".other" / "task.json")
+    assert not canonical_task_document_place(repo_tasks / "live-task" / ".other" / "task.json")
 
 
 def test_the_stray_scan_lists_copies_outside_canonical_places(tmp_path: Path) -> None:
     repo_tasks = _tree(tmp_path)
+    sidecar_dir = repo_tasks / "live-task" / ".ar-sidecars"
+    sidecar_dir.mkdir(parents=True, exist_ok=True)
+    for name in (
+        "sync-stale-entries.json",
+        "post-landing-debt.json",
+        "partial-landings.json",
+        "pre-pr-attestation.json",
+    ):
+        sidecar_file = sidecar_dir / name
+        sidecar_file.write_text("{}", encoding="utf-8")
+        assert not canonical_task_document_place(sidecar_file)
+    hidden_stray = repo_tasks / "live-task" / ".other" / "task.json"
+    hidden_stray.parent.mkdir(parents=True, exist_ok=True)
+    hidden_stray.write_text("{}", encoding="utf-8")
+    assert not canonical_task_document_place(hidden_stray)
 
     strays = [path.relative_to(repo_tasks).as_posix() for path in iter_stray_task_files(repo_tasks)]
 
     assert strays == [
+        "live-task/.other/task.json",
         "live-task/enclosures/leaf-l1/deeper/series-contract.md",
         "live-task/notes/reports/evidence/series-contract.md",
         "live-task/notes/reports/evidence/task.json",

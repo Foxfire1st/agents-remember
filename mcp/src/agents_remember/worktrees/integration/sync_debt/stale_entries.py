@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-import json
-import os
 import subprocess
-import tempfile
-from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from agents_remember.kernel.coordination_context.contract_sidecars import (
+    SYNC_STALE_ENTRIES_FILENAME,
+    SYNC_STALE_ENTRIES_SCHEMA,
+    atomic_write_sidecar_json,
+    canonical_sidecar_path,
+    read_contract_sidecar,
+    write_contract_sidecar,
+)
 from agents_remember.worktrees.modules.git import is_ancestor
 from agents_remember.worktrees.services import (
     SyncStaleEntriesResult,
@@ -20,65 +24,31 @@ from agents_remember.worktrees.services import (
 from agents_remember.worktrees.sync_transaction_state import SyncOperationRecord
 from agents_remember.worktrees.worktree_contract import WorktreeContract
 
-SYNC_STALE_ENTRIES_SCHEMA = "ar-sync-stale-entries/v1"
-SYNC_STALE_ENTRIES_FILENAME = "sync-stale-entries.json"
-
 
 def sync_stale_entries_path(contract: WorktreeContract) -> Path:
-    """Canonical path beside ``series-contract.md`` in the enclosure directory."""
+    """Canonical ``<contract_dir>/.ar-sidecars/sync-stale-entries.json`` path."""
 
-    return contract.contract_path.parent / SYNC_STALE_ENTRIES_FILENAME
+    return canonical_sidecar_path(contract.contract_path, SYNC_STALE_ENTRIES_FILENAME)
 
 
-def _fsync_directory(directory: Path) -> None:
-    try:
-        dir_fd = os.open(directory, os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(dir_fd)
-    except OSError:
-        pass
-    finally:
-        os.close(dir_fd)
+def _sync_stale_identity_matches(raw: dict[str, Any]) -> bool:
+    return (
+        isinstance(raw.get("codeHead"), str)
+        and isinstance(raw.get("memoryHead"), str)
+        and isinstance(raw.get("evaluated"), bool)
+    )
 
 
 def _atomic_write_json_no_symlink(path: Path, payload: dict[str, Any]) -> Path:
-    if path.is_symlink() or path.parent.is_symlink():
-        raise OSError(f"refusing symlink at sync stale entries sidecar: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if path.is_symlink():
-            raise OSError(f"refusing symlink at sync stale entries sidecar: {path}")
-        os.replace(tmp_path, path)
-        _fsync_directory(path.parent)
-    except BaseException:
-        with suppress(OSError):
-            tmp_path.unlink(missing_ok=True)
-        raise
-    return path
+    return atomic_write_sidecar_json(path, payload, label="sync stale entries sidecar")
 
 
 def read_sync_stale_entries(contract_path: Path) -> dict[str, Any] | None:
-    """Read and validate the sync stale entries sidecar beside ``contract_path``."""
+    """Read and validate the sync stale entries sidecar with ENOENT-only legacy fallback."""
 
-    sidecar = contract_path.parent / SYNC_STALE_ENTRIES_FILENAME
-    if sidecar.is_symlink() or not sidecar.is_file():
-        return None
-    try:
-        raw = json.loads(sidecar.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(raw, dict) or raw.get("schema") != SYNC_STALE_ENTRIES_SCHEMA:
-        return None
-    return raw
+    return read_contract_sidecar(
+        contract_path, SYNC_STALE_ENTRIES_FILENAME, SYNC_STALE_ENTRIES_SCHEMA
+    )
 
 
 def matching_sync_stale_entries(
@@ -174,7 +144,13 @@ def evaluate_and_persist_sync_stale_entries(
         )
     )
     payload = _build_sidecar_payload(code_head=code_head, memory_head=memory_head, result=result)
-    _atomic_write_json_no_symlink(sync_stale_entries_path(contract), payload)
+    write_contract_sidecar(
+        contract.contract_path,
+        SYNC_STALE_ENTRIES_FILENAME,
+        SYNC_STALE_ENTRIES_SCHEMA,
+        payload,
+        identity_check=_sync_stale_identity_matches,
+    )
     return payload
 
 

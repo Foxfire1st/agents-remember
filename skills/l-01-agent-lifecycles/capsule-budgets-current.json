@@ -6492,7 +6492,7 @@
       },
       "skills/l-01-agent-lifecycles/reference/coordination/shared/master-state.md": {
         "size_words": 848,
-        "sha256": "70bc1208112aa510b5cc8c6229131783cafa959bf7f6807553e63c1c0ef02a03"
+        "sha256": "b96c6d2f4e0fc3c4e3484cabff4e9a831274dcae77e7512b924d27fd0f9c5683"
       },
       "skills/l-01-agent-lifecycles/reference/coordination/shared/requirement-design.md": {
         "size_words": 637,
@@ -6769,7 +6769,7 @@
       "reference/coordination/architect/process-decisions.md": "sha256:56a1a3bf911404bafb08b64993c0b163be940d9b1199ed40878fb0a375b087b5",
       "reference/coordination/shared/child-questions.md": "sha256:c830497d927f8713c19780acced74ba7f32d0f0fabce19356f579191ee32e8e9",
       "reference/coordination/shared/closeout-recovery.md": "sha256:f41e7003afce037ed3c8421555aee57235605f0c38526291b181555113ed2d38",
-      "reference/coordination/shared/master-state.md": "sha256:70bc1208112aa510b5cc8c6229131783cafa959bf7f6807553e63c1c0ef02a03",
+      "reference/coordination/shared/master-state.md": "sha256:b96c6d2f4e0fc3c4e3484cabff4e9a831274dcae77e7512b924d27fd0f9c5683",
       "reference/coordination/shared/requirement-design.md": "sha256:f2d88180a31916cd671ba62e58b720ea92071c993d321b4aacc8c9e63fc7a46a",
       "reference/coordination/shared/seat-recovery.md": "sha256:4569d354f1ac7de419a71cab35f6b0e22618ef429cba3b2b33ad3c3e69346361",
       "reference/coordination/shared/third-rejected-round.md": "sha256:f304cbbd3f0a635da3f3124db3744aa1e8beb4118f5c66d37cf9a91bb472c082",

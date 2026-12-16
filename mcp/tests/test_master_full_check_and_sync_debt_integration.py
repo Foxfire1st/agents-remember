@@ -61,6 +61,7 @@ from agents_remember.worktrees.integration.landing_debt.sidecar import verify_pr
 from agents_remember.worktrees.integration.sync_debt.stale_entries import (
     SYNC_STALE_ENTRIES_FILENAME,
     read_sync_stale_entries,
+    sync_stale_entries_path,
 )
 from agents_remember.worktrees.modules.quality.gate import (
     REPORT_DIRECTORY_NAME,
@@ -982,7 +983,8 @@ def test_r4_sync_rlz_prf_debt_propagation_and_followup_leaf_worklist(tmp_path: P
 
     sidecar_data = read_sync_stale_entries(fixture.contract.contract_path)
     assert sidecar_data is not None
-    assert (fixture.contract.contract_path.parent / SYNC_STALE_ENTRIES_FILENAME).is_file()
+    assert sync_stale_entries_path(fixture.contract).is_file()
+    assert not (fixture.contract.contract_path.parent / SYNC_STALE_ENTRIES_FILENAME).exists()
     assert src_rel in sidecar_data["staleEntryPaths"]
 
     noop_sync = fixture.sync(memory_sync_choice="merge-memory")

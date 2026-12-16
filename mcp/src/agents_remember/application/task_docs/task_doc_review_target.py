@@ -8,9 +8,16 @@ is intentionally exempt and keeps its own canonical series binding.
 
 from __future__ import annotations
 
+import os
+import stat
 from pathlib import Path
 
 from agents_remember.application.agent_binding import AgentBinding, read_agent_binding
+from agents_remember.kernel.coordination_context.contract_sidecars import (
+    is_reserved_legacy_sidecar,
+    read_regular_file_bytes,
+)
+from agents_remember.tasks.document import TaskDocument
 from agents_remember.worktrees.worktree_contract import WorktreeContract
 
 from .task_doc_route_review import TaskDocError
@@ -25,10 +32,49 @@ def _safe_agent_binding() -> AgentBinding | None:
         return None
 
 
+def _validate_sibling_task_doc(path: Path, resolved_root: Path) -> None:
+    """Fail closed with ``task-document-invalid`` for symlinks or malformed sibling JSONs."""
+
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise TaskDocError(
+            f"cannot inspect sibling task document {path}: {exc}",
+            code="task-document-invalid",
+        ) from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise TaskDocError(
+            f"refusing symlink or non-regular sibling task document {path}",
+            code="task-document-invalid",
+        )
+    if not path.resolve(strict=False).is_relative_to(resolved_root):
+        raise TaskDocError(
+            f"sibling task document {path} escapes {resolved_root}",
+            code="task-document-outside-root",
+        )
+    try:
+        raw_bytes = read_regular_file_bytes(path, label="sibling task document")
+        TaskDocument.model_validate_json(raw_bytes)
+    except (OSError, ValueError) as exc:
+        raise TaskDocError(
+            f"cannot read sibling task document {path}: {exc}",
+            code="task-document-invalid",
+        ) from exc
+
+
 def _sibling_leaf_files(task_root: Path) -> list[str]:
     if not task_root.is_dir():
         return []
-    return sorted(path.name for path in task_root.glob("*.json") if path.name != "task.json")
+    resolved_root = task_root.resolve(strict=False)
+    siblings: list[str] = []
+    for path in sorted(task_root.glob("*.json")):
+        if path.name == "task.json":
+            continue
+        if is_reserved_legacy_sidecar(path, root=resolved_root):
+            continue
+        _validate_sibling_task_doc(path, resolved_root)
+        siblings.append(path.name)
+    return siblings
 
 
 def enforce_review_target(

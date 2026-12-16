@@ -6,11 +6,17 @@ but it never decides who a seat's parent or child is.
 
 from __future__ import annotations
 
+import os
+import stat
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
 
+from agents_remember.kernel.coordination_context.contract_sidecars import (
+    RESERVED_CONTRACT_SIDECARS,
+    is_reserved_legacy_sidecar,
+)
 from agents_remember.models.role_identity import canonical_role
 from agents_remember.models.task_document_ref import TaskDocumentRef
 from agents_remember.tasks.document import (
@@ -188,6 +194,45 @@ class TaskDocumentTopology:
         ref = TaskDocumentRef(repository=repository, path=resolved.relative_to(root).as_posix())
         return self.resolve(ref).ref
 
+    def _is_skippable_legacy_sidecar(self, path: Path, root: Path) -> bool:
+        """Skip only confined regular non-symlink reserved (basename, schema) sidecars."""
+
+        if path.name not in RESERVED_CONTRACT_SIDECARS:
+            return False
+        resolved = path.resolve(strict=False)
+        source = self._accepted_sources.get(resolved)
+        if source is not None:
+            if source.json_bytes is None:
+                return False
+            return is_reserved_legacy_sidecar(path, root=root, preloaded_bytes=source.json_bytes)
+        return is_reserved_legacy_sidecar(path, root=root)
+
+    def _inspect_listed_json_entry(self, path: Path) -> None:
+        """Refuse symlinks, non-regular entries, and mid-walk vanishings on listed JSON files."""
+
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError as exc:
+            raise TaskDocumentRefError(
+                "task-document-vanished",
+                f"task document disappeared during lookup: {path}",
+            ) from exc
+        except OSError as exc:
+            raise TaskDocumentRefError(
+                "task-document-invalid",
+                f"cannot inspect task document {path}: {exc}",
+            ) from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise TaskDocumentRefError(
+                "task-document-invalid",
+                f"refusing symlink task document entry: {path}",
+            )
+        if not stat.S_ISREG(st.st_mode):
+            raise TaskDocumentRefError(
+                "task-document-invalid",
+                f"task document entry is not a regular file: {path}",
+            )
+
     def ref_for_id(
         self, repository: str, directory: str | Path, document_id: str
     ) -> TaskDocumentRef:
@@ -205,8 +250,20 @@ class TaskDocumentTopology:
             )
         matches: list[TaskDocumentRef] = []
         for path in sorted(resolved_directory.glob("*.json")):
-            ref = self.canonical_ref(repository, path)
-            if self.resolve(ref).document.id == document_id:
+            self._inspect_listed_json_entry(path)
+            if self._is_skippable_legacy_sidecar(path, root):
+                continue
+            try:
+                ref = self.canonical_ref(repository, path)
+                resolved_doc = self.resolve(ref)
+            except TaskDocumentRefError as exc:
+                if exc.status == "task-document-not-found":
+                    raise TaskDocumentRefError(
+                        "task-document-vanished",
+                        f"task document disappeared during lookup: {path}",
+                    ) from exc
+                raise
+            if resolved_doc.document.id == document_id:
                 matches.append(ref)
         if len(matches) != 1:
             raise TaskDocumentRefError(

@@ -19,11 +19,18 @@ from agents_remember.application.memory_quality.answer import (
     quality_result_answer,
 )
 from agents_remember.cli.verify_master_push import _resolve_runtime_inputs
+from agents_remember.errors import ContractSidecarError
 from agents_remember.kernel.agentic_settings import (
     KNOWN_ROLE_KNOB_FIELDS,
     AgenticSettingsError,
     default_agentic_settings_seed,
     load_agentic_settings,
+)
+from agents_remember.kernel.coordination_context.contract_sidecars import (
+    CONTRACT_SIDECARS_DIR,
+    SYNC_STALE_ENTRIES_SCHEMA,
+    legacy_sidecar_path,
+    write_contract_sidecar,
 )
 from agents_remember.worktrees.integration.landing_debt.sidecar import verify_pre_pr_attestation
 from agents_remember.worktrees.integration.sync_debt.stale_entries import (
@@ -753,8 +760,92 @@ class TestMasterFullCheckAndSyncDebtUnit(unittest.TestCase):
             outside.write_text("{}", encoding="utf-8")
             written.unlink()
             written.symlink_to(outside)
-            self.assertIsNone(read_sync_stale_entries(contract.contract_path))
+            with self.assertRaises(ContractSidecarError):
+                read_sync_stale_entries(contract.contract_path)
             written.unlink()
+        self._assert_lstat_fallback_and_migration(root, contract, sidecar_path)
+
+    def _assert_lstat_fallback_and_migration(
+        self, root: Path, contract: WorktreeContract, sidecar_path: Path
+    ) -> None:
+        with self.subTest("lstat-genuine-absence-fallback-and-refusals"):
+            legacy = legacy_sidecar_path(contract.contract_path, SYNC_STALE_ENTRIES_FILENAME)
+            valid_legacy = _build_sidecar_payload(
+                code_head="a" * 40,
+                memory_head="b" * 40,
+                result=SyncStaleEntriesResult(evaluated=True, entries=()),
+            )
+            legacy.write_text(json.dumps(valid_legacy), encoding="utf-8")
+            if sidecar_path.parent.exists():
+                for child in list(sidecar_path.parent.iterdir()):
+                    child.unlink()
+                sidecar_path.parent.rmdir()
+            from_legacy = read_sync_stale_entries(contract.contract_path)
+            assert from_legacy is not None
+            self.assertEqual(from_legacy["codeHead"], "a" * 40)
+
+            sidecar_path.parent.write_text("not-a-dir", encoding="utf-8")
+            with self.assertRaises(ContractSidecarError):
+                read_sync_stale_entries(contract.contract_path)
+            sidecar_path.parent.unlink()
+
+            real_dir = root / "real-sidecars"
+            real_dir.mkdir(exist_ok=True)
+            sidecar_path.parent.symlink_to(real_dir)
+            with self.assertRaises(ContractSidecarError):
+                read_sync_stale_entries(contract.contract_path)
+            sidecar_path.parent.unlink()
+
+            sidecar_path.parent.mkdir(parents=True, exist_ok=True)
+            sidecar_path.write_text("{broken", encoding="utf-8")
+            with self.assertRaises(ContractSidecarError):
+                read_sync_stale_entries(contract.contract_path)
+            sidecar_path.unlink()
+
+            legacy.unlink()
+            target_file = root / "legacy-target.json"
+            target_file.write_text(json.dumps(valid_legacy), encoding="utf-8")
+            legacy.symlink_to(target_file)
+            with self.assertRaises(ContractSidecarError):
+                read_sync_stale_entries(contract.contract_path)
+            legacy.unlink()
+
+            symlink_parent = root / "symlink-task-dir"
+            symlink_parent.symlink_to(contract.contract_path.parent)
+            with self.assertRaises(ContractSidecarError):
+                read_sync_stale_entries(symlink_parent / "series-contract.md")
+            symlink_parent.unlink()
+        self._assert_write_migration_cleanup(root, contract, legacy, valid_legacy)
+
+    def _assert_write_migration_cleanup(
+        self, root: Path, contract: WorktreeContract, legacy: Path, valid_legacy: dict[str, object]
+    ) -> None:
+        with self.subTest("write-migration-and-preserved-canonical-on-cleanup-error"):
+            legacy.write_text(json.dumps(valid_legacy), encoding="utf-8")
+            migrated = write_contract_sidecar(
+                contract.contract_path,
+                SYNC_STALE_ENTRIES_FILENAME,
+                SYNC_STALE_ENTRIES_SCHEMA,
+                valid_legacy,
+            )
+            self.assertEqual(migrated.parent.name, CONTRACT_SIDECARS_DIR)
+            self.assertTrue(migrated.is_file())
+            self.assertFalse(legacy.exists())
+
+            legacy.write_text(json.dumps({"schema": "other/v1"}), encoding="utf-8")
+            with self.assertRaises(ContractSidecarError) as err:
+                write_contract_sidecar(
+                    contract.contract_path,
+                    SYNC_STALE_ENTRIES_FILENAME,
+                    SYNC_STALE_ENTRIES_SCHEMA,
+                    valid_legacy,
+                )
+            self.assertIn("preserved", str(err.exception))
+            self.assertIn("retry", str(err.exception))
+            self.assertTrue(migrated.is_file())
+            self.assertTrue(legacy.is_file())
+            legacy.unlink()
+            migrated.unlink()
 
         with self.subTest("unreadable-distinct-from-zero-debt"):
             unreadable = evaluate_sync_stale_entries(

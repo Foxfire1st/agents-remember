@@ -124,9 +124,25 @@ def test_converted_direct_landing_writes_the_review_fact_into_the_closed_history
     fixture = _converted_series_fixture(tmp_path / "review-fact")
     fixture["world"].rows()
     tree = _record_pass(fixture["world"])
+
+    # Corrupted sibling JSON in task_root must refuse via DirectLandingError BEFORE any writes,
+    # never silently drop the review fact; fixing it lets landing succeed with review bound.
+    world = fixture["world"]
+    broken = world.task_root / "broken.json"
+    broken.write_text("{corrupt", encoding="utf-8")
+    before_history = (world.memory / HISTORY).read_bytes()
+    refused = _land(fixture, "open leaf history with corrupt sibling")
+    assert not refused["ok"], refused
+    assert refused["state"] == "refused"
+    assert refused["status"] == "direct-landing-review-fact-unreadable", refused
+    assert "task-document-invalid" in str(refused["detail"])
+    assert (world.memory / HISTORY).read_bytes() == before_history
+
+    broken.unlink()
+    tree = _record_pass(world)
     landed = _land(fixture, "open leaf history")
     assert landed["ok"], landed.get("detail", landed)
-    _assert_fact(_landed_history(fixture["world"]), tree)
+    _assert_fact(_landed_history(world), tree)
     assert NO_PASS_SENTENCE not in str(landed["summary"])
 
 

@@ -44,7 +44,9 @@ from agents_remember.models.knowledge_files.history import ReviewFact
 from agents_remember.models.knowledge_files.record_state import RevisionStates
 from agents_remember.models.task_document_ref import TaskDocumentRef
 from agents_remember.tasks import TaskDocument
+from agents_remember.tasks.document_refs import TaskDocumentRefError
 from agents_remember.tasks.store import read_task_doc
+from agents_remember.worktrees import review_fact_source
 from agents_remember.worktrees.knowledge_gate import close_owner_history
 from agents_remember.worktrees.modules import closeout as closeout_module
 from agents_remember.worktrees.modules import closeout_external
@@ -56,6 +58,7 @@ from agents_remember.worktrees.review_fact_source import (
     UNRECORDED_HANDOVER,
     UNSTAMPED_ROUND,
     leaf_review_fact,
+    owner_review_fact,
 )
 from agents_remember.worktrees.review_handover import NO_REGISTERED_HANDOVER, several_registered
 from agents_remember.worktrees.review_history import (
@@ -478,6 +481,95 @@ def test_the_closeout_writes_the_fact_before_the_derived_files_are_renewed(
     assert outcome.review_note == ""
 
 
+def _assert_strict_review_fact_propagation(world: _World) -> None:
+    def _contract_with(**updates: Any) -> WorktreeContract:
+        return cast(WorktreeContract, SimpleNamespace(**{**vars(world.contract), **updates}))
+
+    # 1) Completed 0-match search returns None cleanly.
+    assert owner_review_fact(world.contract, "NO-SUCH-LEAF", now=lambda: NOW) is None
+    assert (
+        closeout_external._candidate_review_fact_refusal(_contract_with(leaf_id="NO-SUCH-LEAF"))
+        is None
+    )
+
+    # 2) Disappearance on second read (review_fact_source.py:131-134) raises task-document-vanished.
+    with (
+        mock.patch.object(
+            review_fact_source, "read_task_doc", side_effect=FileNotFoundError("vanished")
+        ),
+        pytest.raises(TaskDocumentRefError) as second_read_err,
+    ):
+        owner_review_fact(world.contract, LEAF, now=lambda: NOW)
+    assert second_read_err.value.status == "task-document-vanished"
+
+    # 3) Disappearance mid-enumeration raises task-document-vanished (not None).
+    leaf_json = world.folder / "leaf.json"
+    saved_leaf_bytes = leaf_json.read_bytes()
+    real_glob = Path.glob
+
+    def _vanish_after_glob(self: Path, pattern: str):
+        items = list(real_glob(self, pattern))
+        if self == world.folder and pattern == "*.json" and leaf_json.exists():
+            leaf_json.unlink()
+        return iter(items)
+
+    with (
+        mock.patch.object(Path, "glob", autospec=True, side_effect=_vanish_after_glob),
+        pytest.raises(TaskDocumentRefError) as mid_walk_err,
+    ):
+        owner_review_fact(world.contract, LEAF, now=lambda: NOW)
+    assert mid_walk_err.value.status == "task-document-vanished"
+    leaf_json.write_bytes(saved_leaf_bytes)
+
+    # 4) Corrupted sibling JSON refuses in owner_review_fact, pre-publication preflight, AND
+    #    post-code-commit closeout_external recovery (naming change.commit, no duplicate commit).
+    broken = world.folder / "broken.json"
+    broken.write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(TaskDocumentRefError) as invalid_err:
+        owner_review_fact(world.contract, LEAF, now=lambda: NOW)
+    assert invalid_err.value.status == "task-document-invalid"
+    preflight_refusal = closeout_external._candidate_review_fact_refusal(world.contract)
+    assert preflight_refusal is not None and "task-document-invalid" in preflight_refusal
+
+    world.history(_open_history())
+    with pytest.raises(RuntimeError) as late_err:
+        _closeout(world)
+    assert "c" * 40 in str(late_err.value)
+    assert "rerunning the closeout completes the pair" in str(late_err.value)
+    assert world.read()["closed"] is False
+
+    broken.unlink()
+    repaired_tree = world.tree()
+    world.leaf(
+        rounds=[
+            _round(
+                1,
+                passed=True,
+                verdict="pass",
+                memoryTree=repaired_tree,
+                recordedBy=REVIEWER,
+                handedOverBy=CURATOR,
+            )
+        ]
+    )
+    recovered = _closeout(world)
+    assert recovered.review_note == ""
+    assert world.read()["review"]["tree"] == repaired_tree
+
+    # 5) Duplicate leaf id refuses with task-document-id-ambiguous; outside-root refuses too.
+    dup = world.folder / "dup-leaf.json"
+    dup.write_bytes(leaf_json.read_bytes())
+    with pytest.raises(TaskDocumentRefError) as dup_err:
+        owner_review_fact(world.contract, LEAF, now=lambda: NOW)
+    assert dup_err.value.status == "task-document-id-ambiguous"
+    dup.unlink()
+
+    outside_contract = _contract_with(task_root=world.coordination / "outside-tasks")
+    with pytest.raises(TaskDocumentRefError) as outside_err:
+        owner_review_fact(outside_contract, LEAF, now=lambda: NOW)
+    assert outside_err.value.status == "task-document-outside-root"
+
+
 def test_the_fact_binds_the_real_reviewed_tree_and_its_verdict(world: _World) -> None:
     world.history(_open_history())
     passed_tree = world.tree()
@@ -486,6 +578,7 @@ def test_the_fact_binds_the_real_reviewed_tree_and_its_verdict(world: _World) ->
     review = world.read()["review"]
     assert (review["tree"], review["verdictRef"]) == (passed_tree, "notes/reports/memory-1.md")
     assert outcome.review_note == ""
+    _assert_strict_review_fact_propagation(world)
 
 
 @pytest.mark.parametrize(
