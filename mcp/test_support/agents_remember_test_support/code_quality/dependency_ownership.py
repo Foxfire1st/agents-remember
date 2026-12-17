@@ -84,6 +84,7 @@ REPOSITORY_TEST_INPUT_CONSUMERS: dict[Path, frozenset[Path]] = {
             Path("mcp/tests/test_catalog_selection.py"),
             Path("mcp/tests/test_causal_quality_preflight.py"),
             Path("mcp/tests/test_certification_lane_bridge.py"),
+            Path("mcp/tests/test_checkpoint_base_cutoff_integration.py"),
             Path("mcp/tests/test_checkpoint_landing_end_to_end.py"),
             Path("mcp/tests/test_checkpoint_memory_ignore.py"),
             Path("mcp/tests/test_clean_quality_executor.py"),
