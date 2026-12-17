@@ -146,6 +146,7 @@ def _build_serving_runtime(
         usage_read=collaborators.usage_read,
         host=host,
         held_reset_delivery=collaborators.held_reset_delivery,
+        pipeline_recovery=collaborators.pipeline_recovery,
         explainer_application=collaborators.explainer_application,
     )
     return runtime

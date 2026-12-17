@@ -21,10 +21,7 @@ from agents_remember.application.role_launch_context import RoleLaunchContext
 from agents_remember.application.task_docs.task_doc_route_review import (
     candidate_identity_for_review,
 )
-from agents_remember.cli.role_activity import (
-    publish_receipt_role_agent,
-    unpublish_receipt_role_agent,
-)
+from agents_remember.cli.role_activity import publish_receipt_role_agent
 from agents_remember.cli.role_pipeline_seat import (
     GUIDED_PIPELINE_EXECUTION_KIND,
     apply_observed_pipeline_choices,
@@ -606,18 +603,20 @@ def _verify_held_pipeline_batch(
 def _spawn_opened_pipeline(
     batch: Any, write_receipt: Any, leaf_is_closing: Any
 ) -> dict[str, Any] | None:
-    expected_req = batch.receipt.get("requestId")
-    expected_agent = batch.receipt.get("agentId")
-    expected_gen = batch.receipt.get("heldStoreGeneration")
+    from agents_remember.cli.role_pipeline_notifications import (  # noqa: PLC0415
+        commit_and_notify_spawn_failure,
+        register_pipeline_recovery_path,
+        same_live_pipeline_execution,
+    )
+
+    _ = leaf_is_closing
+    register_pipeline_recovery_path(batch.config.coordination_root, batch.path, batch.receipt)
 
     def _same_open_seat(latest: Mapping[str, Any]) -> bool:
         return (
-            latest.get("requestId") == expected_req
-            and latest.get("agentId") == expected_agent
-            and latest.get("heldStoreGeneration") == expected_gen
-            and not leaf_is_closing(latest)
-            and not isinstance(latest.get("retiredBy"), dict)
-            and not isinstance(latest.get("retireIntent"), dict)
+            same_live_pipeline_execution(latest, batch.receipt, require_starting=False)
+            and latest.get("pipelineProcess") is None
+            and str(latest.get("status") or "") in {"held", "starting"}
         )
 
     def _publish(identity: dict[str, Any]) -> None:
@@ -645,17 +644,12 @@ def _spawn_opened_pipeline(
     try:
         spawn_pipeline_execution(batch.path, publish_identity=_publish)
     except Exception as error:
-        with exclusive_file_lock(batch.path, "role execution receipt"):
-            latest = json.loads(batch.path.read_text(encoding="utf-8"))
-            if _same_open_seat(latest):
-                now = _now_iso()
-                latest["status"] = "failed"
-                latest["stopReason"] = "spawn_failed"
-                latest["detail"] = f"Failed to start detached guided curation worker: {error}"
-                latest["updatedAt"] = now
-                latest["terminalObservedAt"] = now
-                write_receipt(batch.path, latest)
-                unpublish_receipt_role_agent(batch.config, str(expected_agent or ""))
+        commit_and_notify_spawn_failure(
+            batch.config,
+            batch.path,
+            batch.receipt,
+            detail=f"Failed to start detached guided curation worker: {error}",
+        )
         return {
             "outcome": "open-failed",
             "detail": f"Failed to start guided curation pipeline: {error}",
@@ -722,33 +716,12 @@ def open_held_pipeline_seat(batch: Any) -> dict[str, Any]:
 
 def resolve_live_manager_id(config: McpRuntimeConfig, receipt: Mapping[str, Any]) -> str | None:
     """Resolve current live Manager for the master (never returning an archived parent)."""
-    from agents_remember.cli.role_launch_receipts import (  # noqa: PLC0415
-        _read_receipt,
-        _receipt_path,
+    from agents_remember.cli.role_pipeline_notifications import (  # noqa: PLC0415
+        resolve_live_manager_recipient,
     )
 
-    selection = receipt.get("selection")
-    if not isinstance(selection, Mapping):
-        return None
-    master_ref = selection.get("masterDocumentRef")
-    if not isinstance(master_ref, Mapping):
-        return None
-    manager_selection = RoleSelection.model_validate(
-        {
-            "role": "manager",
-            "sprintDocumentRef": selection.get("sprintDocumentRef"),
-            "masterDocumentRef": dict(master_ref),
-        }
-    )
-    try:
-        mgr_receipt = _read_receipt(_receipt_path(config, manager_selection))
-    except (HTTPException, OSError, ValueError):
-        return None
-    if mgr_receipt is None or isinstance(mgr_receipt.get("retiredBy"), dict):
-        return None
-    if str(mgr_receipt.get("status")) == "rejected":
-        return None
-    return _receipt_holder_id(mgr_receipt)
+    resolved = resolve_live_manager_recipient(config, receipt)
+    return resolved.agent_id if resolved.state == "live" else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -758,6 +731,7 @@ class CandidateArtifacts:
     code_tree: str
     memory_tree: str
     report_path: str
+    message_id: str | None = None
 
 
 def deliver_candidate_to_reviewer(
@@ -769,15 +743,35 @@ def deliver_candidate_to_reviewer(
     report_path: str,
 ) -> dict[str, Any]:
     """Deliver completed memory candidate directly to the leaf's live Reviewer seat."""
-    from agents_remember.cli.paseo_role_tools import send_role_message  # noqa: PLC0415
+    return deliver_candidate_artifacts_to_reviewer(
+        config, receipt, CandidateArtifacts(code_tree, memory_tree, report_path)
+    )
 
-    artifacts = CandidateArtifacts(code_tree, memory_tree, report_path)
+
+def deliver_candidate_artifacts_to_reviewer(
+    config: McpRuntimeConfig,
+    receipt: Mapping[str, Any],
+    artifacts: CandidateArtifacts,
+) -> dict[str, Any]:
+    """Deliver completed memory candidate directly to the leaf's live Reviewer seat."""
+    from agents_remember.cli.paseo_role_tools import send_role_message  # noqa: PLC0415
+    from agents_remember.cli.role_pipeline_notifications import (  # noqa: PLC0415
+        is_standalone_pipeline_receipt,
+    )
+
     selection = receipt.get("selection")
     if not isinstance(selection, Mapping):
         return _pending_delivery("The pipeline receipt has no leaf selection.", artifacts)
     reviewer_pair = live_leaf_seat_receipt(config, selection, "reviewer")
     reviewer_id = _receipt_holder_id(reviewer_pair[1]) if reviewer_pair else None
     if reviewer_id is None:
+        if reviewer_pair is None and is_standalone_pipeline_receipt(receipt):
+            return {
+                "handoffDelivered": False,
+                "deliveryState": "not-applicable",
+                "recipientAgentId": None,
+                "pendingDelivery": None,
+            }
         reason = (
             "No live Reviewer seat exists on this leaf."
             if reviewer_pair is None
@@ -789,7 +783,8 @@ def deliver_candidate_to_reviewer(
     leaf_id = str((receipt.get("pipelineLaunchSpec") or {}).get("leafId") or "")
     text = (
         f"Guided curation candidate ready for memory review ({leaf_id}): "
-        f"codeTree={code_tree} memoryTree={memory_tree} report={report_path}. "
+        f"codeTree={artifacts.code_tree} memoryTree={artifacts.memory_tree} "
+        f"report={artifacts.report_path}. "
         "Review the memory candidate and record your canonical memoryReviewState verdict."
     )
     try:
@@ -797,14 +792,19 @@ def deliver_candidate_to_reviewer(
             config,
             RoleMessageCall(text=text, agent_id=reviewer_id),
             environment=_curator_sender_environment(receipt),
+            message_id=artifacts.message_id,
         )
     except Exception as error:
-        return _pending_delivery(
+        pending = _pending_delivery(
             f"Direct delivery to Reviewer failed: {error}",
             artifacts,
             recipient_id=reviewer_id,
             manager_id=resolve_live_manager_id(config, receipt),
         )
+        pending["deliveryState"] = "uncertain"
+        if isinstance(pending.get("pendingDelivery"), dict):
+            pending["pendingDelivery"]["state"] = "uncertain"
+        return pending
     return _interpret_delivery_answer(config, receipt, reviewer_id, answer, artifacts)
 
 
@@ -823,19 +823,28 @@ def _interpret_delivery_answer(
             "recipientAgentId": reviewer_id,
             "pendingDelivery": None,
         }
-    if status == "held":
+    if status in {"held", "permission-pending"}:
         held_id = answer.get("heldMessageId")
+        held_reason = str(answer.get("heldReason") or "")
+        dstate = (
+            "permission-pending"
+            if status == "permission-pending" or held_reason == "permission-pending"
+            else "queued"
+        )
         return {
             "handoffDelivered": False,
-            "deliveryState": "queued",
+            "deliveryState": dstate,
             "recipientAgentId": reviewer_id,
             "heldMessageId": held_id,
             "pendingDelivery": {
-                "state": "queued",
+                "state": dstate,
                 "recipientRole": "reviewer",
                 "recipientAgentId": reviewer_id,
                 "heldMessageId": held_id,
-                "reason": "Reviewer seat held the candidate message for delivery when ready.",
+                "reason": str(
+                    answer.get("detail")
+                    or "Reviewer seat held the candidate message for delivery when ready."
+                ),
                 "codeTree": artifacts.code_tree,
                 "memoryTree": artifacts.memory_tree,
                 "reportPath": artifacts.report_path,

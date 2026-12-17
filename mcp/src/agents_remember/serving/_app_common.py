@@ -6,7 +6,7 @@ from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from fastapi.sse import ServerSentEvent
 from pydantic import BaseModel
@@ -171,6 +171,14 @@ class LiveProjectionInputs:
         )
 
 
+class PipelineRecoveryPort(Protocol):
+    """Composition-root port for bounded startup and periodic pipeline crash/delivery recovery."""
+
+    def startup(self, config: McpRuntimeConfig) -> None: ...
+
+    def tick(self, config: McpRuntimeConfig) -> None: ...
+
+
 @dataclass(frozen=True)
 class ServingCollaborators:
     """Long-lived collaborators supplied instead of letting :func:`create_app` construct them.
@@ -304,6 +312,9 @@ class ServingCollaborators:
 
     held_reset_delivery: ResetDeliveryPorts | None = None
 
+    pipeline_recovery: PipelineRecoveryPort | None = None
+    """Bounded recovery for guided-pipeline seats (dead-PID settlement and durable delivery drain)."""
+
     usage_read: UsageRead | None = None
     """MIK-R190 rule 7's usage read: one bridge process per tick that saw a new end.
 
@@ -340,6 +351,8 @@ class _ServingRuntime:
     # MIK-R190 rule 7: the one usage read a tick with a new stamped end makes, as the
     # composition root bound it (``None`` when this process was given no such port).
     held_reset_delivery: ResetDeliveryPorts | None = None
+
+    pipeline_recovery: PipelineRecoveryPort | None = None
 
     usage_read: UsageRead | None = None
     #: The configured agent host the background loops read turn ends and usage batches from.

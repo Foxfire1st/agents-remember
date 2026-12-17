@@ -391,6 +391,8 @@ def _launcher_catalog(
     catalog, defaults, harness_order = _catalog_and_role_defaults(
         config, context, refresh=request.refresh_catalog
     )
+    if context.role == "curator":
+        defaults = selected_defaults(config, context, defaults, None)
     return launcher_options(config, defaults, harness_order, catalog=catalog)
 
 

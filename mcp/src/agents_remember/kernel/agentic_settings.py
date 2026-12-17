@@ -337,7 +337,9 @@ def _role_row_origins(
         result[f"extraArgs.{name}"] = RoleChoiceOrigin(
             str(source), f"{owner}.extraArgs.{name}", provider, model, rank
         )
-    result.update(_step_up_row_origins(row, source, owner, (provider, model, rank)))
+    result.update(
+        _step_up_row_origins(row, source, owner, (provider, model, rank), fallback_provider)
+    )
     return result
 
 
@@ -362,14 +364,23 @@ def _attach_harness_extra_args(
 
 
 def _step_up_row_origins(
-    row: dict[str, Any], source: Path, owner: str, scope: tuple[str | None, str | None, int]
+    row: dict[str, Any],
+    source: Path,
+    owner: str,
+    scope: tuple[str | None, str | None, int],
+    spawn_provider: str | None = None,
 ) -> dict[str, RoleChoiceOrigin]:
     if "stepUp" not in row:
         return {}
     provider, model, rank = scope
     step = row["stepUp"]
-    step_provider = step.get("harness") or provider
-    step_model = step.get("model") or (model if step_provider == provider else None)
+    base_is_pipeline = provider == CURATOR_PIPELINE_HARNESS
+    step_provider = step.get("harness") or (spawn_provider if base_is_pipeline else provider)
+    step_model = (
+        step.get("model")
+        if base_is_pipeline
+        else (step.get("model") or (model if step_provider == provider else None))
+    )
     keys = [
         key for key in ("harness", "model", "effort", "mode", "serviceTier", "notes") if key in step
     ]

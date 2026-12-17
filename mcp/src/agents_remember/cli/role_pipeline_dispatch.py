@@ -134,6 +134,39 @@ def resolve_pipeline_choice(
     }
 
 
+@dataclass(frozen=True, slots=True)
+class EffectiveCuratorDecision:
+    """Single effective Curator launch classification shared across dispatch and options seams."""
+
+    selected_defaults: dict[str, Any]
+    effective_agent: str | None
+    targets_pipeline: bool
+
+
+def resolve_effective_curator_decision(
+    config: McpRuntimeConfig,
+    context: RoleLaunchContext,
+    *,
+    step_up: str | None = None,
+    agent_override: Any = None,
+) -> EffectiveCuratorDecision:
+    """Compute one host-free effective Curator decision honoring step-up and override precedence."""
+    from agents_remember.cli.role_launch_defaults import host_free_role_defaults  # noqa: PLC0415
+    from agents_remember.cli.role_step_up_runtime import selected_defaults  # noqa: PLC0415
+
+    base_defaults, _ = host_free_role_defaults(config, context)
+    selected = selected_defaults(config, context, base_defaults, step_up)
+    override_agent = agent_override.agent_id if agent_override is not None else None
+    effective_agent = override_agent if override_agent is not None else selected.get("agent")
+    return EffectiveCuratorDecision(
+        selected_defaults=selected,
+        effective_agent=effective_agent,
+        targets_pipeline=(
+            context.role == "curator" and effective_agent == CURATOR_PIPELINE_HARNESS
+        ),
+    )
+
+
 def _paseo_down_options_fallback(
     settings: AgenticSettings,
     knobs: Any,
@@ -149,8 +182,16 @@ def _paseo_down_options_fallback(
     )
     if not has_local:
         return None
-    if knobs.harness == CURATOR_PIPELINE_HARNESS:
-        default_profile = knobs.model or settings.curator_pipeline.default_profile
+    if isinstance(knobs, EffectiveCuratorDecision):
+        targets_pipeline = knobs.targets_pipeline
+        configured_harness = knobs.effective_agent
+        configured_model = knobs.selected_defaults.get("model")
+    else:
+        targets_pipeline = knobs.harness == CURATOR_PIPELINE_HARNESS
+        configured_harness = knobs.harness
+        configured_model = knobs.model
+    if targets_pipeline:
+        default_profile = configured_model or settings.curator_pipeline.default_profile
         available = bool(
             default_profile
             and default_profile in settings.curator_pipeline.profiles
@@ -167,12 +208,12 @@ def _paseo_down_options_fallback(
             )
         )
     else:
-        default_agent = knobs.harness
-        default_model = knobs.model
+        default_agent = configured_harness
+        default_model = configured_model
         available = False
         refusal_msg = (
             f"Paseo runtime is unreachable ({paseo_error}); your configured interactive Curator "
-            f"({knobs.harness or 'default'}) is unavailable. Explicitly select 'Guided pipeline' "
+            f"({default_agent or 'default'}) is unavailable. Explicitly select 'Guided pipeline' "
             "with a local openai_compatible profile to run without Paseo."
         )
     refusal = {"refusal": refusal_msg} if refusal_msg is not None else {}
@@ -239,9 +280,15 @@ def _apply_curator_defaults_override(
     user_settings_file: str,
 ) -> None:
     role_defaults["settingsPath"] = user_settings_file
-    if knobs.harness != CURATOR_PIPELINE_HARNESS:
-        return
-    profile_name = knobs.model or settings.curator_pipeline.default_profile
+    if isinstance(knobs, EffectiveCuratorDecision):
+        if not knobs.targets_pipeline:
+            return
+        configured_model = knobs.selected_defaults.get("model")
+    else:
+        if knobs.harness != CURATOR_PIPELINE_HARNESS:
+            return
+        configured_model = knobs.model
+    profile_name = configured_model or settings.curator_pipeline.default_profile
     prior_refusal = (
         str(role_defaults["refusal"])
         if role_defaults.get("available") is False and role_defaults.get("refusal")
@@ -278,11 +325,11 @@ def enrich_curator_launcher_options(
     pipeline_agent = build_curator_pipeline_agent_option(
         settings, paseo_available=(paseo_error is None)
     )
-    knobs = seat_launch_knobs(settings, context)
+    decision = resolve_effective_curator_decision(config, context)
     user_settings_file = user_agentic_settings_path().as_posix()
     if response is None:
         return _paseo_down_options_fallback(
-            settings, knobs, pipeline_agent, user_settings_file, paseo_error
+            settings, decision, pipeline_agent, user_settings_file, paseo_error
         )
     if pipeline_agent is not None:
         agents = [a for a in response.get("agents", []) if a.get("id") != CURATOR_PIPELINE_HARNESS]
@@ -290,49 +337,58 @@ def enrich_curator_launcher_options(
         response["agents"] = agents
     role_defaults = response.get("roleDefaults")
     if isinstance(role_defaults, dict):
-        _apply_curator_defaults_override(config, settings, knobs, role_defaults, user_settings_file)
+        _apply_curator_defaults_override(
+            config, settings, decision, role_defaults, user_settings_file
+        )
     return response
 
 
 def _should_use_pipeline_seat(
-    settings: AgenticSettings,
+    config: McpRuntimeConfig,
     context: RoleLaunchContext,
     request: RoleDispatchRequest,
+    decision: EffectiveCuratorDecision | None = None,
 ) -> bool:
     if context.role != "curator":
         return False
-    override = request.agent_override
-    if override is not None and override.agent_id is not None:
-        return override.agent_id == CURATOR_PIPELINE_HARNESS
-    knobs = seat_launch_knobs(settings, context)
-    return knobs.harness == CURATOR_PIPELINE_HARNESS
+    effective = decision or resolve_effective_curator_decision(
+        config, context, step_up=request.step_up, agent_override=request.agent_override
+    )
+    return effective.targets_pipeline
 
 
 def request_targets_pipeline(
     config: McpRuntimeConfig,
     request: RoleDispatchRequest,
 ) -> bool:
-    """Return True when a Curator start request targets ``curator-pipeline`` (level-aware)."""
+    """Return True when a Curator start request targets ``curator-pipeline`` (level & step-up aware)."""
     from agents_remember.application.role_launch_context import (  # noqa: PLC0415
         resolve_role_launch_context,
+    )
+    from agents_remember.tasks.launch_review_read import (  # noqa: PLC0415
+        tolerate_unreadable_review,
     )
 
     if request.role != "curator" or request.action != "start":
         return False
-    override = request.agent_override
-    if override is not None and override.agent_id is not None:
-        return override.agent_id == CURATOR_PIPELINE_HARNESS
-    repo_id = request.task_document_ref.repository if request.task_document_ref else None
-    scope = config.repositories.get(repo_id) if repo_id else None
-    settings = load_agentic_settings(
-        config.coordination_root, repo_root=scope.path if scope else None
-    )
     try:
-        context = resolve_role_launch_context(config, request)
-        knobs = seat_launch_knobs(settings, context)
+        with tolerate_unreadable_review():
+            context = resolve_role_launch_context(config, request)
     except Exception:
-        knobs = settings.resolved_role_knobs("curator", "leaf")
-    return knobs.harness == CURATOR_PIPELINE_HARNESS
+        override = request.agent_override
+        if override is not None and override.agent_id is not None:
+            return override.agent_id == CURATOR_PIPELINE_HARNESS
+        if request.step_up is not None:
+            return False
+        repo_id = request.task_document_ref.repository if request.task_document_ref else None
+        scope = config.repositories.get(repo_id) if repo_id else None
+        settings = load_agentic_settings(
+            config.coordination_root, repo_root=scope.path if scope else None
+        )
+        return settings.resolved_role_knobs("curator", "leaf").harness == CURATOR_PIPELINE_HARNESS
+    return resolve_effective_curator_decision(
+        config, context, step_up=request.step_up, agent_override=request.agent_override
+    ).targets_pipeline
 
 
 @dataclass(frozen=True, slots=True)
@@ -468,27 +524,28 @@ def _launch_direct_pipeline_seat(
     intake_mode: str,
     write_receipt: Any,
 ) -> None:
-    from agents_remember.cli.role_launch_receipts import _leaf_is_closing  # noqa: PLC0415
+    from agents_remember.cli.role_pipeline_notifications import (  # noqa: PLC0415
+        FailureIntentSpec,
+        attach_terminal_failure_intents,
+        commit_and_notify_spawn_failure,
+        register_pipeline_recovery_path,
+        same_live_pipeline_execution,
+    )
+    from agents_remember.kernel.primitives.runtime_config import load_config  # noqa: PLC0415
 
-    expected_req = receipt.get("requestId")
-    expected_agent = receipt.get("agentId")
-    expected_gen = receipt.get("heldStoreGeneration")
-
-    def _same_starting_seat(latest: dict[str, Any]) -> bool:
-        return (
-            latest.get("requestId") == expected_req
-            and latest.get("agentId") == expected_agent
-            and latest.get("heldStoreGeneration") == expected_gen
-            and not _leaf_is_closing(latest)
-            and not isinstance(latest.get("retiredBy"), dict)
-            and not isinstance(latest.get("retireIntent"), dict)
-            and str(latest.get("status") or "") == "starting"
-        )
+    spec = (
+        receipt.get("pipelineLaunchSpec")
+        if isinstance(receipt.get("pipelineLaunchSpec"), Mapping)
+        else {}
+    )
+    coord_raw = spec.get("coordinationRoot") if isinstance(spec, Mapping) else None
+    if isinstance(coord_raw, str) and coord_raw:
+        register_pipeline_recovery_path(Path(coord_raw), path, receipt)
 
     def _publish_identity(identity: dict[str, Any]) -> None:
         with exclusive_file_lock(path, "role execution receipt"):
             latest = json.loads(path.read_text(encoding="utf-8"))
-            if not _same_starting_seat(latest):
+            if not same_live_pipeline_execution(latest, receipt, require_starting=True):
                 raise RuntimeError(
                     "Leaf seat closed, retired, or changed before PID publication; aborting release."
                 )
@@ -504,17 +561,45 @@ def _launch_direct_pipeline_seat(
     try:
         spawn_pipeline_execution(path, publish_identity=_publish_identity)
     except Exception as error:
-        with exclusive_file_lock(path, "role execution receipt"):
-            if path.is_file():
-                latest = json.loads(path.read_text(encoding="utf-8"))
-                if _same_starting_seat(latest):
-                    ts = _now_iso()
-                    latest["status"] = "failed"
-                    latest["stopReason"] = "spawn_failed"
-                    latest["detail"] = f"Failed to start detached guided curation worker: {error}"
-                    latest["updatedAt"] = ts
-                    latest["terminalObservedAt"] = ts
-                    write_receipt(path, latest)
+        detail = f"Failed to start detached guided curation worker: {error}"
+        cfg_raw = spec.get("configPath") if isinstance(spec, Mapping) else None
+        runtime = None
+        if isinstance(cfg_raw, str) and cfg_raw and Path(cfg_raw).is_file():
+            with contextlib.suppress(Exception):
+                runtime = load_config(Path(cfg_raw))
+        if runtime is not None:
+            commit_and_notify_spawn_failure(runtime, path, receipt, detail=detail)
+        else:
+            with exclusive_file_lock(path, "role execution receipt"):
+                if path.is_file():
+                    latest = json.loads(path.read_text(encoding="utf-8"))
+                    if same_live_pipeline_execution(latest, receipt, require_starting=True):
+                        ts = _now_iso()
+                        latest["status"] = "failed"
+                        latest["stopReason"] = "spawn_failed"
+                        latest["detail"] = detail
+                        latest["updatedAt"] = ts
+                        latest["terminalObservedAt"] = ts
+                        latest["pipelineOutcome"] = {
+                            "status": "failed",
+                            "stopReason": "spawn_failed",
+                            "detail": detail,
+                            "computationOk": False,
+                            "evidenceFlushed": False,
+                            "innerSeatsArchived": True,
+                            "handoffDelivered": False,
+                            "pendingDelivery": None,
+                        }
+                        attach_terminal_failure_intents(
+                            latest,
+                            FailureIntentSpec(
+                                stop_reason="spawn_failed",
+                                internal_reason="spawn_failed",
+                                last_stage="spawn",
+                                detail=detail,
+                            ),
+                        )
+                        write_receipt(path, latest)
         raise HTTPException(
             status_code=500, detail=f"Failed to start guided curation pipeline: {error}"
         ) from error
@@ -674,11 +759,19 @@ def _prepare_pipeline_start_inputs(
     return contract, intake_mode, intake_evidence
 
 
+def _apply_step_up_warning(receipt: dict[str, Any], effective: EffectiveCuratorDecision) -> None:
+    step_warning = effective.selected_defaults.get("stepUpWarning")
+    if isinstance(step_warning, str) and step_warning.strip():
+        receipt["warning"] = step_warning.strip()
+
+
 def start_pipeline_curator_execution(
     config: McpRuntimeConfig,
     context: RoleLaunchContext,
     request: RoleDispatchRequest,
     start_ctx: PipelineStartContext,
+    *,
+    decision: EffectiveCuratorDecision | None = None,
 ) -> JSONResponse | None:
     """Start or reserve a guided-pipeline Curator seat if resolved harness is ``curator-pipeline``."""
     from agents_remember.cli.role_launch_receipts import (  # noqa: PLC0415
@@ -687,9 +780,14 @@ def start_pipeline_curator_execution(
     )
     from agents_remember.cli.role_receipt_files import _create_receipt  # noqa: PLC0415
 
-    settings = _load_curator_settings(config, context)
-    if not _should_use_pipeline_seat(settings, context, request):
+    if context.role != "curator":
         return None
+    effective = decision or resolve_effective_curator_decision(
+        config, context, step_up=request.step_up, agent_override=request.agent_override
+    )
+    if not effective.targets_pipeline:
+        return None
+    settings = _load_curator_settings(config, context)
     if context.effective_task is None:
         raise HTTPException(
             status_code=409,
@@ -710,6 +808,7 @@ def start_pipeline_curator_execution(
     receipt = _build_initial_pipeline_receipt(
         config, context, request, start_ctx, (profile_name, profile, contract)
     )
+    _apply_step_up_warning(receipt, effective)
     if start_ctx.held:
         receipt["status"] = "held"
         receipt["heldSeat"] = True
@@ -812,6 +911,37 @@ def _validate_pipeline_replacement_request(
         )
 
 
+def _verify_pipeline_replacement_clear(
+    config: McpRuntimeConfig, path: Path, current: Mapping[str, Any], holder: str
+) -> None:
+    inner = settle_pipeline_inner_seats(config, path)
+    if inner.owed:
+        owed_ids = ", ".join(item["agentId"] for item in inner.owed)
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Cannot replace guided-pipeline Curator {holder} while inner Cloud seats remain "
+                f"owed archival ({owed_ids})."
+            ),
+        )
+    memory_root_raw = (current.get("workspace") or {}).get("memoryRoot")
+    if isinstance(memory_root_raw, str) and memory_root_raw:
+        from agents_remember.application.curation_pipeline.lease import (  # noqa: PLC0415
+            acquire_curation_writer_lease,
+        )
+
+        lease = acquire_curation_writer_lease(config.coordination_root, Path(memory_root_raw))
+        if lease is None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Cannot replace guided-pipeline Curator {holder} while the leaf memory "
+                    "writer lease is held."
+                ),
+            )
+        lease.close()
+
+
 def reconcile_pipeline_leaf_occupancy(
     config: McpRuntimeConfig,
     path: Path,
@@ -848,16 +978,7 @@ def reconcile_pipeline_leaf_occupancy(
     _ensure_pipeline_stopped_for_replacement(
         current, holder, status, bool(replacement.interrupt_turn)
     )
-    inner = settle_pipeline_inner_seats(config, path)
-    if inner.owed:
-        owed_ids = ", ".join(item["agentId"] for item in inner.owed)
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"Cannot replace guided-pipeline Curator {holder} while inner Cloud seats remain "
-                f"owed archival ({owed_ids})."
-            ),
-        )
+    _verify_pipeline_replacement_clear(config, path, current, holder)
     with exclusive_file_lock(path, "role execution receipt"):
         intent: Retirement = _replacement_intent(caller, replacement)
         update = hold_retirement(path, current, intent)
@@ -874,7 +995,15 @@ def reconcile_pipeline_leaf_occupancy(
         if settled.state in {"recorded", "already-retired"}:
             current = settled.receipt
             unpublish_receipt_role_agent(config, holder)
+        from agents_remember.cli.role_pipeline_notifications import (  # noqa: PLC0415
+            forget_pipeline_recovery_path,
+            suppress_pending_deliveries_for_replacement,
+        )
+
+        suppress_pending_deliveries_for_replacement(current)
+        _write_receipt(path, current)
         _archive_receipt(path, current)
+    forget_pipeline_recovery_path(config.coordination_root, path)
     return None
 
 
@@ -883,10 +1012,12 @@ def _now_iso() -> str:
 
 
 __all__ = [
+    "EffectiveCuratorDecision",
     "PipelineStartContext",
     "enrich_curator_launcher_options",
     "reconcile_pipeline_leaf_occupancy",
     "request_targets_pipeline",
+    "resolve_effective_curator_decision",
     "resolve_pipeline_choice",
     "start_pipeline_curator_execution",
 ]

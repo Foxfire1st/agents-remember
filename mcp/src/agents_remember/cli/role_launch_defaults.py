@@ -43,7 +43,11 @@ def read_host_role(config: McpRuntimeConfig, role: str) -> dict[str, Any]:
 
 
 def role_defaults(
-    config: McpRuntimeConfig, context: RoleLaunchContext, host_role: dict[str, Any]
+    config: McpRuntimeConfig,
+    context: RoleLaunchContext,
+    host_role: dict[str, Any],
+    *,
+    include_host_extra_args: bool = True,
 ) -> tuple[dict[str, Any], tuple[str, ...]]:
     repository = context.effective_task.ref.repository if context.effective_task else None
     scope = config.repositories.get(repository) if repository else None
@@ -54,13 +58,16 @@ def role_defaults(
     step = knobs.step_up
     return {
         "agent": knobs.harness or settings.spawn_harness,
+        "spawnHarness": settings.spawn_harness,
         "model": knobs.model,
         "effort": knobs.effort,
         "serviceTier": knobs.service_tier,
         "mode": knobs.mode,
         "featureValues": dict(knobs.feature_values),
         "notes": knobs.notes,
-        "extraArgs": extra_args_statement(settings, knobs, context.role, config=config),
+        "extraArgs": extra_args_statement(
+            settings, knobs, context.role, config=config if include_host_extra_args else None
+        ),
         "role": context.role,
         "notesKey": knobs.origins["notes"].key
         if "notes" in knobs.origins
@@ -87,6 +94,13 @@ def role_defaults(
         if step
         else None,
     }, settings.harness_ids
+
+
+def host_free_role_defaults(
+    config: McpRuntimeConfig, context: RoleLaunchContext
+) -> tuple[dict[str, Any], tuple[str, ...]]:
+    """Compute level-aware role defaults without querying the host daemon."""
+    return role_defaults(config, context, {}, include_host_extra_args=False)
 
 
 def extra_args_statement(

@@ -26,10 +26,7 @@ from agents_remember.application.task_docs.task_doc_route_review import (
     TaskDocError,
     review_settings_limit,
 )
-from agents_remember.cli.role_activity import (
-    publish_receipt_role_agent,
-    unpublish_receipt_role_agent,
-)
+from agents_remember.cli.role_activity import publish_receipt_role_agent
 from agents_remember.cli.role_pipeline_seat import (
     apply_observed_pipeline_choices,
     is_guided_pipeline_receipt,
@@ -723,6 +720,7 @@ def _same_repair_starting_seat(
         and not isinstance(latest.get("retiredBy"), dict)
         and not isinstance(latest.get("retireIntent"), dict)
         and str(latest.get("status") or "") == "starting"
+        and latest.get("pipelineProcess") is None
     )
 
 
@@ -779,6 +777,10 @@ def _write_repair_verdict_artifact(
 def _spawn_repair_worker(ctx: _RepairSpawnCtx) -> None:
     from agents_remember.cli.role_launch_receipts import _write_receipt  # noqa: PLC0415
     from agents_remember.cli.role_message_delivery import _Refused  # noqa: PLC0415
+    from agents_remember.cli.role_pipeline_notifications import (  # noqa: PLC0415
+        commit_and_notify_spawn_failure,
+        register_pipeline_recovery_path,
+    )
 
     recipient_path = ctx.recipient_path
     expected_req = ctx.expected_req
@@ -787,6 +789,14 @@ def _spawn_repair_worker(ctx: _RepairSpawnCtx) -> None:
     trigger = ctx.trigger
     verdict_json_path = ctx.verdict_json_path
     profile_name = ctx.profile_name
+    expected_snapshot = {
+        "requestId": expected_req,
+        "agentId": expected_agent,
+        "heldStoreGeneration": expected_gen,
+        "repairRound": trigger.next_repair_round,
+        "pipelineProcess": None,
+    }
+    register_pipeline_recovery_path(ctx.config.coordination_root, recipient_path, expected_snapshot)
 
     def _publish_identity(identity: dict[str, Any]) -> None:
         with exclusive_file_lock(recipient_path, "role execution receipt"):
@@ -821,24 +831,12 @@ def _spawn_repair_worker(ctx: _RepairSpawnCtx) -> None:
             repair_verdict_path=verdict_json_path,
         )
     except Exception as error:
-        with exclusive_file_lock(recipient_path, "role execution receipt"):
-            if recipient_path.is_file():
-                latest = json.loads(recipient_path.read_text(encoding="utf-8"))
-                if _same_repair_starting_seat(
-                    latest,
-                    expected_req=expected_req,
-                    expected_agent=expected_agent,
-                    expected_gen=expected_gen,
-                    expected_round=trigger.next_repair_round,
-                ):
-                    ts = _now_iso()
-                    latest["status"] = "failed"
-                    latest["stopReason"] = "spawn_failed"
-                    latest["detail"] = f"Failed to start detached repair worker: {error}"
-                    latest["updatedAt"] = ts
-                    latest["terminalObservedAt"] = ts
-                    _write_receipt(recipient_path, latest)
-                    unpublish_receipt_role_agent(ctx.config, expected_agent)
+        commit_and_notify_spawn_failure(
+            ctx.config,
+            recipient_path,
+            expected_snapshot,
+            detail=f"Failed to start detached repair worker: {error}",
+        )
         raise _Refused(
             "scope-check-failed",
             f"spawn_failed: Failed to start guided-pipeline scoped repair worker: {error}",

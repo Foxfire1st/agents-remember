@@ -140,6 +140,15 @@ def prepare_first_run_for(
     """
 
     if canonical_role(request.role) != "bootstrap" or request.action != "start":
+        if admission.existing:
+            from agents_remember.cli.role_launch_receipts import _read_receipt  # noqa: PLC0415
+            from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+                is_guided_pipeline_receipt,
+            )
+
+            if not is_guided_pipeline_receipt(_read_receipt(admission.receipt_path)):
+                route._require_paseo_runtime(config)
+            return
         from agents_remember.cli.role_pipeline_dispatch import (  # noqa: PLC0415
             request_targets_pipeline,
         )

@@ -806,6 +806,8 @@ integration = [
   "mcp/tests/test_crossing_history_interruption.py",
   "mcp/tests/test_curator_coherence_closed_out.py",
   "mcp/tests/test_curator_coherence_measured_quality.py",
+  "mcp/tests/test_curator_pipeline_r100_edge_integration.py",
+  "mcp/tests/test_curator_pipeline_r100_integration.py",
   "mcp/tests/test_curator_review_assessment_publication.py",
   "mcp/tests/test_dagger_registry_lock.py",
   "mcp/tests/test_dagger_runtime_authority.py",

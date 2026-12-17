@@ -481,6 +481,7 @@ def spawn_pipeline_execution(
                 f"(parent={expected_build!r}, child={child_build!r}); refusing release byte"
             )
         publish_identity(identity)
+        _register_published_generation(receipt_path)
         os.write(go_w, RELEASE_BYTE)
         return identity
     finally:
@@ -494,6 +495,23 @@ def spawn_pipeline_execution(
             except subprocess.TimeoutExpired:
                 child_proc.kill()
                 child_proc.wait()
+
+
+def _register_published_generation(receipt_path: Path) -> None:
+    """Register the published generation in the bounded recovery index before RELEASE_BYTE."""
+    from agents_remember.cli.role_pipeline_notifications import (  # noqa: PLC0415
+        register_pipeline_recovery_path,
+    )
+
+    try:
+        latest = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(latest, Mapping):
+        return
+    coord_raw = (latest.get("pipelineLaunchSpec") or {}).get("coordinationRoot")
+    if isinstance(coord_raw, str) and coord_raw:
+        register_pipeline_recovery_path(Path(coord_raw), receipt_path, latest)
 
 
 def pipeline_inner_seat_ids(receipt: Mapping[str, Any]) -> list[str]:
@@ -738,6 +756,18 @@ def _recovery_note_for_receipt(current: Mapping[str, Any]) -> str:
     )
 
 
+def _same_process_triple(current: Mapping[str, Any], expected: Mapping[str, Any]) -> bool:
+    cur_proc = current.get("pipelineProcess")
+    exp_proc = expected.get("pipelineProcess")
+    if not isinstance(cur_proc, Mapping) or not isinstance(exp_proc, Mapping):
+        return False
+    return (
+        cur_proc.get("pid") == exp_proc.get("pid")
+        and cur_proc.get("startTicks") == exp_proc.get("startTicks")
+        and cur_proc.get("bootId") == exp_proc.get("bootId")
+    )
+
+
 def _receipt_matches_live_running(
     current: Mapping[str, Any],
     expected: Mapping[str, Any],
@@ -750,16 +780,27 @@ def _receipt_matches_live_running(
         current.get("requestId") == expected.get("requestId")
         and current.get("agentId") == expected.get("agentId")
         and current.get("heldStoreGeneration") == expected.get("heldStoreGeneration")
+        and int(current.get("repairRound") or 1) == int(expected.get("repairRound") or 1)
     )
-    return (
+    if not (
         same_seat
         and not isinstance(current.get("retiredBy"), dict)
+        and not isinstance(current.get("retireIntent"), dict)
         and not closing
         and current.get("status") == expected_status
-    )
+    ):
+        return False
+    if expected_status == "starting":
+        return current.get("pipelineProcess") is None
+    return _same_process_triple(current, expected)
 
 
 def _settle_stranded_starting(path: Path, receipt: dict[str, Any]) -> dict[str, Any]:
+    from agents_remember.cli.role_pipeline_notifications import (  # noqa: PLC0415
+        FailureIntentSpec,
+        attach_terminal_failure_intents,
+    )
+
     now_dt = datetime.now(UTC)
     if not _is_stranded_starting(receipt, now_utc=now_dt):
         return receipt
@@ -772,20 +813,45 @@ def _settle_stranded_starting(path: Path, receipt: dict[str, Any]) -> dict[str, 
         ) or not _is_stranded_starting(current, now_utc=now_dt):
             return current
         now = _now_iso()
-        current["status"] = "failed"
-        current["stopReason"] = "spawn_abandoned"
-        current["detail"] = (
+        detail = (
             "Parent died or abandoned launch before publishing detached process identity; "
             f"child aborted before Stage 0. Replace with replacesAgentId={current.get('agentId')}."
         )
+        current["status"] = "failed"
+        current["stopReason"] = "spawn_abandoned"
+        current["detail"] = detail
         current["updatedAt"] = now
         current["terminalObservedAt"] = now
+        current["pipelineOutcome"] = {
+            "status": "failed",
+            "stopReason": "spawn_abandoned",
+            "detail": detail,
+            "computationOk": False,
+            "evidenceFlushed": False,
+            "innerSeatsArchived": True,
+            "handoffDelivered": False,
+            "pendingDelivery": None,
+        }
+        attach_terminal_failure_intents(
+            current,
+            FailureIntentSpec(
+                stop_reason="spawn_abandoned",
+                internal_reason="spawn_abandoned",
+                last_stage="spawn",
+                detail=detail,
+            ),
+        )
         _atomic_write_json(path, current)
         return current
 
 
 def reconcile_running_pipeline_receipt(path: Path, receipt: dict[str, Any]) -> dict[str, Any]:
     """Settle confirmed-dead ``running`` or stranded ``starting`` pipeline receipts under lock."""
+    from agents_remember.cli.role_pipeline_notifications import (  # noqa: PLC0415
+        FailureIntentSpec,
+        attach_terminal_failure_intents,
+    )
+
     status = receipt.get("status")
     if status == "starting":
         return _settle_stranded_starting(path, receipt)
@@ -809,15 +875,35 @@ def reconcile_running_pipeline_receipt(path: Path, receipt: dict[str, Any]) -> d
             if isinstance(stderr_log, str) and stderr_log
             else ""
         )
-        current["status"] = "failed"
-        current["stopReason"] = "process_exited_unexpectedly"
-        current["detail"] = (
+        detail = (
             "The guided curation pipeline process exited before publishing its final outcome."
             + log_note
             + _recovery_note_for_receipt(current)
         )
+        current["status"] = "failed"
+        current["stopReason"] = "process_exited_unexpectedly"
+        current["detail"] = detail
         current["updatedAt"] = now
         current["terminalObservedAt"] = now
+        current["pipelineOutcome"] = {
+            "status": "failed",
+            "stopReason": "process_exited_unexpectedly",
+            "detail": detail,
+            "computationOk": False,
+            "evidenceFlushed": False,
+            "innerSeatsArchived": not pipeline_inner_seat_ids(current),
+            "handoffDelivered": False,
+            "pendingDelivery": None,
+        }
+        attach_terminal_failure_intents(
+            current,
+            FailureIntentSpec(
+                stop_reason="process_exited_unexpectedly",
+                internal_reason="process_exited_unexpectedly",
+                last_stage="running",
+                detail=detail,
+            ),
+        )
         _atomic_write_json(path, current)
         return current
 

@@ -17,10 +17,11 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 import time
 import uuid
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -58,7 +59,12 @@ from .post_mqc_checkpoint import (
     verify_checkpoint_live_trees,
     write_post_mqc_checkpoint,
 )
-from .prompts import build_system_contract, compact_json, sanitize_prompt_value
+from .prompts import (
+    build_system_contract,
+    compact_json,
+    sanitize_prompt_text,
+    sanitize_prompt_value,
+)
 from .stage1_card_repair import (
     _read_card_pair_bytes,
     _sidecar_unresolved_targets,
@@ -281,9 +287,14 @@ def _build_scoped_knowledge_repair_prompt(
     if extra_problems:
         payload["mqc_problems"] = extra_problems
     clean = sanitize_prompt_value(payload, strip_roots=env.ctx.strip_roots)
-    refusal_line = (
-        f"\nPREVIOUS PATCH REFUSED: {prior_refusal}\nFix and return valid JSON.\n"
+    clean_refusal = (
+        sanitize_prompt_text(prior_refusal, strip_roots=env.ctx.strip_roots)
         if prior_refusal
+        else ""
+    )
+    refusal_line = (
+        f"\nPREVIOUS PATCH REFUSED: {clean_refusal}\nFix and return valid JSON.\n"
+        if clean_refusal
         else ""
     )
     return (
@@ -460,6 +471,140 @@ def _apply_and_commit_scoped_patch(
     return _commit_staged_incremental(env, staged_ctx, inc, origin, problems)
 
 
+_SHAPE_WHERE_RE = re.compile(r"^(?:upsert_)?(entries|history)\[(\d+)\](.*)$")
+_GOT_SUFFIX_RE = re.compile(r"\s*\(got\s+[A-Za-z0-9_]+=.*\)$")
+
+_FIELD_SHAPE_GUIDANCE: tuple[tuple[str, str, str], ...] = (
+    (
+        "'target' is a list",
+        "target",
+        "'target' must be a JSON array, even for a single target. "
+        'Example: "target": [{"path": "relative/file.py", "locator": {"kind": "file"}}]. '
+        "Preserve the authorized path and locator.",
+    ),
+    (
+        "'evidence' is text or a list of text",
+        "evidence",
+        "'evidence' must be a JSON string or a JSON array of strings.",
+    ),
+    (
+        "'ref' is an object",
+        "ref",
+        "'ref' must be a JSON object naming one row, invariant, or record reference.",
+    ),
+    (
+        "'because' is a list",
+        "because",
+        "'because' must be a JSON array of decision IDs or requirement objects "
+        '(for example ["DEC-..."]), never a bare string.',
+    ),
+    (
+        "'considered' is a list",
+        "considered",
+        "'considered' must be a JSON array of non-blank family ID strings.",
+    ),
+    (
+        "'proofs' is a list",
+        "proofs",
+        '\'proofs\' must be a JSON array of proof objects ({"test": ..., "facet": ...}).',
+    ),
+    (
+        "'repoint' is a list",
+        "repoint",
+        '\'repoint\' must be a JSON array of repoint objects ({"link": ..., "path": ..., "locator": ...}).',
+    ),
+    (
+        "'deferralIds' is a non-empty list",
+        "deferralIds",
+        "'deferralIds' must be a non-empty JSON array of deferral ID strings (\"DFR-...\").",
+    ),
+    (
+        "replace_evidence is a boolean",
+        "replace_evidence",
+        "'replace_evidence' must be a JSON boolean (true or false).",
+    ),
+)
+
+
+_JSON_TYPE_KINDS: tuple[tuple[type | tuple[type, ...], str], ...] = (
+    (bool, "boolean"),
+    ((int, float), "number"),
+    (str, "string"),
+    (Mapping, "object"),
+    (list, "array"),
+)
+
+
+def _json_value_kind(value: Any) -> str | None:
+    if value is None:
+        return "null"
+    for typ, label in _JSON_TYPE_KINDS:
+        if isinstance(value, typ):
+            return label
+    return None
+
+
+def _lookup_submitted_item(
+    patch: Mapping[str, Any] | None,
+    raw_where: str,
+) -> tuple[str, Mapping[str, Any] | None]:
+    match = _SHAPE_WHERE_RE.match(raw_where)
+    if not match:
+        return raw_where, None
+    section, index_text, suffix = match.group(1), match.group(2), match.group(3)
+    display_where = f"upsert_{section}[{index_text}]{suffix}"
+    if not isinstance(patch, Mapping):
+        return display_where, None
+    items = [item for item in (patch.get(f"upsert_{section}") or ()) if isinstance(item, Mapping)]
+    idx = int(index_text) - 1
+    item = items[idx] if 0 <= idx < len(items) else None
+    if item is not None and "(" not in display_where:
+        ident = str(item.get("id") or item.get("subject") or "").strip()
+        if ident:
+            display_where = f"upsert_{section}[{index_text}] ({ident}){suffix}"
+    return display_where, item
+
+
+def _format_one_scoped_record_error(
+    error: Mapping[str, Any],
+    patch: Mapping[str, Any] | None,
+) -> str:
+    raw_where = str(error.get("where") or "").strip()
+    message = str(error.get("message") or "").strip()
+    display_where, item = _lookup_submitted_item(patch, raw_where)
+    subject = str(error.get("subject") or "").strip()
+    if display_where and subject and "(" not in display_where:
+        display_where = f"{display_where} ({subject})"
+    for prefix, field, guidance in _FIELD_SHAPE_GUIDANCE:
+        if message.startswith(prefix):
+            observed = _json_value_kind(item[field]) if item is not None and field in item else None
+            if observed is None:
+                obs_clause = ""
+            elif observed == "null":
+                obs_clause = " Received null."
+            else:
+                article = "an" if observed in {"object", "array"} else "a"
+                obs_clause = f" Received {article} {observed}."
+            body = f"{guidance}{obs_clause}"
+            return f"{display_where}: {body}" if display_where else body
+    cleaned = _GOT_SUFFIX_RE.sub("", message).replace(" | ", " or ").strip()
+    if display_where and not cleaned.startswith(display_where):
+        return f"{display_where}: {cleaned}" if cleaned else display_where
+    return cleaned
+
+
+def _format_scoped_record_errors(
+    errors: Sequence[Mapping[str, Any]],
+    patch: Mapping[str, Any] | None,
+    *,
+    strip_roots: Sequence[str] = (),
+) -> str:
+    parts = [
+        rendered for err in errors if (rendered := _format_one_scoped_record_error(err, patch))
+    ]
+    return sanitize_prompt_text("; ".join(parts), strip_roots=strip_roots)
+
+
 def _check_scoped_record_errors(patch: Mapping[str, Any]) -> list[dict[str, str]]:
     errors = _check_patch_record_keys(patch)
     bad_kinds = [
@@ -521,7 +666,9 @@ def _run_scoped_knowledge_patch(
     key_errors = _check_scoped_record_errors(call.parsed_json)
     if key_errors:
         env.ctx.client.telemetry.item_reasks += 1
-        err_msg = "; ".join(str(e.get("message") or "") for e in key_errors)
+        err_msg = _format_scoped_record_errors(
+            key_errors, call.parsed_json, strip_roots=env.ctx.strip_roots
+        )
         call = _call_confined_scoped_patch(
             env,
             phase="stage3_review_repair_knowledge_reask",
@@ -531,9 +678,12 @@ def _run_scoped_knowledge_patch(
         )
         key_errors = _check_scoped_record_errors(call.parsed_json)
         if key_errors:
+            final_err = _format_scoped_record_errors(
+                key_errors, call.parsed_json, strip_roots=env.ctx.strip_roots
+            )
             raise HarnessAbort(
                 StopReason.REPAIR_EXHAUSTED,
-                f"scoped repair patch schema invalid after reask: {key_errors}",
+                f"scoped repair patch schema invalid after reask: {final_err}",
             )
     origin = CallOrigin(
         call.call_id, "stage3_review_repair_knowledge", call.prompt_sha256, call.reasoning_text

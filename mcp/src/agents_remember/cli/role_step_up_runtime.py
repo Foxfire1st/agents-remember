@@ -24,9 +24,13 @@ from agents_remember.cli.role_handover_artifacts import (
 )
 from agents_remember.cli.role_instructions import launch_choice_metadata
 from agents_remember.cli.role_launch_receipts import _read_receipt, _receipt_path
+from agents_remember.cli.role_pipeline_seat import is_guided_pipeline_receipt
 from agents_remember.cli.role_step_up import LAUNCH_FIELDS, select_step_up
 from agents_remember.cli.role_step_up_decisions import recorded_step_up
-from agents_remember.kernel._agentic_settings_core import STEP_UP_COUNTED_ROLES
+from agents_remember.kernel._agentic_settings_core import (
+    CURATOR_PIPELINE_HARNESS,
+    STEP_UP_COUNTED_ROLES,
+)
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.models.role_identity import TASKLESS_ROLES
 from agents_remember.models.role_launcher import RoleDispatchRequest, RoleSelection
@@ -47,11 +51,11 @@ def selected_defaults(
     defaults: dict[str, Any],
     reason: str | None,
 ) -> dict[str, Any]:
-    selection = RoleSelection.model_validate(selection_binding(context))
     prior = None
     receipt = None
     document = context.effective_task.document if context.effective_task else None
     if context.effective_task is not None and context.role not in TASKLESS_ROLES:
+        selection = RoleSelection.model_validate(selection_binding(context))
         receipt = _read_receipt(_receipt_path(config, selection))
         prior = receipt.get("stepUp") if receipt else None
         prior = prior or recorded_step_up(document, context.role)
@@ -115,6 +119,18 @@ def step_up_request(
     holder = current.get("agentId")
     if not isinstance(holder, str):
         return request
+    if is_guided_pipeline_receipt(current):
+        status = str(current.get("status") or "")
+        if status in {"starting", "running"}:
+            # Never implicitly interrupt an active pipeline seat without explicit replacement args.
+            if request.replaces_agent_id != holder:
+                return request
+            return request.model_copy(
+                update={
+                    "replaces_agent_id": holder,
+                    "replaces_interrupt_turn": request.replaces_interrupt_turn,
+                }
+            )
     return request.model_copy(
         update={
             "replaces_agent_id": request.replaces_agent_id or holder,
@@ -132,6 +148,28 @@ def bind_step_up_predecessor(prepared: dict[str, Any], current: dict[str, Any]) 
         # Receipt loss may leave only an older base receipt in history. It is not
         # the predecessor of the durable later step-up destination.
         return
+    if is_guided_pipeline_receipt(current):
+        spec = current.get("pipelineLaunchSpec") or {}
+        choices = current.get("choices") or {}
+        profile = current.get("pipelineProfile") or spec.get("profileName")
+        observed_model = (choices.get("model") or {}).get("observedValue") or spec.get(
+            "profileModel"
+        )
+        observed_effort = (choices.get("effort") or {}).get("observedValue") or spec.get(
+            "profileEffort"
+        )
+        step["from"] = {
+            "agent": CURATOR_PIPELINE_HARNESS,
+            "model": profile,
+            "effort": observed_effort,
+            "serviceTier": None,
+            "mode": None,
+            "featureValues": {},
+            "notes": launch_choice_metadata(choices).get("notes"),
+            **({"observedModel": observed_model} if observed_model else {}),
+            **({"profileKind": spec.get("profileKind")} if spec.get("profileKind") else {}),
+        }
+        return
     applied = current.get("agent") or {}
     options = current.get("sessionOptions") or {}
     step["from"] = {
@@ -145,14 +183,18 @@ def bind_step_up_predecessor(prepared: dict[str, Any], current: dict[str, Any]) 
 
 def successor_prompt(start: _PreparedRoleStart, prompt: str) -> str:
     prepared = start.role_handover.handover
-    if start.replaces_agent_id and isinstance(prepared.get("predecessorReports"), dict):
-        earlier = prepared["predecessorReports"].get("report") or {}
+    predecessor_reports = prepared.get("predecessorReports")
+    replaced_id = start.replaces_agent_id or (
+        predecessor_reports.get("agentId") if isinstance(predecessor_reports, dict) else None
+    )
+    if replaced_id and isinstance(predecessor_reports, dict):
+        earlier = predecessor_reports.get("report") or {}
         paths = (
             f"its earlier report paths are {earlier.get('path')} (canonical {earlier.get('canonicalPath')}). "
             if earlier.get("path")
-            else f"its earlier request id is {prepared['predecessorReports'].get('requestId')}. "
+            else f"its earlier request id is {predecessor_reports.get('requestId')}. "
         )
-        prompt = f"{prompt}\nSuccessor start: this seat replaces agent {start.replaces_agent_id}; {paths}Take over from what is written there."
+        prompt = f"{prompt}\nSuccessor start: this seat replaces agent {replaced_id}; {paths}Take over from what is written there."
     step = start.role_handover.session_options.get("stepUp")
     if step:
         state = (
