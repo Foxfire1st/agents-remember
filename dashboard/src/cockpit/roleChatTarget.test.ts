@@ -63,6 +63,31 @@ describe('a bell row as the chat request', () => {
         execution: { kind: 'paseo-agent', agentId: 'agent-rejected' },
       }),
     ).toBeNull();
+    // An opened guided-pipeline observer seat routes to its live Paseo tab; held/headless stay null.
+    expect(
+      chatFrameTarget(null, {
+        status: 'running',
+        executionKind: 'guided-curation-pipeline',
+        hostAgentExists: true,
+        execution: { kind: 'paseo-agent', agentId: 'curator-obs-1', workspaceId: 'ws-leaf-1' },
+      }),
+    ).toEqual({ agentId: 'curator-obs-1', workspaceId: 'ws-leaf-1' });
+    expect(
+      chatFrameTarget(null, {
+        status: 'held',
+        executionKind: 'guided-curation-pipeline',
+        hostAgentExists: true,
+        execution: { kind: 'paseo-agent', agentId: 'curator-held-1', workspaceId: 'ws-leaf-1' },
+      }),
+    ).toBeNull();
+    expect(
+      chatFrameTarget(null, {
+        status: 'running',
+        executionKind: 'guided-curation-pipeline',
+        hostAgentExists: false,
+        execution: { kind: 'guided-curation-pipeline', agentId: 'curator-headless-1' },
+      }),
+    ).toBeNull();
   });
 
   it('scopes the frame to the seat the row named, whose document the launcher cannot hold', () => {

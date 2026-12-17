@@ -124,6 +124,7 @@ function fakeHost() {
   type Rpc = (input: unknown, context: unknown) => unknown;
   const hooks = new Map<string, Hook[]>();
   const rpcs = new Map<string, Rpc>();
+  const providers: Array<{ readonly id: string; readonly label: string; readonly requiresConfiguration?: boolean; readonly command?: readonly string[] }> = [];
   const server = {
     addHook(name: string, handler: Hook) {
       const kept = hooks.get(name) ?? [];
@@ -137,8 +138,8 @@ function fakeHost() {
     registerSettings() {
       throw new Error("this test registers no settings");
     },
-    registerProvider() {
-      throw new Error("this test registers no provider");
+    registerProvider(provider: { readonly id: string; readonly label: string; readonly requiresConfiguration?: boolean; readonly command?: readonly string[] }) {
+      providers.push(provider);
     },
     registerUsageSource() {
       throw new Error("this test registers no usage source");
@@ -146,6 +147,7 @@ function fakeHost() {
   } as unknown as PluginServerContext;
   return {
     server,
+    providers,
     hookNames: (): string[] => [...hooks.keys()],
     /** Every handler of one lifecycle event, as the host would run it. */
     async fire(kind: string, paseo: FakePaseo["paseo"]): Promise<void> {
@@ -455,5 +457,38 @@ test("L184-R1-F08: a list reply answers only the reconciliation its snapshot beg
         cleanup();
       }
     });
+  });
+});
+
+test("contribute registers ar-curator-observer with zero-config shape and hooks even when host activity init fails", async () => {
+  await withHome(async () => {
+    const host = fakeHost();
+    const cleanup = contribute(host.server);
+    try {
+      const registered = host.providers.find((provider) => provider.id === "ar-curator-observer");
+      assert.ok(registered !== undefined, "ar-curator-observer provider is registered");
+      assert.equal(registered.requiresConfiguration, false);
+      assert.equal(registered.command, undefined);
+      assert.ok(host.hookNames().includes("agent.open.before"));
+      assert.ok(host.hookNames().includes("agent.create.after"));
+    } finally {
+      cleanup();
+    }
+  });
+  await withHome(async (home) => {
+    // Force host-activity init to fail (subscription remains undefined) while embed list still loads.
+    mkdirSync(join(home, "agents-remember", "host-activity.json"), { recursive: true });
+    const host = fakeHost();
+    const cleanup = contribute(host.server);
+    try {
+      const registered = host.providers.find((provider) => provider.id === "ar-curator-observer");
+      assert.ok(registered !== undefined, "ar-curator-observer registered even when subscription init fails");
+      assert.ok(
+        host.hookNames().includes("agent.create.after"),
+        "attach hooks remain registered for curator observer independent of host activity subscription",
+      );
+    } finally {
+      cleanup();
+    }
   });
 });

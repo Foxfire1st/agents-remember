@@ -244,6 +244,17 @@ def _stop_pipeline_for_retire(
             f"Inner Cloud seats remain owed archival ({owed_desc}). "
             "Retry the identical retirement to reconcile the receipt.",
         )
+    from agents_remember.cli.role_pipeline_chat import (  # noqa: PLC0415
+        settle_outer_observer_seat,
+    )
+
+    outer_owed = settle_outer_observer_seat(config, seat.path, receipt)
+    if outer_owed is not None:
+        return seat.answer(
+            False,
+            "host-unreachable",
+            f"{outer_owed} Retry the identical retirement to reconcile the receipt.",
+        )
     return None
 
 

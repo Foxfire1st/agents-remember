@@ -422,6 +422,77 @@ test("closing a seat preserves the parent lines owed to it and about it", async 
   for (const scenario of cases) await t.test(scenario.name, () => assertParentLine(scenario));
 });
 
+test("ar-curator-observer turns produce zero send-back nudges and zero parent-line wakes", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const home = mkdtempSync(join(tmpdir(), "ar-l101-turn-events-"));
+  const previous = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  mkdirSync(join(home, "agents-remember"));
+  writeFileSync(
+    join(home, "agents-remember", "role-agents.json"),
+    JSON.stringify({ agents: { observer: { ...facts, role: "curator" }, parent } }),
+  );
+  const handlers = new Map<string, (event: unknown, context: unknown) => Promise<void> | void>();
+  const server = {
+    addHook(name: string, handler: (event: unknown, context: unknown) => Promise<void> | void) {
+      handlers.set(name, handler);
+      return () => {};
+    },
+  } as unknown as Pick<PluginLifecycleRegistration, "addHook">;
+  const sent: { id: string; text: string }[] = [];
+  const context = {
+    paseo: {
+      agents: {
+        ref: (id: string) => ({
+          async send(text: string) {
+            sent.push({ id, text });
+          },
+          timeline: {
+            async refetch() {
+              return refetchReply(id, [{ item: { type: "assistant_message", text: "status" }, turnId: "turn-1" }]);
+            },
+          },
+        }),
+        list: async () => ({
+          entries: ["observer", "parent"].map((id) => ({
+            agent: { id, labels: {}, activeTurn: null, pendingPermissions: [], status: "idle" },
+          })),
+          pageInfo: { hasMore: false, nextCursor: null },
+        }),
+      },
+    },
+  };
+  const cleanup = registerParentWakeEvents(server, { home });
+  try {
+    const observerAgent = {
+      id: "observer",
+      workspaceId: null,
+      parentAgentId: "parent",
+      provider: "ar-curator-observer",
+      cwd: home,
+      title: "Curator · leaf",
+    };
+    await handlers.get("agent.turn.before")!({ agent: observerAgent, turnId: "turn-1" }, context);
+    await handlers.get("agent.turn.after")!(
+      { agent: observerAgent, turnId: "turn-1", outcome: { kind: "completed" } },
+      context,
+    );
+    await handlers.get("agent.turn.after")!(
+      { agent: observerAgent, turnId: "turn-2", outcome: { kind: "failed", error: "status-reply" } },
+      context,
+    );
+    await settle();
+    t.mock.timers.tick(120_000);
+    await settle();
+    assert.deepEqual(sent, [], "observer turns emit neither self-nudge nor parent turn-ended wake");
+  } finally {
+    cleanup();
+    if (previous === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 const reopenedRegistry = process.env.AR_TEST_REOPENED_ROLE_REGISTRY;
 if (reopenedRegistry !== undefined) {
   test("a reopened child from the product registry sends its parent line", async () => {

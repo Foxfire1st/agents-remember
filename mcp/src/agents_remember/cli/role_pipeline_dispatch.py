@@ -446,6 +446,14 @@ def _build_initial_pipeline_receipt(
     now = _now_iso()
     contract_path = contract.contract_path.resolve()
     observed_effort = pipeline_profile_observed_effort(profile)
+    from agents_remember.cli.paseo_launch import (  # noqa: PLC0415
+        agent_labels,
+        agent_title,
+        workspace_call,
+        workspace_placement,
+    )
+
+    folder_str = contract.worktree_group.resolve().as_posix()
     launch_spec: dict[str, Any] = {
         "profileName": profile_name,
         "profileKind": profile.kind,
@@ -456,12 +464,15 @@ def _build_initial_pipeline_receipt(
         **({"profileEffort": observed_effort} if observed_effort is not None else {}),
         "configPath": config.config_path.resolve().as_posix(),
         "contractPath": contract_path.as_posix(),
-        "worktreeGroup": contract.worktree_group.resolve().as_posix(),
+        "worktreeGroup": folder_str,
         "coordinationRoot": config.coordination_root.resolve().as_posix(),
         "repoId": contract.repo_name,
         "leafId": context.effective_task.document.id,
         "reportPath": report_path.as_posix(),
         "scratchRoot": scratch_root.as_posix(),
+        "observerWorkspace": workspace_call(workspace_placement(context, folder_str)),
+        "observerTitle": agent_title(context),
+        "observerLabels": agent_labels(context, request.request_id),
     }
     return {
         "schema": "ar-role-execution/v1",
@@ -765,6 +776,29 @@ def _apply_step_up_warning(receipt: dict[str, Any], effective: EffectiveCuratorD
         receipt["warning"] = step_warning.strip()
 
 
+def _attach_direct_pipeline_observer(
+    config: McpRuntimeConfig,
+    receipt_path: Path,
+    receipt: dict[str, Any],
+    intake_mode: str,
+) -> dict[str, Any]:
+    from agents_remember.cli.role_pipeline_chat import (  # noqa: PLC0415
+        ObserverAttachError,
+        commit_observer_attachment_to_receipt,
+        ensure_pipeline_observer,
+    )
+    from agents_remember.cli.role_pipeline_notifications import (  # noqa: PLC0415
+        commit_and_notify_spawn_failure,
+    )
+
+    try:
+        observer = ensure_pipeline_observer(config, receipt_path, receipt, intake_mode=intake_mode)
+        return commit_observer_attachment_to_receipt(config, receipt_path, receipt, observer)
+    except ObserverAttachError as error:
+        commit_and_notify_spawn_failure(config, receipt_path, receipt, detail=str(error))
+        raise HTTPException(status_code=502, detail=str(error)) from error
+
+
 def start_pipeline_curator_execution(
     config: McpRuntimeConfig,
     context: RoleLaunchContext,
@@ -838,6 +872,7 @@ def start_pipeline_curator_execution(
             detail="Another launch of this AR role selection started at the same moment.",
         )
     publish_receipt_role_agent(config, receipt)
+    receipt = _attach_direct_pipeline_observer(config, start_ctx.path, receipt, intake_mode)
     _launch_direct_pipeline_seat(
         start_ctx.path,
         receipt,
@@ -923,6 +958,16 @@ def _verify_pipeline_replacement_clear(
                 f"Cannot replace guided-pipeline Curator {holder} while inner Cloud seats remain "
                 f"owed archival ({owed_ids})."
             ),
+        )
+    from agents_remember.cli.role_pipeline_chat import (  # noqa: PLC0415
+        settle_outer_observer_seat,
+    )
+
+    outer_owed = settle_outer_observer_seat(config, path, current)
+    if outer_owed is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot replace guided-pipeline Curator {holder}: {outer_owed}",
         )
     memory_root_raw = (current.get("workspace") or {}).get("memoryRoot")
     if isinstance(memory_root_raw, str) and memory_root_raw:

@@ -1,5 +1,6 @@
 import type { PluginHandlerContext, PluginHookContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { createAcpProviderSet, type AcpProviderSet } from "./server/acp_providers";
+import { createCuratorObserverProvider, type ObserverTimelineClient } from "./server/curator_provider";
 import { readEmbedList } from "./server/embed";
 import { HOST_ACTIVITY_HOOKS, createHostActivityPublisher, registerHostActivityEvents } from "./server/host_activity";
 import { readRoleAgents } from "./server/role_agents";
@@ -62,6 +63,9 @@ export default function contribute(server: PluginServerContext) {
    * rather than beginning a fresh one of its own.
    */
   let pendingReconcile: number | undefined;
+  const curatorObserver = createCuratorObserverProvider();
+  server.registerProvider(curatorObserver.registration);
+
   /**
    * L184-R1-F11: the one subscription, taken from whichever host API arrives
    * first — a lifecycle hook or the snapshot RPC. Idempotent, so a boot that
@@ -69,7 +73,9 @@ export default function contribute(server: PluginServerContext) {
    * releases its handle, and the next hook or RPC tries again.
    */
   const attach = (paseo: PluginHandlerContext["paseo"] | undefined): Promise<boolean> => {
-    if (stopped || subscription === undefined || paseo === undefined) return Promise.resolve(false);
+    if (stopped || paseo === undefined) return Promise.resolve(false);
+    curatorObserver.attachPaseo(paseo as unknown as ObserverTimelineClient);
+    if (subscription === undefined) return Promise.resolve(false);
     return subscription.attach(paseo);
   };
   try {
@@ -117,12 +123,22 @@ export default function contribute(server: PluginServerContext) {
   // RPC that may never come. Every agent lifecycle hook hands the same `PaseoApi`,
   // so a create, a permission or an archive is as good a first hook as a turn; the
   // attach is idempotent, so a boot that reaches several of them holds one.
-  if (subscription !== undefined) {
-    for (const kind of ATTACH_HOOKS) {
-      server.addHook(kind, async (_event: unknown, context: PluginHookContext | undefined) => {
-        void attach(context?.paseo);
-      });
+  server.addHook("agent.open.before", async (_payload, context) => {
+    if (!stopped && context?.paseo !== undefined) {
+      curatorObserver.attachPaseo(context.paseo as unknown as ObserverTimelineClient);
     }
+  });
+  for (const kind of ATTACH_HOOKS) {
+    server.addHook(kind, async (event: unknown, context: PluginHookContext | undefined) => {
+      void attach(context?.paseo);
+      const agentId = (event as { agent?: { id?: unknown } } | null | undefined)?.agent?.id;
+      if (typeof agentId === "string" && agentId !== "") {
+        curatorObserver.notifyAgentAttached(
+          agentId,
+          context?.paseo as unknown as ObserverTimelineClient | undefined,
+        );
+      }
+    });
   }
 
   server.handle(arHostActivitySnapshot, async (_input, context) => {
@@ -132,6 +148,7 @@ export default function contribute(server: PluginServerContext) {
     // Rule 3's first step: subscribe before answering, so the list the bridge
     // reads next is ordered against a subscription that already exists.
     const ready = await subscription.attach(context.paseo);
+    curatorObserver.attachPaseo(context.paseo as unknown as ObserverTimelineClient);
     // L184-R1-F08: the list the bridge is about to read answers this
     // reconciliation, so it is begun here and the gap's decisions lose to it.
     // Its number goes back in this answer, which is where the reply's own
@@ -185,6 +202,11 @@ export default function contribute(server: PluginServerContext) {
 
   return () => {
     stopped = true;
+    try {
+      curatorObserver.stop();
+    } catch (error) {
+      console.error("agents-remember curator observer cleanup failed", error);
+    }
     try {
       stopTurnEnds();
     } catch (error) {

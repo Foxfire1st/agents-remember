@@ -405,7 +405,21 @@ def _record_intent_outcome(
         latest["updatedAt"] = intent["updatedAt"]
         sync_receipt_delivery_summary(latest)
         _write_receipt(receipt_path, latest)
-        return latest
+        recorded = dict(latest)
+        intent_copy = dict(intent)
+    from agents_remember.cli.role_pipeline_chat import (  # noqa: PLC0415
+        emit_journal_event_for_receipt,
+    )
+
+    emit_journal_event_for_receipt(
+        recorded,
+        "delivery_updated",
+        recipientRole=str(intent_copy.get("recipientRole") or ""),
+        purpose=str(intent_copy.get("purpose") or ""),
+        deliveryState=update.state,
+        detail=update.detail,
+    )
+    return recorded
 
 
 def _resolve_recipient_for_intent(

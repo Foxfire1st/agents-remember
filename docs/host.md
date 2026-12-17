@@ -14,7 +14,11 @@ The tool server and the dashboard start without it.
 `orchestration.curatorPipeline` runs model calls on a seat of a harness (reusing one seat across
 the leaf with proactive rotation before compaction by default, or starting one seat per call when
 `reuseSession` is `false`) and archives the seat when done, so the curated pipeline runs on the
-subscription that the harness already uses. [The settings
+subscription that the harness already uses. When the host is reachable, an opened
+`curator-pipeline` seat also attaches a foreground `Curator · <leaf>` chat tab through the AR
+plugin's internal `ar-curator-observer` provider (`@getpaseo/plugin/server/provider` v1, pinned to
+Paseo `0.17.4`), streaming append-only progress rows from the AR state-root journal while keeping
+the composer pure read-only. [The settings
 reference](reference/settings-json.md#orchestrationcuratorpipeline) describes the profile.
 
 One installation has one host: one installed copy, one home folder and one listen address.

@@ -46,7 +46,7 @@ from .card_editor import (
     requires_targeted_edits,
     resolve_confined_card_path,
 )
-from .config import MODEL_STOP_WORDS, HarnessAbort, PipelineConfig, StopReason
+from .config import MODEL_STOP_WORDS, HarnessAbort, PipelineConfig, StopReason, emit_pipeline_event
 from .lease import TerminationRequested
 from .orchestrator import CurationRunResult, OutputPaths, _finalize_repair_run, _FinalizeState
 from .post_mqc_checkpoint import (
@@ -742,7 +742,17 @@ def _assert_post_repair_integrity(env: _RepairEnv) -> None:
         "reportCount": reports,
         "newReportCount": new_report_count,
     }
-    if not (integrity.get("ok") and refusals == 0 and new_report_count == 0):
+    passed = bool(integrity.get("ok") and refusals == 0 and new_report_count == 0)
+    emit_pipeline_event(
+        getattr(env.cfg, "event_sink", None),
+        "gate_checked",
+        gate="knowledge_integrity_check",
+        ok=passed,
+        refusalCount=refusals,
+        reportCount=reports,
+        newReportCount=new_report_count,
+    )
+    if not passed:
         raise HarnessAbort(
             StopReason.MQC_REPAIR_EXHAUSTED,
             f"post-repair knowledge_integrity_check failed "
@@ -751,12 +761,27 @@ def _assert_post_repair_integrity(env: _RepairEnv) -> None:
 
 
 def _renew_mqc_coherence_and_integrity(env: _RepairEnv) -> None:
+    _emit_repair(env, "stage_started", stage="repair_renewal")
     _ensure_post_repair_mqc(env)
     _run_coherence(env.ctx, attempt_round=env.verdict.repair_round)
     _assert_post_repair_integrity(env)
+    _emit_repair(env, "stage_completed", stage="repair_renewal", ok=True)
+
+
+def _emit_repair(env: _RepairEnv, kind: str, **fields: Any) -> None:
+    emit_pipeline_event(
+        getattr(env.cfg, "event_sink", None), kind, runId=env.result.run_id, **fields
+    )
 
 
 def _execute_scoped_repair(env: _RepairEnv) -> None:
+    _emit_repair(
+        env,
+        "round_started",
+        round=env.verdict.repair_round,
+        findings=list(env.verdict.remaining_finding_ids),
+    )
+    _emit_repair(env, "stage_started", stage="repair_edits")
     edited_cards = _run_scoped_card_repairs(env)
     knowledge_problems: list[Any] = []
     if env.scope.needs_knowledge_repair and env.scope.allowed_record_ids:
@@ -788,6 +813,7 @@ def _execute_scoped_repair(env: _RepairEnv) -> None:
             "refusing to re-submit an unchanged candidate",
         )
 
+    _emit_repair(env, "stage_completed", stage="repair_edits", ok=True)
     _renew_mqc_coherence_and_integrity(env)
 
     post_renew_off_target = verify_memory_diff_confinement(
@@ -1010,6 +1036,7 @@ def run_scoped_review_repair(
         backend=model_backend,
         system_prompt=build_system_contract(),
         strip_roots=(str(cfg.code_root), str(cfg.memory_root), str(cfg.out_dir)),
+        event_sink=getattr(cfg, "event_sink", None),
     )
     phases: dict[str, Any] = {}
     draft, provenance, prior_call_ids = HandoffDraft(), ProvenanceLedger(), set[str]()

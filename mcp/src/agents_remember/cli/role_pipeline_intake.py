@@ -628,10 +628,11 @@ def _spawn_opened_pipeline(
             latest["pipelineProcess"] = identity
             latest["status"] = "running"
             latest["heldSeat"] = False
-            latest["execution"] = {
-                "kind": GUIDED_PIPELINE_EXECUTION_KIND,
-                "agentId": str(latest.get("agentId") or batch.agent_id),
-            }
+            if latest.get("hostAgentExists") is not True:
+                latest["execution"] = {
+                    "kind": GUIDED_PIPELINE_EXECUTION_KIND,
+                    "agentId": str(latest.get("agentId") or batch.agent_id),
+                }
             latest["openedHeldAt"] = now
             latest["updatedAt"] = now
             latest["detail"] = (
@@ -694,13 +695,53 @@ def open_held_pipeline_seat(batch: Any) -> dict[str, Any]:
         current["updatedAt"] = now_starting
         _write_receipt(batch.path, current)
         publish_receipt_role_agent(batch.config, current)
+        starting_snapshot = dict(current)
+    from agents_remember.cli.role_pipeline_chat import (  # noqa: PLC0415
+        ObserverAttachError,
+        commit_observer_attachment_to_receipt,
+        emit_journal_event_for_receipt,
+        ensure_pipeline_observer,
+    )
+
+    try:
+        observer = ensure_pipeline_observer(
+            batch.config, batch.path, starting_snapshot, intake_mode=INTAKE_REVIEWER_CHECKED
+        )
+        attached_receipt = commit_observer_attachment_to_receipt(
+            batch.config, batch.path, starting_snapshot, observer
+        )
+    except ObserverAttachError as error:
+        with open_held_store(batch.ref) as transaction:
+            rec = transaction.receipt
+            if rec.get("status") == "starting" and rec.get("pipelineProcess") is None:
+                rec["status"] = "held"
+                rec.pop("startingAt", None)
+                rec["updatedAt"] = _now_iso()
+                _write_receipt(batch.path, rec)
+                publish_receipt_role_agent(batch.config, rec)
+        _release_claim(batch.ref, batch.claim)
+        return {"outcome": "open-failed", "detail": str(error)}
+    ev_round = int(getattr(evidence, "round_number", 1) or 1)
+    emit_journal_event_for_receipt(
+        attached_receipt,
+        "message_received",
+        senderRole="reviewer",
+        senderAgentId=str(getattr(evidence, "reviewer_agent_id", "") or ""),
+        verdict="code-pass",
+        reviewRound=ev_round,
+        detail=f"Reviewer code PASS round {ev_round} verified; starting curation.",
+    )
     spawn_error = _spawn_opened_pipeline(batch, _write_receipt, _leaf_is_closing)
     if spawn_error is not None:
         _release_claim(batch.ref, batch.claim)
         return spawn_error
     _stage_batch_ends(batch, messages, DELIVERED_AS_TRIGGER)
     removed = _remove_ids(batch.ref, {row["id"] for row in messages}, batch.claim)
-    agent_id = str(batch.receipt.get("agentId") or batch.agent_id)
+    agent_id = str(attached_receipt.get("agentId") or batch.agent_id)
+    opened_exec = attached_receipt.get("execution") or {
+        "kind": GUIDED_PIPELINE_EXECUTION_KIND,
+        "agentId": agent_id,
+    }
     return {
         "outcome": "opened",
         "detail": (
@@ -709,7 +750,7 @@ def open_held_pipeline_seat(batch: Any) -> dict[str, Any]:
         ),
         "ended": removed,
         "how": DELIVERED_AS_TRIGGER,
-        "execution": {"kind": GUIDED_PIPELINE_EXECUTION_KIND, "agentId": agent_id},
+        "execution": opened_exec,
         "applied": {},
     }
 

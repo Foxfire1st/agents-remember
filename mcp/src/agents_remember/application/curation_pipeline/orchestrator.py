@@ -22,7 +22,14 @@ from agents_remember.kernel.agentic_settings import load_agentic_settings
 from .ar_bridge import InProcessARBridge
 from .assembler import HandoffDraft, ProvenanceLedger, write_strict_handoff
 from .batching import BatchModelClient
-from .config import MODEL_STOP_WORDS, HarnessAbort, PipelineConfig, StopReason
+from .config import (
+    MODEL_STOP_WORDS,
+    HarnessAbort,
+    PipelineConfig,
+    PipelineEventSink,
+    StopReason,
+    emit_pipeline_event,
+)
 from .lease import TerminationRequested
 from .post_mqc_checkpoint import (
     CheckpointBuildInputs,
@@ -121,9 +128,19 @@ class _StageExecEnv:
     result: CurationRunResult
 
 
-def _execute_stages(env: _StageExecEnv) -> None:
-    s0 = _timed(
+def _timed_env(env: _StageExecEnv, name: str, action: Any) -> Any:
+    return _timed(
         env.phases,
+        name,
+        action,
+        sink=getattr(env.cfg, "event_sink", None),
+        run_id=env.result.run_id,
+    )
+
+
+def _execute_stages(env: _StageExecEnv) -> None:
+    s0 = _timed_env(
+        env,
         "stage0_prep",
         lambda: run_stage0(
             env.cfg,
@@ -134,22 +151,22 @@ def _execute_stages(env: _StageExecEnv) -> None:
     )
     env.result.leaf_id = s0.leaf_id
     env.client.shared_prefix = s0.shared_prefix
-    s1 = _timed(
-        env.phases,
+    s1 = _timed_env(
+        env,
         "stage1_cards",
         lambda: run_stage1(
             Stage1Inputs(env.cfg, s0, env.bridge, env.client, env.draft, env.provenance)
         ),
     )
-    s2 = _timed(
-        env.phases,
+    s2 = _timed_env(
+        env,
         "stage2_knowledge",
         lambda: run_stage2(
             Stage2Inputs(env.cfg, s0, s1.post_stage1_bundle, env.client, env.draft, env.provenance)
         ),
     )
-    s3 = _timed(
-        env.phases,
+    s3 = _timed_env(
+        env,
         "stage3_publish",
         lambda: run_stage3(
             Stage3Inputs(env.cfg, s0, s1, s2, env.bridge, env.client, env.draft, env.provenance)
@@ -240,6 +257,7 @@ def run_curation_pipeline(
         backend=model_backend,
         system_prompt=system_prompt,
         strip_roots=(str(cfg.code_root), str(cfg.memory_root), str(cfg.out_dir)),
+        event_sink=getattr(cfg, "event_sink", None),
     )
     draft = HandoffDraft()
     provenance = ProvenanceLedger()
@@ -257,6 +275,7 @@ def run_curation_pipeline(
     env = _StageExecEnv(
         cfg, bridge, model_backend, client, draft, provenance, system_prompt, phases, result
     )
+    emit_pipeline_event(getattr(cfg, "event_sink", None), "run_started", runId=run_id, round=1)
     try:
         _execute_stages(env)
     except HarnessAbort as abort:
@@ -350,6 +369,16 @@ def _finalize_repair_run(state: _FinalizeState, out: OutputPaths) -> None:
         state.result.phases["flushError"] = f"{type(exc).__name__}: {exc}"
     state.result.evidence_flushed = flush_ok
     _reconcile_finalize_status(state.result, owed_seats)
+    emit_pipeline_event(
+        getattr(state.cfg, "event_sink", None),
+        "round_finished",
+        runId=state.result.run_id,
+        ok=state.result.ok,
+        state=state.result.state,
+        stopReason=state.result.stop_reason,
+        counts=dict(state.result.counts),
+        detail=state.result.detail,
+    )
 
 
 def _finalize_run(env: _StageExecEnv, out: OutputPaths) -> None:
@@ -368,10 +397,33 @@ def _finalize_run(env: _StageExecEnv, out: OutputPaths) -> None:
     )
 
 
-def _timed(phases: dict[str, Any], name: str, action: Any) -> Any:
+def _timed(
+    phases: dict[str, Any],
+    name: str,
+    action: Any,
+    *,
+    sink: PipelineEventSink | None = None,
+    run_id: str = "",
+) -> Any:
+    emit_pipeline_event(sink, "stage_started", stage=name, runId=run_id)
     started = time.perf_counter()
-    value = action()
-    phases[name] = {"seconds": round(time.perf_counter() - started, 3)}
+    try:
+        value = action()
+    except BaseException as exc:
+        elapsed = round(time.perf_counter() - started, 3)
+        emit_pipeline_event(
+            sink,
+            "stage_completed",
+            stage=name,
+            runId=run_id,
+            ok=False,
+            seconds=elapsed,
+            detail=str(exc),
+        )
+        raise
+    elapsed = round(time.perf_counter() - started, 3)
+    phases[name] = {"seconds": elapsed}
+    emit_pipeline_event(sink, "stage_completed", stage=name, runId=run_id, ok=True, seconds=elapsed)
     return value
 
 

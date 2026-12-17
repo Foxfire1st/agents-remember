@@ -67,6 +67,7 @@ from agents_remember.worktrees.modules.quality.dagger_authority import HOST_REGI
 
 PASEO_AGENT_KIND = "paseo-agent"
 NATIVE_ANTIGRAVITY = "antigravity"
+CURATOR_OBSERVER_PROVIDER = "ar-curator-observer"
 NATIVE_ANTIGRAVITY_REPLAY_MISSING = REPLAY_AGENT_MISSING
 # Package and source inspection of pinned @getpaseo/server / @getpaseo/client 0.17.4 together
 # with cli/paseo_bridge.mjs (FIRST_MESSAGE_SUFFIX, sendFirstMessage, agentHasMessage) confirms
@@ -683,6 +684,15 @@ def native_antigravity_role_start_refusal() -> RolePreparationError:
         "native-antigravity-task-server-unavailable",
         "Paseo's native antigravity plug-in drops the per-seat agents-remember-task server.",
         "Choose antigravity-acp to start this role.",
+    )
+
+
+def curator_observer_role_start_refusal() -> RolePreparationError:
+    return RolePreparationError(
+        "curator-observer-role-start-refused",
+        "The internal ar-curator-observer Paseo provider is reserved for curator-pipeline seats "
+        "and cannot be started directly as a role harness.",
+        "Choose curator-pipeline (or a normal runnable harness) instead.",
     )
 
 

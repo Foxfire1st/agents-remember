@@ -368,7 +368,7 @@ class PaseoHost:
         return paseo_bridge.paseo_catalog_scope(config)
 
     def unoffered_role_providers(self) -> frozenset[str]:
-        return frozenset({paseo_launch.NATIVE_ANTIGRAVITY})
+        return frozenset({paseo_launch.NATIVE_ANTIGRAVITY, paseo_launch.CURATOR_OBSERVER_PROVIDER})
 
     def role_start_refusal(self) -> RolePreparationError:
         return paseo_launch.native_antigravity_role_start_refusal()

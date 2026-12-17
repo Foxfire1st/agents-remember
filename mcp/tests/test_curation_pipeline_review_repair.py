@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -40,12 +41,23 @@ from agents_remember.application.curation_pipeline.stage3_review_repair import (
     _kic_report_identities,
     run_scoped_review_repair,
 )
-from agents_remember.cli.paseo_launch import StartingAgent
+from agents_remember.cli.paseo_catalog import is_role_launch_provider_offered
+from agents_remember.cli.paseo_launch import (
+    CURATOR_OBSERVER_PROVIDER,
+    StartingAgent,
+    curator_observer_role_start_refusal,
+)
 from agents_remember.cli.role_message_delivery import _Refused
+from agents_remember.cli.role_pipeline_chat import (
+    PipelineJournalWriter,
+    pipeline_journal_path,
+    sanitize_journal_event,
+)
 from agents_remember.cli.role_pipeline_intake import (
     handle_pipeline_role_message,
     verdict_file_declares_pass,
 )
+from agents_remember.cli.role_registry_recovery import is_live_detached_pipeline_receipt
 from agents_remember.kernel.agentic_settings import CuratorProfileSettings
 from agents_remember.kernel.primitives import paseo_host_contract
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
@@ -463,57 +475,8 @@ class CurationPipelineReviewRepairTests(unittest.TestCase):
             with self.subTest(
                 "immutable verdict published only after lock; racing wake never overwrites"
             ):
-                write_mem_state(task_dir, make_review_state(mem_tree, actionable=True))
-                spawned: list[Path] = []
-
-                def _fake_spawn(
-                    rpath: Path,
-                    *,
-                    publish_identity: Any,
-                    repair_verdict_path: Path | None = None,
-                    **_kw: Any,
-                ) -> dict[str, Any]:
-                    pre = json.loads(rpath.read_text(encoding="utf-8"))
-                    self.assertEqual(
-                        (pre["status"], pre["expectedMemoryTree"]), ("starting", mem_tree)
-                    )
-                    assert repair_verdict_path is not None and repair_verdict_path.is_file()
-                    self.assertEqual(
-                        pre["repairVerdictSha256"],
-                        hashlib.sha256(repair_verdict_path.read_bytes()).hexdigest(),
-                    )
-                    identity = {"pid": 4242, "startTicks": 99, "bootId": "boot-1"}
-                    publish_identity(identity)
-                    spawned.append(repair_verdict_path)
-                    return identity
-
-                with patch(
-                    "agents_remember.cli.role_pipeline_repair.spawn_pipeline_execution",
-                    side_effect=_fake_spawn,
-                ):
-                    reply = handle_pipeline_role_message(
-                        config, call, rev_sender, cur_path, cur_receipt
-                    )
-                self.assertEqual(RoleMessageResponse.model_validate(reply).taken, "started")
-                first_verdict_path = spawned[0]
-                first_bytes = first_verdict_path.read_bytes()
-                running_rec = json.loads(cur_path.read_text(encoding="utf-8"))
-                ch = running_rec["choices"]
-                self.assertEqual(
-                    (ch["agent"]["observedValue"], ch["model"]["observedValue"]),
-                    ("curator-pipeline", cur_receipt["pipelineLaunchSpec"]["profileModel"]),
-                )
-                self.assertNotIn("observedValue", ch.get("effort", {}))
-                with self.assertRaises(_Refused):
-                    handle_pipeline_role_message(config, call, rev_sender, cur_path, running_rec)
-                self.assertEqual(first_verdict_path.read_bytes(), first_bytes)
-                recompleted = {**running_rec, "status": "completed"}
-                cur_path.write_text(json.dumps(recompleted), encoding="utf-8")
-                with self.assertRaises(_Refused) as err:
-                    handle_pipeline_role_message(config, call, rev_sender, cur_path, recompleted)
-                self.assertIn("replay refused", err.exception.detail)
-                self.assertEqual(
-                    len(list(first_verdict_path.parent.glob("repair_verdict-*.json"))), 1
+                self._assert_immutable_verdict_and_replay(
+                    (config, task_dir, cur_path, cur_receipt, mem_tree, call, rev_sender)
                 )
 
             with self.subTest(
@@ -539,6 +502,109 @@ class CurationPipelineReviewRepairTests(unittest.TestCase):
                 _assert_budget_and_extra_round(
                     self, (config, task_dir, cur_path, cur_receipt, mem_tree)
                 )
+
+            with self.subTest(
+                "observer provider isolation, state-root journal sanitization/torn-tail, and detached mutual exclusion"
+            ):
+                self._assert_observer_unit_invariants(root, cur_path)
+
+    def _assert_immutable_verdict_and_replay(self, world: tuple[Any, ...]) -> None:
+        config, task_dir, cur_path, cur_receipt, mem_tree, call, rev_sender = world
+        write_mem_state(task_dir, make_review_state(mem_tree, actionable=True))
+        spawned: list[Path] = []
+
+        def _fake_spawn(
+            rpath: Path,
+            *,
+            publish_identity: Any,
+            repair_verdict_path: Path | None = None,
+            **_kw: Any,
+        ) -> dict[str, Any]:
+            pre = json.loads(rpath.read_text(encoding="utf-8"))
+            self.assertEqual((pre["status"], pre["expectedMemoryTree"]), ("starting", mem_tree))
+            assert repair_verdict_path is not None and repair_verdict_path.is_file()
+            self.assertEqual(
+                pre["repairVerdictSha256"],
+                hashlib.sha256(repair_verdict_path.read_bytes()).hexdigest(),
+            )
+            identity = {"pid": 4242, "startTicks": 99, "bootId": "boot-1"}
+            publish_identity(identity)
+            spawned.append(repair_verdict_path)
+            return identity
+
+        with patch(
+            "agents_remember.cli.role_pipeline_repair.spawn_pipeline_execution",
+            side_effect=_fake_spawn,
+        ):
+            reply = handle_pipeline_role_message(config, call, rev_sender, cur_path, cur_receipt)
+        self.assertEqual(RoleMessageResponse.model_validate(reply).taken, "started")
+        first_verdict_path = spawned[0]
+        first_bytes = first_verdict_path.read_bytes()
+        running_rec = json.loads(cur_path.read_text(encoding="utf-8"))
+        ch = running_rec["choices"]
+        self.assertEqual(
+            (ch["agent"]["observedValue"], ch["model"]["observedValue"]),
+            ("curator-pipeline", cur_receipt["pipelineLaunchSpec"]["profileModel"]),
+        )
+        self.assertNotIn("observedValue", ch.get("effort", {}))
+        with self.assertRaises(_Refused):
+            handle_pipeline_role_message(config, call, rev_sender, cur_path, running_rec)
+        self.assertEqual(first_verdict_path.read_bytes(), first_bytes)
+        recompleted = {**running_rec, "status": "completed"}
+        cur_path.write_text(json.dumps(recompleted), encoding="utf-8")
+        with self.assertRaises(_Refused) as err:
+            handle_pipeline_role_message(config, call, rev_sender, cur_path, recompleted)
+        self.assertIn("replay refused", err.exception.detail)
+        self.assertEqual(len(list(first_verdict_path.parent.glob("repair_verdict-*.json"))), 1)
+
+    def _assert_observer_unit_invariants(self, root: Path, cur_path: Path) -> None:
+        self.assertFalse(is_role_launch_provider_offered(CURATOR_OBSERVER_PROVIDER))
+        refusal = curator_observer_role_start_refusal()
+        self.assertEqual(refusal.status, "curator-observer-role-start-refused")
+        self.assertNotIn("antigravity", str(refusal).lower())
+
+        clean = sanitize_journal_event(
+            {
+                "kind": "call_completed",
+                "callId": "call-0001",
+                "promptTokens": 42,
+                "prompt": "SECRET_PROMPT",
+                "apiKey": "sk-secret",
+                "raw_text": "SECRET_RAW",
+            }
+        )
+        self.assertEqual(
+            clean, {"kind": "call_completed", "callId": "call-0001", "promptTokens": 42}
+        )
+
+        state_home = root / "xdg-state"
+        with patch.dict(os.environ, {"XDG_STATE_HOME": state_home.as_posix()}):
+            jpath = pipeline_journal_path("11111111-1111-4111-8111-111111111111", "req-0001")
+            writer = PipelineJournalWriter(jpath, "req-0001")
+            ev1 = writer.append("observer_opening", leafId="261210-DM-L1")
+            with jpath.open("ab") as fh:
+                fh.write(b'{"kind":"torn"')
+            ev2 = writer.append("stage_started", stage="stage0_prep")
+            self.assertEqual(jpath.stat().st_mode & 0o777, 0o600)
+            self.assertNotEqual(ev1, ev2)
+            rows = [
+                json.loads(line)
+                for line in jpath.read_text(encoding="utf-8").splitlines()
+                if line.strip().endswith("}")
+            ]
+            self.assertEqual([r["seq"] for r in rows], [1, 2])
+
+        base_rec = {
+            "executionKind": "guided-curation-pipeline",
+            "agentId": "11111111-1111-4111-8111-111111111111",
+            "status": "completed",
+        }
+        self.assertTrue(
+            is_live_detached_pipeline_receipt(cur_path, {**base_rec, "hostAgentExists": False})
+        )
+        self.assertFalse(
+            is_live_detached_pipeline_receipt(cur_path, {**base_rec, "hostAgentExists": True})
+        )
 
     def test_paseo_0174_revisit_triggers_and_isolated_impact_reads(self) -> None:
         contract_json = (

@@ -21,6 +21,7 @@
  * `server.addHook`; the legacy `server.on` names stop working after 2027-04-30.
  */
 import type { PluginHookContext, PluginLifecycleRegistration } from "@getpaseo/plugin/server";
+import { CURATOR_OBSERVER_PROVIDER_ID } from "./curator_events.ts";
 import { limitedUntil, readProviderLimits } from "./provider_limits.ts";
 import { readRoleAgents } from "./role_agents.ts";
 import type { SubagentTracker } from "./subagents.ts";
@@ -213,7 +214,11 @@ export function registerParentWakeEvents(
     signals,
   );
 
+  const isCuratorObserver = (provider: unknown): boolean =>
+    provider === CURATOR_OBSERVER_PROVIDER_ID;
+
   server.addHook("agent.turn.before", async (event) => {
+    if (isCuratorObserver(event.agent.provider)) return;
     noteTurnStarted(
       { id: event.agent.id, parentAgentId: event.agent.parentAgentId, provider: event.agent.provider },
       turns,
@@ -221,6 +226,7 @@ export function registerParentWakeEvents(
   });
 
   server.addHook("agent.turn.after", async (event, context) => {
+    if (isCuratorObserver(event.agent.provider)) return;
     void (async () => {
       try {
         const timeline = await readTurnTimeline(context.paseo, event.agent.id);
@@ -251,10 +257,12 @@ export function registerParentWakeEvents(
   });
 
   server.addHook("agent.permission.before", async (event) => {
+    if (isCuratorObserver(event.agent.provider)) return;
     notePermissionRequested(event.agent.id, turns);
   });
 
   server.addHook("agent.permission.after", async (event, context) => {
+    if (isCuratorObserver(event.agent.provider)) return;
     void (async () => {
       try {
         await notePermissionResolved(

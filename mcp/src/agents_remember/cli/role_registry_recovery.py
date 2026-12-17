@@ -39,6 +39,7 @@ def is_live_detached_pipeline_receipt(path: Path, receipt: Mapping[str, Any]) ->
     if (
         path.parent.name == "history"
         or not is_guided_pipeline_receipt(receipt)
+        or receipt.get("hostAgentExists") is True
         or not isinstance(agent_id, str)
         or not is_minted_agent_id(agent_id)
         or isinstance(receipt.get("retiredBy"), dict)
@@ -113,7 +114,7 @@ def registration_facts(
             registrations[agent_id] = registration
         if (
             find_active
-            and not is_pipeline
+            and (not is_pipeline or receipt.get("hostAgentExists") is True)
             and agent_id not in known
             and _task_is_active(topology, selection, active_tasks)
         ):

@@ -49,6 +49,10 @@ from agents_remember.application.task_docs.task_doc_route_review import (
 from agents_remember.application.worktree_services import build_default_worktree_services
 from agents_remember.canvas.explainer_binding import EXPLAINER_BINDING_ENV
 from agents_remember.cli.paseo_role_recipients import is_minted_agent_id
+from agents_remember.cli.role_pipeline_chat import (
+    emit_journal_event_for_receipt,
+    journal_writer_for_receipt,
+)
 from agents_remember.cli.role_pipeline_intake import (
     INTAKE_REVIEWER_CHECKED,
     deliver_candidate_to_reviewer,
@@ -565,6 +569,7 @@ def _run_bound_pipeline(req: _BoundPipelineRequest) -> tuple[CurationRunResult, 
     settings = load_agentic_settings(runtime.coordination_root, contract.code_worktree)
     profile = settings.curator_pipeline.profiles.get(profile_name)
     _verify_profile_identity(profile_name, profile, spec)
+    writer = journal_writer_for_receipt(receipt)
     backend = build_backend(
         settings,
         runtime,
@@ -574,6 +579,9 @@ def _run_bound_pipeline(req: _BoundPipelineRequest) -> tuple[CurationRunResult, 
         ),
         verify_exclusion=True,
     )
+    set_cb = getattr(backend, "set_event_callback", None)
+    if writer is not None and callable(set_cb):
+        set_cb(writer.emit)
     cfg = PipelineConfig(
         contract_path=Path(spec["contractPath"]).resolve(),
         code_root=contract.code_worktree.resolve(),
@@ -584,6 +592,7 @@ def _run_bound_pipeline(req: _BoundPipelineRequest) -> tuple[CurationRunResult, 
             repo_id=contract.repo_name,
             coordination_root=runtime.coordination_root,
         ),
+        event_sink=writer,
     )
     try:
         if repair_verdict_path is not None:
@@ -672,6 +681,20 @@ def _record_terminal_failure(
         )
     if committed is None:
         return 1
+    emit_journal_event_for_receipt(
+        committed,
+        "run_terminal",
+        status="failed",
+        ok=False,
+        stopReason=str(outcome.get("stopReason") or "failed"),
+        internalReason=str(outcome.get("internalReason") or outcome.get("stopReason") or "failed"),
+        computationOk=bool(outcome.get("computationOk")),
+        evidenceFlushed=bool(outcome.get("evidenceFlushed")),
+        innerSeatsArchived=bool(outcome.get("innerSeatsArchived")),
+        handoffDelivered=bool(outcome.get("handoffDelivered")),
+        detail=str(outcome.get("detail") or ""),
+        reportPath=target.report_path.as_posix(),
+    )
     _try_write_report(
         target.report_path, committed, committed.get("pipelineOutcome") or outcome, target.round_dir
     )
@@ -776,6 +799,23 @@ def _commit_and_deliver(
         )
     if committed is None:
         return 1
+    emit_journal_event_for_receipt(
+        committed,
+        "run_terminal",
+        status="completed" if overall_ok else "failed",
+        ok=overall_ok,
+        stopReason=str(outcome.get("stopReason") or ""),
+        internalReason=str(outcome.get("internalReason") or outcome.get("stopReason") or ""),
+        computationOk=bool(outcome.get("computationOk")),
+        evidenceFlushed=bool(outcome.get("evidenceFlushed")),
+        innerSeatsArchived=bool(outcome.get("innerSeatsArchived")),
+        handoffDelivered=bool(outcome.get("handoffDelivered")),
+        detail=str(outcome.get("detail") or ""),
+        codeTree=str(outcome.get("codeTree") or ""),
+        memoryTree=str(outcome.get("memoryTree") or ""),
+        reportPath=target.report_path.as_posix(),
+        counts=outcome.get("counts"),
+    )
     _try_write_report(
         target.report_path,
         committed,

@@ -266,6 +266,7 @@ consumers = [
   "mcp/tests/test_curator_healing_contracts.py",
   "mcp/tests/test_curator_instruction_wording.py",
   "mcp/tests/test_curator_instruction_wording_delivery.py",
+  "mcp/tests/test_curator_pipeline_observer_integration.py",
   "mcp/tests/test_curator_pipeline_r100_edge_integration.py",
   "mcp/tests/test_curator_pipeline_r100_integration.py",
   "mcp/tests/test_curator_pipeline_routing.py",
@@ -1323,6 +1324,7 @@ consumer_scope = "exact"
 consumers = [
   "mcp/tests/test_curation_pipeline_review_repair.py",
   "mcp/tests/test_curation_pipeline_scoped_repair.py",
+  "mcp/tests/test_curator_pipeline_observer_integration.py",
   "mcp/tests/test_curator_pipeline_r100_edge_integration.py",
   "mcp/tests/test_curator_pipeline_r100_integration.py",
 ]
@@ -1574,6 +1576,7 @@ permanence_rationale = "Keeps test_curator_pipeline_routing.py under the 1,200-l
 replacement_contract = "contract:paseo-role-tool-fixture-cases"
 consumer_scope = "exact"
 consumers = [
+  "mcp/tests/test_curator_pipeline_observer_integration.py",
   "mcp/tests/test_curator_pipeline_routing.py",
 ]
 
@@ -1592,6 +1595,7 @@ permanence_rationale = "Keeps test_curator_pipeline_routing.py and curator_pipel
 replacement_contract = "contract:paseo-role-tool-fixture-cases"
 consumer_scope = "exact"
 consumers = [
+  "mcp/tests/test_curator_pipeline_observer_integration.py",
   "mcp/tests/test_curator_pipeline_routing.py",
 ]
 
@@ -1610,6 +1614,7 @@ permanence_rationale = "Keeps test_curator_pipeline_routing.py and curator_pipel
 replacement_contract = "contract:paseo-role-tool-fixture-cases"
 consumer_scope = "exact"
 consumers = [
+  "mcp/tests/test_curator_pipeline_observer_integration.py",
   "mcp/tests/test_curator_pipeline_routing.py",
 ]
 
@@ -1628,6 +1633,7 @@ permanence_rationale = "Keeps test_curator_pipeline_routing.py under the 1,200-l
 replacement_contract = "contract:paseo-role-tool-fixture-cases"
 consumer_scope = "exact"
 consumers = [
+  "mcp/tests/test_curator_pipeline_observer_integration.py",
   "mcp/tests/test_curator_pipeline_routing.py",
 ]
 
@@ -3047,6 +3053,7 @@ consumers = [
   "mcp/tests/test_curator_healing_contracts.py",
   "mcp/tests/test_curator_instruction_wording.py",
   "mcp/tests/test_curator_instruction_wording_delivery.py",
+  "mcp/tests/test_curator_pipeline_observer_integration.py",
   "mcp/tests/test_curator_pipeline_r100_edge_integration.py",
   "mcp/tests/test_curator_pipeline_r100_integration.py",
   "mcp/tests/test_curator_pipeline_routing.py",
@@ -4903,6 +4910,7 @@ consumers = [
   "mcp/tests/test_consolidator_role.py",
   "mcp/tests/test_curator_instruction_wording.py",
   "mcp/tests/test_curator_instruction_wording_delivery.py",
+  "mcp/tests/test_curator_pipeline_observer_integration.py",
   "mcp/tests/test_curator_pipeline_routing.py",
   "mcp/tests/test_dashboard_host.py",
   "mcp/tests/test_deferred_held_seat.py",

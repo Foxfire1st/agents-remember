@@ -241,14 +241,31 @@ describe('curator-pipeline execution status, frame target, and live polling', ()
     expect(screen.getByRole('alert').textContent).toContain('writer lease');
   });
 
-  it('returns null chatFrameTarget for guided-curation-pipeline executions', () => {
+  it('returns paseo-agent target for attached observer seats and null for held or headless pipeline seats', () => {
     expect(
       chatFrameTarget(null, {
         status: 'running',
         executionKind: GUIDED_PIPELINE_EXECUTION_KIND,
+        hostAgentExists: false,
         execution: { kind: GUIDED_PIPELINE_EXECUTION_KIND, agentId: 'cur-1' },
       }),
     ).toBeNull();
+    expect(
+      chatFrameTarget(null, {
+        status: 'held',
+        executionKind: GUIDED_PIPELINE_EXECUTION_KIND,
+        hostAgentExists: false,
+        execution: {},
+      }),
+    ).toBeNull();
+    expect(
+      chatFrameTarget(null, {
+        status: 'running',
+        executionKind: GUIDED_PIPELINE_EXECUTION_KIND,
+        hostAgentExists: true,
+        execution: { kind: 'paseo-agent', agentId: 'cur-obs-1', workspaceId: 'ws-leaf' },
+      }),
+    ).toEqual({ agentId: 'cur-obs-1', workspaceId: 'ws-leaf' });
   });
 
   it('polls every 2500ms while running, stops on terminal, and re-enters on repair restart', async () => {
@@ -332,6 +349,55 @@ describe('curator-pipeline execution status, frame target, and live polling', ()
       await vi.advanceTimersByTimeAsync(PIPELINE_POLL_INTERVAL_MS);
     });
     expect(fetchExecutionResult).toHaveBeenCalledTimes(3);
+  });
+
+  it('refreshes held and completed pipeline seats on taskSignal change or window focus without continuous polling', async () => {
+    const fetchExecutionResult = vi.fn(
+      async (): Promise<RoleExecutionReceipt | undefined> => ({
+        status: 'held',
+        requestId: 'req-held',
+        canStart: false,
+        canRevive: false,
+        executionKind: GUIDED_PIPELINE_EXECUTION_KIND,
+      }),
+    );
+
+    function SignalHarness({
+      status,
+      taskSignal,
+    }: {
+      status: string;
+      taskSignal: string;
+    }) {
+      usePipelineExecutionPolling({
+        active: true,
+        documentScope: LEAF_SCOPE,
+        execution: {
+          status,
+          requestId: 'req-held',
+          canStart: false,
+          canRevive: false,
+          executionKind: GUIDED_PIPELINE_EXECUTION_KIND,
+        },
+        fetchExecutionResult,
+        taskSignal,
+      });
+      return null;
+    }
+
+    const { rerender } = render(<SignalHarness status="held" taskSignal="started|t1" />);
+    expect(fetchExecutionResult).toHaveBeenCalledTimes(0);
+
+    // External Reviewer code PASS changes the leaf task signal -> one targeted refresh.
+    rerender(<SignalHarness status="held" taskSignal="started|t2" />);
+    expect(fetchExecutionResult).toHaveBeenCalledTimes(1);
+
+    // Completed seat refreshes once on focus (e.g. after external Reviewer BLOCK).
+    rerender(<SignalHarness status="completed" taskSignal="started|t2" />);
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    expect(fetchExecutionResult).toHaveBeenCalledTimes(2);
   });
 
   it('aborts in-flight poll on unmount, stops on 404/409/error cap, and discards stale requestId', async () => {

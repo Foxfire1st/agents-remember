@@ -566,6 +566,21 @@ def _acknowledge_memory_pass(
         current["updatedAt"] = now
         _write_receipt(recipient_path, current)
         _append_pass_acknowledgement_to_report(current)
+        pass_snapshot = dict(current)
+    from agents_remember.cli.role_pipeline_chat import (  # noqa: PLC0415
+        emit_journal_event_for_receipt,
+    )
+
+    emit_journal_event_for_receipt(
+        pass_snapshot,
+        "message_received",
+        senderRole="reviewer",
+        senderAgentId=sender_id,
+        verdict=verdict,
+        reviewRound=latest.round,
+        memoryTree=latest.memoryTree,
+        detail=f"Reviewer memory {verdict} acknowledged (round {latest.round}).",
+    )
     return {
         "ok": True,
         "status": "accepted",
@@ -850,6 +865,8 @@ def _admit_repair_under_lock(
     trigger: VerifiedBlockTrigger,
     sig: dict[str, Any],
     now: str,
+    *,
+    observer_outcome: Any = None,
 ) -> tuple[Path, Any, Any, str]:
     from agents_remember.cli.paseo_role_recipients import _archived  # noqa: PLC0415
     from agents_remember.cli.role_launch_receipts import (  # noqa: PLC0415
@@ -921,6 +938,12 @@ def _admit_repair_under_lock(
             f"Starting scoped Reviewer MF-* repair (round {trigger.next_repair_round}, "
             f"findings={', '.join(trigger.remaining_finding_ids)})."
         )
+        if observer_outcome is not None:
+            from agents_remember.cli.role_pipeline_chat import (  # noqa: PLC0415
+                apply_observer_outcome_to_receipt,
+            )
+
+            apply_observer_outcome_to_receipt(current, observer_outcome)
         _write_receipt(recipient_path, current)
         publish_receipt_role_agent(msg.config, current)
     return verdict_json_path, expected_req, expected_gen, profile_name
@@ -928,6 +951,13 @@ def _admit_repair_under_lock(
 
 def handle_pipeline_block_message(msg: _CompletedMessageCtx) -> dict[str, Any]:
     """Authenticate a canonical Reviewer BLOCK and spawn scoped repair on the same Curator seat."""
+    from agents_remember.cli.role_message_delivery import _Refused  # noqa: PLC0415
+    from agents_remember.cli.role_pipeline_chat import (  # noqa: PLC0415
+        ObserverAttachError,
+        RepairRoundObserverRequest,
+        reconfirm_observer_for_repair_round,
+    )
+
     trigger = verify_memory_block_trigger(
         msg.config,
         msg.resolved,
@@ -935,9 +965,29 @@ def handle_pipeline_block_message(msg: _CompletedMessageCtx) -> dict[str, Any]:
         agent_id=msg.agent_id,
         sender_id=msg.sender_id,
     )
+    try:
+        observer_outcome = reconfirm_observer_for_repair_round(
+            msg.config,
+            msg.recipient_path,
+            msg.recipient_receipt,
+            RepairRoundObserverRequest(
+                review_round=trigger.review_round,
+                next_repair_round=trigger.next_repair_round,
+                findings=tuple(trigger.remaining_finding_ids),
+                sender_id=msg.sender_id,
+            ),
+        )
+    except ObserverAttachError as error:
+        raise _Refused(
+            "host-unreachable",
+            f"Could not re-confirm foreground Curator observer before repair round "
+            f"{trigger.next_repair_round}: {error}",
+            "Restore Paseo / observer availability and retry the same BLOCK message.",
+            recipientAgentId=msg.agent_id,
+        ) from error
     sig = _trigger_signature(trigger)
     verdict_json_path, expected_req, expected_gen, profile_name = _admit_repair_under_lock(
-        msg, trigger, sig, _now_iso()
+        msg, trigger, sig, _now_iso(), observer_outcome=observer_outcome
     )
     _spawn_repair_worker(
         _RepairSpawnCtx(
