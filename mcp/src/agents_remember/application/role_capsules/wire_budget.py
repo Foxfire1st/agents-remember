@@ -22,10 +22,10 @@ WIRE_TOKEN_CEILINGS: Final[Mapping[str, int]] = MappingProxyType(
         "bootstrap/bootstrap": 2_500,
         "worker/implementation": 2_600,
         "reviewer/review": 3_100,
-        "curator/curation": 3_100,
+        "curator/curation": 3_200,
         "consolidator/consolidation": 3_100,
         "orchestrator/coordination": 3_800,
-        "manager/coordination": 3_800,
+        "manager/coordination": 3_900,
         "architect/planning": 3_800,
     }
 )
