@@ -25,6 +25,7 @@
  */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, sep } from "node:path";
+import { CURATOR_OBSERVER_PROVIDER_ID } from "./curator_events.ts";
 
 /** Rule 1's file beside the plugin's own `host-activity.json` and `role-agents.json`. */
 export const ACP_PROVIDERS_FILE = "acp-providers.json";
@@ -436,6 +437,9 @@ function resolveProvider(
   source: PaseoSource,
   configured: Readonly<Record<string, unknown>> | null,
 ): ResolvedProvider {
+  if (providerId === CURATOR_OBSERVER_PROVIDER_ID) {
+    return { verdict: { class: null, acp: false, reason: "plugin-provider" }, unread: false };
+  }
   const builtIn = source.builtinIds.includes(providerId);
   if (builtIn) {
     const className = source.factories.get(providerId);

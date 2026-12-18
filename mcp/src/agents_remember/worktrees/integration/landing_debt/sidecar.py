@@ -2,18 +2,28 @@
 
 from __future__ import annotations
 
-import json
-import os
 import re
 import subprocess
-import tempfile
-from collections.abc import Sequence
-from contextlib import suppress
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 from agents_remember.kernel.agentic_settings import load_agentic_settings
+from agents_remember.kernel.coordination_context.contract_sidecars import (
+    PARTIAL_LANDINGS_FILENAME,
+    PARTIAL_LANDINGS_SCHEMA,
+    POST_LANDING_DEBT_FILENAME,
+    POST_LANDING_DEBT_SCHEMA,
+    PRE_PR_ATTESTATION_FILENAME,
+    PRE_PR_ATTESTATION_SCHEMA,
+    canonical_sidecar_path,
+    clear_contract_sidecar,
+    read_contract_sidecar,
+    read_contract_sidecar_with_bytes,
+    read_single_sidecar_with_bytes,
+    write_contract_sidecar,
+)
 from agents_remember.kernel.git_command import (
     GIT_METADATA_TIMEOUT_SECONDS,
     GitRunnerOptions,
@@ -29,12 +39,6 @@ from agents_remember.worktrees.modules.quality.master_full_check_attestation imp
 from agents_remember.worktrees.services import StaleDocumentsDebt, StaleEntryDebt
 from agents_remember.worktrees.worktree_contract import WorktreeContract
 
-POST_LANDING_DEBT_SCHEMA = "ar-post-landing-debt/v1"
-POST_LANDING_DEBT_FILENAME = "post-landing-debt.json"
-PRE_PR_ATTESTATION_SCHEMA = "ar-pre-pr-attestation/v1"
-PRE_PR_ATTESTATION_FILENAME = "pre-pr-attestation.json"
-PARTIAL_LANDINGS_SCHEMA = "ar-partial-landings/v1"
-PARTIAL_LANDINGS_FILENAME = "partial-landings.json"
 MAX_PARTIAL_LANDING_ACKS = 32
 _HEX_OID_RE = re.compile(r"^[0-9a-f]{40,64}$")
 DEFAULT_REPAIR_ROUTE = (
@@ -44,49 +48,46 @@ DEFAULT_REPAIR_ROUTE = (
 
 
 def debt_sidecar_path(contract: WorktreeContract) -> Path:
-    """Canonical path beside ``series-contract.md`` (survives worktree cleanup and moves on archive)."""
+    """Canonical ``<contract_dir>/.ar-sidecars/post-landing-debt.json`` path."""
 
-    return contract.contract_path.parent / POST_LANDING_DEBT_FILENAME
+    return canonical_sidecar_path(contract.contract_path, POST_LANDING_DEBT_FILENAME)
 
 
 def partial_landings_path(contract: WorktreeContract) -> Path:
-    """Canonical path beside ``series-contract.md`` for standing-master partial landing acks."""
+    """Canonical ``<contract_dir>/.ar-sidecars/partial-landings.json`` path."""
 
-    return contract.contract_path.parent / PARTIAL_LANDINGS_FILENAME
-
-
-def _fsync_atomic_write_json(path: Path, payload: dict[str, Any]) -> Path:
-    """Atomically write canonical JSON with file + parent-directory fsync before rename."""
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-        _fsync_directory(path.parent)
-    except BaseException:
-        with suppress(OSError):
-            tmp_path.unlink(missing_ok=True)
-        raise
-    return path
+    return canonical_sidecar_path(contract.contract_path, PARTIAL_LANDINGS_FILENAME)
 
 
-def _fsync_directory(directory: Path) -> None:
-    try:
-        dir_fd = os.open(directory, os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(dir_fd)
-    except OSError:
-        pass
-    finally:
-        os.close(dir_fd)
+def pre_pr_attestation_path(contract: WorktreeContract) -> Path:
+    """Canonical ``<contract_dir>/.ar-sidecars/pre-pr-attestation.json`` path."""
+
+    return canonical_sidecar_path(contract.contract_path, PRE_PR_ATTESTATION_FILENAME)
+
+
+def _debt_identity_matches(contract: WorktreeContract) -> Callable[[dict[str, Any]], bool]:
+    def _matches(raw: dict[str, Any]) -> bool:
+        if not isinstance(raw.get("codeCommit"), str) or not raw.get("codeCommit"):
+            return False
+        if "taskId" in raw and raw.get("taskId") != contract.task_id:
+            return False
+        return (
+            "contractPath" not in raw
+            or raw.get("contractPath") == contract.contract_path.as_posix()
+        )
+
+    return _matches
+
+
+def _partial_landings_identity_matches(
+    contract: WorktreeContract,
+) -> Callable[[dict[str, Any]], bool]:
+    def _matches(raw: dict[str, Any]) -> bool:
+        if not isinstance(raw.get("acknowledgements"), list):
+            return False
+        return "taskId" not in raw or raw.get("taskId") == contract.task_id
+
+    return _matches
 
 
 def _git_stdout(repository: Path, args: list[str]) -> str | None:
@@ -132,18 +133,20 @@ def _attested_side_matches(
     return bool(parents_line) and canonical_head in parents_line.split()[2:]
 
 
-def _read_attestation_dict(path: Path) -> dict[str, Any] | None:
-    if not path.is_file():
-        return None
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(raw, dict):
-        return None
-    if raw.get("schema") != PRE_PR_ATTESTATION_SCHEMA or raw.get("verdict") != "pass":
-        return None
-    return raw
+def _attestation_passes_contract(
+    contract: WorktreeContract,
+    raw: dict[str, Any] | None,
+    *,
+    code_commit: str,
+    memory_commit: str,
+) -> bool:
+    return (
+        raw is not None
+        and raw.get("verdict") == "pass"
+        and _attestation_matches_contract(
+            contract, raw, code_commit=code_commit, memory_commit=memory_commit
+        )
+    )
 
 
 def _attestation_matches_contract(
@@ -190,16 +193,22 @@ def verify_pre_pr_attestation(
 ) -> Literal["passed", "bypassed"]:
     """Check whether a valid pre-PR attestation matches the actual landed commits/parents/trees."""
 
-    candidates = (
-        contract.contract_path.parent / PRE_PR_ATTESTATION_FILENAME,
-        contract.worktree_group / "reports" / PRE_PR_ATTESTATION_FILENAME,
+    contract_raw = read_contract_sidecar(
+        contract.contract_path, PRE_PR_ATTESTATION_FILENAME, PRE_PR_ATTESTATION_SCHEMA
     )
-    for path in candidates:
-        raw = _read_attestation_dict(path)
-        if raw is not None and _attestation_matches_contract(
-            contract, raw, code_commit=code_commit, memory_commit=memory_commit
-        ):
-            return "passed"
+    if _attestation_passes_contract(
+        contract, contract_raw, code_commit=code_commit, memory_commit=memory_commit
+    ):
+        return "passed"
+    reports_found = read_single_sidecar_with_bytes(
+        contract.worktree_group / "reports" / PRE_PR_ATTESTATION_FILENAME,
+        PRE_PR_ATTESTATION_SCHEMA,
+        label=f"reports {PRE_PR_ATTESTATION_FILENAME}",
+    )
+    if reports_found is not None and _attestation_passes_contract(
+        contract, reports_found[2], code_commit=code_commit, memory_commit=memory_commit
+    ):
+        return "passed"
     require_full = load_agentic_settings(
         contract.coordination_root, contract.code_repo_path
     ).quality_gate.master_full_check
@@ -292,39 +301,37 @@ def stage_post_landing_debt(
     """Durably write and fsync the post-landing debt sidecar BEFORE contract publication."""
 
     record = build_debt_record(spec)
-    path = _fsync_atomic_write_json(debt_sidecar_path(contract), record)
+    path = write_contract_sidecar(
+        contract.contract_path,
+        POST_LANDING_DEBT_FILENAME,
+        POST_LANDING_DEBT_SCHEMA,
+        record,
+        identity_check=_debt_identity_matches(contract),
+    )
     return path, record
 
 
 def clear_post_landing_debt(contract: WorktreeContract) -> None:
-    """Remove any stale post-landing debt sidecar before publishing a clean final landing."""
+    """Remove legacy post-landing debt copies BEFORE clearing the canonical sidecar."""
 
-    for candidate in (
-        debt_sidecar_path(contract),
-        contract.worktree_group / POST_LANDING_DEBT_FILENAME,
-    ):
-        if candidate.is_file():
-            with suppress(OSError):
-                candidate.unlink()
-                _fsync_directory(candidate.parent)
+    clear_contract_sidecar(
+        contract.contract_path,
+        POST_LANDING_DEBT_FILENAME,
+        POST_LANDING_DEBT_SCHEMA,
+        extra_legacy_paths=(contract.worktree_group / POST_LANDING_DEBT_FILENAME,),
+        identity_check=_debt_identity_matches(contract),
+    )
 
 
 def read_post_landing_debt(contract: WorktreeContract) -> dict[str, Any] | None:
-    """Read the staged post-landing debt sidecar for ``contract``, or ``None`` when absent."""
+    """Read the staged post-landing debt sidecar for ``contract`` with ENOENT-only fallback."""
 
-    for candidate in (
-        debt_sidecar_path(contract),
-        contract.worktree_group / POST_LANDING_DEBT_FILENAME,
-    ):
-        if not candidate.is_file():
-            continue
-        try:
-            raw = json.loads(candidate.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(raw, dict) and raw.get("schema") == POST_LANDING_DEBT_SCHEMA:
-            return raw
-    return None
+    return read_contract_sidecar(
+        contract.contract_path,
+        POST_LANDING_DEBT_FILENAME,
+        POST_LANDING_DEBT_SCHEMA,
+        extra_legacy_paths=(contract.worktree_group / POST_LANDING_DEBT_FILENAME,),
+    )
 
 
 def matching_post_landing_debt(
@@ -423,19 +430,16 @@ def post_landing_debt_for_retirement(
 ) -> tuple[PostLandingDebt | None, tuple[Path, bytes] | None]:
     """Read structured post-landing debt for ``retire_master`` and its raw evidence bytes."""
 
-    for candidate in (
-        debt_sidecar_path(contract),
-        contract.worktree_group / POST_LANDING_DEBT_FILENAME,
-    ):
-        if not candidate.is_file():
-            continue
-        raw_bytes = candidate.read_bytes()
-        raw = json.loads(raw_bytes.decode("utf-8"))
-        if not isinstance(raw, dict) or raw.get("schema") != POST_LANDING_DEBT_SCHEMA:
-            continue
-        if not _sidecar_matches_contract_landing(contract, raw):
-            continue
-        return _debt_model_from_sidecar(contract, raw), (candidate, raw_bytes)
+    found = read_contract_sidecar_with_bytes(
+        contract.contract_path,
+        POST_LANDING_DEBT_FILENAME,
+        POST_LANDING_DEBT_SCHEMA,
+        extra_legacy_paths=(contract.worktree_group / POST_LANDING_DEBT_FILENAME,),
+    )
+    if found is not None:
+        candidate, raw_bytes, raw = found
+        if _sidecar_matches_contract_landing(contract, raw):
+            return _debt_model_from_sidecar(contract, raw), (candidate, raw_bytes)
     if contract.stale_entries:
         return _debt_model_from_contract_entries(contract), None
     return None, None
@@ -476,7 +480,6 @@ def record_partial_landing(
 ) -> Path:
     """Durably record a bounded nonterminal partial-landing acknowledgement for a standing master."""
 
-    path = partial_landings_path(contract)
     entry = {
         "codeCommit": code_commit,
         "memoryContentCommit": memory_commit,
@@ -485,27 +488,27 @@ def record_partial_landing(
     }
     kept = [
         row
-        for row in _read_partial_landings(path)
+        for row in _read_partial_landings(contract)
         if row != entry
         and not _entry_superseded_by(contract, row, code_tip=code_tip, memory_tip=memory_tip)
     ]
     kept.append(entry)
     if len(kept) > MAX_PARTIAL_LANDING_ACKS:
         kept = kept[-MAX_PARTIAL_LANDING_ACKS:]
-    return _fsync_atomic_write_json(
-        path,
+    return write_contract_sidecar(
+        contract.contract_path,
+        PARTIAL_LANDINGS_FILENAME,
+        PARTIAL_LANDINGS_SCHEMA,
         {"schema": PARTIAL_LANDINGS_SCHEMA, "acknowledgements": kept},
+        identity_check=_partial_landings_identity_matches(contract),
     )
 
 
-def _read_partial_landings(path: Path) -> list[dict[str, str]]:
-    if not path.is_file():
-        return []
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    if not isinstance(raw, dict) or raw.get("schema") != PARTIAL_LANDINGS_SCHEMA:
+def _read_partial_landings(contract: WorktreeContract) -> list[dict[str, str]]:
+    raw = read_contract_sidecar(
+        contract.contract_path, PARTIAL_LANDINGS_FILENAME, PARTIAL_LANDINGS_SCHEMA
+    )
+    if raw is None:
         return []
     rows = raw.get("acknowledgements")
     if not isinstance(rows, list):
@@ -548,7 +551,7 @@ def is_partial_landing_acknowledged(
 
     if _checkpoint_commit_covers_tips(contract, code_tip=code_tip, memory_tip=memory_tip):
         return True
-    for entry in _read_partial_landings(partial_landings_path(contract)):
+    for entry in _read_partial_landings(contract):
         if entry.get("codeTip") == code_tip and (
             contract.memory_mode != "external" or entry.get("memoryTip") == memory_tip
         ):

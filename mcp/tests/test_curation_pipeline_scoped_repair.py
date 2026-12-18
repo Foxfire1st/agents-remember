@@ -36,6 +36,7 @@ from agents_remember.application.curation_pipeline.stage3_repair_scope import (
 )
 from agents_remember.application.curation_pipeline.stage3_review_repair import (
     _check_scoped_record_errors,
+    _format_scoped_record_errors,
     run_scoped_review_repair,
 )
 from agents_remember.cli.curate_execution import execute_pipeline_receipt
@@ -47,6 +48,228 @@ from curation_pipeline_repair_fixtures import (
     sample_checkpoint,
     write_repair_verdict_fixture,
 )
+
+
+def _assert_scoped_reask_formatting(tc: unittest.TestCase) -> None:
+    base_entry = {
+        "id": "ENT-1",
+        "statement": "One invariant.",
+        "kind": "clause",
+        "disposition": "satisfied",
+        "evidence": "proof",
+        "found_at": [],
+    }
+    for raw_target, expected_phrase in (
+        ({"path": "secret/file.py", "locator": {"kind": "file"}}, "Received an object."),
+        ("secret-raw-target", "Received a string."),
+        (42, "Received a number."),
+        (True, "Received a boolean."),
+    ):
+        patch_obj = {"upsert_entries": [{**base_entry, "target": raw_target}]}
+        formatted = _format_scoped_record_errors(_check_scoped_record_errors(patch_obj), patch_obj)
+        tc.assertIn("upsert_entries[1] (ENT-1)", formatted)
+        tc.assertIn(
+            "'target' must be a JSON array, even for a single target. "
+            'Example: "target": [{"path": "relative/file.py", "locator": {"kind": "file"}}].',
+            formatted,
+        )
+        tc.assertIn(expected_phrase, formatted)
+        tc.assertNotIn("secret/file.py", formatted)
+        tc.assertNotIn("secret-raw-target", formatted)
+        tc.assertNotIn(" | ", formatted)
+    valid_one = {
+        "upsert_entries": [
+            {
+                **base_entry,
+                "target": [
+                    {
+                        "path": "src/app.py",
+                        "locator": {"kind": "file"},
+                        "rationale": "Owns the rule.",
+                    }
+                ],
+            }
+        ]
+    }
+    tc.assertEqual(_check_scoped_record_errors(valid_one), [])
+    mixed = {
+        "upsert_entries": [
+            valid_one["upsert_entries"][0],
+            {**base_entry, "id": "ENT-2", "target": {"path": "x.py"}},
+        ]
+    }
+    mixed_fmt = _format_scoped_record_errors(_check_scoped_record_errors(mixed), mixed)
+    tc.assertIn("upsert_entries[2] (ENT-2)", mixed_fmt)
+    tc.assertIn("Received an object.", mixed_fmt)
+    ev_patch = {
+        "upsert_entries": [
+            {**base_entry, "id": "ENT-EV", "target": [], "evidence": {"k": "raw-secret"}}
+        ]
+    }
+    ev_fmt = _format_scoped_record_errors(_check_scoped_record_errors(ev_patch), ev_patch)
+    tc.assertIn("upsert_entries[1] (ENT-EV)", ev_fmt)
+    tc.assertIn("'evidence' must be a JSON string or a JSON array of strings.", ev_fmt)
+    tc.assertIn("Received an object.", ev_fmt)
+    tc.assertNotIn("raw-secret", ev_fmt)
+    ref_patch = {
+        "upsert_history": [
+            {
+                "subject": "INV-AAA111",
+                "disposition": "kept",
+                "reason": "Still holds.",
+                "ref": "not-an-object-raw",
+                "considered": "not-a-list-raw",
+            }
+        ]
+    }
+    ref_fmt = _format_scoped_record_errors(_check_scoped_record_errors(ref_patch), ref_patch)
+    tc.assertIn("upsert_history[1] (INV-AAA111)", ref_fmt)
+    tc.assertIn("'ref' must be a JSON object", ref_fmt)
+    tc.assertIn("Received a string.", ref_fmt)
+    tc.assertIn("'considered' must be a JSON array", ref_fmt)
+    tc.assertNotIn("not-an-object-raw", ref_fmt)
+    tc.assertNotIn("not-a-list-raw", ref_fmt)
+    no_guess = _format_scoped_record_errors(
+        [
+            {"where": "entries[9] (ENT-X)", "message": "'target' is a list"},
+            {"where": "entries[1] (ENT-Y)", "message": "unrelated defect"},
+        ],
+        {},
+    )
+    tc.assertIn("upsert_entries[9] (ENT-X)", no_guess)
+    tc.assertNotIn("Received ", no_guess)
+    tc.assertIn("upsert_entries[1] (ENT-Y): unrelated defect", no_guess)
+
+
+def _assert_scoped_reask_roundtrip(
+    tc: unittest.TestCase,
+    root: Path,
+    cfg: PipelineConfig,
+    contract: Any,
+    task_dir: Path,
+) -> None:
+    ckpt_r, ct_r, mt_r = sample_checkpoint(contract, root / "round-1-reask")
+    vj_r, vs_r = write_repair_verdict_fixture(root, ckpt_r, ct_r, mt_r, task_dir)
+    entry_head = {
+        "id": "ENT-R100",
+        "invariant_id": "INV-AAA111",
+        "statement": "Rule.",
+        "kind": "clause",
+        "disposition": "satisfied",
+        "evidence": "ev",
+        "found_at": [],
+    }
+    bad_attempt_1 = {
+        "upsert_entries": [
+            {
+                **entry_head,
+                "target": {
+                    "path": "src/app.py",
+                    "locator": {"kind": "file"},
+                    "rationale": "secret-attempt1-token",
+                },
+            }
+        ],
+        "upsert_records": [],
+        "upsert_history": [],
+    }
+    bad_attempt_2 = {
+        "upsert_entries": [{**entry_head, "target": "secret-attempt2-token"}],
+        "upsert_records": [],
+        "upsert_history": [],
+    }
+    pre_snap = capture_memory_bytes_snapshot(contract.memory_worktree)
+    fail_backend = ScriptedBackend([{"items": []}, bad_attempt_1, bad_attempt_2])
+    res_fail = run_scoped_review_repair(
+        cfg, repair_verdict_path=vj_r, expected_verdict_sha256=vs_r, backend=fail_backend
+    )
+    tc.assertEqual(res_fail.stop_reason, "gate_failed")
+    tc.assertEqual(res_fail.phases["stop"]["reason"], "repair_exhausted")
+    reask_prompt = fail_backend.calls[-1].user_prompt
+    tc.assertIn("upsert_entries[1] (ENT-R100)", reask_prompt)
+    tc.assertIn("Received an object.", reask_prompt)
+    tc.assertIn('"target": [{"path": "relative/file.py"', reask_prompt)
+    tc.assertNotIn("secret-attempt1-token", reask_prompt)
+    tc.assertIn("upsert_entries[1] (ENT-R100)", res_fail.detail)
+    tc.assertIn("Received a string.", res_fail.detail)
+    tc.assertNotIn("Received an object.", res_fail.detail)
+    tc.assertNotIn("secret-attempt2-token", res_fail.detail)
+    tc.assertEqual(capture_memory_bytes_snapshot(contract.memory_worktree), pre_snap)
+    denied_backend = ScriptedBackend(
+        [
+            {"items": []},
+            bad_attempt_1,
+            {"upsert_records": [{"id": "INV-UNLISTED", "kind": "invariant", "statement": "x"}]},
+        ]
+    )
+    res_denied = run_scoped_review_repair(
+        cfg, repair_verdict_path=vj_r, expected_verdict_sha256=vs_r, backend=denied_backend
+    )
+    tc.assertEqual(res_denied.stop_reason, "repair_target_violation")
+    valid_attempt_2 = {
+        "upsert_entries": [
+            {
+                **entry_head,
+                "target": [
+                    {"path": "src/app.py", "locator": {"kind": "file"}, "rationale": "Owns rule."}
+                ],
+            }
+        ],
+        "upsert_records": [],
+        "upsert_history": [],
+    }
+    pass_backend = ScriptedBackend([{"items": []}, bad_attempt_1, valid_attempt_2])
+    coh_file = root / "coh_r100.json"
+    coh_file.write_text(json.dumps({"candidates": []}), encoding="utf-8")
+
+    def _fake_write_ok(_self: Any, _path: Path, *, commit: bool = True) -> dict[str, Any]:
+        if commit:
+            inv_p = contract.memory_worktree / "knowledge/invariants/INV-AAA111.json"
+            inv_p.parent.mkdir(parents=True, exist_ok=True)
+            inv_p.write_text(
+                json.dumps({"id": "INV-AAA111", "statement": "Updated."}) + "\n", encoding="utf-8"
+            )
+        return {"ok": True, "state": "written", "problems": []}
+
+    with (
+        patch.object(InProcessARBridge, "write_handoff", new=_fake_write_ok),
+        patch.object(
+            InProcessARBridge,
+            "memory_quality_check",
+            return_value={
+                "ok": True,
+                "blockingCount": 0,
+                "qualityChecklistStatus": "ready-for-closeout",
+                "knowledgeGateSummary": {"state": "pass", "openItemCount": 0, "violationCount": 0},
+            },
+        ),
+        patch.object(
+            InProcessARBridge,
+            "curator_coherence",
+            side_effect=[
+                {
+                    "ok": True,
+                    "state": "prepared",
+                    "preparedBindingDigest": "dig-r100",
+                    "candidatesPath": coh_file.as_posix(),
+                    "candidateCount": 0,
+                },
+                {"ok": True, "state": "published"},
+                {"ok": True, "state": "valid", "closeoutReady": True},
+            ],
+        ),
+        patch.object(InProcessARBridge, "route_index_refresh", return_value={"ok": True}),
+        patch.object(
+            InProcessARBridge,
+            "knowledge_integrity_check",
+            return_value={"ok": True, "refusalCount": 0, "reportCount": 0, "violations": []},
+        ),
+    ):
+        res_ok = run_scoped_review_repair(
+            cfg, repair_verdict_path=vj_r, expected_verdict_sha256=vs_r, backend=pass_backend
+        )
+    tc.assertTrue(res_ok.ok)
+    tc.assertEqual(res_ok.counts["itemReasks"], 1)
 
 
 def _assert_full_scoped_repair(
@@ -374,10 +597,14 @@ class CurationPipelineScopedRepairTests(unittest.TestCase):
                     off,
                     ["knowledge/history/261210-OTHER-L9.json", "onboarding/src/other.py.json"],
                 )
-                bad_json = root / "bad_verdict.json"
-                bad_json.write_text('{"schema": "wrong"}', encoding="utf-8")
+                (root / "bad_verdict.json").write_text('{"schema": "wrong"}', encoding="utf-8")
                 with self.assertRaises(HarnessAbort):
-                    load_repair_verdict_spec(bad_json)
+                    load_repair_verdict_spec(root / "bad_verdict.json")
+
+            with self.subTest(
+                "scoped reask formatting preserves where, entry ID, field shapes, and observed kind"
+            ):
+                _assert_scoped_reask_formatting(self)
 
     def test_scoped_repair_rollback_kic_delta_merged_confinement_and_renewal(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -603,6 +830,11 @@ class CurationPipelineScopedRepairTests(unittest.TestCase):
                 "full 3-class repair + 1-shot card re-ask + r2-call-* provenance + KIC delta 0 new"
             ):
                 _assert_full_scoped_repair(self, root, cfg, (verdict_json, verdict_sha), mem_tree)
+
+            with self.subTest(
+                "scoped knowledge reask carries where/entry/example and terminal failure uses attempt 2"
+            ):
+                _assert_scoped_reask_roundtrip(self, root, cfg, contract, task_dir)
 
     def test_execute_receipt_repair_and_failed_r2_preserves_prior_rounds(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -5,6 +5,10 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 
+from agents_remember.tasks.document_refs import TaskDocumentRefError
+from agents_remember.worktrees.integration.direct_landing.direct_landing_errors import (
+    DirectLandingError,
+)
 from agents_remember.worktrees.knowledge_gate import HistoryClosing, close_owner_history
 from agents_remember.worktrees.review_fact_source import owner_review_fact
 from agents_remember.worktrees.worktree_contract import WorktreeContract
@@ -22,5 +26,14 @@ def reviewed_closing(
     fact goes into the same write that sets ``closed``; a file already closed is left unchanged.
     """
 
-    review = owner_review_fact(contract, owner, memory_repo)
+    try:
+        review = owner_review_fact(contract, owner, memory_repo)
+    except TaskDocumentRefError as exc:
+        raise DirectLandingError(
+            "direct-landing-review-fact-unreadable",
+            f"cannot read review fact for {owner!r} ({exc.status}): {exc}",
+            next_action=(
+                "Repair the invalid, duplicate, or vanished task document and retry direct_landing."
+            ),
+        ) from exc
     return lambda: close_owner_history(memory_repo, owner, review)

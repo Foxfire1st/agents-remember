@@ -76,6 +76,14 @@ also admitted outside the host catalog and resolves its `model` against
 `orchestration.curatorPipeline.profiles`; it is refused on other roles, in
 `orchestration.harnesses`, in `orchestration.spawn.harness`, and in repository settings.
 
+When Paseo is reachable, an opened `curator-pipeline` seat renders live progress in a foreground
+`Curator · <leaf>` chat tab backed by the internal Paseo plugin provider `ar-curator-observer`
+(registered via `@getpaseo/plugin/server/provider` v1 on pinned Paseo `0.17.4` with zero
+`paseo/config.json` entry). `ar-curator-observer` is excluded from selectable role harnesses and
+refused if requested directly in `role_start` or role settings; its composer is pure read-only and
+never interrupts or steers the detached curation process. When Paseo is unreachable, Local
+`openai_compatible` pipeline starts retain their degraded headless fallback with a receipt warning.
+
 ## The role settings
 
 The role settings choose the harness, the model, the effort and the permission mode of each role.

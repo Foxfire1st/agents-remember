@@ -26,7 +26,9 @@ from agents_remember.application.task_docs.task_doc_route_review import (
     TaskDocError,
     review_settings_limit,
 )
+from agents_remember.cli.role_activity import publish_receipt_role_agent
 from agents_remember.cli.role_pipeline_seat import (
+    apply_observed_pipeline_choices,
     is_guided_pipeline_receipt,
     pipeline_scratch_dir,
     spawn_pipeline_execution,
@@ -436,6 +438,7 @@ class _CompletedMessageCtx:
 
 @dataclass(frozen=True, slots=True)
 class _RepairSpawnCtx:
+    config: McpRuntimeConfig
     recipient_path: Path
     expected_req: Any
     expected_agent: str
@@ -563,6 +566,21 @@ def _acknowledge_memory_pass(
         current["updatedAt"] = now
         _write_receipt(recipient_path, current)
         _append_pass_acknowledgement_to_report(current)
+        pass_snapshot = dict(current)
+    from agents_remember.cli.role_pipeline_chat import (  # noqa: PLC0415
+        emit_journal_event_for_receipt,
+    )
+
+    emit_journal_event_for_receipt(
+        pass_snapshot,
+        "message_received",
+        senderRole="reviewer",
+        senderAgentId=sender_id,
+        verdict=verdict,
+        reviewRound=latest.round,
+        memoryTree=latest.memoryTree,
+        detail=f"Reviewer memory {verdict} acknowledged (round {latest.round}).",
+    )
     return {
         "ok": True,
         "status": "accepted",
@@ -717,6 +735,7 @@ def _same_repair_starting_seat(
         and not isinstance(latest.get("retiredBy"), dict)
         and not isinstance(latest.get("retireIntent"), dict)
         and str(latest.get("status") or "") == "starting"
+        and latest.get("pipelineProcess") is None
     )
 
 
@@ -773,6 +792,10 @@ def _write_repair_verdict_artifact(
 def _spawn_repair_worker(ctx: _RepairSpawnCtx) -> None:
     from agents_remember.cli.role_launch_receipts import _write_receipt  # noqa: PLC0415
     from agents_remember.cli.role_message_delivery import _Refused  # noqa: PLC0415
+    from agents_remember.cli.role_pipeline_notifications import (  # noqa: PLC0415
+        commit_and_notify_spawn_failure,
+        register_pipeline_recovery_path,
+    )
 
     recipient_path = ctx.recipient_path
     expected_req = ctx.expected_req
@@ -781,6 +804,14 @@ def _spawn_repair_worker(ctx: _RepairSpawnCtx) -> None:
     trigger = ctx.trigger
     verdict_json_path = ctx.verdict_json_path
     profile_name = ctx.profile_name
+    expected_snapshot = {
+        "requestId": expected_req,
+        "agentId": expected_agent,
+        "heldStoreGeneration": expected_gen,
+        "repairRound": trigger.next_repair_round,
+        "pipelineProcess": None,
+    }
+    register_pipeline_recovery_path(ctx.config.coordination_root, recipient_path, expected_snapshot)
 
     def _publish_identity(identity: dict[str, Any]) -> None:
         with exclusive_file_lock(recipient_path, "role execution receipt"):
@@ -804,7 +835,9 @@ def _spawn_repair_worker(ctx: _RepairSpawnCtx) -> None:
                 f"Guided curation pipeline repairing round {trigger.next_repair_round} "
                 f"({profile_name}, findings={', '.join(trigger.remaining_finding_ids)})."
             )
+            apply_observed_pipeline_choices(latest)
             _write_receipt(recipient_path, latest)
+            publish_receipt_role_agent(ctx.config, latest)
 
     try:
         spawn_pipeline_execution(
@@ -813,23 +846,12 @@ def _spawn_repair_worker(ctx: _RepairSpawnCtx) -> None:
             repair_verdict_path=verdict_json_path,
         )
     except Exception as error:
-        with exclusive_file_lock(recipient_path, "role execution receipt"):
-            if recipient_path.is_file():
-                latest = json.loads(recipient_path.read_text(encoding="utf-8"))
-                if _same_repair_starting_seat(
-                    latest,
-                    expected_req=expected_req,
-                    expected_agent=expected_agent,
-                    expected_gen=expected_gen,
-                    expected_round=trigger.next_repair_round,
-                ):
-                    ts = _now_iso()
-                    latest["status"] = "failed"
-                    latest["stopReason"] = "spawn_failed"
-                    latest["detail"] = f"Failed to start detached repair worker: {error}"
-                    latest["updatedAt"] = ts
-                    latest["terminalObservedAt"] = ts
-                    _write_receipt(recipient_path, latest)
+        commit_and_notify_spawn_failure(
+            ctx.config,
+            recipient_path,
+            expected_snapshot,
+            detail=f"Failed to start detached repair worker: {error}",
+        )
         raise _Refused(
             "scope-check-failed",
             f"spawn_failed: Failed to start guided-pipeline scoped repair worker: {error}",
@@ -843,6 +865,8 @@ def _admit_repair_under_lock(
     trigger: VerifiedBlockTrigger,
     sig: dict[str, Any],
     now: str,
+    *,
+    observer_outcome: Any = None,
 ) -> tuple[Path, Any, Any, str]:
     from agents_remember.cli.paseo_role_recipients import _archived  # noqa: PLC0415
     from agents_remember.cli.role_launch_receipts import (  # noqa: PLC0415
@@ -914,12 +938,26 @@ def _admit_repair_under_lock(
             f"Starting scoped Reviewer MF-* repair (round {trigger.next_repair_round}, "
             f"findings={', '.join(trigger.remaining_finding_ids)})."
         )
+        if observer_outcome is not None:
+            from agents_remember.cli.role_pipeline_chat import (  # noqa: PLC0415
+                apply_observer_outcome_to_receipt,
+            )
+
+            apply_observer_outcome_to_receipt(current, observer_outcome)
         _write_receipt(recipient_path, current)
+        publish_receipt_role_agent(msg.config, current)
     return verdict_json_path, expected_req, expected_gen, profile_name
 
 
 def handle_pipeline_block_message(msg: _CompletedMessageCtx) -> dict[str, Any]:
     """Authenticate a canonical Reviewer BLOCK and spawn scoped repair on the same Curator seat."""
+    from agents_remember.cli.role_message_delivery import _Refused  # noqa: PLC0415
+    from agents_remember.cli.role_pipeline_chat import (  # noqa: PLC0415
+        ObserverAttachError,
+        RepairRoundObserverRequest,
+        reconfirm_observer_for_repair_round,
+    )
+
     trigger = verify_memory_block_trigger(
         msg.config,
         msg.resolved,
@@ -927,12 +965,33 @@ def handle_pipeline_block_message(msg: _CompletedMessageCtx) -> dict[str, Any]:
         agent_id=msg.agent_id,
         sender_id=msg.sender_id,
     )
+    try:
+        observer_outcome = reconfirm_observer_for_repair_round(
+            msg.config,
+            msg.recipient_path,
+            msg.recipient_receipt,
+            RepairRoundObserverRequest(
+                review_round=trigger.review_round,
+                next_repair_round=trigger.next_repair_round,
+                findings=tuple(trigger.remaining_finding_ids),
+                sender_id=msg.sender_id,
+            ),
+        )
+    except ObserverAttachError as error:
+        raise _Refused(
+            "host-unreachable",
+            f"Could not re-confirm foreground Curator observer before repair round "
+            f"{trigger.next_repair_round}: {error}",
+            "Restore Paseo / observer availability and retry the same BLOCK message.",
+            recipientAgentId=msg.agent_id,
+        ) from error
     sig = _trigger_signature(trigger)
     verdict_json_path, expected_req, expected_gen, profile_name = _admit_repair_under_lock(
-        msg, trigger, sig, _now_iso()
+        msg, trigger, sig, _now_iso(), observer_outcome=observer_outcome
     )
     _spawn_repair_worker(
         _RepairSpawnCtx(
+            config=msg.config,
             recipient_path=msg.recipient_path,
             expected_req=expected_req,
             expected_agent=msg.agent_id,

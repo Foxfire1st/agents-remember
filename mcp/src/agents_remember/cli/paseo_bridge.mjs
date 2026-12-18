@@ -289,6 +289,7 @@ const COMMANDS = {
   'agent-resume': resumeAgent,
   'agent-send': sendToAgent,
   'agent-has-message': agentHasMessage,
+  'agent-has-event': agentHasEvent,
   'agent-wait': waitForAgent
 }
 
@@ -1264,6 +1265,68 @@ async function agentHasMessage({ api, daemon }, input) {
   return { serverId, present }
 }
 
+function entryHasEventId(entry, eventId) {
+  const item = entry?.item
+  if (!item || typeof item !== 'object') return false
+  if (item.type === 'assistant_message') return item.messageId === eventId
+  if (item.type === 'tool_call') {
+    const metaId =
+      item.metadata && typeof item.metadata === 'object' ? item.metadata.arEventId : null
+    return metaId === eventId || item.callId === eventId
+  }
+  return false
+}
+
+function timelineCursorKey(cursor) {
+  if (!cursor || typeof cursor !== 'object') return null
+  const epoch = nonEmpty(cursor.epoch)
+  const seq = cursor.seq
+  if (!epoch || typeof seq !== 'number' || !Number.isFinite(seq)) return null
+  return `${epoch}:${seq}`
+}
+
+async function agentHasEvent({ api, daemon }, input) {
+  const agentId = requiredText(input, 'agentId')
+  const eventId = requiredText(input, 'eventId')
+  const serverId = serverIdOf(daemon)
+  const agent = await findAgent(api, daemon, agentId)
+  if (!agent) return { serverId, present: false, status: 'not-found' }
+  if (nonEmpty(agent.archivedAt)) return { serverId, present: false, status: 'archived' }
+  if (agent.status === CLOSED_SESSION) return { serverId, present: false, status: CLOSED_SESSION }
+  // Read-only bounded backward pagination for provider-emitted observer eventIds.
+  const seenCursors = new Set()
+  let cursor
+  let pages = 0
+  const maxPages = 16
+  while (pages < maxPages) {
+    pages += 1
+    let page
+    try {
+      page = await api.agents.ref(agentId).timeline.refetch(
+        cursor === undefined
+          ? { direction: 'tail', limit: RECONCILE_TAIL, projection: 'projected' }
+          : { direction: 'before', cursor, limit: RECONCILE_TAIL, projection: 'projected' }
+      )
+    } catch (error) {
+      if (daemon.getConnectionState().status !== 'connected') throw error
+      throw failure(
+        'paseo_timeline_unreadable',
+        `The Paseo runtime could not read the timeline of agent ${agentId}: ${text(error?.message ?? error)}`
+      )
+    }
+    const entries = Array.isArray(page?.entries) ? page.entries : []
+    if (entries.some((entry) => entryHasEventId(entry, eventId))) {
+      return { serverId, present: true, status: agent.status ?? 'idle' }
+    }
+    if (page?.hasOlder !== true) break
+    const cursorKey = timelineCursorKey(page?.startCursor)
+    if (!cursorKey || seenCursors.has(cursorKey)) break
+    seenCursors.add(cursorKey)
+    cursor = page.startCursor
+  }
+  return { serverId, present: false, status: agent.status ?? 'idle' }
+}
+
 async function waitForAgent({ api, daemon, deadline }, input) {
   const agentId = requiredText(input, 'agentId')
   const messageId = optionalText(input, 'messageId')
@@ -1693,4 +1756,4 @@ function text(value) {
   return String(value ?? '').slice(0, MESSAGE_LIMIT)
 }
 
-export { agentCreation, agentState };
+export { agentCreation, agentHasEvent, agentState };

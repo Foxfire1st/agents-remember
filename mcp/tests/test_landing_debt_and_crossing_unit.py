@@ -6,11 +6,23 @@ import json
 import tempfile
 import unittest
 from collections.abc import Iterator, Mapping
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
 from agents_remember.application import tool_response
 from agents_remember.application.knowledge_integrity_answer import integrity_answer
+from agents_remember.errors import ContractSidecarError
+from agents_remember.kernel.coordination_context.contract_sidecars import (
+    CONTRACT_SIDECARS_DIR,
+    PARTIAL_LANDINGS_FILENAME,
+    PARTIAL_LANDINGS_SCHEMA,
+    POST_LANDING_DEBT_FILENAME,
+    POST_LANDING_DEBT_SCHEMA,
+    PRE_PR_ATTESTATION_FILENAME,
+    PRE_PR_ATTESTATION_SCHEMA,
+    legacy_sidecar_path,
+)
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.memory_quality.knowledge_validator.registry import (
     merge_reported_rule_ids,
@@ -38,11 +50,15 @@ from agents_remember.worktrees.integration.landing_debt.sidecar import (
     DEFAULT_REPAIR_ROUTE,
     MAX_PARTIAL_LANDING_ACKS,
     DebtCaptureSpec,
+    clear_post_landing_debt,
+    debt_sidecar_path,
     is_partial_landing_acknowledged,
     matching_post_landing_debt,
     partial_landings_path,
+    pre_pr_attestation_path,
     record_partial_landing,
     stage_post_landing_debt,
+    verify_pre_pr_attestation,
 )
 from agents_remember.worktrees.services import (
     DEPENDENTS_STALE_CODE,
@@ -448,7 +464,8 @@ class LandingDebtAndCrossingUnitTests(unittest.TestCase):
 
     def test_r4_sidecar_staging_and_partial_landing_store(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            contract = _sample_series_contract(Path(tmp))
+            root = Path(tmp)
+            contract = _sample_series_contract(root)
             with self.subTest("stage_post_landing_debt keys to exact commit pair"):
                 entry = StaleEntryDebt("a.py", "RLZ-1", "INV-1", "stale")
                 docs = StaleDocumentsDebt(
@@ -526,3 +543,178 @@ class LandingDebtAndCrossingUnitTests(unittest.TestCase):
                     )
                 stored = json.loads(partial_landings_path(contract).read_text(encoding="utf-8"))
                 self.assertLessEqual(len(stored["acknowledgements"]), MAX_PARTIAL_LANDING_ACKS)
+                self.assertEqual(partial_landings_path(contract).parent.name, CONTRACT_SIDECARS_DIR)
+
+            self._assert_partial_landings_legacy_seeding(contract)
+            self._assert_clear_post_landing_debt_legacy_first(contract)
+            self._assert_pre_pr_attestation_lstat_refusals(root, contract)
+
+    def _assert_partial_landings_legacy_seeding(self, contract: WorktreeContract) -> None:
+        with self.subTest("partial landings seeds from legacy ONLY on genuine canonical ENOENT"):
+            canonical_pl = partial_landings_path(contract)
+            legacy_pl = legacy_sidecar_path(contract.contract_path, PARTIAL_LANDINGS_FILENAME)
+            canonical_pl.unlink()
+            legacy_pl.write_text(
+                json.dumps(
+                    {
+                        "schema": PARTIAL_LANDINGS_SCHEMA,
+                        "acknowledgements": [
+                            {
+                                "codeCommit": "1" * 40,
+                                "memoryContentCommit": "2" * 40,
+                                "codeTip": "1" * 40,
+                                "memoryTip": "2" * 40,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            record_partial_landing(
+                contract,
+                code_commit="3" * 40,
+                memory_commit="4" * 40,
+                code_tip="3" * 40,
+                memory_tip="4" * 40,
+            )
+            self.assertTrue(canonical_pl.is_file())
+            self.assertFalse(legacy_pl.exists())
+            self.assertTrue(
+                is_partial_landing_acknowledged(contract, code_tip="1" * 40, memory_tip="2" * 40)
+            )
+            self.assertTrue(
+                is_partial_landing_acknowledged(contract, code_tip="3" * 40, memory_tip="4" * 40)
+            )
+            legacy_pl.write_text(
+                json.dumps(
+                    {
+                        "schema": PARTIAL_LANDINGS_SCHEMA,
+                        "acknowledgements": [
+                            {
+                                "codeCommit": "7" * 40,
+                                "memoryContentCommit": "8" * 40,
+                                "codeTip": "7" * 40,
+                                "memoryTip": "8" * 40,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            record_partial_landing(
+                contract,
+                code_commit="5" * 40,
+                memory_commit="6" * 40,
+                code_tip="5" * 40,
+                memory_tip="6" * 40,
+            )
+            self.assertFalse(legacy_pl.exists())
+            self.assertFalse(
+                is_partial_landing_acknowledged(contract, code_tip="7" * 40, memory_tip="8" * 40)
+            )
+
+    def _assert_clear_post_landing_debt_legacy_first(self, contract: WorktreeContract) -> None:
+        with self.subTest("clear_post_landing_debt removes legacy copies BEFORE canonical"):
+            canonical_debt = debt_sidecar_path(contract)
+            legacy_debt = legacy_sidecar_path(contract.contract_path, POST_LANDING_DEBT_FILENAME)
+            wt_debt = contract.worktree_group / POST_LANDING_DEBT_FILENAME
+            wt_debt.parent.mkdir(parents=True, exist_ok=True)
+            debt_payload = json.dumps(
+                {
+                    "schema": POST_LANDING_DEBT_SCHEMA,
+                    "codeCommit": "3" * 40,
+                    "memoryContentCommit": "4" * 40,
+                }
+            )
+            canonical_debt.parent.mkdir(parents=True, exist_ok=True)
+            canonical_debt.write_text(debt_payload, encoding="utf-8")
+            legacy_debt.write_text(debt_payload, encoding="utf-8")
+            wt_debt.write_text(debt_payload, encoding="utf-8")
+
+            unlink_order: list[Path] = []
+            real_unlink = Path.unlink
+
+            def _tracking_unlink(target: Path, *args: object, **kwargs: object) -> None:
+                unlink_order.append(target)
+                if target == canonical_debt:
+                    raise OSError("simulated crash before canonical unlink")
+                real_unlink(target, *args, **kwargs)  # type: ignore[arg-type]
+
+            with (
+                mock.patch.object(Path, "unlink", autospec=True, side_effect=_tracking_unlink),
+                self.assertRaises(ContractSidecarError),
+            ):
+                clear_post_landing_debt(contract)
+            self.assertEqual(unlink_order, [legacy_debt, wt_debt, canonical_debt])
+            self.assertFalse(legacy_debt.exists())
+            self.assertFalse(wt_debt.exists())
+            self.assertTrue(canonical_debt.is_file())
+            clear_post_landing_debt(contract)
+            self.assertFalse(canonical_debt.exists())
+
+    def _assert_pre_pr_attestation_lstat_refusals(
+        self, root: Path, contract: WorktreeContract
+    ) -> None:
+        with self.subTest("pre-pr-attestation refuses ENOTDIR, malformed, and symlinks"):
+            attest_canon = pre_pr_attestation_path(contract)
+            attest_legacy = legacy_sidecar_path(contract.contract_path, PRE_PR_ATTESTATION_FILENAME)
+            valid_attest = json.dumps(
+                {
+                    "schema": PRE_PR_ATTESTATION_SCHEMA,
+                    "verdict": "pass",
+                    "codeHead": "1" * 40,
+                    "memoryHead": "2" * 40,
+                }
+            )
+            attest_canon.parent.mkdir(parents=True, exist_ok=True)
+            attest_canon.write_text("{bad", encoding="utf-8")
+            attest_legacy.write_text(valid_attest, encoding="utf-8")
+            with self.assertRaises(ContractSidecarError):
+                verify_pre_pr_attestation(contract, code_commit="1" * 40, memory_commit="2" * 40)
+            attest_canon.unlink()
+
+            target_attest = root / "target-attest.json"
+            target_attest.write_text(valid_attest, encoding="utf-8")
+            attest_canon.symlink_to(target_attest)
+            with self.assertRaises(ContractSidecarError):
+                verify_pre_pr_attestation(contract, code_commit="1" * 40, memory_commit="2" * 40)
+            attest_canon.unlink()
+
+            for child in list(attest_canon.parent.iterdir()):
+                child.unlink()
+            attest_canon.parent.rmdir()
+            attest_canon.parent.write_text("file", encoding="utf-8")
+            with self.assertRaises(ContractSidecarError):
+                verify_pre_pr_attestation(contract, code_commit="1" * 40, memory_commit="2" * 40)
+            attest_canon.parent.unlink()
+
+            real_sc = root / "real-sc"
+            real_sc.mkdir(exist_ok=True)
+            attest_canon.parent.symlink_to(real_sc)
+            with self.assertRaises(ContractSidecarError):
+                verify_pre_pr_attestation(contract, code_commit="1" * 40, memory_commit="2" * 40)
+            attest_canon.parent.unlink()
+
+            attest_legacy.unlink()
+            attest_legacy.symlink_to(target_attest)
+            with self.assertRaises(ContractSidecarError):
+                verify_pre_pr_attestation(contract, code_commit="1" * 40, memory_commit="2" * 40)
+            attest_legacy.unlink()
+
+            sym_dir = root / "sym-contract-dir"
+            sym_dir.symlink_to(contract.contract_path.parent)
+            sym_contract = replace(contract, contract_path=sym_dir / "series-contract.md")
+            with self.assertRaises(ContractSidecarError):
+                verify_pre_pr_attestation(
+                    sym_contract, code_commit="1" * 40, memory_commit="2" * 40
+                )
+            sym_dir.unlink()
+
+            reports_dir = contract.worktree_group / "reports"
+            reports_dir.parent.mkdir(parents=True, exist_ok=True)
+            real_reports = root / "real-reports"
+            real_reports.mkdir(exist_ok=True)
+            reports_dir.symlink_to(real_reports)
+            with self.assertRaises(ContractSidecarError):
+                verify_pre_pr_attestation(contract, code_commit="1" * 40, memory_commit="2" * 40)
+            reports_dir.unlink()

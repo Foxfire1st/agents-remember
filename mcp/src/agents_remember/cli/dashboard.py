@@ -416,6 +416,9 @@ def serving_collaborators(config: McpRuntimeConfig) -> ServingCollaborators:
         )
 
     from agents_remember.cli.held_reset_delivery import reset_delivery_ports  # noqa: PLC0415
+    from agents_remember.cli.role_pipeline_notifications import (  # noqa: PLC0415
+        pipeline_recovery_ports,
+    )
 
     # The explainer control tool composes its own seat per call, on the configuration it is
     # handed; only the dashboard binds it, so a tool server leaves explainer control unbound.
@@ -437,6 +440,7 @@ def serving_collaborators(config: McpRuntimeConfig) -> ServingCollaborators:
         host_activity_reconcile=host.role_registry_reconciler(registration_facts),
         usage_read=host.read_usage,
         held_reset_delivery=reset_delivery_ports(config),
+        pipeline_recovery=pipeline_recovery_ports(),
         review_memory_root=partial(_review_memory_root, config),
         knowledge_review=review_port,
         knowledge_review_entries=review_entries_port,

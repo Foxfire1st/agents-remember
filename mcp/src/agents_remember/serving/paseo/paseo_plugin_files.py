@@ -223,6 +223,26 @@ def publish_role_agent(home: Path, agent_id: str, record: dict[str, str]) -> boo
         return False
 
 
+def unpublish_role_agent(home: Path, agent_id: str) -> bool:
+    """Remove one agent's facts from ``role-agents.json`` under lock; report whether it changed.
+
+    Best-effort: never raises for filesystem trouble, and deletes only the exact ``agent_id`` key
+    so a replacement generation's entry is never touched.
+    """
+    if not agent_id:
+        return False
+    try:
+        path = role_agents_path(home)
+        with exclusive_file_lock(path, "Paseo role-agent facts"):
+            agents = read_role_agents(home)
+            if agent_id not in agents:
+                return False
+            updated = {key: value for key, value in agents.items() if key != agent_id}
+            return _write_role_agents(path, agents, updated)
+    except OSError:
+        return False
+
+
 def write_loaded_stamp(home: Path, stamp: dict[str, str | None]) -> None:
     atomic_write_text(loaded_stamp_path(home), json.dumps(stamp, indent=2) + "\n")
 

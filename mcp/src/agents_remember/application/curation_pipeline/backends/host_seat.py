@@ -164,6 +164,7 @@ class HostSeatOptions:
     clock: Callable[[], float] = time.monotonic
     poll_seconds: float = 0.0
     on_seat_change: Callable[[str, str], None] | None = None
+    on_event: Callable[[dict[str, Any]], None] | None = None
 
 
 class HostSeatBackend:
@@ -185,6 +186,7 @@ class HostSeatBackend:
         self._clock = chosen.clock
         self._poll_seconds = chosen.poll_seconds
         self._on_seat_change = chosen.on_seat_change
+        self._on_event = chosen.on_event
         self._agent_id: str | None = None
         self._seat_slice: str | None = None
         self._seat_system_prompt: str | None = None
@@ -308,6 +310,7 @@ class HostSeatBackend:
                 ):
                     rotation_retries += 1
                     self._seat_rotations += 1
+                    self._emit_seat_rotation("mid_leaf_loss", failure.code)
                     continue
                 return self._failure(
                     started,
@@ -342,6 +345,7 @@ class HostSeatBackend:
         """Return ``(agent_id, was_reused)``, rotating proactively before compaction margin."""
         if self._agent_id is not None and not self._keeps_seat(request):
             self._seat_rotations += 1
+            self._emit_seat_rotation("compaction_margin", request.slice_key)
             self._retire_seat()
         if self._agent_id is None:
             self._agent_id = self._launch(request)
@@ -620,6 +624,26 @@ class HostSeatBackend:
     def _notify_seat_change(self, event: str, agent_id: str) -> None:
         if self._on_seat_change is not None:
             self._on_seat_change(event, agent_id)
+
+    def set_event_callback(self, callback: Callable[[dict[str, Any]], None] | None) -> None:
+        self._on_event = callback
+
+    def _emit_seat_rotation(self, reason: str, detail: str) -> None:
+        if self._on_event is None:
+            return
+        try:
+            self._on_event(
+                {
+                    "kind": "seat_rotated",
+                    "reason": reason,
+                    "detail": detail,
+                    "seatRotations": self._seat_rotations,
+                    "retainedTokens": self._retained_tokens,
+                    "billedTokens": self._billed_tokens,
+                }
+            )
+        except Exception:
+            return
 
     def _archive(self, agent_id: str, *, uncertain: bool = False) -> None:
         try:

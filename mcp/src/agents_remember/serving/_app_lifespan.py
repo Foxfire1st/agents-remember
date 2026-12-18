@@ -31,7 +31,11 @@ from agents_remember.observer.event_retention import (
     WORKSPACE_EVENT_COMPACT_INTERVAL_SECONDS,
     compact_workspace_river,
 )
-from agents_remember.serving._app_common import _ServingRuntime, logger
+from agents_remember.serving._app_common import (
+    PipelineRecoveryPort,
+    _ServingRuntime,
+    logger,
+)
 from agents_remember.serving.background_accounting import (
     OWNER_HELD_DELIVERY,
     OWNER_RIVER_COMPACTION,
@@ -113,6 +117,7 @@ class _DeliveryCollaborators:
     host: HostPort | None = None
     usage_read: UsageRead | None = None
     explainer: ExplainerApplicationPorts | None = None
+    pipeline_recovery: PipelineRecoveryPort | None = None
 
 
 async def _held_delivery_loop(runtime: _ServingRuntime) -> None:
@@ -136,6 +141,16 @@ async def _held_delivery_loop(runtime: _ServingRuntime) -> None:
     )
 
     ledger = runtime.background_ledger
+    if runtime.pipeline_recovery is not None:
+        try:
+            await _to_thread_owned(
+                OWNER_HELD_DELIVERY,
+                ledger,
+                runtime.pipeline_recovery.startup,
+                runtime.config,
+            )
+        except Exception:
+            logger.exception("pipeline recovery startup rebuild failed; continuing with live loop")
     seen: dict[str, str] = {}
     usage_seen: dict[str, str] = {}
     next_sweep = 0.0
@@ -158,6 +173,7 @@ async def _held_delivery_loop(runtime: _ServingRuntime) -> None:
                     host=runtime.host,
                     usage_read=runtime.usage_read,
                     explainer=runtime.explainer_application,
+                    pipeline_recovery=runtime.pipeline_recovery,
                 ),
             )
         except Exception:
@@ -204,6 +220,8 @@ def _held_delivery_tick(
             move_notice_watch(config, collaborators.explainer.watcher).after_turn_ends(ended)
     if sweep:
         sweep_held_messages(config)
+    if collaborators.pipeline_recovery is not None:
+        collaborators.pipeline_recovery.tick(config)
 
 
 async def _malloc_trim_loop(ledger: BackgroundLedger | None = None) -> None:

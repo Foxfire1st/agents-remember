@@ -7,6 +7,7 @@ store, the ``task_doc`` application operations and error paths (including contra
 lifecycle-key pickup), and the MCP tool registration.
 """
 
+import json
 import subprocess
 import sys
 import tempfile
@@ -19,11 +20,19 @@ MCP_SRC = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(MCP_SRC))
 
 import agents_remember.tasks.store as task_store
+from agents_remember.application.task_docs.task_doc_review_target import (
+    _sibling_leaf_files,
+    enforce_review_target,
+)
+from agents_remember.application.task_docs.task_doc_route_review import TaskDocError
 from agents_remember.application.task_docs.task_doc_tools import (
     TaskDocCall,
     TaskDocEdit,
     TaskDocTarget,
     task_doc_tool,
+)
+from agents_remember.kernel.coordination_context.contract_sidecars import (
+    RESERVED_CONTRACT_SIDECARS,
 )
 from agents_remember.kernel.primitives.runtime_config import (
     McpRuntimeConfig,
@@ -44,8 +53,10 @@ from agents_remember.tasks import (
     write_task_doc,
     write_task_docs,
 )
+from agents_remember.tasks.document_refs import TaskDocumentRefError, TaskDocumentTopology
 from agents_remember.tasks.master_sync import derived_master_status, plan_master_sync
 from agents_remember.tasks.sprint_rows import sprint_census
+from agents_remember.tasks.store import TaskDocSourceSnapshot
 
 
 def _doc(**over: Any) -> TaskDocument:
@@ -408,6 +419,119 @@ class SprintCensusDocumentScopeTests(unittest.TestCase):
         self.assertEqual(census.commanding, (self.tasks / "sprint" / "task.json",))
         self.assertEqual(census.recording, ())
         self.assertEqual(census.unreadable, ())
+
+        coord_root = Path(self._tmp.name)
+        master_dir = coord_root / "tasks" / "r" / "master"
+        write_task_doc(
+            master_dir, _master(id="MASTER", slug="master", repo="r", title="Human master")
+        )
+        leaf_doc = _doc(id="M-L1", kind="subTask", repo="r", slug="1_leaf", title="Leaf 1")
+        write_task_doc(master_dir, leaf_doc)
+        topology = TaskDocumentTopology(coord_root)
+        self._assert_reserved_sidecar_skip(master_dir, leaf_doc, topology)
+        self._assert_cas_snapshot_and_vanish(coord_root, master_dir)
+        self._assert_scanner_fail_closed(coord_root, master_dir, topology)
+
+    def _assert_reserved_sidecar_skip(
+        self, master_dir: Path, leaf_doc: TaskDocument, topology: TaskDocumentTopology
+    ) -> None:
+        with self.subTest("ref_for_id and _sibling_leaf_files skip all 4 reserved sidecars"):
+            for filename, schema in RESERVED_CONTRACT_SIDECARS.items():
+                (master_dir / filename).write_text(json.dumps({"schema": schema}), encoding="utf-8")
+            ref = topology.ref_for_id("r", master_dir, "M-L1")
+            self.assertEqual(ref.path, "master/1_leaf.json")
+            self.assertEqual(_sibling_leaf_files(master_dir), ["1_leaf.json"])
+            with self.assertRaises(TaskDocError) as slug_err:
+                enforce_review_target("begin_review", master_dir, None, None)
+            self.assertEqual(slug_err.exception.code, "review-target-slug-required")
+
+            # Without real sibling leaf, reserved sidecars alone do not trigger omitted-slug refusal.
+            (master_dir / "1_leaf.json").unlink()
+            self.assertEqual(_sibling_leaf_files(master_dir), [])
+            enforce_review_target("begin_review", master_dir, None, None)
+            for filename in RESERVED_CONTRACT_SIDECARS:
+                (master_dir / filename).unlink()
+            write_task_doc(master_dir, leaf_doc)
+
+    def _assert_cas_snapshot_and_vanish(self, coord_root: Path, master_dir: Path) -> None:
+        with self.subTest("CAS accepted_sources respected and vanished snapshot refuses"):
+            sidecar_file = master_dir / "sync-stale-entries.json"
+            sidecar_file.write_text(
+                json.dumps({"schema": "ar-sync-stale-entries/v1"}), encoding="utf-8"
+            )
+            cas_topology = TaskDocumentTopology(
+                coord_root,
+                accepted_sources=[
+                    TaskDocSourceSnapshot(
+                        json_path=sidecar_file,
+                        json_bytes=b'{"schema": "ar-sync-stale-entries/v1"}',
+                        markdown_path=sidecar_file.with_suffix(".md"),
+                        markdown_bytes=None,
+                    )
+                ],
+            )
+            self.assertEqual(
+                cas_topology.ref_for_id("r", master_dir, "M-L1").path, "master/1_leaf.json"
+            )
+            vanished_topology = TaskDocumentTopology(
+                coord_root,
+                accepted_sources=[
+                    TaskDocSourceSnapshot(
+                        json_path=master_dir / "1_leaf.json",
+                        json_bytes=None,
+                        markdown_path=master_dir / "1_leaf.md",
+                        markdown_bytes=None,
+                    )
+                ],
+            )
+            with self.assertRaises(TaskDocumentRefError) as vanished_err:
+                vanished_topology.ref_for_id("r", master_dir, "M-L1")
+            self.assertEqual(vanished_err.exception.status, "task-document-vanished")
+            sidecar_file.unlink()
+
+    def _assert_scanner_fail_closed(
+        self, coord_root: Path, master_dir: Path, topology: TaskDocumentTopology
+    ) -> None:
+        with self.subTest("unknown, wrong-schema, malformed, symlink, duplicate fail closed"):
+            for bad_name, content in (
+                ("unknown.json", json.dumps({"schema": "ar-sync-stale-entries/v1"})),
+                ("post-landing-debt.json", json.dumps({"schema": "ar-sync-stale-entries/v1"})),
+                ("broken.json", "{corrupt"),
+            ):
+                bad_path = master_dir / bad_name
+                bad_path.write_text(content, encoding="utf-8")
+                with self.assertRaises(TaskDocumentRefError) as err:
+                    topology.ref_for_id("r", master_dir, "M-L1")
+                self.assertEqual(err.exception.status, "task-document-invalid")
+                with self.assertRaises(TaskDocError) as sib_err:
+                    _sibling_leaf_files(master_dir)
+                self.assertEqual(sib_err.exception.code, "task-document-invalid")
+                bad_path.unlink()
+
+            real_sidecar = coord_root / "external-sidecar.json"
+            real_sidecar.write_text(
+                json.dumps({"schema": "ar-sync-stale-entries/v1"}), encoding="utf-8"
+            )
+            sym_sidecar = master_dir / "sync-stale-entries.json"
+            sym_sidecar.symlink_to(real_sidecar)
+            with self.assertRaises(TaskDocumentRefError) as err:
+                topology.ref_for_id("r", master_dir, "M-L1")
+            self.assertEqual(err.exception.status, "task-document-invalid")
+            with self.assertRaises(TaskDocError) as sib_err:
+                _sibling_leaf_files(master_dir)
+            self.assertEqual(sib_err.exception.code, "task-document-invalid")
+            sym_sidecar.unlink()
+
+            dup_doc = _doc(id="M-L1", kind="subTask", repo="r", slug="2_dup", title="Dup Leaf")
+            write_task_doc(master_dir, dup_doc)
+            with self.assertRaises(TaskDocumentRefError) as dup_err:
+                topology.ref_for_id("r", master_dir, "M-L1")
+            self.assertEqual(dup_err.exception.status, "task-document-id-ambiguous")
+            (master_dir / "2_dup.json").unlink()
+
+            with self.assertRaises(TaskDocumentRefError) as miss_err:
+                topology.ref_for_id("r", master_dir, "NO-SUCH-ID")
+            self.assertEqual(miss_err.exception.status, "task-document-not-found")
 
 
 class RenderTests(unittest.TestCase):

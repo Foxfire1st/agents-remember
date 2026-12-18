@@ -7,7 +7,10 @@ from typing import Any
 
 from agents_remember.cli.role_instructions import launch_choice_metadata
 from agents_remember.errors import AgentsRememberError
-from agents_remember.kernel._agentic_settings_core import STEP_UP_COUNTED_ROLES
+from agents_remember.kernel._agentic_settings_core import (
+    CURATOR_PIPELINE_HARNESS,
+    STEP_UP_COUNTED_ROLES,
+)
 from agents_remember.tasks import TaskDocument
 from agents_remember.worktrees.review_history import failed_role_tries
 
@@ -68,10 +71,17 @@ def select_step_up(
         if prior
         else f"step-up after {tries} tries"
     )
-    provider = row.get("harness") or defaults.get("agent")
-    same_scope = provider == defaults.get("agent") and row.get(
-        "model", defaults.get("model")
-    ) == defaults.get("model")
+    base_agent = defaults.get("agent")
+    base_is_pipeline = base_agent == CURATOR_PIPELINE_HARNESS
+    # Never inherit the synthetic curator-pipeline harness or its profile name onto a hosted step-up.
+    provider = row.get("harness") or (
+        defaults.get("spawnHarness") if base_is_pipeline else base_agent
+    )
+    same_scope = (
+        not base_is_pipeline
+        and provider == base_agent
+        and row.get("model", defaults.get("model")) == defaults.get("model")
+    )
     selected = dict(defaults)
     # A mode is never inherited: the step-up row is the row that applies to this seat, and a
     # row that names no mode takes the host's own default for its harness.

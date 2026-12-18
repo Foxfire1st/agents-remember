@@ -19,6 +19,7 @@ from agents_remember.models.knowledge_files.history import ReviewFact
 from agents_remember.models.memory_content_excludes import (
     MEMORY_CONTENT_EXCLUDES,
 )
+from agents_remember.tasks.document_refs import TaskDocumentRefError, TaskDocumentTopology
 from agents_remember.worktrees.disabled_memory import (
     opt_out_detail_for_contract,
 )
@@ -137,7 +138,7 @@ def external_closeout_commits(
             ledger_repair=cache,
             review_note=_review_note(closing, review),
         )
-    except RuntimeError as error:
+    except (RuntimeError, TaskDocumentRefError) as error:
         # MIK-R52 rule 9: the code commit is already published when the memory phase runs, so
         # every refusal from it says what is true.
         raise RuntimeError(_published_code_commit_detail(change.commit, str(error))) from error
@@ -379,7 +380,28 @@ def candidate_gate_verdict(contract, code_tree: str) -> str | None:
     )
     if gate is not None:
         return gate
-    return candidate_memory_refresh_refusal(contract, code_tree)
+    return candidate_memory_refresh_refusal(contract, code_tree) or _candidate_review_fact_refusal(
+        contract
+    )
+
+
+def _candidate_review_fact_refusal(contract: WorktreeContract) -> str | None:
+    """Resolve leaf review-fact identity before claiming approval or publishing code."""
+
+    if not contract.leaf_id:
+        return None
+    try:
+        TaskDocumentTopology(contract.coordination_root).ref_for_id(
+            contract.repo_name, contract.task_root, contract.leaf_id
+        )
+    except TaskDocumentRefError as error:
+        if error.status == "task-document-not-found":
+            return None
+        return (
+            "external-memory closeout refuses this candidate before the code commit: "
+            f"cannot resolve leaf review-fact document ({error.status}: {error})"
+        )
+    return None
 
 
 def refuse_ungated_candidate(contract, code_tree: str) -> None:

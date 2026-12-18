@@ -71,6 +71,46 @@ def test_a_foreign_receipt_beside_the_real_one_leaves_the_real_one_named(tmp_pat
     handed = _handed(tmp_path, _receipt("req-real", OWN), _receipt("req-foreign", foreign))
     assert (handed["seat"], handed["at"]) == ("req-real", AT)
 
+    # Guided curator-pipeline receipts supply observedValue without an agent dict (writer_stamps untouched).
+    oai_receipt = {
+        "schema": "ar-role-execution/v1",
+        "requestId": "req-pipe-oai",
+        "role": "curator",
+        "status": "completed",
+        "selection": {"taskDocumentRef": OWN},
+        "choices": {
+            "agent": {"value": "curator-pipeline", "observedValue": "curator-pipeline"},
+            "model": {"value": "LocalQwen", "observedValue": "qwen3-32b"},
+        },
+    }
+    oai_handed = _handed(tmp_path / "pipe-oai", oai_receipt)
+    assert (oai_handed["harness"], oai_handed["model"], oai_handed["effort"]) == (
+        "curator-pipeline",
+        "qwen3-32b",
+        "unknown",
+    )
+    assert "effort" in oai_handed["unknown"]
+
+    host_no_model_receipt = {
+        "schema": "ar-role-execution/v1",
+        "requestId": "req-pipe-host",
+        "role": "curator",
+        "status": "completed",
+        "selection": {"taskDocumentRef": OWN},
+        "choices": {
+            "agent": {"value": "curator-pipeline", "observedValue": "curator-pipeline"},
+            "model": {"value": "CloudClaudeAlias"},
+            "effort": {"value": None, "observedValue": "high"},
+        },
+    }
+    host_handed = _handed(tmp_path / "pipe-host", host_no_model_receipt)
+    assert (host_handed["harness"], host_handed["model"], host_handed["effort"]) == (
+        "curator-pipeline",
+        "unknown",
+        "high",
+    )
+    assert "model" in host_handed["unknown"]
+
 
 @pytest.mark.parametrize(
     "path",

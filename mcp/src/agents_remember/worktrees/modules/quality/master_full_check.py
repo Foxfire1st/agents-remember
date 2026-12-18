@@ -349,6 +349,7 @@ def _run_master_mik_r09(
                     code_tip=pair.code_commit,
                     memory_tip=pair.memory_content_commit,
                     require_all=master_end,
+                    checkpoint=(pair.release_intent == "checkpoint"),
                 )
     if refusal is None:
         return None, inherited

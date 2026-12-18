@@ -347,7 +347,7 @@ def family_row(examined: dict[str, int]) -> dict[str, Any]:
 
 
 def build_gated(tmp_path: Path) -> Gated:
-    code, memory, task_root = tmp_path / "code", tmp_path / "memory", tmp_path / "task"
+    code, memory = tmp_path / "code", tmp_path / "memory"
     init(code)
     code_base = commit(code, {A: CODE_A, B: CODE_B})
     init(memory)
@@ -385,7 +385,7 @@ def build_gated(tmp_path: Path) -> Gated:
     )
     for repository in (code, memory):
         git(repository, "checkout", "-q", "-b", "leaf")
-    task_root.mkdir()
+    (task_root := tmp_path / "tasks" / "agents-remember" / "task").mkdir(parents=True)
     (task_root / "task.md").write_text("# task\n", encoding="utf-8")
     world = Gated(tmp_path, code, memory, task_root, code_base, memory_base)
     world.task_document()

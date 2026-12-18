@@ -8,7 +8,6 @@ live-Manager fallback), and verifies canonical ``memoryReviewState`` PASS messag
 from __future__ import annotations
 
 import json
-import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -18,14 +17,15 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from agents_remember.application.agent_binding import AgentBinding
 from agents_remember.application.role_launch_context import RoleLaunchContext
 from agents_remember.application.task_docs.task_doc_route_review import (
     candidate_identity_for_review,
 )
-from agents_remember.canvas.explainer_binding import EXPLAINER_BINDING_ENV
+from agents_remember.cli.role_activity import publish_receipt_role_agent
 from agents_remember.cli.role_pipeline_seat import (
     GUIDED_PIPELINE_EXECUTION_KIND,
+    apply_observed_pipeline_choices,
+    pipeline_receipt_environment,
     spawn_pipeline_execution,
 )
 from agents_remember.kernel.file_lock import exclusive_file_lock
@@ -603,18 +603,20 @@ def _verify_held_pipeline_batch(
 def _spawn_opened_pipeline(
     batch: Any, write_receipt: Any, leaf_is_closing: Any
 ) -> dict[str, Any] | None:
-    expected_req = batch.receipt.get("requestId")
-    expected_agent = batch.receipt.get("agentId")
-    expected_gen = batch.receipt.get("heldStoreGeneration")
+    from agents_remember.cli.role_pipeline_notifications import (  # noqa: PLC0415
+        commit_and_notify_spawn_failure,
+        register_pipeline_recovery_path,
+        same_live_pipeline_execution,
+    )
+
+    _ = leaf_is_closing
+    register_pipeline_recovery_path(batch.config.coordination_root, batch.path, batch.receipt)
 
     def _same_open_seat(latest: Mapping[str, Any]) -> bool:
         return (
-            latest.get("requestId") == expected_req
-            and latest.get("agentId") == expected_agent
-            and latest.get("heldStoreGeneration") == expected_gen
-            and not leaf_is_closing(latest)
-            and not isinstance(latest.get("retiredBy"), dict)
-            and not isinstance(latest.get("retireIntent"), dict)
+            same_live_pipeline_execution(latest, batch.receipt, require_starting=False)
+            and latest.get("pipelineProcess") is None
+            and str(latest.get("status") or "") in {"held", "starting"}
         )
 
     def _publish(identity: dict[str, Any]) -> None:
@@ -626,30 +628,29 @@ def _spawn_opened_pipeline(
             latest["pipelineProcess"] = identity
             latest["status"] = "running"
             latest["heldSeat"] = False
-            latest["execution"] = {
-                "kind": GUIDED_PIPELINE_EXECUTION_KIND,
-                "agentId": str(latest.get("agentId") or batch.agent_id),
-            }
+            if latest.get("hostAgentExists") is not True:
+                latest["execution"] = {
+                    "kind": GUIDED_PIPELINE_EXECUTION_KIND,
+                    "agentId": str(latest.get("agentId") or batch.agent_id),
+                }
             latest["openedHeldAt"] = now
             latest["updatedAt"] = now
             latest["detail"] = (
                 f"Guided curation pipeline running ({latest.get('pipelineProfile')})."
             )
+            apply_observed_pipeline_choices(latest)
             write_receipt(batch.path, latest)
+            publish_receipt_role_agent(batch.config, latest)
 
     try:
         spawn_pipeline_execution(batch.path, publish_identity=_publish)
     except Exception as error:
-        with exclusive_file_lock(batch.path, "role execution receipt"):
-            latest = json.loads(batch.path.read_text(encoding="utf-8"))
-            if _same_open_seat(latest):
-                now = _now_iso()
-                latest["status"] = "failed"
-                latest["stopReason"] = "spawn_failed"
-                latest["detail"] = f"Failed to start detached guided curation worker: {error}"
-                latest["updatedAt"] = now
-                latest["terminalObservedAt"] = now
-                write_receipt(batch.path, latest)
+        commit_and_notify_spawn_failure(
+            batch.config,
+            batch.path,
+            batch.receipt,
+            detail=f"Failed to start detached guided curation worker: {error}",
+        )
         return {
             "outcome": "open-failed",
             "detail": f"Failed to start guided curation pipeline: {error}",
@@ -693,13 +694,54 @@ def open_held_pipeline_seat(batch: Any) -> dict[str, Any]:
         current["intakeEvidence"] = evidence.to_dict()
         current["updatedAt"] = now_starting
         _write_receipt(batch.path, current)
+        publish_receipt_role_agent(batch.config, current)
+        starting_snapshot = dict(current)
+    from agents_remember.cli.role_pipeline_chat import (  # noqa: PLC0415
+        ObserverAttachError,
+        commit_observer_attachment_to_receipt,
+        emit_journal_event_for_receipt,
+        ensure_pipeline_observer,
+    )
+
+    try:
+        observer = ensure_pipeline_observer(
+            batch.config, batch.path, starting_snapshot, intake_mode=INTAKE_REVIEWER_CHECKED
+        )
+        attached_receipt = commit_observer_attachment_to_receipt(
+            batch.config, batch.path, starting_snapshot, observer
+        )
+    except ObserverAttachError as error:
+        with open_held_store(batch.ref) as transaction:
+            rec = transaction.receipt
+            if rec.get("status") == "starting" and rec.get("pipelineProcess") is None:
+                rec["status"] = "held"
+                rec.pop("startingAt", None)
+                rec["updatedAt"] = _now_iso()
+                _write_receipt(batch.path, rec)
+                publish_receipt_role_agent(batch.config, rec)
+        _release_claim(batch.ref, batch.claim)
+        return {"outcome": "open-failed", "detail": str(error)}
+    ev_round = int(getattr(evidence, "round_number", 1) or 1)
+    emit_journal_event_for_receipt(
+        attached_receipt,
+        "message_received",
+        senderRole="reviewer",
+        senderAgentId=str(getattr(evidence, "reviewer_agent_id", "") or ""),
+        verdict="code-pass",
+        reviewRound=ev_round,
+        detail=f"Reviewer code PASS round {ev_round} verified; starting curation.",
+    )
     spawn_error = _spawn_opened_pipeline(batch, _write_receipt, _leaf_is_closing)
     if spawn_error is not None:
         _release_claim(batch.ref, batch.claim)
         return spawn_error
     _stage_batch_ends(batch, messages, DELIVERED_AS_TRIGGER)
     removed = _remove_ids(batch.ref, {row["id"] for row in messages}, batch.claim)
-    agent_id = str(batch.receipt.get("agentId") or batch.agent_id)
+    agent_id = str(attached_receipt.get("agentId") or batch.agent_id)
+    opened_exec = attached_receipt.get("execution") or {
+        "kind": GUIDED_PIPELINE_EXECUTION_KIND,
+        "agentId": agent_id,
+    }
     return {
         "outcome": "opened",
         "detail": (
@@ -708,40 +750,19 @@ def open_held_pipeline_seat(batch: Any) -> dict[str, Any]:
         ),
         "ended": removed,
         "how": DELIVERED_AS_TRIGGER,
-        "execution": {"kind": GUIDED_PIPELINE_EXECUTION_KIND, "agentId": agent_id},
+        "execution": opened_exec,
         "applied": {},
     }
 
 
 def resolve_live_manager_id(config: McpRuntimeConfig, receipt: Mapping[str, Any]) -> str | None:
     """Resolve current live Manager for the master (never returning an archived parent)."""
-    from agents_remember.cli.role_launch_receipts import (  # noqa: PLC0415
-        _read_receipt,
-        _receipt_path,
+    from agents_remember.cli.role_pipeline_notifications import (  # noqa: PLC0415
+        resolve_live_manager_recipient,
     )
 
-    selection = receipt.get("selection")
-    if not isinstance(selection, Mapping):
-        return None
-    master_ref = selection.get("masterDocumentRef")
-    if not isinstance(master_ref, Mapping):
-        return None
-    manager_selection = RoleSelection.model_validate(
-        {
-            "role": "manager",
-            "sprintDocumentRef": selection.get("sprintDocumentRef"),
-            "masterDocumentRef": dict(master_ref),
-        }
-    )
-    try:
-        mgr_receipt = _read_receipt(_receipt_path(config, manager_selection))
-    except (HTTPException, OSError, ValueError):
-        return None
-    if mgr_receipt is None or isinstance(mgr_receipt.get("retiredBy"), dict):
-        return None
-    if str(mgr_receipt.get("status")) == "rejected":
-        return None
-    return _receipt_holder_id(mgr_receipt)
+    resolved = resolve_live_manager_recipient(config, receipt)
+    return resolved.agent_id if resolved.state == "live" else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -751,6 +772,7 @@ class CandidateArtifacts:
     code_tree: str
     memory_tree: str
     report_path: str
+    message_id: str | None = None
 
 
 def deliver_candidate_to_reviewer(
@@ -762,15 +784,35 @@ def deliver_candidate_to_reviewer(
     report_path: str,
 ) -> dict[str, Any]:
     """Deliver completed memory candidate directly to the leaf's live Reviewer seat."""
-    from agents_remember.cli.paseo_role_tools import send_role_message  # noqa: PLC0415
+    return deliver_candidate_artifacts_to_reviewer(
+        config, receipt, CandidateArtifacts(code_tree, memory_tree, report_path)
+    )
 
-    artifacts = CandidateArtifacts(code_tree, memory_tree, report_path)
+
+def deliver_candidate_artifacts_to_reviewer(
+    config: McpRuntimeConfig,
+    receipt: Mapping[str, Any],
+    artifacts: CandidateArtifacts,
+) -> dict[str, Any]:
+    """Deliver completed memory candidate directly to the leaf's live Reviewer seat."""
+    from agents_remember.cli.paseo_role_tools import send_role_message  # noqa: PLC0415
+    from agents_remember.cli.role_pipeline_notifications import (  # noqa: PLC0415
+        is_standalone_pipeline_receipt,
+    )
+
     selection = receipt.get("selection")
     if not isinstance(selection, Mapping):
         return _pending_delivery("The pipeline receipt has no leaf selection.", artifacts)
     reviewer_pair = live_leaf_seat_receipt(config, selection, "reviewer")
     reviewer_id = _receipt_holder_id(reviewer_pair[1]) if reviewer_pair else None
     if reviewer_id is None:
+        if reviewer_pair is None and is_standalone_pipeline_receipt(receipt):
+            return {
+                "handoffDelivered": False,
+                "deliveryState": "not-applicable",
+                "recipientAgentId": None,
+                "pendingDelivery": None,
+            }
         reason = (
             "No live Reviewer seat exists on this leaf."
             if reviewer_pair is None
@@ -782,7 +824,8 @@ def deliver_candidate_to_reviewer(
     leaf_id = str((receipt.get("pipelineLaunchSpec") or {}).get("leafId") or "")
     text = (
         f"Guided curation candidate ready for memory review ({leaf_id}): "
-        f"codeTree={code_tree} memoryTree={memory_tree} report={report_path}. "
+        f"codeTree={artifacts.code_tree} memoryTree={artifacts.memory_tree} "
+        f"report={artifacts.report_path}. "
         "Review the memory candidate and record your canonical memoryReviewState verdict."
     )
     try:
@@ -790,14 +833,19 @@ def deliver_candidate_to_reviewer(
             config,
             RoleMessageCall(text=text, agent_id=reviewer_id),
             environment=_curator_sender_environment(receipt),
+            message_id=artifacts.message_id,
         )
     except Exception as error:
-        return _pending_delivery(
+        pending = _pending_delivery(
             f"Direct delivery to Reviewer failed: {error}",
             artifacts,
             recipient_id=reviewer_id,
             manager_id=resolve_live_manager_id(config, receipt),
         )
+        pending["deliveryState"] = "uncertain"
+        if isinstance(pending.get("pendingDelivery"), dict):
+            pending["pendingDelivery"]["state"] = "uncertain"
+        return pending
     return _interpret_delivery_answer(config, receipt, reviewer_id, answer, artifacts)
 
 
@@ -816,19 +864,28 @@ def _interpret_delivery_answer(
             "recipientAgentId": reviewer_id,
             "pendingDelivery": None,
         }
-    if status == "held":
+    if status in {"held", "permission-pending"}:
         held_id = answer.get("heldMessageId")
+        held_reason = str(answer.get("heldReason") or "")
+        dstate = (
+            "permission-pending"
+            if status == "permission-pending" or held_reason == "permission-pending"
+            else "queued"
+        )
         return {
             "handoffDelivered": False,
-            "deliveryState": "queued",
+            "deliveryState": dstate,
             "recipientAgentId": reviewer_id,
             "heldMessageId": held_id,
             "pendingDelivery": {
-                "state": "queued",
+                "state": dstate,
                 "recipientRole": "reviewer",
                 "recipientAgentId": reviewer_id,
                 "heldMessageId": held_id,
-                "reason": "Reviewer seat held the candidate message for delivery when ready.",
+                "reason": str(
+                    answer.get("detail")
+                    or "Reviewer seat held the candidate message for delivery when ready."
+                ),
                 "codeTree": artifacts.code_tree,
                 "memoryTree": artifacts.memory_tree,
                 "reportPath": artifacts.report_path,
@@ -842,34 +899,8 @@ def _interpret_delivery_answer(
     )
 
 
-def _optional_ref(value: object) -> TaskDocumentRef | None:
-    if isinstance(value, TaskDocumentRef):
-        return value
-    if isinstance(value, Mapping):
-        return TaskDocumentRef.model_validate(dict(value))
-    return None
-
-
 def _curator_sender_environment(receipt: Mapping[str, Any]) -> dict[str, str]:
-    selection = receipt.get("selection")
-    sel_dict = dict(selection) if isinstance(selection, Mapping) else {}
-    report = receipt.get("report")
-    report_path = ""
-    if isinstance(report, Mapping):
-        report_path = str(report.get("canonicalPath") or report.get("path") or "")
-    binding = AgentBinding(
-        agent_id=str(receipt.get("agentId") or ""),
-        role="curator",
-        request_id=str(receipt.get("requestId") or ""),
-        report_path=report_path,
-        sprint_ref=_optional_ref(sel_dict.get("sprintDocumentRef")),
-        master_ref=_optional_ref(sel_dict.get("masterDocumentRef")),
-        task_ref=_optional_ref(sel_dict.get("taskDocumentRef")),
-    )
-    env = dict(os.environ)
-    env.pop(EXPLAINER_BINDING_ENV, None)
-    env.update(binding.environment())
-    return env
+    return pipeline_receipt_environment(receipt)
 
 
 def _pending_delivery(

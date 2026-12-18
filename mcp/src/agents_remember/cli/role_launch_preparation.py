@@ -37,7 +37,11 @@ from agents_remember.cli.paseo_catalog import (
     provider_accepts_tool_servers,
     resolve_agent_selection,
 )
-from agents_remember.cli.paseo_launch import StartingAgent
+from agents_remember.cli.paseo_launch import (
+    CURATOR_OBSERVER_PROVIDER,
+    StartingAgent,
+    curator_observer_role_start_refusal,
+)
 from agents_remember.cli.role_brief_message import BriefParts, brief_prompt
 from agents_remember.cli.role_instruction_details import (
     compose_launch_instructions,
@@ -216,6 +220,8 @@ def prepare_role_handover(  # noqa: PLR0913 -- the launch record's caller fields
     agent_id, session_options = resolve_agent_selection(
         config, defaults, harness_order, agent_override, catalog=catalog
     )
+    if agent_id.casefold() == CURATOR_OBSERVER_PROVIDER:
+        raise curator_observer_role_start_refusal()
     if agent_id in host_port().unoffered_role_providers():
         raise host_port().role_start_refusal()
     try:
@@ -391,6 +397,8 @@ def _launcher_catalog(
     catalog, defaults, harness_order = _catalog_and_role_defaults(
         config, context, refresh=request.refresh_catalog
     )
+    if context.role == "curator":
+        defaults = selected_defaults(config, context, defaults, None)
     return launcher_options(config, defaults, harness_order, catalog=catalog)
 
 

@@ -297,6 +297,24 @@ def _check_drain_readiness(batch: _DrainBatch) -> None:
     _pause_unfinished_start(batch, batch.receipt)
     if is_deferred_held_receipt(batch.receipt):
         return
+    from agents_remember.cli.role_pipeline_seat import is_guided_pipeline_receipt  # noqa: PLC0415
+
+    if is_guided_pipeline_receipt(batch.receipt):
+        _stage_batch_ends(batch, batch.messages, _END_NOT_DELIVERED)
+        ended = _remove_ids(batch.ref, {row["id"] for row in batch.messages}, batch.claim)
+        forget_held_receipt(batch.config, batch.path)
+        raise _DrainPause(
+            {
+                "outcome": "recipient-gone",
+                "appliedToReceipt": False,
+                "detail": (
+                    "Guided-pipeline recipient already exited held state; "
+                    "waiting messages end as not delivered without overwriting terminal status."
+                ),
+                "ended": ended,
+                "how": _END_NOT_DELIVERED,
+            }
+        )
     reading = host_port().read_seat(batch.config, batch.agent_id)
     if not reading.reachable:
         _release_claim(batch.ref, batch.claim)

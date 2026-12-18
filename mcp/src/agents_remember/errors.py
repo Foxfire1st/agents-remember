@@ -785,3 +785,12 @@ class CurationBackendError(AgentsRememberError):
     refuse, an API-key variable that is set to nothing — never a secret's value. A failed model
     call is not this error: a call reports its own failure in ``LLMCallResult``.
     """
+
+
+class ContractSidecarError(AgentsRememberError, OSError):
+    """A contract-owned JSON sidecar failed lstat, type, schema, migration, or clear validation.
+
+    Subclasses both :class:`AgentsRememberError` (``ValueError``) and :class:`OSError` so callers
+    at retirement, landing, and sync boundaries catch it uniformly without conflating symlinks,
+    ``ENOTDIR`` parents, malformed canonical files, or I/O failures with genuine ``ENOENT`` absence.
+    """

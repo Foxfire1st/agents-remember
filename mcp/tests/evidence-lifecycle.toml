@@ -184,6 +184,7 @@ consumers = [
   "mcp/tests/test_changeset_cache.py",
   "mcp/tests/test_changeset_cancellation.py",
   "mcp/tests/test_checkout_coordination_isolation.py",
+  "mcp/tests/test_checkpoint_base_cutoff_integration.py",
   "mcp/tests/test_checkpoint_landing.py",
   "mcp/tests/test_checkpoint_landing_end_to_end.py",
   "mcp/tests/test_checkpoint_memory_ignore.py",
@@ -265,6 +266,9 @@ consumers = [
   "mcp/tests/test_curator_healing_contracts.py",
   "mcp/tests/test_curator_instruction_wording.py",
   "mcp/tests/test_curator_instruction_wording_delivery.py",
+  "mcp/tests/test_curator_pipeline_observer_integration.py",
+  "mcp/tests/test_curator_pipeline_r100_edge_integration.py",
+  "mcp/tests/test_curator_pipeline_r100_integration.py",
   "mcp/tests/test_curator_pipeline_routing.py",
   "mcp/tests/test_curator_realization_refusals.py",
   "mcp/tests/test_curator_review_assessment_publication.py",
@@ -1255,6 +1259,7 @@ consumers = [
   "mcp/tests/test_deferred_held_seat_archive.py",
   "mcp/tests/test_knowledge_read_boundary.py",
   "mcp/tests/test_leaf_agent_archive.py",
+  "mcp/tests/test_master_landing_r93_repairs_integration.py",
   "mcp/tests/test_master_retirement_readiness.py",
   "mcp/tests/test_memory_verdict_ref.py",
   "mcp/tests/test_review_block_state_values_through_real_tools.py",
@@ -1319,6 +1324,9 @@ consumer_scope = "exact"
 consumers = [
   "mcp/tests/test_curation_pipeline_review_repair.py",
   "mcp/tests/test_curation_pipeline_scoped_repair.py",
+  "mcp/tests/test_curator_pipeline_observer_integration.py",
+  "mcp/tests/test_curator_pipeline_r100_edge_integration.py",
+  "mcp/tests/test_curator_pipeline_r100_integration.py",
 ]
 
 [[artifact]]
@@ -1396,6 +1404,7 @@ consumers = [
   "mcp/tests/test_capsule_launch_wiring.py",
   "mcp/tests/test_cardless_knowledge_writer.py",
   "mcp/tests/test_carryover_apply_transaction.py",
+  "mcp/tests/test_checkpoint_base_cutoff_integration.py",
   "mcp/tests/test_checkpoint_landing_end_to_end.py",
   "mcp/tests/test_checkpoint_memory_ignore.py",
   "mcp/tests/test_cleanup_completed_contract_remains.py",
@@ -1567,6 +1576,26 @@ permanence_rationale = "Keeps test_curator_pipeline_routing.py under the 1,200-l
 replacement_contract = "contract:paseo-role-tool-fixture-cases"
 consumer_scope = "exact"
 consumers = [
+  "mcp/tests/test_curator_pipeline_observer_integration.py",
+  "mcp/tests/test_curator_pipeline_routing.py",
+]
+
+[[artifact]]
+path = "mcp/tests/curator_pipeline_identity_support.py"
+kind = "shared-support"
+authority = "internal-hand-authored"
+owner = "paseo-role-tool-fixture-cases"
+category = "unit-regression"
+fidelity = "in-process"
+cadence = "affected"
+source_version_or_generator = "subtest helpers proving detached guided-pipeline Curator spawn/runner AgentBinding isolation, observed choices and profileEffort drift checks, and pre-first-message role-agents.json publish/unpublish lifecycle"
+introduced_by = "261112-BUG-L98"
+lifetime = "permanent"
+permanence_rationale = "Keeps test_curator_pipeline_routing.py and curator_pipeline_lifecycle_support.py under the 1,200-line file_size limit while pinning detached Curator pipeline identity, observed-choice, and registry-lifecycle regressions without adding new pytest test items."
+replacement_contract = "contract:paseo-role-tool-fixture-cases"
+consumer_scope = "exact"
+consumers = [
+  "mcp/tests/test_curator_pipeline_observer_integration.py",
   "mcp/tests/test_curator_pipeline_routing.py",
 ]
 
@@ -1585,6 +1614,7 @@ permanence_rationale = "Keeps test_curator_pipeline_routing.py and curator_pipel
 replacement_contract = "contract:paseo-role-tool-fixture-cases"
 consumer_scope = "exact"
 consumers = [
+  "mcp/tests/test_curator_pipeline_observer_integration.py",
   "mcp/tests/test_curator_pipeline_routing.py",
 ]
 
@@ -1603,6 +1633,7 @@ permanence_rationale = "Keeps test_curator_pipeline_routing.py under the 1,200-l
 replacement_contract = "contract:paseo-role-tool-fixture-cases"
 consumer_scope = "exact"
 consumers = [
+  "mcp/tests/test_curator_pipeline_observer_integration.py",
   "mcp/tests/test_curator_pipeline_routing.py",
 ]
 
@@ -2940,6 +2971,7 @@ consumers = [
   "mcp/tests/test_changeset_cache.py",
   "mcp/tests/test_changeset_cancellation.py",
   "mcp/tests/test_checkout_coordination_isolation.py",
+  "mcp/tests/test_checkpoint_base_cutoff_integration.py",
   "mcp/tests/test_checkpoint_landing.py",
   "mcp/tests/test_checkpoint_landing_end_to_end.py",
   "mcp/tests/test_checkpoint_memory_ignore.py",
@@ -3021,6 +3053,9 @@ consumers = [
   "mcp/tests/test_curator_healing_contracts.py",
   "mcp/tests/test_curator_instruction_wording.py",
   "mcp/tests/test_curator_instruction_wording_delivery.py",
+  "mcp/tests/test_curator_pipeline_observer_integration.py",
+  "mcp/tests/test_curator_pipeline_r100_edge_integration.py",
+  "mcp/tests/test_curator_pipeline_r100_integration.py",
   "mcp/tests/test_curator_pipeline_routing.py",
   "mcp/tests/test_curator_realization_refusals.py",
   "mcp/tests/test_curator_review_assessment_publication.py",
@@ -3788,6 +3823,7 @@ consumers = [
   "mcp/tests/test_knowledge_read_boundary.py",
   "mcp/tests/test_knowledge_read_boundary_controls.py",
   "mcp/tests/test_leaf_agent_archive.py",
+  "mcp/tests/test_master_landing_r93_repairs_integration.py",
   "mcp/tests/test_master_retirement_readiness.py",
   "mcp/tests/test_memory_verdict_ref.py",
   "mcp/tests/test_organizational_completion_repair.py",
@@ -3948,6 +3984,7 @@ consumers = [
   "mcp/tests/test_integration_branch_authority.py",
   "mcp/tests/test_knowledge_read_boundary.py",
   "mcp/tests/test_leaf_agent_archive.py",
+  "mcp/tests/test_master_landing_r93_repairs_integration.py",
   "mcp/tests/test_master_retirement_readiness.py",
   "mcp/tests/test_memory_verdict_ref.py",
   "mcp/tests/test_retired_door_publication_fields.py",
@@ -4873,8 +4910,11 @@ consumers = [
   "mcp/tests/test_consolidator_role.py",
   "mcp/tests/test_curator_instruction_wording.py",
   "mcp/tests/test_curator_instruction_wording_delivery.py",
+  "mcp/tests/test_curator_pipeline_observer_integration.py",
+  "mcp/tests/test_curator_pipeline_routing.py",
   "mcp/tests/test_dashboard_host.py",
   "mcp/tests/test_deferred_held_seat.py",
+  "mcp/tests/test_deferred_held_seat_archive.py",
   "mcp/tests/test_deferred_held_seat_closing.py",
   "mcp/tests/test_developer_messages.py",
   "mcp/tests/test_developer_messages_taskless.py",
@@ -4891,6 +4931,7 @@ consumers = [
   "mcp/tests/test_l84_unique_detail_pointers_rules.py",
   "mcp/tests/test_launch_identity_confirmation.py",
   "mcp/tests/test_launch_seat_server_records.py",
+  "mcp/tests/test_leaf_agent_archive.py",
   "mcp/tests/test_leaf_enclosure_start.py",
   "mcp/tests/test_memory_review_lane.py",
   "mcp/tests/test_mik_r196_bootstrap_delivery.py",
@@ -5129,6 +5170,7 @@ consumers = [
   "mcp/tests/test_knowledge_read_boundary.py",
   "mcp/tests/test_knowledge_read_boundary_controls.py",
   "mcp/tests/test_leaf_agent_archive.py",
+  "mcp/tests/test_master_landing_r93_repairs_integration.py",
   "mcp/tests/test_master_retirement_readiness.py",
   "mcp/tests/test_memory_verdict_ref.py",
   "mcp/tests/test_organizational_completion_repair.py",
@@ -5643,6 +5685,7 @@ consumers = [
   "mcp/tests/test_deferred_held_seat_archive.py",
   "mcp/tests/test_knowledge_read_boundary.py",
   "mcp/tests/test_leaf_agent_archive.py",
+  "mcp/tests/test_master_landing_r93_repairs_integration.py",
   "mcp/tests/test_master_retirement_readiness.py",
   "mcp/tests/test_memory_verdict_ref.py",
   "mcp/tests/test_review_block_state_values_through_real_tools.py",
@@ -5719,6 +5762,7 @@ consumers = [
   "mcp/tests/test_atomic_series_landing_l3.py",
   "mcp/tests/test_automatic_post_integration_cleanup.py",
   "mcp/tests/test_carryover_apply_transaction.py",
+  "mcp/tests/test_checkpoint_base_cutoff_integration.py",
   "mcp/tests/test_checkpoint_landing_end_to_end.py",
   "mcp/tests/test_checkpoint_memory_ignore.py",
   "mcp/tests/test_cleanup_repeated_archive_ready.py",
@@ -5754,6 +5798,7 @@ consumers = [
   "mcp/tests/test_leaf_agent_archive.py",
   "mcp/tests/test_legacy_refusal_envelope.py",
   "mcp/tests/test_lifecycle_playthrough_end_to_end.py",
+  "mcp/tests/test_master_full_check_and_sync_debt_integration.py",
   "mcp/tests/test_master_landing_r93_repairs_integration.py",
   "mcp/tests/test_master_retirement_readiness.py",
   "mcp/tests/test_mcp_stdio_transport.py",

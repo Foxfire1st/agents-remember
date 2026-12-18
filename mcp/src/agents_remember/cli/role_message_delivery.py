@@ -106,6 +106,7 @@ class _MessageParties:
     sender: StartingAgent
     recipient: _Recipient
     own_receipt: dict[str, Any] | None
+    message_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -479,7 +480,11 @@ def _file_message(
     sender = parties.sender
     recipient = parties.recipient
     when = datetime.now(UTC)
-    message_id = str(uuid.uuid4())
+    resolved_message_id = (
+        parties.message_id
+        if isinstance(parties.message_id, str) and parties.message_id
+        else str(uuid.uuid4())
+    )
     recipient_role = _recipient_role(recipient, call)
     recipient_task = _recipient_subject(config, recipient)
     stem = utc_stem(sender.role, sender.agent_id, recipient_role, recipient.agent_id, when=when)
@@ -497,7 +502,7 @@ def _file_message(
                 sender_line(sender),
                 stem,
                 when,
-                message_id,
+                resolved_message_id,
                 recipient_role,
                 recipient_task,
             ),
@@ -511,7 +516,7 @@ def _file_message(
     return {
         "path": path.as_posix(),
         "sha256": digest,
-        "messageId": message_id,
+        "messageId": resolved_message_id,
         "folder": scope.folder.as_posix(),
         "recipientRole": recipient_role,
         "recipientTask": recipient_task,

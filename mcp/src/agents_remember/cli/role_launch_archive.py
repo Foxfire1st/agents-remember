@@ -16,6 +16,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from agents_remember.cli.role_activity import unpublish_receipt_role_agent
 from agents_remember.cli.role_held_migration import (
     has_pending_migration,
     preview_held_store_migration,
@@ -377,7 +378,16 @@ class ArchiveAttempt:
             "dead" if is_stranded_starting_receipt(receipt) else pipeline_process_liveness(receipt)
         )
         inner_seats = pipeline_inner_seat_ids(receipt)
-        if liveness == "dead" and not inner_seats:
+        from agents_remember.cli.role_pipeline_chat import (  # noqa: PLC0415
+            preview_outer_observer_debt,
+        )
+
+        outer_reason = preview_outer_observer_debt(
+            self.config,
+            receipt,
+            timeout_seconds=max(1.0, min(self.deadline - time.monotonic(), ARCHIVE_CALL_SECONDS)),
+        )
+        if liveness == "dead" and not inner_seats and outer_reason is None:
             return True
         reasons: list[str] = []
         if liveness == "alive":
@@ -386,6 +396,8 @@ class ArchiveAttempt:
             reasons.append("The guided curation process state is unreadable.")
         if inner_seats:
             reasons.append(f"Inner Cloud seats remain owed archival: {', '.join(inner_seats)}.")
+        if outer_reason is not None:
+            reasons.append(outer_reason)
         self.report["owed"].append(
             {
                 **self._target_row(path, receipt, agent_id),
@@ -602,13 +614,22 @@ class ArchiveAttempt:
                 else stop_pipeline_process(receipt.get("pipelineProcess"))
             )
         inner = settle_pipeline_inner_seats(self.config, path)
-        if stop_result != "exited" or inner.owed:
+        outer_owed: str | None = None
+        if stop_result == "exited" and not inner.owed:
+            from agents_remember.cli.role_pipeline_chat import (  # noqa: PLC0415
+                settle_outer_observer_seat,
+            )
+
+            outer_owed = settle_outer_observer_seat(self.config, path, receipt)
+        if stop_result != "exited" or inner.owed or outer_owed is not None:
             parts: list[str] = []
             if stop_result != "exited":
                 parts.append("The guided curation process could not be confirmed dead.")
             if inner.owed:
                 owed_desc = "; ".join(f"{item['agentId']}: {item['reason']}" for item in inner.owed)
                 parts.append(f"Owed inner Cloud seats remain: {owed_desc}")
+            if outer_owed is not None:
+                parts.append(outer_owed)
             outcome = {"state": "owed", "reason": " ".join(parts)}
             new_debt = debt_head or agent_id
             outcomes[agent_id] = {**outcome, "at": _now_iso()}
@@ -616,13 +637,17 @@ class ArchiveAttempt:
             self.report["owed"].append({**row, **outcome})
             return True, new_debt
         outcome = {
-            "state": "gone",
-            "reason": "The guided curation pipeline process exited with zero owed inner seats.",
+            "state": "archived" if receipt.get("hostAgentExists") is True else "gone",
+            "reason": (
+                "The guided curation pipeline process exited and outer/inner Paseo seats are archived."
+                if receipt.get("hostAgentExists") is True
+                else "The guided curation pipeline process exited with zero owed inner seats."
+            ),
         }
         outcomes[agent_id] = {**outcome, "at": _now_iso()}
         self._save(path, receipt, outcomes, pending=debt_head)
         self._record_retired_target(path, receipt, agent_id)
-        self.report["gone"].append({**row, **outcome})
+        self.report[outcome["state"]].append({**row, **outcome})
         return True, debt_head
 
     def _archive(self, agent_id: str) -> dict[str, Any]:
@@ -673,7 +698,17 @@ class ArchiveAttempt:
                     return
                 receipt = predecessor_receipt
             if receipt["agentId"] == agent_id:
-                settle_retirement(path, receipt, _TASK_FINISHED_RETIREMENT)
+                settled = settle_retirement(path, receipt, _TASK_FINISHED_RETIREMENT)
+                from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+                    is_guided_pipeline_receipt,
+                )
+
+                if (
+                    settled.state in {"recorded", "already-retired"}
+                    and is_guided_pipeline_receipt(settled.receipt)
+                    and settled.receipt.get("agentId") == agent_id
+                ):
+                    unpublish_receipt_role_agent(self.config, agent_id)
         except (OSError, ValueError, HTTPException) as error:
             reason = str(error.detail) if isinstance(error, HTTPException) else str(error)
             self.report["leftAlone"].append(

@@ -21,6 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from agents_remember.application.agent_binding import AgentBinding
 from agents_remember.application.curation_pipeline.backends.preflight import (
     SUPPORTED_HOST_SEAT_HARNESS,
     non_claude_host_seat_reason,
@@ -30,6 +31,7 @@ from agents_remember.application.curation_pipeline.lease import (
     RETIRE_SIGTERM_GRACE_SECONDS,
 )
 from agents_remember.application.role_launch_context import RoleLaunchContext
+from agents_remember.canvas.explainer_binding import EXPLAINER_BINDING_ENV
 from agents_remember.cli.role_report_preparation import REPORTS_DIRECTORY
 from agents_remember.errors import HostCallFailure
 from agents_remember.kernel._agentic_settings_core import CURATOR_PIPELINE_HARNESS
@@ -37,6 +39,7 @@ from agents_remember.kernel.agentic_settings import AgenticSettings, CuratorProf
 from agents_remember.kernel.file_lock import exclusive_file_lock
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.models.host.port import host_port
+from agents_remember.models.task_document_ref import TaskDocumentRef
 
 GUIDED_PIPELINE_EXECUTION_KIND = "guided-curation-pipeline"
 RELEASE_BYTE = b"G"
@@ -269,6 +272,130 @@ def stop_pipeline_process(
     return "exited" if after_kill == "exited" else "unknown"
 
 
+def _optional_task_ref(value: object) -> TaskDocumentRef | None:
+    if isinstance(value, TaskDocumentRef):
+        return value
+    if isinstance(value, Mapping):
+        return TaskDocumentRef.model_validate(dict(value))
+    return None
+
+
+def pipeline_receipt_agent_binding(receipt: Mapping[str, Any]) -> AgentBinding:
+    """Build the Curator ``AgentBinding`` carried by a guided-pipeline launch receipt."""
+    selection = receipt.get("selection")
+    sel_dict = dict(selection) if isinstance(selection, Mapping) else {}
+    report = receipt.get("report")
+    report_path = ""
+    if isinstance(report, Mapping):
+        report_path = str(report.get("canonicalPath") or report.get("path") or "")
+    return AgentBinding(
+        agent_id=str(receipt.get("agentId") or ""),
+        role="curator",
+        request_id=str(receipt.get("requestId") or ""),
+        report_path=report_path,
+        sprint_ref=_optional_task_ref(sel_dict.get("sprintDocumentRef")),
+        master_ref=_optional_task_ref(sel_dict.get("masterDocumentRef")),
+        task_ref=_optional_task_ref(sel_dict.get("taskDocumentRef")),
+    )
+
+
+def pipeline_receipt_environment(
+    receipt: Mapping[str, Any], *, base_env: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """Build an isolated child/sender environment bound strictly to ``receipt``'s Curator seat.
+
+    Copies ``os.environ`` (or ``base_env``) without mutating it, overwrites all seven ``AR_*``
+    binding variables, clears ``CLEARED_SEAT_VARIABLES``, and removes ``AR_EXPLAINER_BINDING``.
+    """
+    env = dict(os.environ if base_env is None else base_env)
+    env.pop(EXPLAINER_BINDING_ENV, None)
+    env.update(pipeline_receipt_agent_binding(receipt).environment())
+    return env
+
+
+def pipeline_profile_observed_effort(profile: Any) -> str | None:
+    """Extract explicitly configured non-blank reasoning/seat effort, else ``None``."""
+    if profile is None:
+        return None
+    kind = getattr(profile, "kind", None)
+    if kind == "host_seat":
+        raw = getattr(profile, "effort", None)
+    elif kind == "openai_compatible":
+        extra = getattr(profile, "extra_body", None)
+        raw = extra.get("reasoning_effort") if isinstance(extra, Mapping) else None
+    else:
+        return None
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        return cleaned or None
+    return None
+
+
+def apply_observed_pipeline_choices(receipt: dict[str, Any]) -> None:
+    """Stamp truthful ``choices.*.observedValue`` fields onto a running guided-pipeline receipt."""
+    spec = receipt.get("pipelineLaunchSpec")
+    spec_map = spec if isinstance(spec, Mapping) else {}
+    raw_choices = receipt.get("choices")
+    choices: dict[str, Any] = dict(raw_choices) if isinstance(raw_choices, Mapping) else {}
+
+    raw_agent = choices.get("agent")
+    agent_choice: dict[str, Any] = (
+        dict(raw_agent)
+        if isinstance(raw_agent, Mapping)
+        else {"value": CURATOR_PIPELINE_HARNESS, "source": "our settings"}
+    )
+    agent_choice["observedValue"] = CURATOR_PIPELINE_HARNESS
+    choices["agent"] = agent_choice
+
+    raw_model_spec = spec_map.get("profileModel")
+    resolved_model = (
+        raw_model_spec.strip()
+        if isinstance(raw_model_spec, str) and raw_model_spec.strip()
+        else None
+    )
+    raw_model = choices.get("model")
+    model_choice: dict[str, Any] = (
+        dict(raw_model)
+        if isinstance(raw_model, Mapping)
+        else {"value": receipt.get("pipelineProfile"), "source": "our settings"}
+    )
+    if resolved_model is not None:
+        model_choice["observedValue"] = resolved_model
+    else:
+        model_choice.pop("observedValue", None)
+    choices["model"] = model_choice
+
+    raw_effort_spec = spec_map.get("profileEffort")
+    observed_effort = (
+        raw_effort_spec.strip()
+        if isinstance(raw_effort_spec, str) and raw_effort_spec.strip()
+        else None
+    )
+    raw_effort = choices.get("effort")
+    if observed_effort is not None:
+        effort_choice: dict[str, Any] = (
+            dict(raw_effort)
+            if isinstance(raw_effort, Mapping)
+            else {"value": None, "source": "not applicable"}
+        )
+        effort_choice["observedValue"] = observed_effort
+        choices["effort"] = effort_choice
+    elif isinstance(raw_effort, Mapping):
+        effort_choice = dict(raw_effort)
+        effort_choice.pop("observedValue", None)
+        choices["effort"] = effort_choice
+
+    receipt["choices"] = choices
+
+
+def _read_spawn_receipt(receipt_path: Path) -> Mapping[str, Any]:
+    try:
+        raw = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, Mapping) else {}
+
+
 def _read_pipe_line(fd: int, timeout_seconds: float) -> bytes:
     chunks: list[bytes] = []
     deadline = time.monotonic() + timeout_seconds
@@ -319,8 +446,10 @@ def spawn_pipeline_execution(
             "--go-fd",
             str(go_r),
         ]
+        child_env = pipeline_receipt_environment(_read_spawn_receipt(receipt_path))
         child_proc = subprocess.Popen(
             cmd,
+            env=child_env,
             pass_fds=(id_w, go_r),
             close_fds=True,
             stdin=subprocess.DEVNULL,
@@ -352,6 +481,7 @@ def spawn_pipeline_execution(
                 f"(parent={expected_build!r}, child={child_build!r}); refusing release byte"
             )
         publish_identity(identity)
+        _register_published_generation(receipt_path)
         os.write(go_w, RELEASE_BYTE)
         return identity
     finally:
@@ -365,6 +495,23 @@ def spawn_pipeline_execution(
             except subprocess.TimeoutExpired:
                 child_proc.kill()
                 child_proc.wait()
+
+
+def _register_published_generation(receipt_path: Path) -> None:
+    """Register the published generation in the bounded recovery index before RELEASE_BYTE."""
+    from agents_remember.cli.role_pipeline_notifications import (  # noqa: PLC0415
+        register_pipeline_recovery_path,
+    )
+
+    try:
+        latest = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(latest, Mapping):
+        return
+    coord_raw = (latest.get("pipelineLaunchSpec") or {}).get("coordinationRoot")
+    if isinstance(coord_raw, str) and coord_raw:
+        register_pipeline_recovery_path(Path(coord_raw), receipt_path, latest)
 
 
 def pipeline_inner_seat_ids(receipt: Mapping[str, Any]) -> list[str]:
@@ -609,6 +756,18 @@ def _recovery_note_for_receipt(current: Mapping[str, Any]) -> str:
     )
 
 
+def _same_process_triple(current: Mapping[str, Any], expected: Mapping[str, Any]) -> bool:
+    cur_proc = current.get("pipelineProcess")
+    exp_proc = expected.get("pipelineProcess")
+    if not isinstance(cur_proc, Mapping) or not isinstance(exp_proc, Mapping):
+        return False
+    return (
+        cur_proc.get("pid") == exp_proc.get("pid")
+        and cur_proc.get("startTicks") == exp_proc.get("startTicks")
+        and cur_proc.get("bootId") == exp_proc.get("bootId")
+    )
+
+
 def _receipt_matches_live_running(
     current: Mapping[str, Any],
     expected: Mapping[str, Any],
@@ -621,16 +780,27 @@ def _receipt_matches_live_running(
         current.get("requestId") == expected.get("requestId")
         and current.get("agentId") == expected.get("agentId")
         and current.get("heldStoreGeneration") == expected.get("heldStoreGeneration")
+        and int(current.get("repairRound") or 1) == int(expected.get("repairRound") or 1)
     )
-    return (
+    if not (
         same_seat
         and not isinstance(current.get("retiredBy"), dict)
+        and not isinstance(current.get("retireIntent"), dict)
         and not closing
         and current.get("status") == expected_status
-    )
+    ):
+        return False
+    if expected_status == "starting":
+        return current.get("pipelineProcess") is None
+    return _same_process_triple(current, expected)
 
 
 def _settle_stranded_starting(path: Path, receipt: dict[str, Any]) -> dict[str, Any]:
+    from agents_remember.cli.role_pipeline_notifications import (  # noqa: PLC0415
+        FailureIntentSpec,
+        attach_terminal_failure_intents,
+    )
+
     now_dt = datetime.now(UTC)
     if not _is_stranded_starting(receipt, now_utc=now_dt):
         return receipt
@@ -643,20 +813,45 @@ def _settle_stranded_starting(path: Path, receipt: dict[str, Any]) -> dict[str, 
         ) or not _is_stranded_starting(current, now_utc=now_dt):
             return current
         now = _now_iso()
-        current["status"] = "failed"
-        current["stopReason"] = "spawn_abandoned"
-        current["detail"] = (
+        detail = (
             "Parent died or abandoned launch before publishing detached process identity; "
             f"child aborted before Stage 0. Replace with replacesAgentId={current.get('agentId')}."
         )
+        current["status"] = "failed"
+        current["stopReason"] = "spawn_abandoned"
+        current["detail"] = detail
         current["updatedAt"] = now
         current["terminalObservedAt"] = now
+        current["pipelineOutcome"] = {
+            "status": "failed",
+            "stopReason": "spawn_abandoned",
+            "detail": detail,
+            "computationOk": False,
+            "evidenceFlushed": False,
+            "innerSeatsArchived": True,
+            "handoffDelivered": False,
+            "pendingDelivery": None,
+        }
+        attach_terminal_failure_intents(
+            current,
+            FailureIntentSpec(
+                stop_reason="spawn_abandoned",
+                internal_reason="spawn_abandoned",
+                last_stage="spawn",
+                detail=detail,
+            ),
+        )
         _atomic_write_json(path, current)
         return current
 
 
 def reconcile_running_pipeline_receipt(path: Path, receipt: dict[str, Any]) -> dict[str, Any]:
     """Settle confirmed-dead ``running`` or stranded ``starting`` pipeline receipts under lock."""
+    from agents_remember.cli.role_pipeline_notifications import (  # noqa: PLC0415
+        FailureIntentSpec,
+        attach_terminal_failure_intents,
+    )
+
     status = receipt.get("status")
     if status == "starting":
         return _settle_stranded_starting(path, receipt)
@@ -680,15 +875,35 @@ def reconcile_running_pipeline_receipt(path: Path, receipt: dict[str, Any]) -> d
             if isinstance(stderr_log, str) and stderr_log
             else ""
         )
-        current["status"] = "failed"
-        current["stopReason"] = "process_exited_unexpectedly"
-        current["detail"] = (
+        detail = (
             "The guided curation pipeline process exited before publishing its final outcome."
             + log_note
             + _recovery_note_for_receipt(current)
         )
+        current["status"] = "failed"
+        current["stopReason"] = "process_exited_unexpectedly"
+        current["detail"] = detail
         current["updatedAt"] = now
         current["terminalObservedAt"] = now
+        current["pipelineOutcome"] = {
+            "status": "failed",
+            "stopReason": "process_exited_unexpectedly",
+            "detail": detail,
+            "computationOk": False,
+            "evidenceFlushed": False,
+            "innerSeatsArchived": not pipeline_inner_seat_ids(current),
+            "handoffDelivered": False,
+            "pendingDelivery": None,
+        }
+        attach_terminal_failure_intents(
+            current,
+            FailureIntentSpec(
+                stop_reason="process_exited_unexpectedly",
+                internal_reason="process_exited_unexpectedly",
+                last_stage="running",
+                detail=detail,
+            ),
+        )
         _atomic_write_json(path, current)
         return current
 
@@ -713,6 +928,7 @@ __all__ = [
     "GUIDED_PIPELINE_EXECUTION_KIND",
     "RELEASE_BYTE",
     "InnerSeatArchiveResult",
+    "apply_observed_pipeline_choices",
     "build_curator_pipeline_agent_option",
     "check_process_liveness",
     "current_build_identity",
@@ -722,6 +938,9 @@ __all__ = [
     "pipeline_inner_seat_ids",
     "pipeline_model_options_payload",
     "pipeline_process_liveness",
+    "pipeline_profile_observed_effort",
+    "pipeline_receipt_agent_binding",
+    "pipeline_receipt_environment",
     "pipeline_runner_stderr_path",
     "pipeline_scratch_dir",
     "pipeline_uncertain_seat_ids",

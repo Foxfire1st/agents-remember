@@ -24,7 +24,7 @@ from agents_remember.application.curation_pipeline.backends.token_gate import co
 from agents_remember.models.curation_pipeline import LLMCallRequest
 
 from .card_editor import HeadingSection
-from .config import HarnessAbort, StopReason
+from .config import HarnessAbort, PipelineEventSink, StopReason, emit_pipeline_event
 from .prompts import sanitize_prompt_text
 
 #: Per-item output-token estimates governing the 45% output-budget rail.
@@ -340,6 +340,7 @@ class BatchModelClient:
     shared_prefix: str = ""
     strip_roots: tuple[str, ...] = ()
     call_id_prefix: str = ""
+    event_sink: PipelineEventSink | None = None
     calls: list[CallRecord] = field(default_factory=list)
     telemetry: BatchRunTelemetry = field(default_factory=BatchRunTelemetry)
 
@@ -368,6 +369,27 @@ class BatchModelClient:
                 f"{phase}:{slice_label}: invalid JSON ({result.json_error_detail})",
             )
         raise HarnessAbort(StopReason.BACKEND_ERROR, f"{phase}:{slice_label}: {err}")
+
+    def _emit_call_completed(
+        self, phase: str, slice_label: str, call_id: str, result: Any, *, error: str | None = None
+    ) -> None:
+        fields: dict[str, Any] = {
+            "callId": call_id,
+            "phase": phase,
+            "sliceLabel": slice_label,
+            "ok": error is None,
+            "elapsedSeconds": round(result.elapsed_seconds, 3),
+            "retriesUsed": result.retries_used,
+        }
+        if error is None:
+            fields.update(
+                promptTokens=result.prompt_tokens,
+                completionTokens=result.completion_tokens,
+                cachedTokens=result.cached_tokens,
+            )
+        else:
+            fields["error"] = error
+        emit_pipeline_event(self.event_sink, "call_completed", **fields)
 
     def call_json(
         self,
@@ -407,15 +429,35 @@ class BatchModelClient:
             expect_json=True,
             max_json_retries=2,
         )
+        emit_pipeline_event(
+            self.event_sink,
+            "call_started",
+            callId=call_id,
+            phase=phase,
+            sliceLabel=slice_label,
+            promptTokens=sys_tok + prefix_tok + user_tok,
+            budget=budget,
+        )
         result = self.backend.complete_json(request)
         if not result.ok:
+            self._emit_call_completed(
+                phase, slice_label, call_id, result, error=str(result.error or "backend_error")
+            )
             self._abort_failed_result(phase, slice_label, result)
         parsed = result.parsed_json
         if not isinstance(parsed, dict):
+            self._emit_call_completed(
+                phase,
+                slice_label,
+                call_id,
+                result,
+                error=f"expected_json_object:{type(parsed).__name__}",
+            )
             raise HarnessAbort(
                 StopReason.LLM_SCHEMA_INVALID,
                 f"{phase}:{slice_label}: expected top-level JSON object, got {type(parsed).__name__}",
             )
+        self._emit_call_completed(phase, slice_label, call_id, result)
         record = CallRecord(
             call_id=call_id,
             phase=phase,

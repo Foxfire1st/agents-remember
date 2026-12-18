@@ -310,7 +310,7 @@ Pre-merge `worktree_integrate` and leaf `worktree_record_landing` hard-refuse ev
 finding. On a final master's recorded landing, when the knowledge validator, the landing chain's
 own proof, and both target reachabilities pass and every remaining finding is post-landing debt
 (stale knowledge entries and/or stale dependent documents), `worktree_record_landing` stages a
-durable debt file (`post-landing-debt.json`, recording whether a pre-PR attestation matched and
+durable debt file (`.ar-sidecars/post-landing-debt.json`, recording whether a pre-PR attestation matched and
 naming the repair route) beside the contract before publishing `completed` status. The whole answer
 carries both `staleEntries` and `staleDocuments` consistently across preview, apply, and
 `already-recorded` retries. A cut answer considers the landing state, the next step's sentence and
@@ -356,6 +356,22 @@ full-mode attestation produced by `python -m agents_remember.cli.master_full_che
 series's outside scratch (`master-full-check/`); a `checkpoint` attestation never satisfies a
 `final` release. On a local closed series, `worktree_integrate` enforces the same toggle.
 
+For explicit checkpoint routes (`master_full_check --intent checkpoint`,
+`worktree_checkpoint_landing`, and `worktree_record_landing` with `checkpoint: true`), the
+landing-chain proof may apply a paired upstream-verified base cutoff
+`B = (series.code_base_commit, series.memory_base_commit)` without running `git fetch`: `B` is
+admitted only when both sides are readable, descend into the landing tips, and lie on the verified
+official line (falling back to local `source_branch` only when `branch.<source>.remote` and
+`branch.<source>.merge` are both proven absent; readable off-upstream `B`, broken tracking
+configuration, or a missing tracking ref withholds the cutoff and falls back to the full chain
+proof, while Git read errors refuse directly). Under an active cutoff, covered historical leaves
+must form a validated joint ordered prefix (preserving duplicate nonempty pair rejection and joint
+empty membership), and the incoming interval above `B` is proved separately on each side
+(including explicit step `0` from `B` into the first pending leaf's base and boundary proof for
+straddling leaves, with zero foreign commits or forged merges admitted above `B`). Final and
+recorded-final (`checkpoint: false`) routes never use the cutoff and retain the full historical
+chain proof unchanged.
+
 When `worktree_sync` targets a repository's default branch (either `sync_source="repository-default"`
 or a contract-line sync whose source branch is the repository default) and that branch configures a
 Git upstream, local commits ahead of or diverged from upstream on either the code or memory side
@@ -364,7 +380,7 @@ upstream remain allowed.
 
 After a sync completes, `worktree_sync` evaluates code and memory-only (`onboarding/<path>.json`)
 changes against the synced base for stale realization and proof entries, persists unresolved entries
-atomically to `<enclosure>/sync-stale-entries.json` (preserving prior unresolved entries across
+atomically to `<contract_dir>/.ar-sidecars/sync-stale-entries.json` (preserving prior unresolved entries across
 `already-current` or `skip` syncs), surfaces them in `memoryRepairDebt.staleEntries` (capped inline
 with the full list in the detail log), and feeds them into fresh follow-up leaf worklists until
 repaired and current at the leaf's base pair.

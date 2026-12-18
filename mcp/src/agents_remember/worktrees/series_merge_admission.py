@@ -15,7 +15,17 @@ from agents_remember.kernel.coordination_context.models import (
     LANDING_WORKFLOW_LOCAL,
     LANDING_WORKFLOW_PULL_REQUEST,
 )
-from agents_remember.worktrees.modules.git import require_ancestor, require_git
+from agents_remember.kernel.git_command import (
+    GIT_METADATA_TIMEOUT_SECONDS,
+    GitRunnerOptions,
+    run_git,
+)
+from agents_remember.worktrees.modules.git import (
+    local_branch_ref,
+    require_ancestor,
+    require_git,
+    require_readable_commit,
+)
 from agents_remember.worktrees.publication_admission import (
     PublicationMergeUnreadable,
     landing_workflow,
@@ -74,6 +84,13 @@ class _MergeAdmission:
     ``local`` admits nothing new: this proof is exactly the one every master line had. ``pull-request``
     adds one admission below -- the merge that published a leaf's landing -- and only that merge.
     """
+    cutoff_base: str = ""
+    """Verified official base cutoff on this side when a checkpoint cutoff is active.
+
+    When non-empty, legacy sync-log entries (without recorded produced heads) never excuse a
+    merge commit that lies above ``cutoff_base``, preventing a later descendant leaf or position
+    from hiding a forged merge introduced after the cutoff.
+    """
 
 
 def _merge_admission(
@@ -81,6 +98,7 @@ def _merge_admission(
     ordered: list[WorktreeContract],
     *,
     side: str,
+    cutoff_base: str = "",
 ) -> _MergeAdmission:
     """The merge admission for one spine side, from the chain's own sync evidence."""
 
@@ -108,6 +126,7 @@ def _merge_admission(
         positions=positions,
         legacy=legacy,
         workflow=_landing_workflow(series),
+        cutoff_base=cutoff_base,
     )
 
 
@@ -177,6 +196,63 @@ def _chain_ancestry(
         ) from error
 
 
+def _filter_legacy_merges(
+    repository: Path,
+    candidates: list[str],
+    admission: _MergeAdmission,
+    step: _SpineStep,
+) -> list[str]:
+    """Keep legacy merges above the cutoff or past every recorded landing and position."""
+
+    points = {position for position in admission.positions if position}
+    points.update(landing for _leaf_id, _base, landing in admission.leaf_ranges if landing)
+    kept: list[str] = []
+    for merge in candidates:
+        if admission.cutoff_base and not _chain_ancestry(
+            repository, merge, admission.cutoff_base, step=step, what=f"the merge {merge}"
+        ):
+            kept.append(merge)
+            continue
+        if not any(
+            _chain_ancestry(repository, merge, point, step=step, what=f"the merge {merge}")
+            for point in points
+        ):
+            kept.append(merge)
+    return kept
+
+
+def _merge_is_admitted(
+    repository: Path,
+    merge: str,
+    admission: _MergeAdmission,
+    step: _SpineStep,
+    *,
+    step_positions: tuple[str, ...],
+) -> bool:
+    """Whether one merge commit is admitted by sync heads, publication shape, leaf, or step position."""
+
+    if merge in admission.heads:
+        return True
+    if _publication_merge_admitted(repository, merge, admission, step):
+        return True
+    if _published_landing(repository, merge, admission, side=step.side) is not None:
+        return True
+    for _leaf_id, base, integrated in admission.leaf_ranges:
+        # A leaf's own history is (base, integrated]: a merge equal to base predates the leaf and
+        # must be admitted on its own (sync head, publication merge, or official position).
+        if (
+            merge != base
+            and _chain_ancestry(repository, base, merge, step=step, what=f"the merge {merge}")
+            and _chain_ancestry(repository, merge, integrated, step=step, what=f"the merge {merge}")
+        ):
+            return True
+    return any(
+        _chain_ancestry(repository, merge, position, step=step, what=f"the merge {merge}")
+        for position in step_positions
+        if position
+    )
+
+
 def _require_admitted_merges(
     repository: Path,
     earlier: str,
@@ -189,8 +265,8 @@ def _require_admitted_merges(
     The non-merge walk lists commits with ``--no-merges``, so a hand-made merge commit with
     content of its own used to pass: both parents admitted, the merge itself skipped. Every merge
     in the step is therefore listed too. A merge must be a head that a sync log entry records, lie
-    inside a landed leaf's own history, or come from the parent line. The refusal names each
-    foreign merge.
+    inside a landed leaf's own history, or come from an official position inside this step. The
+    refusal names each foreign merge.
     """
 
     if earlier == later:
@@ -208,36 +284,14 @@ def _require_admitted_merges(
         ) from error
     candidates = listed.split()
     if admission.legacy:
-        # A merge already inside proven history predates verifiable sync heads and stays
-        # silent; a merge past every recorded landing and position is new history and is
-        # still judged. Without this bound a legacy line would admit a hand-made merge at
-        # its tip unexamined.
-        points = {position for position in admission.positions if position}
-        points.update(landing for _leaf_id, _base, landing in admission.leaf_ranges if landing)
-        candidates = [
-            merge
-            for merge in candidates
-            if not any(
-                _chain_ancestry(repository, merge, point, step=step, what=f"the merge {merge}")
-                for point in points
-            )
-        ]
+        candidates = _filter_legacy_merges(repository, candidates, admission, step)
+    step_positions = _positions_inside_the_step(
+        repository, earlier, later, set(admission.positions), step
+    )
     foreign = [
         merge
         for merge in candidates
-        if merge not in admission.heads
-        and not _publication_merge_admitted(repository, merge, admission, step)
-        and _published_landing(repository, merge, admission, side=step.side) is None
-        and not any(
-            _chain_ancestry(repository, base, merge, step=step, what=f"the merge {merge}")
-            and _chain_ancestry(repository, merge, integrated, step=step, what=f"the merge {merge}")
-            for _leaf_id, base, integrated in admission.leaf_ranges
-        )
-        and not any(
-            _chain_ancestry(repository, merge, position, step=step, what=f"the merge {merge}")
-            for position in admission.positions
-            if position
-        )
+        if not _merge_is_admitted(repository, merge, admission, step, step_positions=step_positions)
     ]
     if foreign:
         raise CloseoutQueueError(
@@ -517,4 +571,269 @@ def _sync_entry_pairs(entry: dict[str, str]) -> tuple[tuple[str, str], ...]:
         (entry.get("codeBaseFrom", ""), entry.get("memoryBaseFrom", "")),
         (entry.get("codeBaseTo", ""), entry.get("memoryBaseTo", "")),
         (entry.get("codeSourceCommit", ""), entry.get("memorySourceCommit", "")),
+    )
+
+
+@dataclass(frozen=True)
+class _VerifiedCutoff:
+    """Paired upstream-verified contract base cutoff B for checkpoint chain proofs (L97-R2)."""
+
+    code_base: str
+    memory_base: str
+
+    def for_side(self, side: str) -> str:
+        return self.code_base if side == "code" else self.memory_base
+
+
+@dataclass(frozen=True)
+class _CutoffPartition:
+    """Validated joint ordered prefix split under a verified cutoff B (L97-R3)."""
+
+    historical: tuple[WorktreeContract, ...]
+    pending: tuple[WorktreeContract, ...]
+    cutoff: _VerifiedCutoff
+
+    @property
+    def all_ordered(self) -> list[WorktreeContract]:
+        return [*self.historical, *self.pending]
+
+
+def _probe_tracking_config_key(repo: Path, key: str, *, side: str) -> tuple[bool, str]:
+    """Read one Git branch tracking config key, discriminating proven absence from errors.
+
+    ``git config --get`` exits 1 with empty stdout and empty stderr only when the key is unset.
+    Any other nonzero exit (corrupt config, unreadable repository, non-empty error output) is a
+    Git read failure and surfaces directly rather than looking like absent tracking config.
+    """
+
+    result = run_git(
+        repo,
+        ["config", "--get", key],
+        GitRunnerOptions(timeout=GIT_METADATA_TIMEOUT_SECONDS),
+    )
+    if result.returncode == 0:
+        return True, result.stdout.strip()
+    if result.returncode == 1 and not result.stdout.strip() and not result.stderr.strip():
+        return False, ""
+    detail = (
+        result.stderr or result.stdout or f"git config --get {key} rc {result.returncode}"
+    ).strip()
+    raise RuntimeError(
+        f"the checkpoint cutoff proof cannot read {side} tracking config {key!r} ({detail}); "
+        "the landing is blocked until Git configuration can be read"
+    )
+
+
+def _resolve_commit_ref_strict(repo: Path, ref_expr: str, *, side: str, what: str) -> str | None:
+    """Resolve one commit ref without fetch: ``None`` only on plain missing ref (rc 1, quiet)."""
+
+    result = run_git(
+        repo,
+        ["rev-parse", "--verify", "--quiet", ref_expr],
+        GitRunnerOptions(timeout=GIT_METADATA_TIMEOUT_SECONDS),
+    )
+    if result.returncode == 0:
+        resolved = result.stdout.strip()
+        if resolved:
+            return resolved
+    if result.returncode == 1 and not result.stdout.strip() and not result.stderr.strip():
+        return None
+    detail = (
+        result.stderr or result.stdout or f"git rev-parse {ref_expr} rc {result.returncode}"
+    ).strip()
+    raise RuntimeError(
+        f"the checkpoint cutoff proof cannot read {what} on {side} ({detail}); "
+        "the landing is blocked until Git refs can be read"
+    )
+
+
+def _resolve_remote_tracking_ref(repo: Path, branch: str, *, side: str) -> str | None:
+    """Resolve ``branch@{upstream}`` strictly to a ``refs/remotes/`` commit without fetch (L97-R2)."""
+
+    sym = run_git(
+        repo,
+        ["rev-parse", "--verify", "--quiet", "--symbolic-full-name", f"{branch}@{{upstream}}"],
+        GitRunnerOptions(timeout=GIT_METADATA_TIMEOUT_SECONDS),
+    )
+    if sym.returncode == 0:
+        ref_name = sym.stdout.strip()
+        if not ref_name.startswith("refs/remotes/"):
+            return None
+        return _resolve_commit_ref_strict(
+            repo,
+            f"{ref_name}^{{commit}}",
+            side=side,
+            what=f"upstream tracking ref {ref_name!r}",
+        )
+    if sym.returncode == 1 and not sym.stdout.strip() and not sym.stderr.strip():
+        return None
+    detail = (
+        sym.stderr or sym.stdout or f"git rev-parse {branch}@{{upstream}} rc {sym.returncode}"
+    ).strip()
+    raise RuntimeError(
+        f"the checkpoint cutoff proof cannot read upstream tracking ref for {branch!r} on {side} "
+        f"({detail}); the landing is blocked until Git refs can be read"
+    )
+
+
+def _resolve_official_cutoff_ref(repo: Path, source_branch: str, *, side: str) -> str | None:
+    """Resolve the verified official ref for ``source_branch`` with zero ``git fetch`` (L97-R2).
+
+    Probes ``branch.<source>.remote`` and ``branch.<source>.merge`` explicitly so broken config,
+    local-repo self-tracking (``remote = "."``), or a missing remote-tracking ref never masquerades
+    as proven absence and never falls back to the local branch. Only proven-absent tracking config
+    (both keys unset, exit 1, empty output) may fall back to local ``refs/heads/<source>``.
+    """
+
+    branch = source_branch.strip().removeprefix("refs/heads/").strip()
+    if not branch:
+        return None
+    remote_set, remote_val = _probe_tracking_config_key(repo, f"branch.{branch}.remote", side=side)
+    merge_set, merge_val = _probe_tracking_config_key(repo, f"branch.{branch}.merge", side=side)
+    if not remote_set and not merge_set:
+        return _resolve_commit_ref_strict(
+            repo,
+            f"{local_branch_ref(branch)}^{{commit}}",
+            side=side,
+            what=f"local source branch {branch!r}",
+        )
+    if not (remote_set and merge_set and remote_val and merge_val) or remote_val == ".":
+        return None
+    return _resolve_remote_tracking_ref(repo, branch, side=side)
+
+
+def _verify_cutoff_side(
+    repo: Path,
+    *,
+    source_branch: str,
+    base_commit: str,
+    tip: str,
+    side: str,
+) -> bool:
+    """Verify (a) readability, (b) tip ancestry, and (c) verified official-line ancestry of B."""
+
+    if not base_commit:
+        return False
+    require_readable_commit(repo, base_commit, what=f"the master's recorded {side} base")
+    if not require_ancestor(
+        repo,
+        base_commit,
+        tip,
+        what=f"the master's recorded {side} base {base_commit} against {side} tip {tip}",
+    ):
+        return False
+    official = _resolve_official_cutoff_ref(repo, source_branch, side=side)
+    if official is None:
+        return False
+    return require_ancestor(
+        repo,
+        base_commit,
+        official,
+        what=f"the master's recorded {side} base {base_commit} against official {side} ref {official}",
+    )
+
+
+def _verified_checkpoint_base_cutoff(
+    series: WorktreeContract,
+    *,
+    code_tip: str,
+    memory_tip: str,
+) -> _VerifiedCutoff | None:
+    """Verify paired cutoff B = (code_base_commit, memory_base_commit) for checkpoint proofs.
+
+    Trusted only because check (c) ties B to the upstream tracking ref (or local source branch
+    when tracking config is proven absent) so a local sync alone cannot widen admission. Readable
+    off-upstream B or broken/missing tracking config returns ``None`` to fail closed via full proof;
+    Git read failures and unreadable commits raise directly.
+    """
+
+    code_ok = _verify_cutoff_side(
+        series.code_repo_path,
+        source_branch=series.code_source_branch,
+        base_commit=series.code_base_commit,
+        tip=code_tip,
+        side="code",
+    )
+    if series.memory_mode != "external":
+        return (
+            _VerifiedCutoff(code_base=series.code_base_commit, memory_base="") if code_ok else None
+        )
+    if series.memory_repo_path is None:
+        raise RuntimeError(
+            f"master {series.task_id!r} uses external memory but its contract "
+            f"{series.contract_path} has no memory repo_path; set memory.repo_path there and retry"
+        )
+    memory_ok = _verify_cutoff_side(
+        series.memory_repo_path,
+        source_branch=series.memory_source_branch,
+        base_commit=series.memory_base_commit,
+        tip=memory_tip,
+        side="memory",
+    )
+    if not (code_ok and memory_ok):
+        return None
+    return _VerifiedCutoff(code_base=series.code_base_commit, memory_base=series.memory_base_commit)
+
+
+def _leaf_covered_by_cutoff(
+    series: WorktreeContract,
+    leaf: WorktreeContract,
+    cutoff: _VerifiedCutoff,
+) -> bool:
+    """Whether a landed leaf lies wholly at or below the paired verified cutoff B (L97-R3)."""
+
+    code_covered = require_ancestor(
+        series.code_repo_path,
+        leaf.code_base_commit,
+        leaf.integrated_code_commit,
+        what=f"leaf {leaf.leaf_id!r} code base {leaf.code_base_commit}",
+    ) and require_ancestor(
+        series.code_repo_path,
+        leaf.integrated_code_commit,
+        cutoff.code_base,
+        what=f"leaf {leaf.leaf_id!r} integrated code {leaf.integrated_code_commit}",
+    )
+    if not code_covered or series.memory_mode != "external":
+        return code_covered
+    assert series.memory_repo_path is not None
+    return require_ancestor(
+        series.memory_repo_path,
+        leaf.memory_base_commit,
+        leaf.integrated_memory_content_commit,
+        what=f"leaf {leaf.leaf_id!r} memory base {leaf.memory_base_commit}",
+    ) and require_ancestor(
+        series.memory_repo_path,
+        leaf.integrated_memory_content_commit,
+        cutoff.memory_base,
+        what=f"leaf {leaf.leaf_id!r} integrated memory {leaf.integrated_memory_content_commit}",
+    )
+
+
+def _partition_cutoff_prefix(
+    series: WorktreeContract,
+    ordered: list[WorktreeContract],
+    cutoff: _VerifiedCutoff,
+) -> _CutoffPartition | None:
+    """Split totally ordered nonempty leaves into a validated cutoff partition under B.
+
+    Returns ``None`` if covered leaves do not form a contiguous prefix (uncertain prefix order),
+    signaling the caller to retain the full historical chain proof.
+    """
+
+    historical: list[WorktreeContract] = []
+    pending: list[WorktreeContract] = []
+    seen_pending = False
+    for leaf in ordered:
+        covered = _leaf_covered_by_cutoff(series, leaf, cutoff)
+        if covered:
+            if seen_pending:
+                return None
+            historical.append(leaf)
+        else:
+            seen_pending = True
+            pending.append(leaf)
+    return _CutoffPartition(
+        historical=tuple(historical),
+        pending=tuple(pending),
+        cutoff=cutoff,
     )

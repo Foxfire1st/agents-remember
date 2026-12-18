@@ -137,7 +137,8 @@ def recover_role_registry(
         if agent.archivedAt is None and agent.role is not None and agent.id not in baseline
     }
     known = baseline.keys() | observed.keys()
-    facts = read_facts(config, known, history.complete) if missing else None
+    need_facts = bool(missing) or not baseline
+    facts = read_facts(config, known, history.complete and bool(missing)) if need_facts else None
     exact_ids = {agent_id for agent_id in baseline.keys() - observed.keys() if _is_minted(agent_id)}
     if facts is not None:
         exact_ids.update(facts.active)
@@ -178,17 +179,19 @@ def _registry_changes(
     facts: RegistrationFacts | None,
     exact: _ExactInventory | None,
 ) -> tuple[dict[str, dict[str, str]], set[str], dict[str, datetime]]:
-    recovered = (
-        {
-            agent_id: _record(facts.registrations[agent_id])
-            for agent_id, agent in observed.items()
-            if agent.archivedAt is None
-            and agent_id not in baseline
-            and agent_id in facts.registrations
-        }
-        if facts is not None
-        else {}
-    )
+    recovered: dict[str, dict[str, str]] = {}
+    if facts is not None:
+        for agent_id, agent in observed.items():
+            if (
+                agent.archivedAt is None
+                and agent_id not in baseline
+                and agent_id in facts.registrations
+            ):
+                recovered[agent_id] = _record(facts.registrations[agent_id])
+        detached_ids: frozenset[str] = getattr(facts, "detached", frozenset())
+        for agent_id in detached_ids:
+            if agent_id not in baseline and agent_id in facts.registrations:
+                recovered[agent_id] = _record(facts.registrations[agent_id])
     if exact is None or not exact.complete:
         return recovered, set(), {}
     absent = (set(exact.absent) & baseline.keys()) - (

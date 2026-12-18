@@ -161,6 +161,20 @@ function launchActions(
   };
 }
 
+function selectedLeafTaskSignal(
+  tasks: TaskEntry[],
+  scope: RoleDocumentScope,
+): string | undefined {
+  const ref = scope.taskDocumentRef;
+  if (!ref) return undefined;
+  const match = tasks.find(
+    (task) => task.reference?.repository === ref.repository && task.reference?.path === ref.path,
+  );
+  if (!match) return undefined;
+  const waiting = (match.waitingSeats ?? []).map((seat) => `${seat.role}:${seat.agentId ?? ''}`).join(',');
+  return `${match.stage}|${match.activity ?? ''}|${match.eventAt ?? ''}|${match.stepsDone}/${match.stepsTotal}|${waiting}`;
+}
+
 function useRoleChatsPresentation(props: RoleChatsViewProps) {
   const {
     options,
@@ -179,12 +193,14 @@ function useRoleChatsPresentation(props: RoleChatsViewProps) {
     options.optionsLoadingScope,
   );
   const execution = chatExecution(props, display);
+  const taskSignal = selectedLeafTaskSignal(tasks, documentScope);
   usePipelineExecutionPolling({
     active,
     documentScope,
     execution: execution.currentScopedExecution,
     fetchExecutionResult: controls.fetchExecutionResult,
     onConflict: props.onRefreshOptions,
+    taskSignal,
   });
   const progress = useRoleLaunchProgress(controls.launchRequestId);
   const savedCatalog = options.savedCatalogState && sameRoleOptionsScope(options.savedCatalogState.scope, optionsScope)

@@ -17,7 +17,7 @@ from agents_remember.worktrees.integration.closeout.curator_coherence_paths impo
 )
 
 from .batching import OUTPUT_TOKENS_COHERENCE, DualBoundSpec, pack_batches
-from .config import HarnessAbort, StopReason
+from .config import HarnessAbort, StopReason, emit_pipeline_event
 from .prompts import CURATOR_DISPOSITIONS, build_stage3_coherence_prompt, compact_json
 from .stage3_rejudge import _extract_reply_problems, _Stage3Context
 
@@ -57,11 +57,20 @@ def _run_coherence(ctx: _Stage3Context, *, attempt_round: int = 1) -> None:
         {"action": "validate", "contract_path": str(ctx.cfg.contract_path)}
     )
     ctx.result.coherence_validate = validate
-    if not (
+    passed = bool(
         validate.get("ok")
         and validate.get("state") == "valid"
         and validate.get("closeoutReady") is True
-    ):
+    )
+    emit_pipeline_event(
+        getattr(ctx.cfg, "event_sink", None),
+        "gate_checked",
+        gate="curator_coherence",
+        ok=passed,
+        candidates=len(candidates),
+        judgments=len(judgments),
+    )
+    if not passed:
         raise HarnessAbort(
             StopReason.MQC_REPAIR_EXHAUSTED,
             f"curator_coherence(validate) failed: {json.dumps(validate)[:500]}",

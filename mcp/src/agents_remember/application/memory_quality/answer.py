@@ -398,13 +398,19 @@ def carry_failed_quality_reason(
         )
 
 
-def _is_worklist_quality_failure(whole: Mapping[str, Any], answer: Mapping[str, Any]) -> bool:
-    """Whether a failed memory-quality answer failed on worklist or knowledge-gate findings."""
-    if answer.get("code") in {
+_WORKLIST_QUALITY_FAILURE_CODES = frozenset(
+    {
         "action-required",
         "not-ready",
         "curator-coherence-knowledge-gate-refused",
-    }:
+    }
+)
+
+
+def _is_worklist_quality_failure(whole: Mapping[str, Any], answer: Mapping[str, Any]) -> bool:
+    """Whether a failed memory-quality answer failed on worklist or knowledge-gate findings."""
+    code = answer.get("code")
+    if isinstance(code, str) and code in _WORKLIST_QUALITY_FAILURE_CODES:
         return True
     worklist = whole.get("knowledgeWorklist")
     if isinstance(worklist, Mapping) and worklist.get("state") == "incomplete":

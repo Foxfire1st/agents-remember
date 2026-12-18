@@ -26,6 +26,7 @@ from agents_remember.cli.role_launch_liveness import (
     apply_execution_reading,
 )
 from agents_remember.cli.role_launch_receipts import RECEIPT_SCHEMA
+from agents_remember.cli.role_pipeline_seat import GUIDED_PIPELINE_EXECUTION_KIND
 from agents_remember.controlplane.held_store_discovery import EXECUTIONS_DIRECTORY
 from agents_remember.controlplane.held_store_layout import HeldMessage, hold_message, store_path_for
 from agents_remember.kernel.file_lock import lock_held
@@ -38,6 +39,11 @@ from agents_remember.models.task_document_ref import TaskDocumentRef
 from agents_remember.serving import _app_lifespan as lifespan
 from agents_remember.serving._app_common import _ServingRuntime
 from agents_remember.serving.background_accounting import BackgroundLedger
+from agents_remember.serving.paseo.paseo_plugin_files import (
+    publish_role_agent,
+    read_role_agents,
+)
+from agents_remember.serving.paseo.paseo_settings import PaseoRuntimeSettings
 from agents_remember.serving.stream_shutdown import StreamShutdown
 from agents_remember.tasks import read_task_doc
 from agents_remember.tasks.leaf_doc import resolve_terminal_leaf_doc
@@ -50,6 +56,7 @@ from agents_remember.worktrees.services import bind_worktree_services, worktree_
 from agents_remember.worktrees.worktree_contract import write_contract
 from agents_remember_test_support.testing.waits import HANG_GUARD_SECONDS
 from fastapi import HTTPException
+from paseo_runtime_test_support import write_runtime_block
 from test_lifecycle_finalize import _FinalizeFixtures, _payload
 from test_terminal_blocker_reasons import _landed_leaf, _landed_leaf_config, _public_config
 
@@ -872,6 +879,91 @@ class LeafAgentArchiveTests(_FinalizeFixtures):
         self.assertEqual(result.returncode, 2)
         remove.assert_not_called()
         port.archive.assert_not_called()
+        self._assert_detached_pipeline_archive_unpublish()
+
+    def _assert_detached_pipeline_archive_unpublish(self) -> None:
+        home = self.tmp / "paseo-home-detached"
+        write_runtime_block(
+            self.config.config_path,
+            PaseoRuntimeSettings(
+                install_prefix=self.tmp / "prefix",
+                home=home,
+                listen="127.0.0.1:6820",
+                providers={},
+                embed=(),
+            ),
+        )
+        old_id, repl_id = str(uuid.uuid4()), str(uuid.uuid4())
+        req_id, repl_req = str(uuid.uuid4()), str(uuid.uuid4())
+        row = {"role": "curator", "task": "repo/leaf.json", "reportPath": "/r.md"}
+        publish_role_agent(home, old_id, row)
+        publish_role_agent(home, repl_id, row)
+
+        path = self.directory / f"{req_id}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        base_pipe = {
+            "schema": RECEIPT_SCHEMA,
+            "requestId": req_id,
+            "role": "curator",
+            "agentId": old_id,
+            "status": "completed",
+            "hostAgentExists": False,
+            "executionKind": GUIDED_PIPELINE_EXECUTION_KIND,
+            "selection": {"role": "curator", "taskDocumentRef": self.ref},
+            "workspace": {
+                "contractPath": str(self.contract.contract_path),
+                "lifecycleId": self.contract.lifecycle_id,
+            },
+            "innerSeatIds": ["inner-owed-1"],
+        }
+        path.write_text(json.dumps(base_pipe))
+        repl_path = self.directory / f"{repl_req}.json"
+        repl_path.write_text(
+            json.dumps(
+                {
+                    **base_pipe,
+                    "requestId": repl_req,
+                    "agentId": repl_id,
+                    "innerSeatIds": [],
+                    "workspace": {
+                        "contractPath": str(self.contract.contract_path),
+                        "lifecycleId": "other-generation",
+                    },
+                }
+            )
+        )
+        svc = archive.LeafAgentArchive(self.config)
+        # 1. Dry-run preview never unpublishes.
+        svc.archive(self.contract, dry_run=True)
+        self.assertEqual(set(read_role_agents(home)), {old_id, repl_id})
+        # 2. Owed inner seat blocks settlement and never unpublishes.
+        with patch(
+            "agents_remember.cli.role_pipeline_seat.settle_pipeline_inner_seats",
+            return_value=SimpleNamespace(
+                archived=(),
+                gone=(),
+                owed=({"agentId": "inner-owed-1", "reason": "down"},),
+                host_calls=1,
+            ),
+        ):
+            owed_rep = svc.archive(self.contract, dry_run=False)
+        self.assertEqual(len(owed_rep["owed"]), 1)
+        self.assertEqual(set(read_role_agents(home)), {old_id, repl_id})
+        # 3. Failed settle_retirement never unpublishes.
+        base_pipe["innerSeatIds"] = []
+        path.write_text(json.dumps(base_pipe))
+        with patch.object(archive, "settle_retirement", side_effect=OSError("disk full")):
+            svc.archive(self.contract, dry_run=False)
+        self.assertEqual(set(read_role_agents(home)), {old_id, repl_id})
+        # 4. Confirmed settlement unpublishes ONLY old_id and preserves replacement generation repl_id.
+        path.write_text(json.dumps(base_pipe))
+        settled_rep = svc.archive(self.contract, dry_run=False)
+        self.assertEqual(len(settled_rep["gone"]), 1)
+        self.assertEqual(set(read_role_agents(home)), {repl_id})
+        # 5. Replay on already-settled receipt still unpublishes a stale row.
+        publish_role_agent(home, old_id, row)
+        svc.archive(self.contract, dry_run=False)
+        self.assertEqual(set(read_role_agents(home)), {repl_id})
 
 
 def test_the_recovery_loop_is_a_background_task_of_the_serving_lifespan_and_keeps_its_interval(

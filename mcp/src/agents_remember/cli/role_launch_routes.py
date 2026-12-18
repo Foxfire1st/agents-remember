@@ -509,6 +509,19 @@ def _reserve_message_binding_projection(
         replaces_agent_id = _replaced_agent_id(current)
     else:
         replaces_agent_id = None
+    predecessor_id = replaces_agent_id
+    if (
+        predecessor_id is None
+        and current is not None
+        and current.get("requestId") != str(request.request_id)
+    ):
+        from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+            is_guided_pipeline_receipt,
+        )
+
+        raw_agent_id = current.get("agentId")
+        if is_guided_pipeline_receipt(current) and isinstance(raw_agent_id, str) and raw_agent_id:
+            predecessor_id = raw_agent_id
     prior = _reconcile_prior_execution(
         config,
         path,
@@ -524,10 +537,11 @@ def _reserve_message_binding_projection(
     )
     if prior is not None:
         return reference, None, False, prior
-    if current and replaces_agent_id:
+    if current and predecessor_id:
         bind_step_up_predecessor(prepared, current)
         prepared["predecessorReports"] = {
-            key: current[key] for key in ("requestId", "workspace", "report") if key in current
+            **{key: current[key] for key in ("requestId", "workspace", "report") if key in current},
+            **({"agentId": predecessor_id} if replaces_agent_id is None else {}),
         }
     created = _place_message_binding_projection(config, request.request_id, binding, reference)
     return reference, replaces_agent_id, created, None

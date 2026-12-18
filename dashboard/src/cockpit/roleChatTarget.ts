@@ -71,6 +71,8 @@ export function seatChatSelection(target: AgentChatTarget | null): RoleLaunchSel
  * (a closed run, a replaced agent). Without one, the target is the agent of the execution the
  * launcher's selection resolves — the pane's one other way of knowing what to show.
  */
+const NON_HOST_PIPELINE_STATUSES = new Set(['held', 'rejected', 'unknown']);
+
 export function chatFrameTarget(
   requested: AgentChatTarget | null | undefined,
   execution: unknown,
@@ -82,7 +84,12 @@ export function chatFrameTarget(
     'executionKind' in execution &&
     (execution as { executionKind?: unknown }).executionKind === GUIDED_PIPELINE_EXECUTION_KIND
   ) {
-    return null;
+    const rec = execution as { status?: unknown; hostAgentExists?: unknown };
+    const status = typeof rec.status === 'string' ? rec.status.toLowerCase() : '';
+    if (rec.hostAgentExists === false || NON_HOST_PIPELINE_STATUSES.has(status)) {
+      return null;
+    }
+    return paseoAgentTarget(execution);
   }
   return paseoAgentTarget(execution);
 }

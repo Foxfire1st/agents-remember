@@ -139,7 +139,10 @@ def canonical_task_document_place(path: Path) -> bool:
         if part != "tasks":
             continue
         below = parts[index + 1 :]
-        return len(below) == 3
+        if any(segment.startswith(".") for segment in below):
+            continue
+        if len(below) == 3:
+            return True
     return False
 
 

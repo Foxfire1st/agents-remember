@@ -365,3 +365,129 @@ test("a declaration names a role or an agent id; SUBAGENTS, BACKGROUND and other
   );
   assert.deepEqual(readAgentWaitDeclarations(null), []);
 });
+
+test("ACP ID-addressed role_message to registered detached curator clears both false alerts while unrequested wait still warns", async () => {
+  const curatorId = "7a8b9c0d-1111-4222-8333-444455556666";
+  const reviewerSeat: TurnEndedAgent = {
+    id: REVIEWER_ID,
+    parentAgentId: "parent",
+    provider: "antigravity-acp",
+  };
+  const curatorFacts: TurnEndedFacts = {
+    role: "curator",
+    task: LEAF,
+    reportPath: `/notes/reports/role-launch/L98-curator-${curatorId}.md`,
+  };
+  const recordsWithCurator: Record<string, TurnEndedFacts> = {
+    ...RECORDS,
+    [curatorId]: curatorFacts,
+  };
+  // Detached curator has hostAgentExists: false, so hostState never contains curatorId.
+  const detachedHost = async () => [hostState({ id: REVIEWER_ID }), hostState({ id: "parent" })];
+  const openedAnswer = JSON.stringify({
+    ok: true,
+    status: "accepted",
+    recipientAgentId: curatorId,
+    taken: "started",
+    openedHeldSeat: true,
+  });
+
+  // Exact Paseo 0.17.4 acp-agent.js plain_text shapes where agent_id input args are dropped:
+  // (a) direct tool result text, (b) double-escaped {"result": "..."} wrapper, and (c) structured input.
+  const acpRows = [
+    {
+      label: "acp-plain-text-direct",
+      row: {
+        type: "tool_call",
+        callId: "tc-acp-direct",
+        name: "other",
+        status: "completed",
+        metadata: { kind: "other", title: "mcp__agents_remember_task__role_message" },
+        detail: {
+          type: "plain_text",
+          label: "mcp__agents_remember_task__role_message",
+          text: `mcp__agents_remember_task__role_message result\n- **result:** ${openedAnswer}`,
+          icon: "wrench",
+        },
+      },
+    },
+    {
+      label: "acp-plain-text-escaped-wrapper",
+      row: {
+        type: "tool_call",
+        callId: "tc-acp-wrapped",
+        name: "other",
+        status: "completed",
+        metadata: { kind: "other", title: "tool_call: Agents Remember Task · role message" },
+        detail: {
+          type: "plain_text",
+          label: "tool_call: Agents Remember Task · role message",
+          text: JSON.stringify({ result: openedAnswer }),
+          icon: "wrench",
+        },
+      },
+    },
+    {
+      label: "structured-agent-id-input",
+      row: arCall(
+        "role_message",
+        { agent_id: curatorId, text: "Code PASS; please curate." },
+        { ok: true, status: "accepted", recipientAgentId: curatorId, taken: "started" },
+      ),
+    },
+  ];
+
+  for (const { label, row } of acpRows) {
+    const clock = fakeClock(NOW);
+    const sender = makeSender();
+    const rows: Row[] = [];
+    const seatTracker = tracker(rows);
+    noteTurnStarted(reviewerSeat, seatTracker, clock.now);
+    await endSeatTurn(seatTracker, sender, clock, {
+      agent: reviewerSeat,
+      records: recordsWithCurator,
+      timeline: endWith("WAITING FOR curator: memory curation candidate", "go on", [row]),
+      readHost: detachedHost,
+    });
+    assert.equal(toParent(sender.sent).length, 0, `${label}: both false alerts must clear`);
+    assert.equal(
+      rows[0].reason,
+      "declared a wait on curator (asked): memory curation candidate; no check",
+      `${label}: curator resolved and recognised as asked`,
+    );
+  }
+
+  // Genuine unrequested wait on registered detached curator still warns without "(no such agent on its task)".
+  const clockWarn = fakeClock(NOW);
+  const senderWarn = makeSender();
+  const trackerWarn = tracker([]);
+  noteTurnStarted(reviewerSeat, trackerWarn, clockWarn.now);
+  await endSeatTurn(trackerWarn, senderWarn, clockWarn, {
+    agent: reviewerSeat,
+    records: recordsWithCurator,
+    timeline: endWith("WAITING FOR curator: memory curation candidate", "go on"),
+    readHost: detachedHost,
+  });
+  const warnLines = toParent(senderWarn.sent);
+  assert.equal(warnLines.length, 1);
+  assert.match(warnLines[0].text, /marked: waits on curator and has sent it nothing$/);
+  assert.doesNotMatch(warnLines[0].text, /\(no such agent on its task\)/);
+
+  // After unpublish_role_agent removes curatorId, waiting on curator warns "(no such agent on its task)".
+  const clockGone = fakeClock(NOW);
+  const senderGone = makeSender();
+  const trackerGone = tracker([]);
+  noteTurnStarted(reviewerSeat, trackerGone, clockGone.now);
+  await endSeatTurn(trackerGone, senderGone, clockGone, {
+    agent: reviewerSeat,
+    records: RECORDS,
+    timeline: endWith("WAITING FOR curator: memory curation candidate", "go on"),
+    readHost: detachedHost,
+  });
+  const goneLines = toParent(senderGone.sent);
+  assert.equal(goneLines.length, 1);
+  assert.match(
+    goneLines[0].text,
+    /marked: waits on curator \(no such agent on its task\) and has sent it nothing$/,
+  );
+});

@@ -16,13 +16,14 @@ import json
 import os
 import sys
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from agents_remember.application.agent_binding import read_agent_binding
 from agents_remember.application.curation_pipeline.backends.factory import build_backend
 from agents_remember.application.curation_pipeline.config import (
     PipelineARSettings,
@@ -46,13 +47,23 @@ from agents_remember.application.task_docs.task_doc_route_review import (
     candidate_identity_for_review,
 )
 from agents_remember.application.worktree_services import build_default_worktree_services
+from agents_remember.canvas.explainer_binding import EXPLAINER_BINDING_ENV
+from agents_remember.cli.paseo_role_recipients import is_minted_agent_id
+from agents_remember.cli.role_pipeline_chat import (
+    emit_journal_event_for_receipt,
+    journal_writer_for_receipt,
+)
 from agents_remember.cli.role_pipeline_intake import (
     INTAKE_REVIEWER_CHECKED,
     deliver_candidate_to_reviewer,
 )
 from agents_remember.cli.role_pipeline_seat import (
     RELEASE_BYTE,
+    check_process_liveness,
+    is_guided_pipeline_receipt,
     pipeline_inner_seat_ids,
+    pipeline_profile_observed_effort,
+    pipeline_receipt_agent_binding,
     pipeline_runner_stderr_path,
     pipeline_scratch_dir,
     read_process_identity,
@@ -292,15 +303,69 @@ def _render_cumulative_report(
 
 
 def _same_live_execution_seat(current: dict[str, Any], expected: Mapping[str, Any]) -> bool:
-    from agents_remember.cli.role_launch_receipts import _leaf_is_closing  # noqa: PLC0415
-
-    return (
-        current.get("requestId") == expected.get("requestId")
-        and current.get("agentId") == expected.get("agentId")
-        and current.get("heldStoreGeneration") == expected.get("heldStoreGeneration")
-        and not _leaf_is_closing(current)
-        and not isinstance(current.get("retiredBy"), dict)
+    from agents_remember.cli.role_pipeline_notifications import (  # noqa: PLC0415
+        same_live_pipeline_execution,
     )
+
+    return same_live_pipeline_execution(current, expected)
+
+
+def _append_prior_round_history(current: dict[str, Any]) -> None:
+    prev_outcome = current.get("pipelineOutcome")
+    prev_round = int(current.get("repairRound") or 1)
+    if not (
+        isinstance(prev_outcome, Mapping) and prev_outcome.get("memoryTree") and prev_round > 1
+    ):
+        return
+    history = list(current.get("roundHistory") or ())
+    if any(
+        isinstance(h, Mapping) and h.get("memoryTree") == prev_outcome.get("memoryTree")
+        for h in history
+    ):
+        return
+    history.append(
+        {
+            "round": prev_round - 1,
+            "status": prev_outcome.get("status"),
+            "stopReason": prev_outcome.get("stopReason"),
+            "memoryTree": prev_outcome.get("memoryTree"),
+            "roundDir": prev_outcome.get("roundDir") or "",
+        }
+    )
+    current["roundHistory"] = history
+
+
+def _attach_terminal_outcome_intents(
+    current: dict[str, Any], outcome: Mapping[str, Any], report_path: Path
+) -> None:
+    from agents_remember.cli.role_pipeline_notifications import (  # noqa: PLC0415
+        FailureIntentSpec,
+        attach_candidate_handoff_intent,
+        attach_terminal_failure_intents,
+    )
+
+    if outcome["status"] == "completed":
+        attach_candidate_handoff_intent(
+            current,
+            code_tree=str(outcome.get("codeTree") or ""),
+            memory_tree=str(outcome.get("memoryTree") or ""),
+            report_path=report_path.as_posix(),
+        )
+    elif outcome.get("stopReason") == "authority_mismatch":
+        current["supervisorReconcilePending"] = True
+    else:
+        attach_terminal_failure_intents(
+            current,
+            FailureIntentSpec(
+                stop_reason=str(outcome.get("stopReason") or "failed"),
+                internal_reason=str(
+                    outcome.get("internalReason") or outcome.get("stopReason") or "failed"
+                ),
+                last_stage=str(outcome.get("lastStage") or ""),
+                detail=str(outcome.get("detail") or ""),
+                report_path=report_path.as_posix(),
+            ),
+        )
 
 
 def _commit_terminal_receipt(
@@ -321,24 +386,7 @@ def _commit_terminal_receipt(
         current["status"] = outcome["status"]
         current["stopReason"] = outcome["stopReason"]
         current["detail"] = outcome["detail"]
-        prev_outcome = current.get("pipelineOutcome")
-        prev_round = int(current.get("repairRound") or 1)
-        if isinstance(prev_outcome, Mapping) and prev_outcome.get("memoryTree") and prev_round > 1:
-            history = list(current.get("roundHistory") or ())
-            if not any(
-                isinstance(h, Mapping) and h.get("memoryTree") == prev_outcome.get("memoryTree")
-                for h in history
-            ):
-                history.append(
-                    {
-                        "round": prev_round - 1,
-                        "status": prev_outcome.get("status"),
-                        "stopReason": prev_outcome.get("stopReason"),
-                        "memoryTree": prev_outcome.get("memoryTree"),
-                        "roundDir": prev_outcome.get("roundDir") or "",
-                    }
-                )
-                current["roundHistory"] = history
+        _append_prior_round_history(current)
         current["pipelineOutcome"] = dict(outcome)
         current["updatedAt"] = now
         current["terminalObservedAt"] = now
@@ -364,35 +412,7 @@ def _commit_terminal_receipt(
                 "detail": str(error),
                 "sourcesPreserved": True,
             }
-        _write_receipt(receipt_path, current)
-        return current
-
-
-def _update_delivery_on_receipt(
-    receipt_path: Path,
-    expected_receipt: Mapping[str, Any],
-    delivery: Mapping[str, Any],
-) -> dict[str, Any] | None:
-    from agents_remember.cli.role_launch_receipts import _write_receipt  # noqa: PLC0415
-
-    with exclusive_file_lock(receipt_path, "role execution receipt"):
-        if not receipt_path.is_file():
-            return None
-        current = json.loads(receipt_path.read_text(encoding="utf-8"))
-        if not _same_live_execution_seat(current, expected_receipt):
-            return None
-        outcome = dict(current.get("pipelineOutcome") or {})
-        outcome["handoffDelivered"] = bool(delivery.get("handoffDelivered"))
-        outcome["deliveryState"] = delivery.get("deliveryState")
-        outcome["pendingDelivery"] = delivery.get("pendingDelivery")
-        if delivery.get("heldMessageId") is not None:
-            outcome["heldMessageId"] = delivery["heldMessageId"]
-        current["pipelineOutcome"] = outcome
-        if delivery.get("pendingDelivery") is not None:
-            current["pendingDelivery"] = delivery["pendingDelivery"]
-        else:
-            current.pop("pendingDelivery", None)
-        current["updatedAt"] = _now_iso()
+        _attach_terminal_outcome_intents(current, outcome, report_path)
         _write_receipt(receipt_path, current)
         return current
 
@@ -473,6 +493,18 @@ def _verify_profile_identity(profile_name: str, profile: Any, spec: Mapping[str,
             f"Profile {profile_name!r} model drifted "
             f"(expected={spec.get('profileModel')!r}, actual={profile.model!r})."
         )
+    actual_effort = pipeline_profile_observed_effort(profile)
+    if "profileEffort" in spec:
+        expected_effort = spec.get("profileEffort")
+        if not isinstance(expected_effort, str) or actual_effort != expected_effort:
+            raise ValueError(
+                f"Profile {profile_name!r} effort drifted "
+                f"(expected={expected_effort!r}, actual={actual_effort!r})."
+            )
+    elif "profileModel" in spec and actual_effort is not None:
+        raise ValueError(
+            f"Profile {profile_name!r} effort drifted (expected=None, actual={actual_effort!r})."
+        )
 
 
 def _verify_execution_authority(
@@ -537,6 +569,7 @@ def _run_bound_pipeline(req: _BoundPipelineRequest) -> tuple[CurationRunResult, 
     settings = load_agentic_settings(runtime.coordination_root, contract.code_worktree)
     profile = settings.curator_pipeline.profiles.get(profile_name)
     _verify_profile_identity(profile_name, profile, spec)
+    writer = journal_writer_for_receipt(receipt)
     backend = build_backend(
         settings,
         runtime,
@@ -546,6 +579,9 @@ def _run_bound_pipeline(req: _BoundPipelineRequest) -> tuple[CurationRunResult, 
         ),
         verify_exclusion=True,
     )
+    set_cb = getattr(backend, "set_event_callback", None)
+    if writer is not None and callable(set_cb):
+        set_cb(writer.emit)
     cfg = PipelineConfig(
         contract_path=Path(spec["contractPath"]).resolve(),
         code_root=contract.code_worktree.resolve(),
@@ -556,6 +592,7 @@ def _run_bound_pipeline(req: _BoundPipelineRequest) -> tuple[CurationRunResult, 
             repo_id=contract.repo_name,
             coordination_root=runtime.coordination_root,
         ),
+        event_sink=writer,
     )
     try:
         if repair_verdict_path is not None:
@@ -601,21 +638,90 @@ def _run_bound_pipeline(req: _BoundPipelineRequest) -> tuple[CurationRunResult, 
         )
 
 
-def _record_terminal_failure(
-    receipt_path: Path,
-    receipt: Mapping[str, Any],
+def _try_write_report(
     report_path: Path,
+    receipt: Mapping[str, Any],
+    outcome: Mapping[str, Any],
     round_dir: Path,
+) -> str | None:
+    try:
+        _atomic_write_text(report_path, _render_cumulative_report(receipt, outcome, round_dir))
+    except OSError as error:
+        return str(error)
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class _FailureTarget:
+    receipt_path: Path
+    receipt: Mapping[str, Any]
+    report_path: Path
+    round_dir: Path
+    runtime: McpRuntimeConfig | None = None
+
+
+def _record_terminal_failure(
+    target: _FailureTarget,
     outcome: dict[str, Any],
 ) -> int:
-    stderr_log = receipt.get("runnerStderrLog")
+    from agents_remember.cli.role_pipeline_notifications import (  # noqa: PLC0415
+        drain_pipeline_delivery_intents,
+    )
+
+    stderr_log = target.receipt.get("runnerStderrLog")
     if isinstance(stderr_log, str) and stderr_log and stderr_log not in str(outcome.get("detail")):
         outcome = {**outcome, "detail": f"{outcome['detail']} (stderr log: {stderr_log})"}
-    _atomic_write_text(report_path, _render_cumulative_report(receipt, outcome, round_dir))
-    committed = _commit_terminal_receipt(receipt_path, receipt, outcome, report_path)
-    if committed is not None:
-        _atomic_write_text(report_path, _render_cumulative_report(committed, outcome, round_dir))
+    committed: dict[str, Any] | None = None
+    with (
+        contextlib.suppress(TerminationRequested),
+        defer_sigterm_during_commit(allow_already_received=True),
+    ):
+        committed = _commit_terminal_receipt(
+            target.receipt_path, target.receipt, outcome, target.report_path
+        )
+    if committed is None:
+        return 1
+    emit_journal_event_for_receipt(
+        committed,
+        "run_terminal",
+        status="failed",
+        ok=False,
+        stopReason=str(outcome.get("stopReason") or "failed"),
+        internalReason=str(outcome.get("internalReason") or outcome.get("stopReason") or "failed"),
+        computationOk=bool(outcome.get("computationOk")),
+        evidenceFlushed=bool(outcome.get("evidenceFlushed")),
+        innerSeatsArchived=bool(outcome.get("innerSeatsArchived")),
+        handoffDelivered=bool(outcome.get("handoffDelivered")),
+        detail=str(outcome.get("detail") or ""),
+        reportPath=target.report_path.as_posix(),
+    )
+    _try_write_report(
+        target.report_path, committed, committed.get("pipelineOutcome") or outcome, target.round_dir
+    )
+    if target.runtime is not None and outcome.get("stopReason") != "authority_mismatch":
+        with contextlib.suppress(TerminationRequested, Exception):
+            updated = drain_pipeline_delivery_intents(
+                target.runtime, target.receipt_path, expected_receipt=committed
+            )
+            if updated is not None:
+                _try_write_report(
+                    target.report_path,
+                    updated,
+                    updated.get("pipelineOutcome") or outcome,
+                    target.round_dir,
+                )
     return 1
+
+
+def _extract_result_stage_and_reason(result: Any) -> tuple[str, str]:
+    raw_phases = getattr(result, "phases", None)
+    phases = raw_phases if isinstance(raw_phases, Mapping) else {}
+    raw_stop = phases.get("stop")
+    stop_phase = raw_stop if isinstance(raw_stop, Mapping) else {}
+    internal = str(stop_phase.get("reason") or getattr(result, "stop_reason", "") or "")
+    stage_names = [k for k in phases if k != "stop"]
+    last_stage = stage_names[-1] if stage_names else ""
+    return internal, last_stage
 
 
 def _build_completed_outcome(
@@ -635,6 +741,7 @@ def _build_completed_outcome(
         if not trees_valid
         else (result.stop_reason or ("completed" if overall_ok else "failed"))
     )
+    internal_reason, last_stage = _extract_result_stage_and_reason(result)
     detail = (
         f"Candidate tree capture failed (codeTree={code_tree}, memoryTree={memory_tree})."
         if not trees_valid
@@ -646,6 +753,8 @@ def _build_completed_outcome(
     outcome = {
         "status": "completed" if overall_ok else "failed",
         "stopReason": stop_reason,
+        "internalReason": internal_reason or stop_reason,
+        "lastStage": last_stage,
         "detail": detail,
         "computationOk": computation_ok,
         "evidenceFlushed": evidence_flushed,
@@ -676,10 +785,10 @@ def _commit_and_deliver(
     *,
     overall_ok: bool,
 ) -> int:
-    _atomic_write_text(
-        target.report_path,
-        _render_cumulative_report(target.receipt, outcome, target.round_dir),
+    from agents_remember.cli.role_pipeline_notifications import (  # noqa: PLC0415
+        drain_pipeline_delivery_intents,
     )
+
     committed: dict[str, Any] | None = None
     with (
         contextlib.suppress(TerminationRequested),
@@ -690,30 +799,43 @@ def _commit_and_deliver(
         )
     if committed is None:
         return 1
-    _atomic_write_text(
-        target.report_path,
-        _render_cumulative_report(committed, outcome, target.round_dir),
+    emit_journal_event_for_receipt(
+        committed,
+        "run_terminal",
+        status="completed" if overall_ok else "failed",
+        ok=overall_ok,
+        stopReason=str(outcome.get("stopReason") or ""),
+        internalReason=str(outcome.get("internalReason") or outcome.get("stopReason") or ""),
+        computationOk=bool(outcome.get("computationOk")),
+        evidenceFlushed=bool(outcome.get("evidenceFlushed")),
+        innerSeatsArchived=bool(outcome.get("innerSeatsArchived")),
+        handoffDelivered=bool(outcome.get("handoffDelivered")),
+        detail=str(outcome.get("detail") or ""),
+        codeTree=str(outcome.get("codeTree") or ""),
+        memoryTree=str(outcome.get("memoryTree") or ""),
+        reportPath=target.report_path.as_posix(),
+        counts=outcome.get("counts"),
     )
-    if overall_ok:
-        with contextlib.suppress(TerminationRequested):
-            delivery = deliver_candidate_to_reviewer(
-                target.runtime,
-                committed,
-                code_tree=str(outcome["codeTree"]),
-                memory_tree=str(outcome["memoryTree"]),
-                report_path=target.report_path.as_posix(),
-            )
-            outcome["handoffDelivered"] = bool(delivery["handoffDelivered"])
-            outcome["deliveryState"] = delivery["deliveryState"]
-            outcome["pendingDelivery"] = delivery["pendingDelivery"]
-            if delivery.get("heldMessageId") is not None:
-                outcome["heldMessageId"] = delivery["heldMessageId"]
-            _atomic_write_text(
+    _try_write_report(
+        target.report_path,
+        committed,
+        committed.get("pipelineOutcome") or outcome,
+        target.round_dir,
+    )
+    with contextlib.suppress(TerminationRequested, Exception):
+        updated = drain_pipeline_delivery_intents(
+            target.runtime,
+            target.receipt_path,
+            expected_receipt=committed,
+            candidate_sender=deliver_candidate_to_reviewer if overall_ok else None,
+        )
+        if updated is not None:
+            _try_write_report(
                 target.report_path,
-                _render_cumulative_report(committed, outcome, target.round_dir),
+                updated,
+                updated.get("pipelineOutcome") or outcome,
+                target.round_dir,
             )
-            with defer_sigterm_during_commit(allow_already_received=True):
-                _update_delivery_on_receipt(target.receipt_path, target.receipt, delivery)
     return 0 if overall_ok else 1
 
 
@@ -739,36 +861,198 @@ def _failure_outcome(
     }
 
 
+@contextlib.contextmanager
+def _bound_curator_environment(receipt: Mapping[str, Any]) -> Iterator[None]:
+    """Bind Curator ``AgentBinding`` env vars and strip ``AR_EXPLAINER_BINDING`` with save/restore."""
+    target_env = pipeline_receipt_agent_binding(receipt).environment()
+    managed_keys = (*target_env.keys(), EXPLAINER_BINDING_ENV)
+    saved = {key: os.environ.get(key) for key in managed_keys}
+    os.environ.update(target_env)
+    os.environ.pop(EXPLAINER_BINDING_ENV, None)
+    try:
+        yield
+    finally:
+        for key, previous in saved.items():
+            if previous is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = previous
+
+
+def _validate_runtime_receipt_binding(
+    receipt: Mapping[str, Any],
+    *,
+    repair_verdict_path: Path | None,
+    daemonized: bool,
+) -> None:
+    if daemonized:
+        proc = receipt.get("pipelineProcess")
+        if (
+            not isinstance(proc, Mapping)
+            or proc.get("pid") != os.getpid()
+            or check_process_liveness(proc) != "alive"
+        ):
+            raise ValueError("Detached child PID does not match published pipelineProcess.")
+    if repair_verdict_path is not None:
+        recorded = receipt.get("repairVerdictPath")
+        if (
+            not isinstance(recorded, str)
+            or not recorded.strip()
+            or Path(recorded).resolve() != repair_verdict_path.resolve()
+        ):
+            raise ValueError("Repair verdict path does not match receipt repairVerdictPath.")
+
+
+def _validate_authorized_receipt_identity(
+    receipt: dict[str, Any],
+    *,
+    repair_verdict_path: Path | None,
+    daemonized: bool,
+) -> None:
+    """Validate receipt and child Curator identity for direct, held, and repair before writes."""
+    from agents_remember.cli.role_launch_receipts import _leaf_is_closing  # noqa: PLC0415
+
+    agent_id = receipt.get("agentId")
+    if (
+        not is_guided_pipeline_receipt(receipt)
+        or receipt.get("role") != "curator"
+        or not isinstance(agent_id, str)
+        or not is_minted_agent_id(agent_id)
+    ):
+        raise ValueError("Receipt does not authorize a guided-pipeline Curator execution.")
+    if _leaf_is_closing(receipt) or isinstance(receipt.get("retiredBy"), dict):
+        raise ValueError("Guided-pipeline Curator receipt is closing or already retired.")
+    if str(receipt.get("status") or "") not in {"starting", "running"}:
+        raise ValueError(
+            f"Guided-pipeline Curator receipt status {receipt.get('status')!r} is not runnable."
+        )
+    verified = read_agent_binding(pipeline_receipt_agent_binding(receipt).environment())
+    if verified is None or verified.role != "curator":
+        raise ValueError("Guided-pipeline Curator receipt failed AgentBinding validation.")
+    _validate_runtime_receipt_binding(
+        receipt, repair_verdict_path=repair_verdict_path, daemonized=daemonized
+    )
+
+
+def _has_authority_mismatch(
+    runtime: McpRuntimeConfig,
+    contract: WorktreeContract,
+    spec: Mapping[str, Any],
+    receipt_path: Path,
+) -> bool:
+    coord_root = runtime.coordination_root.resolve()
+    return (
+        coord_root != Path(spec["coordinationRoot"]).resolve()
+        or contract.coordination_root.resolve() != coord_root
+        or not receipt_path.resolve().is_relative_to(contract.coordination_root.resolve())
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _LoadedExecutionInputs:
+    runtime: McpRuntimeConfig
+    contract: WorktreeContract
+    memory_root: Path
+    report_path: Path
+    round_dir: Path
+
+
+def _load_execution_inputs(
+    receipt: Mapping[str, Any],
+) -> _LoadedExecutionInputs:
+    spec = receipt["pipelineLaunchSpec"]
+    report_path = Path(receipt["report"]["canonicalPath"]).resolve()
+    round_num = int(receipt.get("repairRound") or 1)
+    runtime = load_config(Path(spec["configPath"]))
+    contract = load_contract(Path(spec["contractPath"]))
+    memory_root = contract.memory_worktree
+    if memory_root is None:
+        raise ValueError("Leaf series contract records no memory worktree.")
+    round_dir = pipeline_scratch_dir(contract.worktree_group, _receipt_uuid(receipt), round_num)
+    round_dir.mkdir(parents=True, exist_ok=True)
+    return _LoadedExecutionInputs(runtime, contract, memory_root, report_path, round_dir)
+
+
+def _startup_failure_outcome(error: BaseException) -> dict[str, Any]:
+    stop = "terminated" if isinstance(error, TerminationRequested) else "backend_error"
+    return {
+        "status": "failed",
+        "stopReason": stop,
+        "internalReason": "terminated"
+        if isinstance(error, TerminationRequested)
+        else "startup_error",
+        "lastStage": "startup",
+        "detail": f"{type(error).__name__}: {error}",
+        "computationOk": False,
+        "evidenceFlushed": False,
+        "innerSeatsArchived": True,
+        "handoffDelivered": False,
+        "codeTree": "unreadable",
+        "memoryTree": "unreadable",
+        "pendingDelivery": None,
+    }
+
+
+def _safe_inner_seats_archived(receipt_path: Path) -> bool:
+    try:
+        return not pipeline_inner_seat_ids(json.loads(receipt_path.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return False
+
+
+def _exception_failure_outcome(
+    error: BaseException, receipt_path: Path, loaded: _LoadedExecutionInputs
+) -> dict[str, Any]:
+    stop = "terminated" if isinstance(error, TerminationRequested) else "backend_error"
+    return _failure_outcome(
+        stop,
+        f"{type(error).__name__}: {error}",
+        loaded.contract.code_worktree,
+        loaded.memory_root,
+        inner_archived=_safe_inner_seats_archived(receipt_path),
+    )
+
+
 def execute_pipeline_receipt(
     receipt_path: Path,
     *,
     repair_verdict_path: Path | None = None,
+    daemonized: bool = False,
 ) -> int:
     """Bind worktree services, acquire shared writer lease, execute curation/repair, and deliver."""
     if declared_execution_mode() is None:
         declare_lifecycle_operation_process()
     bind_worktree_services(build_default_worktree_services())
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    try:
+        _validate_authorized_receipt_identity(
+            receipt, repair_verdict_path=repair_verdict_path, daemonized=daemonized
+        )
+    except ValueError:
+        return 1
     spec = receipt["pipelineLaunchSpec"]
-    runtime = load_config(Path(spec["configPath"]))
-    contract = load_contract(Path(spec["contractPath"]))
-    memory_root = contract.memory_worktree
-    if memory_root is None:
-        raise ValueError("Leaf series contract records no memory worktree.")
     report_path = Path(receipt["report"]["canonicalPath"]).resolve()
-    round_num = int(receipt.get("repairRound") or 1)
-    round_dir = pipeline_scratch_dir(contract.worktree_group, _receipt_uuid(receipt), round_num)
-    round_dir.mkdir(parents=True, exist_ok=True)
-    if (
-        runtime.coordination_root.resolve() != Path(spec["coordinationRoot"]).resolve()
-        or contract.coordination_root.resolve() != runtime.coordination_root.resolve()
-        or not receipt_path.resolve().is_relative_to(contract.coordination_root.resolve())
-    ):
+    try:
+        loaded = _load_execution_inputs(receipt)
+    except BaseException as error:
+        fallback_dir = Path(spec.get("scratchRoot") or report_path.parent)
+        _record_terminal_failure(
+            _FailureTarget(receipt_path, receipt, report_path, fallback_dir),
+            _startup_failure_outcome(error),
+        )
+        if not isinstance(error, (Exception, TerminationRequested)):
+            raise
+        return 1
+    runtime, contract, memory_root, report_path, round_dir = (
+        loaded.runtime,
+        loaded.contract,
+        loaded.memory_root,
+        loaded.report_path,
+        loaded.round_dir,
+    )
+    if _has_authority_mismatch(runtime, contract, spec, receipt_path):
         return _record_terminal_failure(
-            receipt_path,
-            receipt,
-            report_path,
-            round_dir,
+            _FailureTarget(receipt_path, receipt, report_path, round_dir),
             _failure_outcome(
                 "authority_mismatch",
                 "Execution coordination root or receipt path failed authority check.",
@@ -776,14 +1060,20 @@ def execute_pipeline_receipt(
                 memory_root,
             ),
         )
-    lease = acquire_curation_writer_lease(contract.coordination_root, memory_root)
+    try:
+        lease = acquire_curation_writer_lease(contract.coordination_root, memory_root)
+    except BaseException as error:
+        _record_terminal_failure(
+            _FailureTarget(receipt_path, receipt, report_path, round_dir, runtime=runtime),
+            _exception_failure_outcome(error, receipt_path, loaded),
+        )
+        if not isinstance(error, (Exception, TerminationRequested)):
+            raise
+        return 1
     if lease is None:
         lease_file = curation_lease_path(contract.coordination_root, memory_root)
         return _record_terminal_failure(
-            receipt_path,
-            receipt,
-            report_path,
-            round_dir,
+            _FailureTarget(receipt_path, receipt, report_path, round_dir, runtime=runtime),
             _failure_outcome(
                 "memory_writer_busy",
                 f"Another guided curation writer holds the lease ({lease_file}).",
@@ -791,44 +1081,77 @@ def execute_pipeline_receipt(
                 memory_root,
             ),
         )
-    _record_baseline_memory_tree(receipt_path, receipt, memory_root)
-    with sigterm_guard():
+    return _run_leased_pipeline(
+        receipt_path, receipt, loaded, lease, repair_verdict_path=repair_verdict_path
+    )
+
+
+def _run_leased_pipeline(
+    receipt_path: Path,
+    receipt: dict[str, Any],
+    loaded: _LoadedExecutionInputs,
+    lease: Any,
+    *,
+    repair_verdict_path: Path | None,
+) -> int:
+    failed_outcome: dict[str, Any] | None = None
+    run_output: tuple[CurationRunResult, str, str] | None = None
+    reraised: BaseException | None = None
+    with _bound_curator_environment(receipt), sigterm_guard():
         try:
-            result, code_tree, memory_tree = _run_bound_pipeline(
+            _record_baseline_memory_tree(receipt_path, receipt, loaded.memory_root)
+            run_output = _run_bound_pipeline(
                 _BoundPipelineRequest(
                     receipt_path=receipt_path,
                     receipt=receipt,
-                    runtime=runtime,
-                    contract=contract,
-                    round_dir=round_dir,
+                    runtime=loaded.runtime,
+                    contract=loaded.contract,
+                    round_dir=loaded.round_dir,
                     repair_verdict_path=repair_verdict_path,
                 )
             )
-        except Exception as error:
-            inner_left = pipeline_inner_seat_ids(
-                json.loads(receipt_path.read_text(encoding="utf-8"))
-            )
-            return _record_terminal_failure(
-                receipt_path,
-                receipt,
-                report_path,
-                round_dir,
-                _failure_outcome(
-                    "backend_error",
-                    f"{type(error).__name__}: {error}",
-                    contract.code_worktree,
-                    memory_root,
-                    inner_archived=not inner_left,
-                ),
-            )
+        except BaseException as error:
+            failed_outcome = _exception_failure_outcome(error, receipt_path, loaded)
+            if not isinstance(error, (Exception, TerminationRequested)):
+                reraised = error
         finally:
             lease.close()
-        outcome, overall_ok = _build_completed_outcome(receipt_path, result, code_tree, memory_tree)
-        return _commit_and_deliver(
-            _CommitTarget(receipt_path, receipt, runtime, report_path, round_dir),
-            outcome,
-            overall_ok=overall_ok,
+        if failed_outcome is None and run_output is not None:
+            try:
+                result, code_tree, memory_tree = run_output
+                outcome, overall_ok = _build_completed_outcome(
+                    receipt_path, result, code_tree, memory_tree
+                )
+                return _commit_and_deliver(
+                    _CommitTarget(
+                        receipt_path, receipt, loaded.runtime, loaded.report_path, loaded.round_dir
+                    ),
+                    outcome,
+                    overall_ok=overall_ok,
+                )
+            except BaseException as error:
+                failed_outcome = _exception_failure_outcome(error, receipt_path, loaded)
+                if not isinstance(error, (Exception, TerminationRequested)):
+                    reraised = error
+        rc = _record_terminal_failure(
+            _FailureTarget(
+                receipt_path,
+                receipt,
+                loaded.report_path,
+                loaded.round_dir,
+                runtime=loaded.runtime,
+            ),
+            failed_outcome
+            or _failure_outcome(
+                "backend_error",
+                "Guided curation run exited without result.",
+                loaded.contract.code_worktree,
+                loaded.memory_root,
+            ),
         )
+        if reraised is not None:
+            raise reraised
+        return rc
 
 
 def _receipt_uuid(receipt: Mapping[str, Any]) -> uuid.UUID:
@@ -850,7 +1173,11 @@ def main(argv: list[str] | None = None) -> int:
             args.id_fd, args.go_fd, _stderr_log_for_receipt(resolved_receipt)
         )
     repair_verdict = args.repair_verdict.resolve() if args.repair_verdict is not None else None
-    return execute_pipeline_receipt(resolved_receipt, repair_verdict_path=repair_verdict)
+    return execute_pipeline_receipt(
+        resolved_receipt,
+        repair_verdict_path=repair_verdict,
+        daemonized=bool(args.daemonize),
+    )
 
 
 __all__ = ["COMMAND", "execute_pipeline_receipt", "main"]

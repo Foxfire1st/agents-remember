@@ -214,6 +214,7 @@ def send_role_message(
     call: RoleMessageCall,
     *,
     environment: Mapping[str, str] | None = None,
+    message_id: str | None = None,
 ) -> dict[str, Any]:
     """Send one message to one role agent and, with ``wait``, return the turn's outcome."""
 
@@ -234,17 +235,36 @@ def send_role_message(
             return pipeline_answer
         unresolved = _unfinished_start(recipient)
         if unresolved is not None:
-            return _hold_for_unresolved(config, call, sender, recipient, unresolved)
+            return _hold_for_unresolved(
+                config,
+                call,
+                _MessageParties(binding, sender, recipient, own_receipt, message_id=message_id),
+                unresolved,
+            )
         _carry_resolved_target_role(call, recipient)
         collection = _collect_own_reports(config, binding, own_path, own_receipt)
         located = _locate_recipient_store(config, call, recipient.agent_id, selected=recipient)
         withdrawn, withdrawal_note = _withdraw_requested(config, call, sender, recipient, located)
-        parties = _MessageParties(binding, sender, recipient, own_receipt)
+        parties = _MessageParties(binding, sender, recipient, own_receipt, message_id=message_id)
         filed = _file_message(
-            config, call, parties, limit, _message_seats(own_path, located, parties)
+            config,
+            call,
+            parties,
+            limit,
+            _message_seats(own_path, located, parties),
         )
         result = _deliver_or_hold(
-            _MessageSend(config, call, sender, recipient, located, withdrawn, collection, filed)
+            _MessageSend(
+                config,
+                call,
+                sender,
+                recipient,
+                located,
+                withdrawn,
+                collection,
+                filed,
+                stable_message_id=message_id,
+            )
         )
         if collection is not None:
             result["reportCollection"] = collection
@@ -493,18 +513,27 @@ def _filed_message_id(send: _MessageSend) -> str | None:
 def _hold_for_unresolved(
     config: McpRuntimeConfig,
     call: RoleMessageCall,
-    sender: StartingAgent,
-    recipient: _Recipient,
+    parties: _MessageParties,
     unresolved: _Refused,
 ) -> dict[str, Any]:
     """Hold a message whose recipient's start has not finished (MIK-R100 rule 4b)."""
 
+    sender, recipient = parties.sender, parties.recipient
     located = _locate_recipient_store(config, call, recipient.agent_id, selected=recipient)
     if located is None:
         raise unresolved
     withdrawn, _withdrawal_note = _withdraw_requested(config, call, sender, recipient, located)
     return _hold_for_seat(
-        _MessageSend(config, call, sender, recipient, located, withdrawn, None),
+        _MessageSend(
+            config,
+            call,
+            sender,
+            recipient,
+            located,
+            withdrawn,
+            None,
+            stable_message_id=parties.message_id,
+        ),
         reason="start-unfinished",
     )
 
@@ -540,6 +569,7 @@ def _hold_for_seat(  # noqa: PLR0913 -- each fact of the wait rides the take, pe
         # the held text names it so the recipient can read it on delivery (MIK-R117 rule 3).
         text += f"\n{file_line(Path(send.filed['path']), str(send.filed['sha256']))}"
     ref = held_seat_ref(path, _receipt)
+    resolved_attempted_id = attempted_message_id or send.stable_message_id
     try:
         with open_held_store(ref):
             taken = hold_at_receipt(
@@ -553,7 +583,7 @@ def _hold_for_seat(  # noqa: PLR0913 -- each fact of the wait rides the take, pe
                     text=text,
                     reason=reason,
                     permission=permission,
-                    attempted_message_id=attempted_message_id,
+                    attempted_message_id=resolved_attempted_id,
                     limited_until=limited_until,
                 ),
             )

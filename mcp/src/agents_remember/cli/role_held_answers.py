@@ -43,6 +43,7 @@ class _MessageSend:
     withdrawn: str | None
     collection: dict[str, Any] | None
     filed: dict[str, Any] | None = None
+    stable_message_id: str | None = None
 
 
 def name_replacement(result: dict[str, Any], taken: str | None) -> None:

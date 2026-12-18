@@ -43,6 +43,7 @@ from agents_remember.worktrees.integration.landing_debt.sidecar import (
     POST_LANDING_DEBT_FILENAME,
     PRE_PR_ATTESTATION_FILENAME,
     PRE_PR_ATTESTATION_SCHEMA,
+    debt_sidecar_path,
     verify_pre_pr_attestation,
 )
 from agents_remember.worktrees.integration.landing_debt.unrecorded import (
@@ -499,7 +500,8 @@ def test_r4_post_merge_mixed_debt_and_pre_pr_attestation(tmp_path: Path) -> None
 
 def test_r4_post_merge_crash_recovery_on_both_sides_of_landing_record(tmp_path: Path) -> None:
     h, _code_base, _mb, _l1_c, _l1_m, merged_c, merged_m = _build_mixed_debt_master(tmp_path)
-    sidecar_path = h.contract.contract_path.parent / POST_LANDING_DEBT_FILENAME
+    sidecar_path = debt_sidecar_path(h.contract)
+    legacy_path = h.contract.contract_path.parent / POST_LANDING_DEBT_FILENAME
 
     # Preview returns BOTH staleEntries and staleDocuments, writing nothing.
     preview = record_landing_result(
@@ -530,6 +532,7 @@ def test_r4_post_merge_crash_recovery_on_both_sides_of_landing_record(tmp_path: 
             )
         )
     assert sidecar_path.is_file()
+    assert not legacy_path.exists()
     assert load_contract(h.contract.contract_path).integration_status == "not-started"
 
     # Crash AFTER write_contract BEFORE confirm_notice (landing_record.py:88):

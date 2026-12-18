@@ -30,6 +30,37 @@ if TYPE_CHECKING:
     from agents_remember.models.role_launcher import RoleDispatchRequest
 
 
+def _maybe_start_curator_pipeline(
+    config: McpRuntimeConfig,
+    context: object,
+    request: RoleDispatchRequest,
+    start_ctx: object,
+) -> JSONResponse | None:
+    from agents_remember.cli.role_pipeline_dispatch import (  # noqa: PLC0415
+        resolve_effective_curator_decision,
+        start_pipeline_curator_execution,
+    )
+
+    decision = resolve_effective_curator_decision(
+        config,
+        context,  # type: ignore[arg-type]
+        step_up=request.step_up,
+        agent_override=request.agent_override,
+    )
+    if decision.targets_pipeline:
+        pipeline_response = start_pipeline_curator_execution(
+            config,
+            context,  # type: ignore[arg-type]
+            request,
+            start_ctx,  # type: ignore[arg-type]
+            decision=decision,
+        )
+        if pipeline_response is not None:
+            return pipeline_response
+    route._require_paseo_runtime(config)
+    return None
+
+
 @tolerate_unreadable_review()
 def start_execution(
     config: McpRuntimeConfig,
@@ -70,10 +101,9 @@ def start_execution(
     if request.role == "curator":
         from agents_remember.cli.role_pipeline_dispatch import (  # noqa: PLC0415
             PipelineStartContext,
-            start_pipeline_curator_execution,
         )
 
-        pipeline_response = start_pipeline_curator_execution(
+        pipeline_response = _maybe_start_curator_pipeline(
             config,
             context,
             request,
@@ -86,7 +116,6 @@ def start_execution(
         )
         if pipeline_response is not None:
             return pipeline_response
-        route._require_paseo_runtime(config)
     handover_args = {"step_up": request.step_up} if request.step_up is not None else {}
     if request.role == "manager" and started_by is not None:
         architect_id = route._architect_behind(config, started_by)

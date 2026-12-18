@@ -288,8 +288,13 @@ refuse with `landing-unrecorded`. Before pushing a standalone `pull-request` mas
 `checkpoint`), produce its attestation with `python -m agents_remember.cli.master_full_check`,
 confirm readiness read-only with `worktree_integrate` (`dry_run=true`), push through the paired
 code and memory `pre-push` hooks, and revalidate both remote PR head/base pairs together right
-before merge. When `worktree_sync` introduces stale realization or proof entries, it persists them
-beside the contract (`sync-stale-entries.json`) and surfaces them in `memoryRepairDebt.staleEntries`
+before merge. Explicit `checkpoint` routes (`master_full_check --intent checkpoint`,
+`worktree_checkpoint_landing`, and `worktree_record_landing` with `checkpoint=true`) verify the
+contract's paired base `B` against the upstream official line (without `git fetch`) so pre-synced
+historical leaves on `origin/main` do not re-block rolling checkpoints while every commit and merge
+above `B` is still proved per side; `final` and recorded-final (`checkpoint=false`) routes retain
+the full historical chain proof unchanged. When `worktree_sync` introduces stale realization or proof entries, it persists them
+under the contract's sidecar directory (`.ar-sidecars/sync-stale-entries.json`) and surfaces them in `memoryRepairDebt.staleEntries`
 so the next leaf worklist repairs them. The validated
 [coherence record](concepts.md#coherence-record) remains a separate readiness requirement.
 

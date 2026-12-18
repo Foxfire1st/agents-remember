@@ -16,6 +16,14 @@ function isPollingPipelineExecution(execution: RoleScopedExecution | undefined):
   return status === 'starting' || status === 'running';
 }
 
+function isExternallyWakeablePipelineExecution(
+  execution: RoleScopedExecution | undefined,
+): boolean {
+  if (execution?.executionKind !== GUIDED_PIPELINE_EXECUTION_KIND) return false;
+  const status = execution.status.toLowerCase();
+  return status === 'held' || status === 'completed';
+}
+
 type FetchResultFn = (
   scope: RoleDocumentScope,
   reportNotFound: boolean,
@@ -93,9 +101,12 @@ export function usePipelineExecutionPolling(args: {
   execution: RoleScopedExecution | undefined;
   fetchExecutionResult: FetchResultFn;
   onConflict?: () => void;
+  /** Projection signal for the selected leaf so held->open and completed->repair refresh cleanly. */
+  taskSignal?: string;
 }): void {
-  const { active, documentScope, execution, fetchExecutionResult, onConflict } = args;
+  const { active, documentScope, execution, fetchExecutionResult, onConflict, taskSignal } = args;
   const polling = active && isPollingPipelineExecution(execution);
+  const wakeable = active && isExternallyWakeablePipelineExecution(execution);
   const requestId = execution?.requestId;
   const repairRound = execution?.repairRound ?? 1;
   const scopeKey = JSON.stringify(documentScope);
@@ -105,9 +116,35 @@ export function usePipelineExecutionPolling(args: {
   fetchRef.current = fetchExecutionResult;
   const onConflictRef = useRef(onConflict);
   onConflictRef.current = onConflict;
+  const seenSignalRef = useRef<string | undefined>(undefined);
 
   useEffect(() => {
     if (!polling) return;
     return startPipelinePollLoop({ scopeRef, fetchRef, onConflictRef, requestId });
   }, [polling, requestId, repairRound, scopeKey]);
+
+  useEffect(() => {
+    if (!wakeable || taskSignal === undefined) {
+      seenSignalRef.current = taskSignal;
+      return;
+    }
+    const prior = seenSignalRef.current;
+    seenSignalRef.current = taskSignal;
+    if (prior === undefined || prior === taskSignal) return;
+    void fetchRef.current(scopeRef.current, false, requestId);
+  }, [wakeable, taskSignal, requestId, scopeKey]);
+
+  useEffect(() => {
+    if (!wakeable) return;
+    const refreshOnFocus = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void fetchRef.current(scopeRef.current, false, requestId);
+    };
+    window.addEventListener('focus', refreshOnFocus);
+    document.addEventListener('visibilitychange', refreshOnFocus);
+    return () => {
+      window.removeEventListener('focus', refreshOnFocus);
+      document.removeEventListener('visibilitychange', refreshOnFocus);
+    };
+  }, [wakeable, requestId, scopeKey]);
 }

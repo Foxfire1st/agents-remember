@@ -248,12 +248,14 @@ def _knowledge_gate_refusal(
 
 def _master_chain_or_conversion_refusal(
     contract: WorktreeContract,
-    repository: Path,
     *,
     code_commit: str,
     memory_commit: str,
     fallback_refusal: str | None,
+    checkpoint: bool = False,
 ) -> str | None:
+    repository = contract.memory_repo_path
+    assert repository is not None
     try:
         converted = converted_memory(repository, memory_commit, contract.memory_base_commit)
     except GateProbeError as error:
@@ -265,6 +267,7 @@ def _master_chain_or_conversion_refusal(
         code_tip=code_commit,
         memory_tip=memory_commit,
         require_all=False,
+        checkpoint=checkpoint,
     )
 
 
@@ -299,10 +302,10 @@ def _master_recorded_evaluation(
     # Post-landing debt may be recorded only after the independent landing-chain proof passes.
     post_refusal = _master_chain_or_conversion_refusal(
         contract,
-        repository,
         code_commit=code_commit,
         memory_commit=memory_commit,
         fallback_refusal=outcome.combined_refusal(memory_commit),
+        checkpoint=checkpoint,
     )
     if post_refusal is not None:
         return _RecordedGateEvaluation(

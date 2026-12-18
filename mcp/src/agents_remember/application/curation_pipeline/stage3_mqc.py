@@ -45,7 +45,7 @@ from .assembler import (
 )
 from .batching import DualBoundSpec, pack_batches
 from .card_editor import relocate_overview_r80_7_citations, resolve_confined_card_path
-from .config import HarnessAbort, StopReason
+from .config import HarnessAbort, StopReason, emit_pipeline_event
 from .prompts import build_stage3_repair_prompt, refusal_with_got
 from .stage1_cards import citation_fix_clean
 from .stage3_rejudge import (
@@ -157,6 +157,14 @@ def _run_mqc_gate(ctx: _Stage3Context) -> None:
 def _check_mqc(ctx: _Stage3Context) -> dict[str, Any]:
     mqc = ctx.bridge.memory_quality_check()
     ctx.result.mqc = mqc
+    emit_pipeline_event(
+        getattr(ctx.cfg, "event_sink", None),
+        "gate_checked",
+        gate="memory_quality_check",
+        ok=_quality_eligible(mqc),
+        blockingCount=int(mqc.get("blockingCount") or 0),
+        status=str(mqc.get("qualityChecklistStatus") or ""),
+    )
     return mqc
 
 

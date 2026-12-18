@@ -174,6 +174,21 @@ test("a provider that is neither built-in nor configured is not ACP", () => {
   });
 });
 
+test("ar-curator-observer is explicitly non-ACP and never unread even when configured", () => {
+  withHome({ "ar-curator-observer": { label: "Curator Pipeline Observer" } }, home => {
+    const unread: string[] = [];
+    const acp = acpProviders(home, FIXTURE_ARGV1, unread);
+
+    assert.deepEqual(acp.document.providers["ar-curator-observer"], {
+      class: null,
+      acp: false,
+      reason: "plugin-provider",
+    });
+    assert.equal(acp.isAcp("ar-curator-observer"), false);
+    assert.deepEqual(unread, []);
+  });
+});
+
 test("an entry whose extends names nothing known is unread, and is logged once", () => {
   // MIK-R216 rule 1 and rule 7: an entry the plugin cannot place is not ACP, and
   // `acp-provider-unread` is written once per provider in a plugin process.

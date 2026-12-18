@@ -23,6 +23,10 @@ from agents_remember.cli.paseo_catalog_names import (
 from agents_remember.cli.paseo_catalog_names import (
     part_known as _part_known,
 )
+from agents_remember.cli.paseo_launch import (
+    CURATOR_OBSERVER_PROVIDER,
+    curator_observer_role_start_refusal,
+)
 from agents_remember.cli.role_instructions import launch_choice_metadata
 from agents_remember.cli.role_launch_defaults import extra_args_plan, read_host_role
 from agents_remember.cli.role_step_up import label_step_up_choices
@@ -140,7 +144,17 @@ def runnable_harnesses(config: McpRuntimeConfig) -> list[dict[str, str]] | None:
         ) from error
     if catalog.discovery.get("source") == "unknown":
         return None
-    return [{"id": agent["id"], "label": agent["label"]} for agent in catalog.agents]
+    return [
+        {"id": agent["id"], "label": agent["label"]}
+        for agent in catalog.agents
+        if is_role_launch_provider_offered(agent["id"])
+    ]
+
+
+def _refuse_unoffered_provider(provider_id: str) -> RolePreparationError:
+    if provider_id.casefold() == CURATOR_OBSERVER_PROVIDER:
+        return curator_observer_role_start_refusal()
+    return host_port().role_start_refusal()
 
 
 def launcher_options(
@@ -161,12 +175,12 @@ def launcher_options(
             and configured_agent != "curator-pipeline"
             and not is_role_launch_provider_offered(configured_agent)
         ):
-            raise host_port().role_start_refusal()
+            raise _refuse_unoffered_provider(configured_agent)
         agent_id, options = resolve_agent_selection(
             config, defaults, harness_order, None, catalog=catalog
         )
         if agent_id != "curator-pipeline" and not is_role_launch_provider_offered(agent_id):
-            raise host_port().role_start_refusal()
+            raise _refuse_unoffered_provider(agent_id)
         role_defaults = {
             "agent": agent_id,
             "stepUp": defaults.get("stepUp"),
@@ -668,8 +682,12 @@ def _default_agent(
 
 
 def is_role_launch_provider_offered(provider_id: str) -> bool:
-    """Exclude the native provider whose role starts cannot carry their task tool server."""
-    return provider_id.casefold() not in host_port().unoffered_role_providers()
+    """Exclude host providers that cannot be selected directly as ordinary role harnesses."""
+    lowered = provider_id.casefold()
+    return (
+        lowered != CURATOR_OBSERVER_PROVIDER
+        and lowered not in host_port().unoffered_role_providers()
+    )
 
 
 def _selection_refusal(

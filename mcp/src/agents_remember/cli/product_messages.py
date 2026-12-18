@@ -64,6 +64,9 @@ class ProductMessage:
     receipt: dict[str, Any]
     leaf: str
     text: str
+    body: str | None = None
+    message_id: str | None = None
+    suppress_undelivered_on_transient: bool = False
 
 
 def product_sender(receipt: dict[str, Any], leaf: str) -> tuple[AgentBinding, StartingAgent]:
@@ -103,15 +106,27 @@ def file_product_message(config: McpRuntimeConfig, message: ProductMessage) -> d
     """
 
     binding, sender = product_sender(message.receipt, message.leaf)
-    call = RoleMessageCall(text=message.text, agent_id=message.recipient_agent_id)
+    call = RoleMessageCall(
+        text=message.text, body=message.body, agent_id=message.recipient_agent_id
+    )
     parties = _MessageParties(
-        binding, sender, _Recipient(message.recipient_agent_id, message.receipt), None
+        binding,
+        sender,
+        _Recipient(message.recipient_agent_id, message.receipt),
+        None,
+        message_id=message.message_id,
     )
     located = _located(message)
     try:
         limit = role_message_limit(config, binding)
         _refuse_over_limit(call, limit)
-        return _file_message(config, call, parties, limit, _message_seats(None, located, parties))
+        return _file_message(
+            config,
+            call,
+            parties,
+            limit,
+            _message_seats(None, located, parties),
+        )
     except (_Refused, HeldSeatClosed) as refusal:
         refused = _held_refusal(refusal) if isinstance(refusal, HeldSeatClosed) else refusal
         return refused.payload()
@@ -126,22 +141,46 @@ def send_product_message(config: McpRuntimeConfig, message: ProductMessage) -> d
 
     binding, sender = product_sender(message.receipt, message.leaf)
     recipient = _Recipient(message.recipient_agent_id, message.receipt)
-    call = RoleMessageCall(text=message.text, agent_id=message.recipient_agent_id)
-    parties = _MessageParties(binding, sender, recipient, None)
+    call = RoleMessageCall(
+        text=message.text, body=message.body, agent_id=message.recipient_agent_id
+    )
+    parties = _MessageParties(binding, sender, recipient, None, message_id=message.message_id)
     located = _located(message)
     filed: dict[str, Any] | None = None
     try:
         limit = role_message_limit(config, binding)
         _refuse_over_limit(call, limit)
-        filed = _file_message(config, call, parties, limit, _message_seats(None, located, parties))
-        send = _MessageSend(config, call, sender, recipient, located, None, None, filed)
+        filed = _file_message(
+            config,
+            call,
+            parties,
+            limit,
+            _message_seats(None, located, parties),
+        )
+        send = _MessageSend(
+            config,
+            call,
+            sender,
+            recipient,
+            located,
+            None,
+            None,
+            filed,
+            stable_message_id=message.message_id,
+        )
         if located is not None and message.receipt.get("status") in _UNFINISHED_START_STATUSES:
             return _hold_for_seat(send, reason="start-unfinished")
         return _deliver_or_hold(send)
     except (_Refused, HeldSeatClosed) as refusal:
         refused = _held_refusal(refusal) if isinstance(refusal, HeldSeatClosed) else refusal
         if filed is not None:
-            _keep_refused_file(Path(filed["path"]), refused)
+            if message.suppress_undelivered_on_transient and refused.refusal in {
+                "host-unreachable",
+                "recipient-busy",
+            }:
+                Path(filed["path"]).unlink(missing_ok=True)
+            else:
+                _keep_refused_file(Path(filed["path"]), refused)
         return refused.payload()
 
 

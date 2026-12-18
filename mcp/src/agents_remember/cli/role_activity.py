@@ -4,9 +4,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.kernel.primitives.runtime_config import (
+    McpRuntimeConfig,
+    configured_paseo_runtime,
+)
 from agents_remember.models.host.port import ResumeOutcome, SeatRegistration, host_port
 from agents_remember.models.role_launcher import RoleSelection
+from agents_remember.serving.paseo.paseo_plugin_files import unpublish_role_agent
 
 
 def publish_role_agent_for_plugin(
@@ -55,6 +59,19 @@ def receipt_role_agent(
 def publish_receipt_role_agent(config: McpRuntimeConfig, receipt: dict[str, Any]) -> bool:
     identity = receipt_role_agent(receipt)
     return identity is not None and publish_role_agent_for_plugin(config, *identity)
+
+
+def unpublish_receipt_role_agent(config: McpRuntimeConfig, agent_id: str | None) -> bool:
+    """Best-effort removal of a retired seat from the Paseo plug-in role registry."""
+    if not isinstance(agent_id, str) or not agent_id:
+        return False
+    try:
+        runtime = configured_paseo_runtime(config)
+    except Exception:
+        return False
+    if runtime is None:
+        return False
+    return unpublish_role_agent(runtime.home, agent_id)
 
 
 def resume_role_agent(config: McpRuntimeConfig, receipt: dict[str, Any]) -> ResumeOutcome:

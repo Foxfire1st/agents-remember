@@ -141,7 +141,10 @@ def integration_gate_check(
             # proves it over the leaves that have landed. Unconverted lines keep the prior
             # behavior (MIK-R46).
             refusal = _series_chain_refusal(
-                contract, commits, require_all=operation != "worktree_checkpoint_landing"
+                contract,
+                commits,
+                require_all=operation != "worktree_checkpoint_landing",
+                checkpoint=(operation == "worktree_checkpoint_landing"),
             )
     if refusal is None:
         return None, inherited_open
@@ -178,6 +181,7 @@ def _series_chain_refusal(
     commits: IntegratedCommits,
     *,
     require_all: bool,
+    checkpoint: bool = False,
 ) -> str | None:
     """The landing chain proof for a series integration route (MIK-R52 rule 4).
 
@@ -199,6 +203,7 @@ def _series_chain_refusal(
         code_tip=commits.code,
         memory_tip=commits.memory_content,
         require_all=require_all,
+        checkpoint=checkpoint,
     )
 
 

@@ -7,10 +7,11 @@ and never duplicates context ceilings here. Every path is caller-supplied and ab
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Final
+from typing import Any, Final, Protocol
 
 #: Existing cards larger than 40 KB must be edited via targeted ``{find, replace}`` hunks.
 LARGE_CARD_THRESHOLD_BYTES: Final[int] = 40_960
@@ -91,6 +92,22 @@ class PipelineARSettings:
     coordination_root: Path | None = None
 
 
+class PipelineEventSink(Protocol):
+    """Best-effort structured observer sink for live pipeline progress rows."""
+
+    def emit(self, event: Mapping[str, Any]) -> None: ...
+
+
+def emit_pipeline_event(sink: PipelineEventSink | None, kind: str, **fields: Any) -> None:
+    """Emit one observer progress event without ever allowing sink failures to abort curation."""
+    if sink is None:
+        return
+    try:
+        sink.emit({"kind": kind, **fields})
+    except Exception:
+        return
+
+
 @dataclass(frozen=True, slots=True)
 class PipelineConfig:
     """One leaf's caller-supplied run: absolute paths, authorization, and repair limits."""
@@ -105,6 +122,7 @@ class PipelineConfig:
     max_repair_rounds: int = DEFAULT_MAX_REPAIR_ROUNDS
     max_card_repair_rounds: int = DEFAULT_MAX_CARD_REPAIR_ROUNDS
     allow_developer_raise: bool = False
+    event_sink: PipelineEventSink | None = None
 
     def __post_init__(self) -> None:
         for name in ("contract_path", "code_root", "memory_root", "out_dir", "config_path"):
@@ -129,5 +147,7 @@ __all__ = [
     "HarnessAbort",
     "PipelineARSettings",
     "PipelineConfig",
+    "PipelineEventSink",
     "StopReason",
+    "emit_pipeline_event",
 ]

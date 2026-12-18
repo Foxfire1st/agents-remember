@@ -14,12 +14,23 @@ from unittest.mock import patch
 from agents_remember.application.knowledge_gate.sync_stale import evaluate_sync_stale_entries
 from agents_remember.application.knowledge_worklist.classify import Classifier
 from agents_remember.application.landing_answer_shapes import project_landing_answer
+from agents_remember.application.memory_quality.answer import (
+    _is_worklist_quality_failure,
+    quality_result_answer,
+)
 from agents_remember.cli.verify_master_push import _resolve_runtime_inputs
+from agents_remember.errors import ContractSidecarError
 from agents_remember.kernel.agentic_settings import (
     KNOWN_ROLE_KNOB_FIELDS,
     AgenticSettingsError,
     default_agentic_settings_seed,
     load_agentic_settings,
+)
+from agents_remember.kernel.coordination_context.contract_sidecars import (
+    CONTRACT_SIDECARS_DIR,
+    SYNC_STALE_ENTRIES_SCHEMA,
+    legacy_sidecar_path,
+    write_contract_sidecar,
 )
 from agents_remember.worktrees.integration.landing_debt.sidecar import verify_pre_pr_attestation
 from agents_remember.worktrees.integration.sync_debt.stale_entries import (
@@ -225,6 +236,7 @@ class TestMasterFullCheckAndSyncDebtUnit(unittest.TestCase):
             self._assert_cli_verify_precedence_and_profile_fail_closed(root, contract, pair_final)
             self._assert_local_series_gate_behaviors(root, contract)
             self._assert_landing_answer_shapes()
+            self._assert_non_string_code_answer_projection()
 
     def _assert_attestation_lifecycle(
         self,
@@ -353,6 +365,7 @@ class TestMasterFullCheckAndSyncDebtUnit(unittest.TestCase):
                 self.assertIn(key, preview)
 
             for code in (
+                "knowledge-gate-refused",
                 MASTER_FULL_CHECK_NOT_ATTESTED_CODE,
                 MASTER_FULL_CHECK_UNCONFIGURED_CODE,
                 "master-full-check-failed",
@@ -373,6 +386,125 @@ class TestMasterFullCheckAndSyncDebtUnit(unittest.TestCase):
                 self.assertIn("detail", refused)
                 self.assertIn("masterFullCheck", refused)
                 self.assertIn("codeCommit", refused)
+
+    def _assert_non_string_code_answer_projection(self) -> None:
+        stale_debt = {
+            "staleEntries": [
+                {"entryId": f"RLZ-D{i:04d}", "path": f"src/f{i}.py"} for i in range(12)
+            ],
+            "staleEntryCount": 12,
+        }
+        next_args = {"contract_path": "/tmp/c/series-contract.md", "dry_run": False}
+        non_string_codes: tuple[tuple[str, object], ...] = (
+            ("dict", {"plan": "fast-forward", "branch": "ar/master"}),
+            ("list", ["code-leg"]),
+            ("none", None),
+        )
+        for state in (
+            "atomic-series-source-pair-incomplete",
+            "sync-resolution-required",
+            "memory-sync-choice-required",
+        ):
+            for label, raw_code in non_string_codes:
+                with self.subTest(sync_state=state, code_kind=label):
+                    projected = project_landing_answer(
+                        "worktree_sync",
+                        {
+                            "ok": False,
+                            "state": state,
+                            "code": raw_code,
+                            "summary": "Sync pass requires follow-up.",
+                            "detail": "Verbose diagnostic detail.",
+                            "nextTool": "worktree_sync",
+                            "nextArgs": next_args,
+                            "memoryRepairDebt": stale_debt,
+                        },
+                    )
+                    assert projected is not None
+                    self.assertIs(projected["ok"], False)
+                    self.assertEqual(projected["state"], state)
+                    self.assertEqual(projected["code"], raw_code)
+                    if label == "dict":
+                        self.assertIsInstance(projected["code"], dict)
+                    self.assertEqual(projected["nextTool"], "worktree_sync")
+                    self.assertEqual(projected["nextArgs"], next_args)
+                    self.assertNotIn("detail", projected)
+                    debt = projected["memoryRepairDebt"]
+                    self.assertEqual(len(debt["staleEntries"]), 10)
+                    self.assertEqual(debt["staleEntryCount"], 12)
+                    self.assertTrue(debt["staleEntriesTruncated"])
+
+        with self.subTest("state-only-knowledge-gate-refused-raised-and-ok-true"):
+            for raw_code in ({"plan": "fast-forward"}, None):
+                gate_only = project_landing_answer(
+                    "worktree_sync",
+                    {
+                        "ok": False,
+                        "state": "knowledge-gate-refused",
+                        "code": raw_code,
+                        "summary": "Knowledge gate refused.",
+                        "detail": "Rule summary stays visible.",
+                    },
+                )
+                assert gate_only is not None
+                self.assertEqual(gate_only["detail"], "Rule summary stays visible.")
+                self.assertEqual(gate_only["code"], raw_code)
+            raised = project_landing_answer(
+                "worktree_sync",
+                {
+                    "ok": False,
+                    "state": "error",
+                    "code": "raised",
+                    "error": "unexpected failure",
+                    "summary": "Raised.",
+                    "detail": "Stack detail.",
+                },
+            )
+            assert raised is not None
+            self.assertEqual(raised["error"], "unexpected failure")
+            self.assertEqual(raised["detail"], "Stack detail.")
+            ok_true = project_landing_answer(
+                "worktree_sync",
+                {
+                    "ok": True,
+                    "state": "synced",
+                    "code": {"plan": "fast-forward"},
+                    "summary": "Synced.",
+                    "detail": "Kept on ok=True.",
+                },
+            )
+            assert ok_true is not None
+            self.assertEqual(ok_true["code"], {"plan": "fast-forward"})
+            self.assertEqual(ok_true["detail"], "Kept on ok=True.")
+
+        for label, raw_code in non_string_codes:
+            with self.subTest(memory_quality_code_kind=label):
+                self.assertFalse(_is_worklist_quality_failure({}, {"code": raw_code}))
+                self.assertTrue(
+                    _is_worklist_quality_failure(
+                        {"knowledgeWorklist": {"state": "incomplete"}}, {"code": raw_code}
+                    )
+                )
+                self.assertTrue(
+                    _is_worklist_quality_failure(
+                        {"knowledgeGate": {"state": "refused"}}, {"code": raw_code}
+                    )
+                )
+                mq_ans = quality_result_answer(
+                    {"ok": False, "code": raw_code, "checklistStatus": "action-required"}
+                )
+                self.assertIs(mq_ans["ok"], False)
+                self.assertEqual(mq_ans["status"], "failed")
+                self.assertIn("error", mq_ans)
+                self.assertIn("nextAction", mq_ans)
+
+        for str_code in (
+            "action-required",
+            "not-ready",
+            "curator-coherence-knowledge-gate-refused",
+        ):
+            with self.subTest(memory_quality_worklist_code=str_code):
+                self.assertTrue(_is_worklist_quality_failure({}, {"code": str_code}))
 
     def _assert_sidecar_pre_pr_final_and_manifest_integrity(
         self,
@@ -628,8 +760,92 @@ class TestMasterFullCheckAndSyncDebtUnit(unittest.TestCase):
             outside.write_text("{}", encoding="utf-8")
             written.unlink()
             written.symlink_to(outside)
-            self.assertIsNone(read_sync_stale_entries(contract.contract_path))
+            with self.assertRaises(ContractSidecarError):
+                read_sync_stale_entries(contract.contract_path)
             written.unlink()
+        self._assert_lstat_fallback_and_migration(root, contract, sidecar_path)
+
+    def _assert_lstat_fallback_and_migration(
+        self, root: Path, contract: WorktreeContract, sidecar_path: Path
+    ) -> None:
+        with self.subTest("lstat-genuine-absence-fallback-and-refusals"):
+            legacy = legacy_sidecar_path(contract.contract_path, SYNC_STALE_ENTRIES_FILENAME)
+            valid_legacy = _build_sidecar_payload(
+                code_head="a" * 40,
+                memory_head="b" * 40,
+                result=SyncStaleEntriesResult(evaluated=True, entries=()),
+            )
+            legacy.write_text(json.dumps(valid_legacy), encoding="utf-8")
+            if sidecar_path.parent.exists():
+                for child in list(sidecar_path.parent.iterdir()):
+                    child.unlink()
+                sidecar_path.parent.rmdir()
+            from_legacy = read_sync_stale_entries(contract.contract_path)
+            assert from_legacy is not None
+            self.assertEqual(from_legacy["codeHead"], "a" * 40)
+
+            sidecar_path.parent.write_text("not-a-dir", encoding="utf-8")
+            with self.assertRaises(ContractSidecarError):
+                read_sync_stale_entries(contract.contract_path)
+            sidecar_path.parent.unlink()
+
+            real_dir = root / "real-sidecars"
+            real_dir.mkdir(exist_ok=True)
+            sidecar_path.parent.symlink_to(real_dir)
+            with self.assertRaises(ContractSidecarError):
+                read_sync_stale_entries(contract.contract_path)
+            sidecar_path.parent.unlink()
+
+            sidecar_path.parent.mkdir(parents=True, exist_ok=True)
+            sidecar_path.write_text("{broken", encoding="utf-8")
+            with self.assertRaises(ContractSidecarError):
+                read_sync_stale_entries(contract.contract_path)
+            sidecar_path.unlink()
+
+            legacy.unlink()
+            target_file = root / "legacy-target.json"
+            target_file.write_text(json.dumps(valid_legacy), encoding="utf-8")
+            legacy.symlink_to(target_file)
+            with self.assertRaises(ContractSidecarError):
+                read_sync_stale_entries(contract.contract_path)
+            legacy.unlink()
+
+            symlink_parent = root / "symlink-task-dir"
+            symlink_parent.symlink_to(contract.contract_path.parent)
+            with self.assertRaises(ContractSidecarError):
+                read_sync_stale_entries(symlink_parent / "series-contract.md")
+            symlink_parent.unlink()
+        self._assert_write_migration_cleanup(root, contract, legacy, valid_legacy)
+
+    def _assert_write_migration_cleanup(
+        self, root: Path, contract: WorktreeContract, legacy: Path, valid_legacy: dict[str, object]
+    ) -> None:
+        with self.subTest("write-migration-and-preserved-canonical-on-cleanup-error"):
+            legacy.write_text(json.dumps(valid_legacy), encoding="utf-8")
+            migrated = write_contract_sidecar(
+                contract.contract_path,
+                SYNC_STALE_ENTRIES_FILENAME,
+                SYNC_STALE_ENTRIES_SCHEMA,
+                valid_legacy,
+            )
+            self.assertEqual(migrated.parent.name, CONTRACT_SIDECARS_DIR)
+            self.assertTrue(migrated.is_file())
+            self.assertFalse(legacy.exists())
+
+            legacy.write_text(json.dumps({"schema": "other/v1"}), encoding="utf-8")
+            with self.assertRaises(ContractSidecarError) as err:
+                write_contract_sidecar(
+                    contract.contract_path,
+                    SYNC_STALE_ENTRIES_FILENAME,
+                    SYNC_STALE_ENTRIES_SCHEMA,
+                    valid_legacy,
+                )
+            self.assertIn("preserved", str(err.exception))
+            self.assertIn("retry", str(err.exception))
+            self.assertTrue(migrated.is_file())
+            self.assertTrue(legacy.is_file())
+            legacy.unlink()
+            migrated.unlink()
 
         with self.subTest("unreadable-distinct-from-zero-debt"):
             unreadable = evaluate_sync_stale_entries(
