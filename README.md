@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://pypi.org/project/agents-remember-mcp/"><img alt="Version of the package on PyPI" src="https://img.shields.io/pypi/v/agents-remember-mcp?label=PyPI&labelColor=30363d&color=f5b041"></a>
   <a href="mcp/pyproject.toml"><img alt="Python version that the package requires" src="https://img.shields.io/python/required-version-toml?tomlFilePath=https%3A%2F%2Fraw.githubusercontent.com%2FFoxfire1st%2Fagents-remember%2Fmain%2Fmcp%2Fpyproject.toml&labelColor=30363d&color=f5b041"></a>
-  <a href="LICENSE"><img alt="License of the repository" src="https://img.shields.io/github/license/Foxfire1st/agents-remember?labelColor=30363d&color=f5b041"></a>
+  <a href="LICENSE"><img alt="License of the repository" src="https://img.shields.io/badge/license-MITNC--1.0-f5b041?labelColor=30363d"></a>
 </p>
 
 <div align="center">
@@ -184,7 +184,7 @@ is on the branch `main`.
 
 ## Status
 
-The version of the package in this repository is `3.6.0`. It requires Python 3.14.
+The version of the package in this repository is `3.6.1`. It requires Python 3.14.
 
 Agents Remember is under active development. The contracts of the stability promise below change
 only with a major version. Everything else may change between versions, so read the notes of a
@@ -211,4 +211,4 @@ directions and ideas, not commitments.
 
 [Contributing to Agents Remember](CONTRIBUTING.md) describes the development setup, the checks and
 the rules for a change. The [code of conduct](CODE_OF_CONDUCT.md) and the
-[security policy](SECURITY.md) apply. The license is [MIT](LICENSE).
+[security policy](SECURITY.md) apply. The license is [MITNC-1.0](LICENSE).

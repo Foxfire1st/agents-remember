@@ -2,6 +2,7 @@
   "name": "ar-plugin",
   "private": true,
   "version": "0.0.0",
+  "license": "LicenseRef-MITNC-1.0",
   "files": [
     "paseo-plugin.json",
     "index.client.tsx",
