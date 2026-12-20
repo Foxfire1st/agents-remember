@@ -10,8 +10,6 @@ import pytest
 from agents_remember.application.citation_fix_converted import converted_citation_fix
 from agents_remember.application.curation_pipeline import (
     ar_bridge,
-    stage0_prep,
-    stage1_cards,
 )
 from agents_remember.application.curation_pipeline.ar_bridge import (
     InProcessARBridge,
@@ -49,7 +47,9 @@ from agents_remember.application.curation_pipeline.config import (
 from agents_remember.application.curation_pipeline.prompts import (
     build_stage1_cards_prompt,
 )
-from agents_remember.application.curation_pipeline.stage1_cards import (
+from agents_remember.application.curation_pipeline.stage0 import prep as stage0_prep
+from agents_remember.application.curation_pipeline.stage1 import cards as stage1_cards
+from agents_remember.application.curation_pipeline.stage1.cards import (
     Stage1Inputs,
     citation_fix_clean,
     run_stage1,

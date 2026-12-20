@@ -16,8 +16,14 @@ from agents_remember.kernel._agentic_settings_core import (
     DEFAULT_MAX_ITEMS_PER_BATCH_HOST_SEAT,
     DEFAULT_MAX_ITEMS_PER_BATCH_OPENAI,
     DEFAULT_MAX_TOKENS,
+    DEFAULT_SMALL_CONTEXT_MAX_TOKENS,
+    DEFAULT_STRUCTURED_OUTPUT,
     DEFAULT_TIMEOUT_SECONDS,
+    default_max_tokens_for_context,
 )
+
+#: Structured output capability modes supported on OpenAI-compatible profiles.
+type StructuredOutputMode = Literal["json_schema", "json_object", "none"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,12 +42,20 @@ class HostSeatProfileConfig:
     model: str | None = None
     effort: str | None = None
     reuse_session: bool = True
-    max_tokens: int = DEFAULT_MAX_TOKENS
+    max_tokens: int | None = None
     harness_overhead_tokens: int = DEFAULT_HARNESS_OVERHEAD_TOKENS
     max_items_per_batch: int | None = None
     max_message_chars: int | None = None
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     kind: Literal["host_seat"] = "host_seat"
+
+    @property
+    def effective_max_tokens(self) -> int:
+        if self.max_tokens is not None:
+            return self.max_tokens
+        return default_max_tokens_for_context(
+            self.max_context, overhead_tokens=self.harness_overhead_tokens
+        )
 
     @property
     def effective_max_items_per_batch(self) -> int:
@@ -65,12 +79,19 @@ class OpenAICompatProfileConfig:
     base_url: str
     model: str
     max_context: int
-    max_tokens: int = DEFAULT_MAX_TOKENS
+    max_tokens: int | None = None
     max_items_per_batch: int | None = None
     api_key_env: str | None = None
     extra_body: Mapping[str, Any] = field(default_factory=dict)
+    structured_output: StructuredOutputMode = DEFAULT_STRUCTURED_OUTPUT
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     kind: Literal["openai_compatible"] = "openai_compatible"
+
+    @property
+    def effective_max_tokens(self) -> int:
+        if self.max_tokens is not None:
+            return self.max_tokens
+        return default_max_tokens_for_context(self.max_context, overhead_tokens=0)
 
     @property
     def effective_max_items_per_batch(self) -> int:
@@ -91,3 +112,20 @@ class CuratorPipelineSettings:
 
     default_profile: str | None = None
     profiles: Mapping[str, CuratorPipelineProfile] = field(default_factory=dict)
+
+
+__all__ = [
+    "DEFAULT_HARNESS_OVERHEAD_TOKENS",
+    "DEFAULT_MAX_ITEMS_PER_BATCH_HOST_SEAT",
+    "DEFAULT_MAX_ITEMS_PER_BATCH_OPENAI",
+    "DEFAULT_MAX_TOKENS",
+    "DEFAULT_SMALL_CONTEXT_MAX_TOKENS",
+    "DEFAULT_STRUCTURED_OUTPUT",
+    "DEFAULT_TIMEOUT_SECONDS",
+    "CuratorPipelineProfile",
+    "CuratorPipelineSettings",
+    "HostSeatProfileConfig",
+    "OpenAICompatProfileConfig",
+    "StructuredOutputMode",
+    "default_max_tokens_for_context",
+]

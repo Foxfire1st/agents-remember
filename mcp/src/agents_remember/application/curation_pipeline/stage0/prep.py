@@ -21,10 +21,10 @@ from typing import Any, Final
 from agents_remember.application.curation_pipeline.backends.token_gate import count_tokens
 from agents_remember.memory_quality.knowledge_validator.rules_overviews import is_overview
 
-from .ar_bridge import InProcessARBridge, leaf_document_ref, registered_item_kinds
-from .card_editor import relocate_overview_r80_7_citations, resolve_confined_card_path
-from .config import SUPPORTED_ITEM_KINDS, HarnessAbort, PipelineConfig, StopReason
-from .prompts import compact_json
+from ..ar_bridge import InProcessARBridge, leaf_document_ref, registered_item_kinds
+from ..card_editor import relocate_overview_r80_7_citations, resolve_confined_card_path
+from ..config import SUPPORTED_ITEM_KINDS, HarnessAbort, PipelineConfig, StopReason
+from ..prompts import compact_json
 
 #: Minimum room reserved for per-stage prompt content when deciding to attach ``shared_prefix``.
 STAGE_PROMPT_HEADROOM_TOKENS: Final[int] = 8_192

@@ -229,6 +229,22 @@ def _leaf_memory_writer_scope(
     return scope
 
 
+def require_leaf_memory_writer_scope(
+    config: McpRuntimeConfig,
+    *,
+    repo_id: str,
+    contract_path: str,
+    operation: str,
+) -> MemoryScope:
+    """Enforce configured leaf-memory writer authority before opening a write transaction."""
+    return _leaf_memory_writer_scope(
+        config,
+        repo_id=repo_id,
+        contract_path=contract_path,
+        operation=operation,
+    )
+
+
 #: The admission a pre-baseline fixer call carries (MIK-R45 rule 2): the existing fixer
 #: admitted on the configured memory root while that root has no attributed baseline.
 PRE_BASELINE_ADMISSION = "pre-baseline"

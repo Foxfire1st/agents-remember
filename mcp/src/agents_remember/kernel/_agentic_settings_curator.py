@@ -16,10 +16,11 @@ from typing import Any
 
 from agents_remember.kernel._agentic_settings_core import (
     DEFAULT_HARNESS_OVERHEAD_TOKENS,
-    DEFAULT_MAX_TOKENS,
+    DEFAULT_STRUCTURED_OUTPUT,
     DEFAULT_TIMEOUT_SECONDS,
     KNOWN_CURATOR_PIPELINE_FIELDS,
     KNOWN_CURATOR_PROFILE_FIELDS,
+    STRUCTURED_OUTPUT_MODES,
     AgenticSettingsError,
     CuratorProfileSettings,
     KernelCuratorPipelineSettings,
@@ -27,6 +28,7 @@ from agents_remember.kernel._agentic_settings_core import (
     _require_object,
     _require_positive_int,
     _require_string,
+    default_max_tokens_for_context,
 )
 
 CURATOR_BACKEND_KINDS = ("host_seat", "openai_compatible")
@@ -89,18 +91,20 @@ def _parse_profile(name: object, raw: object, *, source: str) -> CuratorProfileS
 def _parse_host_seat(entry: dict[str, Any], owner: str, source: str) -> CuratorProfileSettings:
     _refuse_unknown(entry, KNOWN_CURATOR_PROFILE_FIELDS["host_seat"], owner, source)
     max_context = _require_positive_int(entry.get("maxContext"), f"{owner}.maxContext", source)
+    overhead = _positive_int_or(
+        entry, "harnessOverheadTokens", owner, source, default=DEFAULT_HARNESS_OVERHEAD_TOKENS
+    )
+    default_max = default_max_tokens_for_context(max_context, overhead_tokens=overhead)
     return CuratorProfileSettings(
         kind="host_seat",
         harness=_require_string(entry.get("harness"), f"{owner}.harness", source),
         model=_optional_string(entry, "model", owner, source),
         effort=_optional_string(entry, "effort", owner, source),
         max_context=max_context,
-        max_tokens=_positive_int_or(entry, "maxTokens", owner, source, default=DEFAULT_MAX_TOKENS),
+        max_tokens=_positive_int_or(entry, "maxTokens", owner, source, default=default_max),
         max_items_per_batch=_optional_positive_int(entry, "maxItemsPerBatch", owner, source),
         reuse_session=_optional_bool(entry, "reuseSession", owner, source, default=True),
-        harness_overhead_tokens=_positive_int_or(
-            entry, "harnessOverheadTokens", owner, source, default=DEFAULT_HARNESS_OVERHEAD_TOKENS
-        ),
+        harness_overhead_tokens=overhead,
         max_message_chars=_optional_positive_int(entry, "maxMessageChars", owner, source),
         timeout_seconds=_optional_positive_number(
             entry, "timeoutSeconds", owner, source, default=DEFAULT_TIMEOUT_SECONDS
@@ -118,15 +122,17 @@ def _parse_openai_compatible(
             f"{owner}.extraBody must be a JSON object of request fields: {source}"
         )
     max_context = _require_positive_int(entry.get("maxContext"), f"{owner}.maxContext", source)
+    default_max = default_max_tokens_for_context(max_context, overhead_tokens=0)
     return CuratorProfileSettings(
         kind="openai_compatible",
         base_url=_require_string(entry.get("baseUrl"), f"{owner}.baseUrl", source),
         model=_require_string(entry.get("model"), f"{owner}.model", source),
         max_context=max_context,
-        max_tokens=_positive_int_or(entry, "maxTokens", owner, source, default=DEFAULT_MAX_TOKENS),
+        max_tokens=_positive_int_or(entry, "maxTokens", owner, source, default=default_max),
         max_items_per_batch=_optional_positive_int(entry, "maxItemsPerBatch", owner, source),
         api_key_env=_optional_api_key_env(entry, owner, source),
         extra_body=dict(extra_body),
+        structured_output=_optional_structured_output(entry, owner, source),
         timeout_seconds=_optional_positive_number(
             entry, "timeoutSeconds", owner, source, default=DEFAULT_TIMEOUT_SECONDS
         ),
@@ -188,5 +194,17 @@ def _optional_api_key_env(entry: dict[str, Any], owner: str, source: str) -> str
     if not _ENV_VAR_NAME.fullmatch(value):
         raise AgenticSettingsError(
             f"{owner}.apiKeyEnv must name an environment variable, never hold a key: {source}"
+        )
+    return value
+
+
+def _optional_structured_output(entry: dict[str, Any], owner: str, source: str) -> str:
+    if "structuredOutput" not in entry:
+        return DEFAULT_STRUCTURED_OUTPUT
+    value = _require_string(entry["structuredOutput"], f"{owner}.structuredOutput", source)
+    if value not in STRUCTURED_OUTPUT_MODES:
+        allowed = ", ".join(STRUCTURED_OUTPUT_MODES)
+        raise AgenticSettingsError(
+            f"{owner}.structuredOutput must be one of: {allowed}; got {value!r}: {source}"
         )
     return value

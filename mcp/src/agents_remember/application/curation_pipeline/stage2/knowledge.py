@@ -8,8 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .alignments import sanitize_record_for_store
-from .assembler import (
+from ..alignments import sanitize_record_for_store
+from ..assembler import (
     CallOrigin,
     EmittedBatch,
     HandoffDraft,
@@ -17,7 +17,7 @@ from .assembler import (
     register_emitted,
     verdict_strength,
 )
-from .batching import (
+from ..batching import (
     OUTPUT_TOKENS_GENERIC,
     OUTPUT_TOKENS_INVARIANT,
     BatchExecutionConfig,
@@ -25,10 +25,10 @@ from .batching import (
     execute_batched_items,
     validate_quote_grounding,
 )
-from .config import PipelineConfig
-from .prompts import StagePromptContext, build_stage2a_knowledge_prompt
-from .stage0_prep import Stage0State
-from .stage2_knowledge_validation import (
+from ..config import PipelineConfig, merge_strip_roots
+from ..prompts import StagePromptContext, build_stage2a_knowledge_prompt
+from ..stage0.prep import Stage0State
+from .knowledge_validation import (
     _VALID_INV_DISPOSITIONS,
     _normalize_unchanged_entry_keep,
     _raw_entries,
@@ -44,7 +44,7 @@ from .stage2_knowledge_validation import (
     normalize_invariant_effect,
     quote_corpus,
 )
-from .stage2_relations import Stage2BInputs, run_stage2b
+from .relations import Stage2BInputs, run_stage2b
 
 
 @dataclass
@@ -75,7 +75,7 @@ class _Stage2AContext:
 
     @property
     def strip_roots(self) -> tuple[str, ...]:
-        return (str(self.cfg.code_root), str(self.cfg.memory_root), str(self.cfg.out_dir))
+        return merge_strip_roots(self.client, self.cfg)
 
 
 @dataclass(frozen=True, slots=True)

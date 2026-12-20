@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from .stage2_knowledge import _Stage2AContext
+    from .knowledge import _Stage2AContext
 
 from agents_remember.application.knowledge_writer.handoff import (
     read_handoff_shapes,
@@ -18,10 +18,10 @@ from agents_remember.application.knowledge_writer.record_keep import (
 )
 from agents_remember.models.knowledge.effect import ADMITTED_EFFECT_LABELS
 
-from .alignments import sanitize_keep_row, validate_history_because
-from .assembler import ProvenanceLedger
-from .batching import validate_quote_grounding
-from .prompts import ENTRY_KEEP_NOTE, INVARIANT_CRITERIA, LEAF_INVARIANT_DISPOSITIONS
+from ..alignments import sanitize_keep_row, validate_history_because
+from ..assembler import ProvenanceLedger
+from ..batching import validate_quote_grounding
+from ..prompts import ENTRY_KEEP_NOTE, INVARIANT_CRITERIA, LEAF_INVARIANT_DISPOSITIONS
 
 _VALID_EFFECTS = frozenset(ADMITTED_EFFECT_LABELS)
 _VALID_INV_DISPOSITIONS = frozenset(LEAF_INVARIANT_DISPOSITIONS)

@@ -5,11 +5,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from agents_remember.application.curation_pipeline import (
-    stage2_knowledge,
-    stage2_relations,
-    stage3_publish,
-)
 from agents_remember.application.curation_pipeline.alignments import (
     normalize_history_row_for_handoff,
 )
@@ -34,9 +29,12 @@ from agents_remember.application.curation_pipeline.prompts import (
     build_stage2b_prompt,
     build_stage3_repair_prompt,
 )
-from agents_remember.application.curation_pipeline.stage2_relations import (
+from agents_remember.application.curation_pipeline.stage2 import knowledge as stage2_knowledge
+from agents_remember.application.curation_pipeline.stage2 import relations as stage2_relations
+from agents_remember.application.curation_pipeline.stage2.relations import (
     Stage2BInputs,
 )
+from agents_remember.application.curation_pipeline.stage3 import publish as stage3_publish
 from agents_remember.application.knowledge_worklist.code import CodeTrees
 from agents_remember.application.knowledge_write_route import (
     WriteSubmission,

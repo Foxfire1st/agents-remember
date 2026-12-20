@@ -78,6 +78,10 @@ def project_quality_finding(entry: Any) -> dict[str, str]:
         projected["document"] = projected["path"]
     if not projected["reason"]:
         projected["reason"] = str(entry.get("message", ""))
+    for id_key in ("itemId", "target_id"):
+        raw_id = entry.get(id_key)
+        if isinstance(raw_id, str) and raw_id.strip():
+            projected[id_key] = raw_id.strip()
     return projected
 
 

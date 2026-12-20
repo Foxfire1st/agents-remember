@@ -3,8 +3,8 @@
 Derives allowed onboarding cards, knowledge record IDs, history subjects, and
 authorized ``INV-*`` rejudgment subjects strictly from sealed Reviewer finding
 descriptions and verdict file references. Enforces confinement both at patch
-validation time (refusing well-formed off-target patches) and at working-tree
-diff time against a pre-repair memory snapshot.
+validation time (refusing well-formed off-target patches) and at Git tree-diff
+time inside an isolated candidate transaction.
 """
 
 from __future__ import annotations
@@ -17,11 +17,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agents_remember.models.knowledge_files.documents import KNOWLEDGE_ROOT, RECORD_DIRECTORIES
+from agents_remember.models.knowledge_files.documents import (
+    KNOWLEDGE_ROOT,
+    RECORD_DIRECTORIES,
+    owner_history_attempt,
+)
 from agents_remember.models.knowledge_files.ids import RECORD_PREFIXES
 
-from .card_editor import resolve_confined_card_path
-from .config import HarnessAbort, StopReason
+from ..card_editor import resolve_confined_card_path
+from ..config import HarnessAbort, StopReason
 
 _PREFIX_TO_SUBDIR: dict[str, str] = {
     prefix: RECORD_DIRECTORIES[kind] for kind, prefix in RECORD_PREFIXES.items()
@@ -523,63 +527,10 @@ def check_merged_work_confinement(
     ]
 
 
-def capture_memory_bytes_snapshot(memory_root: Path) -> dict[str, bytes]:
-    """Capture raw bytes of every non-``.git`` file under ``memory_root`` for full rollback."""
-    root = memory_root.resolve()
-    snap: dict[str, bytes] = {}
-    for path in sorted(root.rglob("*")):
-        if not path.is_file():
-            continue
-        rel = path.relative_to(root).as_posix()
-        if rel == ".git" or rel.startswith(".git/"):
-            continue
-        snap[rel] = path.read_bytes()
-    return snap
-
-
-def _prune_empty_parents(start: Path, root: Path) -> None:
-    parent = start
-    while parent != root and parent.is_dir():
-        try:
-            parent.rmdir()
-        except OSError:
-            return
-        parent = parent.parent
-
-
-def restore_memory_bytes_snapshot(memory_root: Path, snapshot: Mapping[str, bytes]) -> None:
-    """Restore ``memory_root`` byte-for-byte to ``snapshot``, removing newly created files."""
-    root = memory_root.resolve()
-    current_paths = {
-        rel
-        for path in root.rglob("*")
-        if path.is_file()
-        and (rel := path.relative_to(root).as_posix()) != ".git"
-        and not rel.startswith(".git/")
-    }
-    for extra in sorted(current_paths - set(snapshot), reverse=True):
-        target = root / extra
-        target.unlink(missing_ok=True)
-        _prune_empty_parents(target.parent, root)
-    for rel, raw_bytes in snapshot.items():
-        target = root / rel
-        if not (target.is_file() and target.read_bytes() == raw_bytes):
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(raw_bytes)
-
-
-def snapshot_memory_files(memory_root: Path) -> dict[str, bytes]:
-    """Capture a lightweight SHA-256 map of every non-``.git`` file under ``memory_root``."""
-    return {
-        rel: hashlib.sha256(raw).digest()
-        for rel, raw in capture_memory_bytes_snapshot(memory_root).items()
-    }
-
-
 def _is_mechanical_memory_path(rel: str, *, leaf_id: str = "") -> bool:
     if rel == "INDEX.md" or rel.endswith("/INDEX.md") or rel.startswith("briefs/"):
         return True
-    if leaf_id and rel == f"{KNOWLEDGE_ROOT}/history/{leaf_id}.json":
+    if leaf_id and owner_history_attempt(rel, leaf_id) is not None:
         return True
     return rel == f"{KNOWLEDGE_ROOT}/layout.json"
 
@@ -605,20 +556,15 @@ def _is_allowed_record_path(rel: str, scope: RepairTargetScope) -> bool:
     )
 
 
-def verify_memory_diff_confinement(
-    memory_root: Path,
-    pre_snapshot: Mapping[str, bytes],
+def check_changed_paths_confinement(
+    changed_paths: Sequence[str],
     scope: RepairTargetScope,
     *,
     leaf_id: str = "",
 ) -> list[str]:
-    """Return every memory file changed/added/deleted outside ``scope`` + mechanical refreshes."""
-    post_snapshot = snapshot_memory_files(memory_root)
-    all_paths = sorted(set(pre_snapshot) | set(post_snapshot))
+    """Return every changed memory path outside ``scope`` + mechanical refreshes."""
     off_target: list[str] = []
-    for rel in all_paths:
-        if pre_snapshot.get(rel) == post_snapshot.get(rel):
-            continue
+    for rel in sorted(set(changed_paths)):
         if (
             _is_mechanical_memory_path(rel, leaf_id=leaf_id)
             or _is_allowed_card_or_sidecar_path(rel, scope)
@@ -633,12 +579,9 @@ __all__ = [
     "RepairTargetScope",
     "RepairVerdictSpec",
     "SealedFindingSpec",
-    "capture_memory_bytes_snapshot",
+    "check_changed_paths_confinement",
     "check_merged_work_confinement",
     "check_patch_target_confinement",
     "derive_repair_target_scope",
     "load_repair_verdict_spec",
-    "restore_memory_bytes_snapshot",
-    "snapshot_memory_files",
-    "verify_memory_diff_confinement",
 ]

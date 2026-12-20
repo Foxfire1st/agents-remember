@@ -18,8 +18,11 @@ from agents_remember.kernel._agentic_settings_core import (
     DEFAULT_MAX_ITEMS_PER_BATCH_HOST_SEAT,
     DEFAULT_MAX_ITEMS_PER_BATCH_OPENAI,
     DEFAULT_MAX_TOKENS,
+    DEFAULT_SMALL_CONTEXT_MAX_TOKENS,
+    DEFAULT_STRUCTURED_OUTPUT,
     KNOWN_ORCHESTRATION_FIELDS,
     KNOWN_ROLE_LAUNCH_FIELDS,
+    STRUCTURED_OUTPUT_MODES,
 )
 from agents_remember.kernel.agentic_settings import (
     KNOWN_ROLE_KNOB_FIELDS,
@@ -72,6 +75,12 @@ def test_both_profile_kinds_load_from_the_user_layer(user_settings: Path, tmp_pa
                         "apiKeyEnv": "AR_LOCAL_KEY",
                         "extraBody": {"top_k": 20},
                     },
+                    "large_local": {
+                        "kind": "openai_compatible",
+                        "baseUrl": "http://127.0.0.1:8080/v1",
+                        "model": "qwen3-200k",
+                        "maxContext": 200_000,
+                    },
                 },
             }
         },
@@ -81,13 +90,46 @@ def test_both_profile_kinds_load_from_the_user_layer(user_settings: Path, tmp_pa
     cloud = pipeline.profiles["cloud"]
     assert (cloud.kind, cloud.harness, cloud.max_context) == ("host_seat", "claude", 200_000)
     assert cloud.reuse_session is True
-    assert cloud.max_tokens == DEFAULT_MAX_TOKENS
+    assert cloud.max_tokens == DEFAULT_MAX_TOKENS == 65_536
+    assert cloud.effective_max_tokens == DEFAULT_MAX_TOKENS
     assert cloud.max_items_per_batch is None
     assert cloud.harness_overhead_tokens == DEFAULT_HARNESS_OVERHEAD_TOKENS
     local = pipeline.profiles["local"]
-    assert (local.kind, local.max_tokens) == ("openai_compatible", DEFAULT_MAX_TOKENS)
+    assert (local.kind, local.max_tokens, local.effective_max_tokens) == (
+        "openai_compatible",
+        DEFAULT_SMALL_CONTEXT_MAX_TOKENS,
+        16_384,
+    )
+    assert local.structured_output == DEFAULT_STRUCTURED_OUTPUT == "json_schema"
     assert local.extra_body == {"top_k": 20}
+    large_local = pipeline.profiles["large_local"]
+    assert (large_local.max_tokens, large_local.effective_max_tokens) == (
+        DEFAULT_MAX_TOKENS,
+        DEFAULT_MAX_TOKENS,
+    )
     assert pipeline.default_profile == "local"
+
+    for mode in STRUCTURED_OUTPUT_MODES:
+        _write(
+            user_settings,
+            {
+                "curatorPipeline": {
+                    "profiles": {
+                        "p": {
+                            "kind": "openai_compatible",
+                            "baseUrl": "http://127.0.0.1:8080/v1",
+                            "model": "qwen3",
+                            "maxContext": 200_000,
+                            "maxTokens": 12_345,
+                            "structuredOutput": mode,
+                        }
+                    }
+                }
+            },
+        )
+        loaded = load_agentic_settings(tmp_path / "coordination").curator_pipeline.profiles["p"]
+        assert loaded.structured_output == mode
+        assert (loaded.max_tokens, loaded.effective_max_tokens) == (12_345, 12_345)
 
 
 def test_a_repository_authored_block_is_refused(user_settings: Path, tmp_path: Path) -> None:
@@ -149,6 +191,18 @@ def test_a_profile_refusal_names_its_cause(user_settings: Path, tmp_path: Path) 
         ({**openai, "timeoutSeconds": float("nan")}, "positive number of seconds"),
         ({**openai, "timeoutSeconds": float("inf")}, "positive number of seconds"),
         ({**openai, "baseUrl": "   "}, "baseUrl must be a non-empty string"),
+        ({**openai, "structuredOutput": "prose"}, "structuredOutput must be one of"),
+        ({**openai, "structuredOutput": "  "}, "structuredOutput must be a non-empty string"),
+        ({**openai, "structuredOutput": 123}, "structuredOutput must be a non-empty string"),
+        (
+            {
+                "kind": "host_seat",
+                "harness": "claude",
+                "maxContext": 200_000,
+                "structuredOutput": "json_schema",
+            },
+            "unsupported orchestration.curatorPipeline.profiles.x setting",
+        ),
         (
             {"kind": "host_seat", "harness": "  ", "maxContext": 200_000},
             "harness must be a non-empty string",
@@ -184,21 +238,61 @@ def test_the_role_knobs_and_the_seed_stay_untouched() -> None:
 
 
 def test_the_model_profiles_read_the_one_statement_of_the_defaults() -> None:
+    assert (DEFAULT_MAX_TOKENS, DEFAULT_SMALL_CONTEXT_MAX_TOKENS) == (65_536, 16_384)
+    assert STRUCTURED_OUTPUT_MODES == ("json_schema", "json_object", "none")
+
     seat = HostSeatProfileConfig(harness="claude", max_context=200_000)
-    assert (seat.kind, seat.reuse_session, seat.max_tokens) == (
+    assert (seat.kind, seat.reuse_session, seat.max_tokens, seat.effective_max_tokens) == (
         "host_seat",
         True,
+        None,
         DEFAULT_MAX_TOKENS,
     )
     assert seat.harness_overhead_tokens == DEFAULT_HARNESS_OVERHEAD_TOKENS
     assert seat.effective_max_items_per_batch == DEFAULT_MAX_ITEMS_PER_BATCH_HOST_SEAT
+
+    small_seat = HostSeatProfileConfig(harness="claude", max_context=65_536)
+    assert (small_seat.max_tokens, small_seat.effective_max_tokens) == (
+        None,
+        DEFAULT_SMALL_CONTEXT_MAX_TOKENS,
+    )
+    explicit_seat = HostSeatProfileConfig(harness="claude", max_context=200_000, max_tokens=8_192)
+    assert (explicit_seat.max_tokens, explicit_seat.effective_max_tokens) == (8_192, 8_192)
+
     local = OpenAICompatProfileConfig(
         base_url="http://127.0.0.1:8080/v1", model="q", max_context=32_768
     )
-    assert (local.kind, local.max_tokens, local.api_key_env, dict(local.extra_body)) == (
+    assert (
+        local.kind,
+        local.max_tokens,
+        local.effective_max_tokens,
+        local.structured_output,
+        local.api_key_env,
+        dict(local.extra_body),
+    ) == (
         "openai_compatible",
-        DEFAULT_MAX_TOKENS,
+        None,
+        DEFAULT_SMALL_CONTEXT_MAX_TOKENS,
+        DEFAULT_STRUCTURED_OUTPUT,
         None,
         {},
     )
     assert local.effective_max_items_per_batch == DEFAULT_MAX_ITEMS_PER_BATCH_OPENAI
+
+    for ctx in (200_000, 262_144):
+        large = OpenAICompatProfileConfig(
+            base_url="http://127.0.0.1:8080/v1", model="q", max_context=ctx
+        )
+        assert (large.max_tokens, large.effective_max_tokens) == (None, DEFAULT_MAX_TOKENS)
+    explicit_local = OpenAICompatProfileConfig(
+        base_url="http://127.0.0.1:8080/v1",
+        model="q",
+        max_context=200_000,
+        max_tokens=12_000,
+        structured_output="none",
+    )
+    assert (
+        explicit_local.max_tokens,
+        explicit_local.effective_max_tokens,
+        explicit_local.structured_output,
+    ) == (12_000, 12_000, "none")

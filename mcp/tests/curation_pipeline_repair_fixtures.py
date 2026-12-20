@@ -6,14 +6,26 @@ import hashlib
 import json
 import subprocess
 import uuid
+from collections.abc import Generator, Mapping
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Literal
+from typing import Any, Literal, Self
+from unittest.mock import patch
 
+from agents_remember.application.curation_pipeline import lease as curation_lease
+from agents_remember.application.curation_pipeline import worktree_tx as wt_mod
+from agents_remember.application.curation_pipeline.ar_bridge import InProcessARBridge
 from agents_remember.application.curation_pipeline.assembler import (
     HandoffDraft,
     ProvenanceItem,
     ProvenanceLedger,
+)
+from agents_remember.application.curation_pipeline.config import (
+    HarnessAbort,
+    PipelineARSettings,
+    PipelineConfig,
 )
 from agents_remember.application.curation_pipeline.post_mqc_checkpoint import (
     CheckpointBuildInputs,
@@ -21,9 +33,11 @@ from agents_remember.application.curation_pipeline.post_mqc_checkpoint import (
     capture_live_tree,
     write_post_mqc_checkpoint,
 )
-from agents_remember.application.curation_pipeline.stage0_prep import Stage0State
-from agents_remember.application.curation_pipeline.stage1_card_repair import Stage1Result
-from agents_remember.application.curation_pipeline.stage2_knowledge import Stage2Result
+from agents_remember.application.curation_pipeline.stage0.prep import Stage0State
+from agents_remember.application.curation_pipeline.stage1.card_repair import Stage1Result
+from agents_remember.application.curation_pipeline.stage2.knowledge import Stage2Result
+from agents_remember.application.file_briefs.folder import WriteReport as BriefWriteReport
+from agents_remember.application.memory_quality import controller as mq_controller
 from agents_remember.cli.role_launch_receipts import _receipt_path
 from agents_remember.cli.role_pipeline_seat import (
     GUIDED_PIPELINE_EXECUTION_KIND,
@@ -33,6 +47,7 @@ from agents_remember.kernel.agentic_settings import (
     CuratorProfileSettings,
     user_agentic_settings_path,
 )
+from agents_remember.kernel.coordination_context.models import StorageSettings
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig, RepositoryScope
 from agents_remember.models.curation_pipeline import LLMCallRequest, LLMCallResult
 from agents_remember.models.knowledge_files import canonical_text
@@ -101,7 +116,7 @@ class ScriptedBackend:
     def close(self) -> None:
         self.closed = True
 
-    def __enter__(self) -> ScriptedBackend:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
@@ -109,14 +124,38 @@ class ScriptedBackend:
         self.close()
 
 
-def build_leaf_world(
-    root: Path, *, max_rounds: int = 2
-) -> tuple[McpRuntimeConfig, TaskDocumentRef, WorktreeContract, Path]:
-    repo_root, mem_repo_root = root / "demo-repo", root / "memory-main"
+def _init_leaf_repos(repo_root: Path, mem_repo_root: Path) -> tuple[str, str]:
     code_base = init_git_repo(repo_root, "src/app.py", "def run():\n    return 1\n")
-    mem_base = init_git_repo(mem_repo_root, "INDEX.md", "# Index\n")
-    coord = root / "coordination"
-    coord.mkdir(parents=True, exist_ok=True)
+    init_git_repo(
+        mem_repo_root,
+        "knowledge/layout.json",
+        json.dumps({"conversion": "1", "schema": "ar-memory-layout/v2"}, indent=2, sort_keys=True)
+        + "\n",
+    )
+    (mem_repo_root / "INDEX.md").write_text("# Index\n", encoding="utf-8")
+    subprocess.run(["git", "add", "INDEX.md"], cwd=mem_repo_root, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "add index"], cwd=mem_repo_root, check=True)
+    mem_base = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=mem_repo_root, text=True
+    ).strip()
+    for repo_dir in (repo_root, mem_repo_root):
+        subprocess.run(
+            ["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=repo_dir, check=True
+        )
+        subprocess.run(
+            ["git", "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"],
+            cwd=repo_dir,
+            check=True,
+        )
+        subprocess.run(
+            ["git", "config", "agents-remember.defaultBranch", "main"], cwd=repo_dir, check=True
+        )
+    return code_base, mem_base
+
+
+def _write_leaf_runtime_config(
+    root: Path, coord: Path, repo_root: Path, mem_repo_root: Path, max_rounds: int
+) -> McpRuntimeConfig:
     settings_file = user_agentic_settings_path()
     settings_file.parent.mkdir(parents=True, exist_ok=True)
     settings_file.write_text(
@@ -140,7 +179,7 @@ def build_leaf_world(
         ),
         encoding="utf-8",
     )
-    config = McpRuntimeConfig(
+    return McpRuntimeConfig(
         config_path=cfg_path,
         workspace_root=root,
         coordination_root=coord,
@@ -151,6 +190,9 @@ def build_leaf_world(
             )
         },
     )
+
+
+def _seed_leaf_task_docs(coord: Path) -> Path:
     task_dir = coord / "tasks" / "demo-repo" / "261210_demo"
     task_dir.mkdir(parents=True, exist_ok=True)
     write_task_doc(
@@ -176,6 +218,12 @@ def build_leaf_world(
             createdAt="2026-12-12T00:00:00Z",
         ),
     )
+    return task_dir
+
+
+def _materialize_leaf_worktrees(
+    coord: Path, repo_root: Path, mem_repo_root: Path, code_base: str, mem_base: str
+) -> WorktreeContract:
     ctask = ContractTask(
         coordination_root=coord,
         repo_name="demo-repo",
@@ -198,15 +246,30 @@ def build_leaf_world(
             base_commit=mem_base,
         ),
     )
-    init_git_repo(contract.code_worktree, "src/app.py", "def run():\n    return 2\n")
-    assert contract.memory_worktree is not None
-    mem_wt_base = init_git_repo(
-        contract.memory_worktree,
-        "knowledge/layout.json",
-        json.dumps({"conversion": "1", "schema": "ar-memory-layout/v2"}, indent=2, sort_keys=True)
-        + "\n",
+    contract.code_worktree.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["git", "worktree", "add", "-q", "-b", "ar/01_leaf", str(contract.code_worktree), "main"],
+        cwd=repo_root,
+        check=True,
     )
-    (contract.memory_worktree / "INDEX.md").write_text("# Index\n", encoding="utf-8")
+    (contract.code_worktree / "src" / "app.py").write_text(
+        "def run():\n    return 2\n", encoding="utf-8"
+    )
+    assert contract.memory_worktree is not None
+    subprocess.run(
+        [
+            "git",
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "ar/memory-01_leaf",
+            str(contract.memory_worktree),
+            "main",
+        ],
+        cwd=mem_repo_root,
+        check=True,
+    )
     (contract.memory_worktree / "onboarding" / "src").mkdir(parents=True, exist_ok=True)
     (contract.memory_worktree / "onboarding" / "src" / "app.py.md").write_text(
         "# app.py\n\n## Purpose\n\nRuns app.\n", encoding="utf-8"
@@ -214,19 +277,22 @@ def build_leaf_world(
     (contract.memory_worktree / "onboarding" / "src" / "other.py.md").write_text(
         "# other.py\n\n## Purpose\n\nUntouched.\n", encoding="utf-8"
     )
-    contract = default_contract(
-        ctask,
-        leaf=leaf_id,
-        code=code_plan,
-        memory=RepoBranchPlan(
-            repo_path=mem_repo_root,
-            source_branch="main",
-            work_branch="ar/memory-01_leaf",
-            base_commit=mem_wt_base,
-        ),
-    )
     contract.contract_path.parent.mkdir(parents=True, exist_ok=True)
     write_contract(contract.contract_path, contract)
+    return contract
+
+
+def build_leaf_world(
+    root: Path, *, max_rounds: int = 2
+) -> tuple[McpRuntimeConfig, TaskDocumentRef, WorktreeContract, Path]:
+    coord = root / "coordination"
+    coord.mkdir(parents=True, exist_ok=True)
+    repo_root = root / "demo-repo"
+    mem_repo_root = coord / "memory-repos" / "ar-demo-repo"
+    code_base, mem_base = _init_leaf_repos(repo_root, mem_repo_root)
+    config = _write_leaf_runtime_config(root, coord, repo_root, mem_repo_root, max_rounds)
+    task_dir = _seed_leaf_task_docs(coord)
+    contract = _materialize_leaf_worktrees(coord, repo_root, mem_repo_root, code_base, mem_base)
     ref = TaskDocumentRef(repository="demo-repo", path="261210_demo/01_leaf.json")
     return config, ref, contract, task_dir
 
@@ -699,3 +765,322 @@ def make_repair_receipt_fixture(
         )
     )
     return rec_path, report_path, base_rec, settings_stub
+
+
+@dataclass(frozen=True, slots=True)
+class TxWorld:
+    root: Path
+    contract: WorktreeContract
+    cfg: PipelineConfig
+    coord: Path
+    scratch_parent: Path
+    tx_cfg: wt_mod.TransactionConfig
+
+    @property
+    def live_mem(self) -> Path:
+        assert self.contract.memory_worktree is not None
+        return self.contract.memory_worktree
+
+    def sb(self, tx: wt_mod.MemoryTransaction) -> InProcessARBridge:
+        cfg = replace(self.cfg, memory_root=tx.active_memory_root)
+        return InProcessARBridge(cfg, transaction=tx)
+
+
+def write_text(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def write_json(path: Path, obj: Any) -> Path:
+    return write_text(path, json.dumps(obj) + "\n")
+
+
+def git_cmd(repo: Path, *args: str) -> str:
+    env = {"PATH": "/usr/bin:/bin:/usr/local/bin", "HOME": str(repo), "GIT_CONFIG_NOSYSTEM": "1"}
+    proc = subprocess.run(
+        ["git", *args], cwd=repo, capture_output=True, text=True, check=False, env=env
+    )
+    if proc.returncode != 0:
+        raise AssertionError(f"git {' '.join(args)} failed in {repo}: {proc.stderr}")
+    return proc.stdout.strip()
+
+
+def init_git_files(repo: Path, files: Mapping[str, str]) -> None:
+    repo.mkdir(parents=True, exist_ok=True)
+    for cmd in (
+        ("init", "-q", "-b", "main"),
+        ("config", "user.name", "fx"),
+        ("config", "user.email", "f@x.invalid"),
+    ):
+        git_cmd(repo, *cmd)
+    for rel, content in files.items():
+        write_text(repo / rel, content)
+    git_cmd(repo, "add", "-A")
+    git_cmd(repo, "commit", "-qm", "base")
+
+
+def wt_paths(repo: Path) -> list[str]:
+    lns = git_cmd(repo, "worktree", "list", "--porcelain").splitlines()
+    return [ln[9:].strip() for ln in lns if ln.startswith("worktree ")]
+
+
+def dir_map(root: Path) -> dict[str, bytes]:
+    if not root.is_dir():
+        return {}
+    items = ((p.relative_to(root).as_posix(), p) for p in sorted(root.rglob("*")) if p.is_file())
+    return {r: p.read_bytes() for r, p in items if r != ".git" and not r.startswith(".git/")}
+
+
+def live_surface(c: WorktreeContract) -> dict[str, Any]:
+    assert c.memory_worktree is not None
+    m, wg, tr = c.memory_worktree, c.worktree_group, c.task_root
+    return {
+        "t": wt_mod.capture_memory_tree(m),
+        "f": dir_map(m),
+        "b": dir_map(m / "briefs"),
+        "r": dir_map(wg / "reports"),
+        "nr": dir_map(tr / "notes/reports"),
+    }
+
+
+def make_briefs_hook(calls: list[tuple[str, ...]], prob: str | None = None) -> Any:
+    def _fn(_m: Path, _c: Path, _cr: Path, paths: Any, before: Any = None) -> BriefWriteReport:
+        del before
+        calls.append(tuple(sorted(paths)))
+        return BriefWriteReport(
+            1, 0, 0, 1, 0.01, written_paths=("briefs/src/app.py.md",), problem=prob
+        )
+
+    return _fn
+
+
+def make_leaf_cfg(
+    c: WorktreeContract, cp: Path, coord: Path, out: Path, **kw: Any
+) -> PipelineConfig:
+    assert c.memory_worktree is not None
+    return PipelineConfig(
+        c.contract_path,
+        c.code_worktree,
+        c.memory_worktree,
+        out,
+        cp,
+        PipelineARSettings("demo-repo", coord),
+        **kw,
+    )
+
+
+def build_tx_world(root: Path) -> TxWorld:
+    config, _ref, ct, td = build_leaf_world(root)
+    assert ct.memory_worktree is not None and ct.memory_repo_path is not None
+    coord, mr, mw = config.coordination_root, ct.memory_repo_path, ct.memory_worktree
+    write_text(td / "task.md", "# Task\n")
+    app_sc = dict(schema="ar-onboarding-file/v1", path="src/app.py", references={}, realizes=[])
+    seeds = {
+        ".gitignore": "briefs/\nonboarding/**/overview.index.json\n",
+        "onboarding/overview.md": "# Root\n",
+        "onboarding/src/app.py.md": "# app.py\n\n## Role\n\nRuns app.\n",
+        "onboarding/src/app.py.json": canonical_text(app_sc),
+        "onboarding/src/other.py.md": "# other.py\n\n## Role\n\nUntouched.\n",
+    }
+    for rel, text in seeds.items():
+        write_text(mr / rel, text)
+    git_cmd(mr, "add", "-A")
+    git_cmd(mr, "commit", "-qm", f"seed base\n\nCode-Commit: {ct.code_base_commit}")
+    base = git_cmd(mr, "rev-parse", "HEAD")
+    git_cmd(mr, "update-ref", "refs/remotes/origin/main", base)
+    git_cmd(mw, "reset", "--hard", "-q", base)
+    git_cmd(mw, "clean", "-fd", "-q")
+    ct = replace(ct, memory_base_commit=base)
+    write_contract(ct.contract_path, ct)
+    write_text(
+        ct.code_worktree / "src/app.py",
+        "def run():\n    return 2\n\n\ndef extra():\n    return 'ok'\n",
+    )
+    (ct.worktree_group / "reports").mkdir(parents=True, exist_ok=True)
+    (td / "notes/reports").mkdir(parents=True, exist_ok=True)
+    cfg = make_leaf_cfg(ct, config.config_path, coord, root / "out")
+    sp = root / "tx-scratches"
+    tcfg = wt_mod.TransactionConfig(mw, ct.code_worktree, coord, contract=ct, scratch_parent=sp)
+    return TxWorld(root, ct, cfg, coord, sp, tcfg)
+
+
+class SingleBatchBackend(ScriptedBackend):
+    def __init__(self, responses: list[dict[str, Any]], on_call: Any = None) -> None:
+        super().__init__(responses)
+        self._on_call = on_call
+
+    @property
+    def max_items_per_batch(self) -> int:
+        return 1
+
+    def complete_json(self, request: Any) -> Any:
+        if self._on_call is not None:
+            self._on_call(len(self.calls))
+        return super().complete_json(request)
+
+
+_BRIDGE_ALIASES = {
+    "cite": "citation_fix",
+    "wh": "write_handoff",
+    "mqc": "memory_quality_check",
+    "coh": "curator_coherence",
+    "kic": "knowledge_integrity_check",
+}
+
+
+def kic_ok(rows: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    v = list(rows or ())
+    return dict(ok=True, state="reported", refusalCount=0, reportCount=len(v), violations=v)
+
+
+def coh_seq(cand: Path, dig: str = "dig-1") -> list[dict[str, Any]]:
+    prep = {
+        "ok": True,
+        "state": "prepared",
+        "preparedBindingDigest": dig,
+        "candidatesPath": cand.as_posix(),
+        "candidateCount": 0,
+    }
+    return [
+        prep,
+        {"ok": True, "state": "published"},
+        {"ok": True, "state": "valid", "closeoutReady": True},
+    ]
+
+
+@contextmanager
+def patch_bridge(**routes: Any) -> Generator[None]:
+    ri = routes.pop("route_index", True)
+    with ExitStack() as st:
+        if ri:
+            st.enter_context(
+                patch.object(InProcessARBridge, "route_index_refresh", return_value={"ok": True})
+            )
+        for k, val in routes.items():
+            if val is None:
+                continue
+            kw: dict[str, Any] = (
+                {"new": val}
+                if callable(val)
+                else ({"side_effect": val} if isinstance(val, list) else {"return_value": val})
+            )
+            st.enter_context(patch.object(InProcessARBridge, _BRIDGE_ALIASES.get(k, k), **kw))
+        yield
+
+
+def entities_doc(ev: str) -> str:
+    return (
+        "# Entities\n\n## Entity Inventory\n\n| Entity | Summary |\n| --- | --- |\n| E1 | Demo |\n\n"
+        "## Entity Fingerprints\n\n| Entity | Algorithm | Fingerprint | Evidence Paths |\n"
+        f"| --- | --- | --- | --- |\n| `E1` | `git-blob-set-v1` | `sha256:aaa` | `{ev}` |\n"
+    )
+
+
+def make_r1_fake_stages_body(leaf_id: str, app_md: str) -> Any:
+    def _fbody(senv: Any) -> tuple[Any, Any, Any, Any]:
+        write_text(senv.cfg.memory_root / app_md, "# r1 edit\n")
+        for k in ("stage1_cards", "stage2_knowledge", "stage3_publish"):
+            senv.phases[k] = {}
+        ns = SimpleNamespace
+        s0 = ns(
+            leaf_id=leaf_id,
+            r80_7_relocated_cards=[],
+            task_doc_rel_str="t.json",
+            base_commit="abc",
+            bundle={},
+            pass1_citation_fix={},
+            file_diffs={},
+            changed_files=[],
+            verified_test_nodeids={},
+        )
+        s1 = ns(edited_cards=[app_md], created_cards=[], post_stage1_bundle={})
+        s2 = ns(
+            invariant_outcomes={},
+            family_outcomes={},
+            stored_base_by_id={},
+            same_file_entry_ids=set(),
+        )
+        s3 = ns(
+            writer_repair_rounds=0,
+            mqc_repair_rounds=0,
+            coherence_candidates=0,
+            coherence_judgments=0,
+        )
+        return s0, s1, s2, s3
+
+    return _fbody
+
+
+def make_route_index_world(root: Path) -> tuple[Path, Path, wt_mod.TransactionConfig, Any]:
+    code, mem = root / "code", root / "memory"
+    init_git_files(code, {"README.md": "# test\n"})
+    init_git_files(
+        mem,
+        {
+            "onboarding/overview.md": "# Root\n",
+            ".gitignore": "onboarding/**/overview.index.json\n",
+        },
+    )
+    ss = StorageSettings()
+
+    def _ri(m: Path, fn: Any = mq_controller.build_route_indexes) -> Any:
+        return fn(
+            code_root=code, onboarding_root=m / "onboarding", repository="fixture", storage=ss
+        )
+
+    return code, mem, wt_mod.TransactionConfig(mem, code, root / "coord"), _ri
+
+
+def _make_probe_copy_hook(mem: Path, sc: str, orig: Any) -> Any:
+    def _cp(src: Path, dst: Path) -> None:
+        if dst.name == "001.md" and sc == "second_write":
+            raise OSError("disk full")
+        if dst.name == "000.md":
+            if sc == "sigterm":
+                curation_lease._SIGTERM_STATE.handle(15, None)
+            elif sc == "external":
+                write_text(mem / "001.md", "external")
+            elif sc == "same_file":
+                write_text(dst, "external")
+        orig(src, dst)
+
+    return _cp
+
+
+def run_tx_probe(
+    root: Path, mem: Path, n: int, sc: str
+) -> tuple[str, int, str, str, list[str], int, int]:
+    for i in range(n):
+        write_text(mem / f"{i:03}.md", "base")
+    calls: list[str] = []
+
+    def _fin() -> dict[str, Any]:
+        calls.append("mqc")
+        return {"ok": False, "blockingCount": 1} if sc == "mqc" else {"ok": True}
+
+    copy_hook = _make_probe_copy_hook(mem, sc, wt_mod._atomic_copy_file)
+    out, cfg = "completed", wt_mod.TransactionConfig(mem, root / "code", root / "coord")
+    try:
+        with (
+            wt_mod.MemoryTransaction(cfg) as tx,
+            curation_lease.sigterm_guard(),
+            patch.object(wt_mod, "_atomic_copy_file", copy_hook),
+        ):
+            for i in range(n):
+                write_text(tx.active_memory_root / f"{i:03}.md", "candidate")
+            wt_mod.Publisher().promote_and_finalize(tx, refresh_briefs=False, run_live_mqc=_fin)
+    except (OSError, HarnessAbort, curation_lease.TerminationRequested) as err:
+        out = type(err).__name__
+    prom = sum(p.read_text(encoding="utf-8") == "candidate" for p in mem.glob("*.md"))
+    left = len(list((root / "coord/temp/curation-tx").iterdir()))
+    tmps = len(list(mem.glob("*.tx-tmp")))
+    return (
+        out,
+        prom,
+        (mem / "000.md").read_text(encoding="utf-8"),
+        (mem / "001.md").read_text(encoding="utf-8"),
+        calls,
+        left,
+        tmps,
+    )

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
+from typing import Literal, cast
 
 from agents_remember.application.curation_pipeline.backends.host_seat import (
     HostSeatBackend,
@@ -24,6 +25,7 @@ from agents_remember.application.curation_pipeline.backends.preflight import (
 )
 from agents_remember.application.curation_pipeline.backends.protocol import CurationModelBackend
 from agents_remember.errors import CurationBackendError
+from agents_remember.kernel._agentic_settings_core import STRUCTURED_OUTPUT_MODES
 from agents_remember.kernel.agentic_settings import AgenticSettings, CuratorProfileSettings
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.models.curation_pipeline import (
@@ -117,7 +119,7 @@ def _host_seat_profile(name: str, profile: CuratorProfileSettings) -> HostSeatPr
         model=profile.model,
         effort=profile.effort,
         reuse_session=profile.reuse_session,
-        max_tokens=profile.max_tokens,
+        max_tokens=profile.effective_max_tokens,
         harness_overhead_tokens=profile.harness_overhead_tokens,
         max_items_per_batch=profile.max_items_per_batch,
         max_message_chars=profile.max_message_chars,
@@ -142,13 +144,21 @@ def _openai_profile(name: str, profile: CuratorProfileSettings) -> OpenAICompatP
         )
     assert profile.base_url is not None and profile.model is not None
     assert profile.max_context is not None
+    if profile.structured_output not in STRUCTURED_OUTPUT_MODES:
+        allowed = ", ".join(STRUCTURED_OUTPUT_MODES)
+        raise CurationBackendError(
+            f"orchestration.curatorPipeline.profiles.{name}.structuredOutput must be one of: "
+            f"{allowed}; got {profile.structured_output!r}"
+        )
+    mode = cast(Literal["json_schema", "json_object", "none"], profile.structured_output)
     return OpenAICompatProfileConfig(
         base_url=profile.base_url,
         model=profile.model,
         max_context=profile.max_context,
-        max_tokens=profile.max_tokens,
+        max_tokens=profile.effective_max_tokens,
         max_items_per_batch=profile.max_items_per_batch,
         api_key_env=profile.api_key_env,
         extra_body=dict(profile.extra_body),
+        structured_output=mode,
         timeout_seconds=profile.timeout_seconds,
     )

@@ -8,10 +8,6 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from agents_remember.application.curation_pipeline import (
-    stage2_knowledge,
-    stage3_publish,
-)
 from agents_remember.application.curation_pipeline.alignments import (
     sync_attached_invariant_covers,
 )
@@ -34,17 +30,19 @@ from agents_remember.application.curation_pipeline.config import (
     HarnessAbort,
     StopReason,
 )
-from agents_remember.application.curation_pipeline.stage1_cards import (
+from agents_remember.application.curation_pipeline.stage1.cards import (
     Stage1Result,
 )
-from agents_remember.application.curation_pipeline.stage2_knowledge import (
+from agents_remember.application.curation_pipeline.stage2 import knowledge as stage2_knowledge
+from agents_remember.application.curation_pipeline.stage2.knowledge import (
     Stage2Result,
 )
-from agents_remember.application.curation_pipeline.stage2_relations import (
+from agents_remember.application.curation_pipeline.stage2.relations import (
     Stage2BInputs,
     run_stage2b,
 )
-from agents_remember.application.curation_pipeline.stage3_publish import (
+from agents_remember.application.curation_pipeline.stage3 import publish as stage3_publish
+from agents_remember.application.curation_pipeline.stage3.publish import (
     Stage3Inputs,
     run_stage3,
 )

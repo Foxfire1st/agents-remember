@@ -5,10 +5,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from agents_remember.application.curation_pipeline import (
-    stage2_knowledge,
-    stage2_relations,
-)
 from agents_remember.application.curation_pipeline.assembler import (
     HandoffDraft,
     ProvenanceLedger,
@@ -23,13 +19,15 @@ from agents_remember.application.curation_pipeline.prompts import (
     StagePromptContext,
     build_stage2a_knowledge_prompt,
 )
-from agents_remember.application.curation_pipeline.stage2_knowledge import (
+from agents_remember.application.curation_pipeline.stage2 import knowledge as stage2_knowledge
+from agents_remember.application.curation_pipeline.stage2 import relations as stage2_relations
+from agents_remember.application.curation_pipeline.stage2.knowledge import (
     Stage2Inputs,
     Stage2Result,
     load_same_file_live_invariants,
     run_stage2,
 )
-from agents_remember.application.curation_pipeline.stage2_relations import (
+from agents_remember.application.curation_pipeline.stage2.relations import (
     Stage2BInputs,
     run_stage2b,
 )

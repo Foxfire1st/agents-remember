@@ -6,7 +6,16 @@ records. Nothing in this package imports a service or a backend; profile configu
 shared validation helpers from the settings kernel.
 """
 
-from agents_remember.models.curation_pipeline.calls import LLMCallRequest, LLMCallResult
+from agents_remember.models.curation_pipeline.calls import (
+    LLMCallRequest,
+    LLMCallResult,
+    Stage3CoherenceJudgmentModel,
+    Stage3CoherenceResponseModel,
+    Stage3RepairPatchResponseModel,
+    StageItemsResponseModel,
+    response_schema_for_model,
+    stage_response_schema,
+)
 from agents_remember.models.curation_pipeline.contracts import (
     CoherencePublicationOutcome,
     RepairAction,
@@ -22,11 +31,15 @@ from agents_remember.models.curation_pipeline.profiles import (
     DEFAULT_MAX_ITEMS_PER_BATCH_HOST_SEAT,
     DEFAULT_MAX_ITEMS_PER_BATCH_OPENAI,
     DEFAULT_MAX_TOKENS,
+    DEFAULT_SMALL_CONTEXT_MAX_TOKENS,
+    DEFAULT_STRUCTURED_OUTPUT,
     DEFAULT_TIMEOUT_SECONDS,
     CuratorPipelineProfile,
     CuratorPipelineSettings,
     HostSeatProfileConfig,
     OpenAICompatProfileConfig,
+    StructuredOutputMode,
+    default_max_tokens_for_context,
 )
 from agents_remember.models.curation_pipeline.records import (
     DeterministicAlignmentRecord,
@@ -40,6 +53,8 @@ __all__ = [
     "DEFAULT_MAX_ITEMS_PER_BATCH_HOST_SEAT",
     "DEFAULT_MAX_ITEMS_PER_BATCH_OPENAI",
     "DEFAULT_MAX_TOKENS",
+    "DEFAULT_SMALL_CONTEXT_MAX_TOKENS",
+    "DEFAULT_STRUCTURED_OUTPUT",
     "DEFAULT_TIMEOUT_SECONDS",
     "BackendKind",
     "CoherencePublicationOutcome",
@@ -55,9 +70,17 @@ __all__ = [
     "QuoteDowngradeRecord",
     "RepairAction",
     "RepairDirective",
+    "Stage3CoherenceJudgmentModel",
+    "Stage3CoherenceResponseModel",
+    "Stage3RepairPatchResponseModel",
+    "StageItemsResponseModel",
     "StopReason",
     "StructuredCitation",
+    "StructuredOutputMode",
     "ValidationProblem",
     "ValidationSection",
     "WriteManifest",
+    "default_max_tokens_for_context",
+    "response_schema_for_model",
+    "stage_response_schema",
 ]

@@ -711,29 +711,22 @@ def _attach_curator_checklist(
         and scope.contract.memory_mode == "external"
         and scope.contract.kind == "leaf"
     ):
-        changed_paths = sorted(
-            {*prepared.census.scope.working_paths, *prepared.census.scope.committed_paths}
-        )
-        current_working_paths = _current_working_code_paths(
-            scope, prepared.census.scope.working_paths
-        )
         try:
             coherence = require_current_curator_coherence(scope.contract)
         except CuratorCoherenceError:
             pass
         else:
             knowledge_review = curator_knowledge_review_summaries(coherence)
-        gate_findings, gate_report_only = _onboarding_refresh_gate(
+        cs = prepared.census.scope
+        gate_repair, gate_report = evaluate_leaf_onboarding_gate(
             scope,
-            _OnboardingGateInputs(
-                traced_paths=_gate_changed_paths(prepared.worklist, changed_paths),
-                working_paths=current_working_paths,
-                worklist=prepared.worklist,
-            ),
+            (cs.working_paths, cs.committed_paths),
+            prepared.worklist,
+            prepared.gate,
             response,
         )
-        repair_findings.extend(_with_gate(gate_findings, prepared.gate))
-        report_only.extend(_needed_rows_dropped(gate_report_only, prepared.worklist, response))
+        repair_findings.extend(gate_repair)
+        report_only.extend(gate_report)
         # MIK-R178 rule 4: an entity row citing a path the code candidate lacks is actionable.
         repair_findings.extend(
             entity_evidence_findings_for_candidate(
@@ -773,6 +766,27 @@ def _attach_curator_checklist(
         candidate_inputs=candidate_inputs,
         missing_onboarding=missing_onboarding,
         stale_route_indexes=route_indexes.stale_indexes,
+    )
+
+
+def evaluate_leaf_onboarding_gate(
+    scope: MemoryScope,
+    census_paths: tuple[tuple[str, ...], tuple[str, ...]],
+    worklist: tuple[dict[str, Any], str | None] | None,
+    gate: GateResult | None,
+    response: dict[str, object],
+) -> tuple[list[Any], list[Any]]:
+    """Run the onboarding refresh trace gate and deduplicate findings with the knowledge gate."""
+    working_paths, committed_paths = census_paths
+    changed = sorted({*working_paths, *committed_paths})
+    inputs = _OnboardingGateInputs(
+        _gate_changed_paths(worklist, changed),
+        _current_working_code_paths(scope, working_paths),
+        worklist,
+    )
+    gate_findings, gate_report_only = _onboarding_refresh_gate(scope, inputs, response)
+    return _with_gate(gate_findings, gate), _needed_rows_dropped(
+        gate_report_only, worklist, response
     )
 
 

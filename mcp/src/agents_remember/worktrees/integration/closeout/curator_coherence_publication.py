@@ -6,7 +6,7 @@ import hashlib
 import os
 import re
 import shutil
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
@@ -399,12 +399,17 @@ def _resolve_judgments_input(
 
 
 def publish_curator_coherence(
-    contract: WorktreeContract, request: CuratorCoherenceRequest
+    contract: WorktreeContract,
+    request: CuratorCoherenceRequest,
+    *,
+    expected_evidence_digests: Mapping[str, str] | None = None,
 ) -> CoherencePublicationResult:
     """Validate a candidate coherence generation before swapping the live pointer."""
     ext: list[str] = []
     try:
-        return _publish_with_manifest(contract, request, ext)
+        return _publish_with_manifest(
+            contract, request, ext, expected_evidence_digests=expected_evidence_digests
+        )
     except CuratorCoherenceError as exc:
         prob = ValidationProblem(code=exc.status, where_section="coherence", message=exc.detail)
         return CoherencePublicationResult(
@@ -420,9 +425,19 @@ def _publish(contract: WorktreeContract, request: CuratorCoherenceRequest) -> di
     return res.payload
 
 
-def _publish_with_manifest(
-    contract: WorktreeContract, request: CuratorCoherenceRequest, ext: list[str]
-) -> CoherencePublicationResult:
+def _prepare_publish_inputs(
+    contract: WorktreeContract,
+    request: CuratorCoherenceRequest,
+    ext: list[str],
+    expected_evidence_digests: Mapping[str, str] | None,
+) -> tuple[
+    CuratorCoherenceObservation,
+    CuratorCoherenceRequest,
+    str | None,
+    list[CuratorCoherenceRecordedJudgment],
+    DeclaredCaller,
+    list[ReviewAssessment],
+]:
     obs = observe_curator_coherence_source(contract)
     request = resolve_prepared_publish_request(contract, request, obs)
     request, file_sha = _resolve_judgments_input(request)
@@ -430,9 +445,27 @@ def _publish_with_manifest(
     require_live_prepared_binding_digest(request, obs)
     # Check payload bounds before retaining any assessment or judgment evidence.
     _require_payload_bounds(list(request.judgments), list(request.review_assessments))
-    judgments = exact_curator_judgments(contract, obs.source_candidates, request.judgments)
+    judgments = exact_curator_judgments(
+        contract,
+        obs.source_candidates,
+        request.judgments,
+        expected_evidence_digests=expected_evidence_digests,
+    )
     caller = _authorized_publisher(contract, obs, request)
     assessments = _exact_review_assessments(contract, request, obs, caller=caller, written=ext)
+    return obs, request, file_sha, judgments, caller, assessments
+
+
+def _publish_with_manifest(
+    contract: WorktreeContract,
+    request: CuratorCoherenceRequest,
+    ext: list[str],
+    *,
+    expected_evidence_digests: Mapping[str, str] | None = None,
+) -> CoherencePublicationResult:
+    obs, request, file_sha, judgments, caller, assessments = _prepare_publish_inputs(
+        contract, request, ext, expected_evidence_digests
+    )
     fp = _publication_fingerprint(request, obs, judgments, assessments)
     pred = current_curator_coherence_predecessor(contract)
     if (replay := _idempotent_replay(contract, fp)) is not None:

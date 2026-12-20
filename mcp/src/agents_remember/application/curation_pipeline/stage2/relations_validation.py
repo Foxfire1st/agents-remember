@@ -21,8 +21,8 @@ from agents_remember.models.knowledge_files.history import (
     PlannedRef,
 )
 
-from .alignments import HANDOFF_RECORD_KEYS, HANDOFF_ROW_KEYS, validate_history_because
-from .prompts import (
+from ..alignments import HANDOFF_RECORD_KEYS, HANDOFF_ROW_KEYS, validate_history_because
+from ..prompts import (
     LEAF_FAMILY_DISPOSITIONS,
     STANDS_ON_LINK_SHAPES_NOTE,
     compact_json,

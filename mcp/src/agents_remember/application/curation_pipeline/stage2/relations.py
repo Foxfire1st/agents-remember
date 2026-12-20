@@ -11,9 +11,9 @@ from typing import Any
 from agents_remember.application.knowledge_writer.handoff import read_locator
 from agents_remember.application.knowledge_writer.stands_on_patch import parse_patch_target
 
-from .alignments import sanitize_dependent_record, sanitize_record_for_store
-from .assembler import CallOrigin, EmittedBatch, HandoffDraft, ProvenanceLedger, register_emitted
-from .batching import (
+from ..alignments import sanitize_dependent_record, sanitize_record_for_store
+from ..assembler import CallOrigin, EmittedBatch, HandoffDraft, ProvenanceLedger, register_emitted
+from ..batching import (
     OUTPUT_TOKENS_DEPENDENT,
     OUTPUT_TOKENS_FAMILY,
     OUTPUT_TOKENS_GENERIC,
@@ -21,10 +21,10 @@ from .batching import (
     BatchModelClient,
     execute_batched_items,
 )
-from .config import HarnessAbort, PipelineConfig, StopReason
-from .prompts import StagePromptContext, build_stage2b_prompt
-from .stage0_prep import Stage0State
-from .stage2_relations_validation import (
+from ..config import HarnessAbort, PipelineConfig, StopReason, merge_strip_roots
+from ..prompts import StagePromptContext, build_stage2b_prompt
+from ..stage0.prep import Stage0State
+from .relations_validation import (
     _can_skip_deferred_unedited,
     _canonical_family_subject,
     _canonical_generic_subject,
@@ -75,7 +75,7 @@ class Stage2BInputs:
 
     @property
     def strip_roots(self) -> tuple[str, ...]:
-        return (str(self.cfg.code_root), str(self.cfg.memory_root), str(self.cfg.out_dir))
+        return merge_strip_roots(self.client, self.cfg)
 
 
 def run_stage2b(ctx: Stage2BInputs) -> None:

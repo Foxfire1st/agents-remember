@@ -5,26 +5,26 @@ from __future__ import annotations
 import copy
 from typing import Any
 
-from .alignments import (
+from ..alignments import (
     align_kb_revision_kept_rows,
     align_unreanchored_moved_rows,
     cleanup_superseded_same_file_hunks,
 )
-from .assembler import (
+from ..assembler import (
     CallOrigin,
     apply_repair_patch_guarded,
     write_strict_handoff,
 )
-from .config import HarnessAbort, StopReason
-from .prompts import build_stage3_repair_prompt
-from .stage3_coherence import (
+from ..config import HarnessAbort, StopReason
+from ..prompts import build_stage3_repair_prompt
+from .coherence import (
     _CoherenceEnv,
     _judge_one_coherence_batch,
     _run_coherence,
     _tuple_key,
     _validate_coherence_evidence_ref,
 )
-from .stage3_mqc import (
+from .mqc import (
     _check_patch_because_errors,
     _check_patch_history_rows,
     _check_patch_record_keys,
@@ -36,7 +36,7 @@ from .stage3_mqc import (
     _select_affected_committed,
     _stage_and_commit_mqc_patch,
 )
-from .stage3_rejudge import (
+from .rejudge import (
     Stage3Inputs,
     Stage3Result,
     _execute_rejudgments,

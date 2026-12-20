@@ -3,17 +3,12 @@
 from __future__ import annotations
 
 import json
+import tempfile
+import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
-from agents_remember.application.curation_pipeline import (
-    stage0_prep,
-    stage1_cards,
-    stage2_knowledge,
-    stage2_relations,
-    stage3_publish,
-)
 from agents_remember.application.curation_pipeline.alignments import (
     validate_history_because,
 )
@@ -46,16 +41,25 @@ from agents_remember.application.curation_pipeline.prompts import (
     build_stage3_coherence_prompt,
     build_stage3_repair_prompt,
 )
-from agents_remember.application.curation_pipeline.stage1_cards import (
+from agents_remember.application.curation_pipeline.stage0 import prep as stage0_prep
+from agents_remember.application.curation_pipeline.stage1 import cards as stage1_cards
+from agents_remember.application.curation_pipeline.stage1.cards import (
     Stage1Result,
 )
-from agents_remember.application.curation_pipeline.stage2_knowledge import (
+from agents_remember.application.curation_pipeline.stage2 import knowledge as stage2_knowledge
+from agents_remember.application.curation_pipeline.stage2 import relations as stage2_relations
+from agents_remember.application.curation_pipeline.stage2.knowledge import (
     Stage2Result,
 )
-from agents_remember.application.curation_pipeline.stage3_publish import (
+from agents_remember.application.curation_pipeline.stage3 import coherence as stage3_coherence
+from agents_remember.application.curation_pipeline.stage3 import mqc as stage3_mqc
+from agents_remember.application.curation_pipeline.stage3 import publish as stage3_publish
+from agents_remember.application.curation_pipeline.stage3 import rejudge as stage3_rejudge
+from agents_remember.application.curation_pipeline.stage3.publish import (
     Stage3Inputs,
     run_stage3,
 )
+from agents_remember.models.curation_pipeline import LLMCallResult
 from agents_remember.models.knowledge_files.shapes import (
     RequirementReference,
 )
@@ -715,8 +719,9 @@ def test_mqc_dedup_by_gate_ids_and_dual_bound_batching_330_findings(
         {
             "check": "knowledge-gate",
             "code": "knowledge-item-open",
+            "itemId": iid,
             "path": "knowledge/history/261125-DEP-L15.json",
-            "reason": f"unexplained_hunk item {i} (item {iid}) is open: missing onboarding row.",
+            "reason": f"unexplained_hunk item {i} is open: missing onboarding row.",
         }
         for i, iid in enumerate(item_ids)
     ]
@@ -764,124 +769,369 @@ def test_mqc_dedup_by_gate_ids_and_dual_bound_batching_330_findings(
     assert sum(len(b) for b in batches) == 330
 
 
-def test_coherence_validates_evidence_ref_with_ar_resolver(tmp_path: Path) -> None:
-    """Strictly re-ask-only coherence validation via AR resolve_curator_evidence_ref (hint only, no substitution)."""
-    cfg = _make_cfg(tmp_path)
-    ob_file = cfg.memory_root / "onboarding" / "dashboard" / "scripts" / "overview.md"
-    ob_file.parent.mkdir(parents=True, exist_ok=True)
-    ob_file.write_text("# Scripts overview\n", encoding="utf-8")
-    contract = SimpleNamespace(
-        code_worktree=cfg.code_root,
-        memory_worktree=cfg.memory_root,
-        task_root=tmp_path / "task",
-    )
+class Stage3CoherenceAndMqcHalvingTests(unittest.TestCase):
+    """Subtest-packed proofs for coherence validation, recursive halving, logged IDs, and typed problems."""
 
-    # 1. Missing onboarding/ prefix fails AR resolver with suggestion hint (NO substitution).
-    err_hint = stage3_publish._validate_coherence_evidence_ref(
-        contract, "memory:dashboard/scripts/overview.md"
-    )
-    assert err_hint is not None
-    assert "existing scoped file" in err_hint
-    assert "did you mean memory:onboarding/dashboard/scripts/overview.md?" in err_hint
+    def test_coherence_evidence_halving_mqc_halving_and_typed_problems(self) -> None:
+        with (
+            self.subTest("coherence_evidence_ref_validation_and_reask"),
+            tempfile.TemporaryDirectory() as raw,
+        ):
+            self._assert_coherence_evidence_ref_validation(Path(raw))
 
-    # 2. Valid explicit memory:onboarding/<rel> passes AR resolver.
-    assert (
-        stage3_publish._validate_coherence_evidence_ref(
-            contract, "memory:onboarding/dashboard/scripts/overview.md"
+        with (
+            self.subTest("coherence_two_candidate_exhaustion_halves_in_order_without_duplicates"),
+            tempfile.TemporaryDirectory() as raw,
+        ):
+            self._assert_coherence_halving(Path(raw))
+
+        with (
+            self.subTest("mqc_multi_finding_exhaustion_halves_without_duplicate_writes"),
+            tempfile.TemporaryDirectory() as raw,
+        ):
+            self._assert_mqc_repair_halving(Path(raw))
+
+        with (
+            self.subTest("stage3_context_logged_ids_and_strip_roots"),
+            tempfile.TemporaryDirectory() as raw,
+        ):
+            self._assert_logged_ids_and_strip_roots(Path(raw))
+
+        with self.subTest("extract_reply_problems_preserves_typed_validation_problems"):
+            self._assert_typed_validation_problems()
+
+    def _assert_coherence_evidence_ref_validation(self, tmp_path: Path) -> None:
+        cfg = _make_cfg(tmp_path)
+        ob_file = cfg.memory_root / "onboarding" / "dashboard" / "scripts" / "overview.md"
+        ob_file.parent.mkdir(parents=True, exist_ok=True)
+        ob_file.write_text("# Scripts overview\n", encoding="utf-8")
+        contract = SimpleNamespace(
+            code_worktree=cfg.code_root,
+            memory_worktree=cfg.memory_root,
+            task_root=tmp_path / "task",
         )
-        is None
-    )
+        # 1. Missing onboarding/ prefix fails AR resolver with suggestion hint (NO substitution).
+        err_hint = stage3_publish._validate_coherence_evidence_ref(
+            contract, "memory:dashboard/scripts/overview.md"
+        )
+        assert err_hint is not None
+        self.assertIn("existing scoped file", err_hint)
+        self.assertIn("did you mean memory:onboarding/dashboard/scripts/overview.md?", err_hint)
+        # 2. Valid explicit memory:onboarding/<rel> passes AR resolver.
+        self.assertIsNone(
+            stage3_publish._validate_coherence_evidence_ref(
+                contract, "memory:onboarding/dashboard/scripts/overview.md"
+            )
+        )
+        # 3. Truly nonexistent ref fails with NO suggestion hint.
+        err_no_hint = stage3_publish._validate_coherence_evidence_ref(
+            contract, "memory:does/not/exist.md"
+        )
+        assert err_no_hint is not None
+        self.assertNotIn("did you mean", err_no_hint)
+        self._assert_coherence_evidence_ref_reask(tmp_path, cfg, contract)
 
-    # 3. Truly nonexistent ref fails with NO suggestion hint.
-    err_no_hint = stage3_publish._validate_coherence_evidence_ref(
-        contract, "memory:does/not/exist.md"
-    )
-    assert err_no_hint is not None
-    assert "did you mean" not in err_no_hint
+    def _assert_coherence_evidence_ref_reask(
+        self, tmp_path: Path, cfg: PipelineConfig, contract: Any
+    ) -> None:
+        cand = {
+            "sourceFile": "dashboard/scripts/build.ts",
+            "onboardingFile": "dashboard/scripts/overview.md",
+            "classification": "source_changed",
+        }
+        replies: list[LLMCallResult | dict[str, Any]] = [
+            {
+                "judgments": [
+                    {
+                        **cand,
+                        "disposition": "reconciled",
+                        "rationale": "Overview stays current.",
+                        "evidenceRef": ref,
+                    }
+                ]
+            }
+            for ref in (
+                "memory:dashboard/scripts/overview.md",
+                "memory:onboarding/dashboard/scripts/overview.md",
+            )
+        ]
+        backend = _ScriptedBackend(replies=replies)
+        coh_client = BatchModelClient(backend=backend, system_prompt="sys")
+        ctx = stage3_publish._Stage3Context(
+            cfg=cfg,
+            stage0=_make_stage0(),
+            stage1=Stage1Result(),
+            stage2=Stage2Result(),
+            bridge=cast(Any, SimpleNamespace(contract=contract)),
+            client=coh_client,
+            draft=HandoffDraft(),
+            provenance=ProvenanceLedger(),
+            result=stage3_publish.Stage3Result(handoff_path=tmp_path / "handoff.json"),
+        )
+        valid: dict[tuple[str, str, str], dict[str, Any]] = {}
+        stage3_publish._judge_one_coherence_batch(
+            ctx,
+            stage3_publish._CoherenceEnv(changed_mem=[], summaries={}),
+            "batch1_of_1",
+            [cand],
+            valid,
+        )
+        self.assertEqual(len(coh_client.calls), 2)
+        self.assertEqual(coh_client.calls[1].phase, "stage3_coherence_repair")
+        reask_prompt = backend.requests[1].user_prompt
+        self.assertIn("memory:onboarding/dashboard/scripts/overview.md", reask_prompt)
+        self.assertIn("did you mean memory:onboarding/dashboard/scripts/overview.md?", reask_prompt)
+        self.assertEqual(
+            valid[stage3_publish._tuple_key(cand)]["evidenceRef"],
+            "memory:onboarding/dashboard/scripts/overview.md",
+        )
+        self.assertFalse(ctx.provenance.deterministic_alignments)
+        prompt_text = build_stage3_coherence_prompt([cand], changed_memory_files=[], summaries={})
+        self.assertIn("memory:onboarding/<onboardingFile>", prompt_text)
 
-    # 4. _judge_one_coherence_batch rejects bad ref, re-asks with verbatim error + hint, accepts fix.
-    cand = {
-        "sourceFile": "dashboard/scripts/build.ts",
-        "onboardingFile": "dashboard/scripts/overview.md",
-        "classification": "source_changed",
-    }
-    prompts_seen: list[str] = []
-
-    class _CoherenceClient:
-        def __init__(self) -> None:
-            self._replies = [
+    def _assert_coherence_halving(self, tmp_path: Path) -> None:
+        cfg = _make_cfg(tmp_path)
+        (cfg.code_root / "src").mkdir(parents=True, exist_ok=True)
+        (cfg.code_root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+        (cfg.code_root / "src" / "b.py").write_text("b = 2\n", encoding="utf-8")
+        cand_a = {
+            "sourceFile": "src/a.py",
+            "onboardingFile": "src/a.py.md",
+            "classification": "source_changed",
+        }
+        cand_b = {
+            "sourceFile": "src/b.py",
+            "onboardingFile": "src/b.py.md",
+            "classification": "source_changed",
+        }
+        exhausted = LLMCallResult(
+            ok=False, error="reasoning_exhausted_tokens", finish_reason="length"
+        )
+        backend = _ScriptedBackend(
+            replies=[
+                exhausted,
                 {
                     "judgments": [
                         {
-                            **cand,
+                            **cand_a,
                             "disposition": "reconciled",
-                            "rationale": "Overview stays current.",
-                            "evidenceRef": "memory:dashboard/scripts/overview.md",
+                            "rationale": "A reconciled.",
+                            "evidenceRef": "code:src/a.py",
                         }
                     ]
                 },
                 {
                     "judgments": [
                         {
-                            **cand,
+                            **cand_b,
                             "disposition": "reconciled",
-                            "rationale": "Overview stays current.",
-                            "evidenceRef": "memory:onboarding/dashboard/scripts/overview.md",
+                            "rationale": "B reconciled.",
+                            "evidenceRef": "code:src/b.py",
                         }
                     ]
                 },
             ]
-            self.calls: list[CallRecord] = []
+        )
+        client = BatchModelClient(backend=backend, system_prompt="sys")
+        bridge = _StubBridge(memory_root=cfg.memory_root, code_root=cfg.code_root)
+        ctx = stage3_publish._Stage3Context(
+            cfg=cfg,
+            stage0=_make_stage0(),
+            stage1=Stage1Result(),
+            stage2=Stage2Result(),
+            bridge=cast(InProcessARBridge, bridge),
+            client=client,
+            draft=HandoffDraft(),
+            provenance=ProvenanceLedger(),
+            result=stage3_publish.Stage3Result(handoff_path=tmp_path / "handoff.json"),
+        )
+        judgments = stage3_coherence._judge_coherence_batches(
+            ctx, [cand_a, cand_b], stage3_coherence._CoherenceEnv(changed_mem=[], summaries={})
+        )
+        self.assertEqual(client.telemetry.batch_halvings, 1)
+        self.assertEqual([j["sourceFile"] for j in judgments], ["src/a.py", "src/b.py"])
+        self.assertEqual(
+            [r.slice_key for r in backend.requests],
+            [
+                "stage3_coherence:batch1_of_1",
+                "stage3_coherence:batch1_of_1_a",
+                "stage3_coherence:batch1_of_1_b",
+            ],
+        )
+        self.assertEqual(len(client.calls), 3)
+        self.assertEqual(
+            ctx.logged_ids,
+            {c.call_id for c in client.calls if getattr(c, "ok", True)},
+        )
+        self.assertEqual(len(ctx.logged_ids), 2)
 
-        def call_json(
-            self,
-            *,
-            phase: str,
-            slice_label: str,
-            user_prompt: str,
-            use_shared_prefix: bool = False,
-        ) -> CallRecord:
-            del use_shared_prefix
-            prompts_seen.append(user_prompt)
-            rec = CallRecord(
-                f"call-{len(self.calls) + 1:04d}",
-                phase,
-                slice_label,
-                f"sha-{len(self.calls) + 1}",
-                self._replies.pop(0),
-            )
-            self.calls.append(rec)
-            return rec
+    def _assert_mqc_repair_halving(self, tmp_path: Path) -> None:
+        cfg = _make_cfg(tmp_path)
+        exhausted = LLMCallResult(
+            ok=False, error="reasoning_exhausted_tokens", finish_reason="length"
+        )
+        backend = _ScriptedBackend(
+            replies=[
+                exhausted,
+                {
+                    "upsert_history": [
+                        {"subject": "INV-AAA111", "disposition": "no_impact", "reason": "r1"}
+                    ]
+                },
+                {
+                    "upsert_history": [
+                        {"subject": "INV-BBB222", "disposition": "no_impact", "reason": "r2"}
+                    ]
+                },
+            ]
+        )
+        client = BatchModelClient(backend=backend, system_prompt="sys")
+        bridge = _StubBridge(
+            memory_root=cfg.memory_root,
+            code_root=cfg.code_root,
+            write_replies=[{"ok": True, "state": "written"}, {"ok": True, "state": "written"}],
+        )
+        draft, prov = HandoffDraft(), ProvenanceLedger()
+        ctx = stage3_publish._Stage3Context(
+            cfg=cfg,
+            stage0=_make_stage0(),
+            stage1=Stage1Result(),
+            stage2=Stage2Result(),
+            bridge=cast(InProcessARBridge, bridge),
+            client=client,
+            draft=draft,
+            provenance=prov,
+            result=stage3_publish.Stage3Result(handoff_path=tmp_path / "handoff.json"),
+        )
+        mqc = {
+            "repairFindings": [
+                {
+                    "check": "knowledge",
+                    "code": "knowledge-item-open",
+                    "itemId": "item-1",
+                    "reason": "INV-AAA111 needs history row.",
+                },
+                {
+                    "check": "knowledge",
+                    "code": "knowledge-item-open",
+                    "itemId": "item-2",
+                    "reason": "INV-BBB222 needs history row.",
+                },
+            ]
+        }
+        refusals = stage3_mqc._run_one_mqc_repair_round(ctx, mqc, 1, [])
+        self.assertEqual(refusals, [])
+        self.assertEqual(client.telemetry.batch_halvings, 1)
+        write_calls = [c for c in bridge.calls if c[0] == "write_handoff"]
+        self.assertEqual(len(write_calls), 2)
+        self.assertEqual([h["subject"] for h in draft.history], ["INV-AAA111", "INV-BBB222"])
+        self.assertEqual(
+            [r.slice_key for r in backend.requests],
+            [
+                "stage3_mqc_repair:round_1",
+                "stage3_mqc_repair:round_1_a",
+                "stage3_mqc_repair:round_1_b",
+            ],
+        )
 
-    coh_client = _CoherenceClient()
-    ctx = stage3_publish._Stage3Context(
-        cfg=cfg,
-        stage0=_make_stage0(),
-        stage1=Stage1Result(),
-        stage2=Stage2Result(),
-        bridge=cast(Any, SimpleNamespace(contract=contract)),
-        client=cast(Any, coh_client),
-        draft=HandoffDraft(),
-        provenance=ProvenanceLedger(),
-        result=stage3_publish.Stage3Result(handoff_path=tmp_path / "handoff.json"),
-    )
-    valid: dict[tuple[str, str, str], dict[str, Any]] = {}
-    stage3_publish._judge_one_coherence_batch(
-        ctx,
-        stage3_publish._CoherenceEnv(changed_mem=[], summaries={}),
-        "batch1_of_1",
-        [cand],
-        valid,
-    )
-    assert len(coh_client.calls) == 2
-    assert coh_client.calls[1].phase == "stage3_coherence_repair"
-    assert "memory:onboarding/dashboard/scripts/overview.md" in prompts_seen[1]
-    assert "did you mean memory:onboarding/dashboard/scripts/overview.md?" in prompts_seen[1]
-    assert valid[stage3_publish._tuple_key(cand)]["evidenceRef"] == (
-        "memory:onboarding/dashboard/scripts/overview.md"
-    )
-    assert not ctx.provenance.deterministic_alignments
+    def _assert_logged_ids_and_strip_roots(self, tmp_path: Path) -> None:
+        cfg = _make_cfg(tmp_path)
+        client = BatchModelClient(
+            backend=_ScriptedBackend([]),
+            system_prompt="sys",
+            strip_roots=("/extra/root", str(cfg.code_root)),
+        )
+        client.calls.extend(
+            [
+                CallRecord("call-0001", "p", "s1", "sha1", {}, ok=False, error="overflow"),
+                CallRecord("call-0002", "p", "s2", "sha2", {}, ok=True),
+            ]
+        )
+        ctx = stage3_publish._Stage3Context(
+            cfg=cfg,
+            stage0=_make_stage0(),
+            stage1=Stage1Result(),
+            stage2=Stage2Result(),
+            bridge=cast(Any, object()),
+            client=client,
+            draft=HandoffDraft(),
+            provenance=ProvenanceLedger(),
+            result=stage3_publish.Stage3Result(handoff_path=tmp_path / "handoff.json"),
+            prior_logged_call_ids=frozenset({"call-0000"}),
+        )
+        self.assertEqual(ctx.logged_ids, {"call-0000", "call-0002"})
+        self.assertEqual(
+            ctx.strip_roots,
+            ("/extra/root", str(cfg.code_root), str(cfg.memory_root), str(cfg.out_dir)),
+        )
 
-    # 5. Prompt clarifies explicit memory:onboarding/<onboardingFile> namespace.
-    prompt_text = build_stage3_coherence_prompt([cand], changed_memory_files=[], summaries={})
-    assert "memory:onboarding/<onboardingFile>" in prompt_text
+    def _assert_typed_validation_problems(self) -> None:
+        typed_only = {
+            "validationProblems": [
+                {
+                    "code": "developer_raise_forbidden",
+                    "where_section": "history",
+                    "where_index": 2,
+                    "where_field": "disposition",
+                    "target_id": "INV-999999",
+                    "observed_kind": "str",
+                    "message": "opaque wording without subject token",
+                    "where": "history[2]",
+                }
+            ]
+        }
+        extracted_only = stage3_rejudge._extract_reply_problems(typed_only)
+        self.assertEqual(extracted_only, typed_only["validationProblems"])
+
+        combined = {
+            "validationProblems": [
+                {
+                    "code": "handoff-validation-problem",
+                    "where_section": "entries",
+                    "where_index": 1,
+                    "where_field": "target",
+                    "target_id": "ENT-1",
+                    "observed_kind": "dict",
+                    "message": "opaque wording",
+                },
+                {
+                    "code": "handoff-validation-problem",
+                    "where_section": "entries",
+                    "where_index": 2,
+                    "where_field": "target",
+                    "target_id": "ENT-2",
+                    "observed_kind": "str",
+                    "message": "opaque wording",
+                },
+                {
+                    "code": "R10",
+                    "where_section": "history",
+                    "where_field": "disposition",
+                    "target_id": "knowledge/history/L1.json",
+                    "message": "viol msg",
+                },
+            ],
+            "problems": [
+                {"where": "entries[1] (ENT-1)", "message": "opaque wording"},
+                {"where": "entries[1] (ENT-1)", "message": "opaque wording"},
+                {"where": "entries[2] (ENT-2)", "message": "opaque wording"},
+                {"where": "history[3]", "message": "extra legacy problem"},
+            ],
+            "violations": [
+                {
+                    "rule": "R10",
+                    "path": "knowledge/history/L1.json",
+                    "field": "disposition",
+                    "message": "viol msg",
+                }
+            ],
+        }
+        extracted = stage3_rejudge._extract_reply_problems(combined)
+        self.assertEqual(len(extracted), 4)
+        self.assertEqual(extracted[0]["target_id"], "ENT-1")
+        self.assertEqual(extracted[0]["where"], "entries[1] (ENT-1)")
+        self.assertEqual(extracted[0]["observed_kind"], "dict")
+        self.assertEqual(extracted[1]["target_id"], "ENT-2")
+        self.assertEqual(extracted[1]["where"], "entries[2] (ENT-2)")
+        self.assertEqual(extracted[2]["code"], "R10")
+        self.assertEqual(extracted[3], {"where": "history[3]", "message": "extra legacy problem"})

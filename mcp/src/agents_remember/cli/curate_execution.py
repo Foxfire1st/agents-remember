@@ -40,7 +40,7 @@ from agents_remember.application.curation_pipeline.orchestrator import (
     CurationRunResult,
     run_curation_pipeline,
 )
-from agents_remember.application.curation_pipeline.stage3_review_repair import (
+from agents_remember.application.curation_pipeline.stage3.review_repair import (
     run_scoped_review_repair,
 )
 from agents_remember.application.task_docs.task_doc_route_review import (
@@ -593,6 +593,7 @@ def _run_bound_pipeline(req: _BoundPipelineRequest) -> tuple[CurationRunResult, 
             coordination_root=runtime.coordination_root,
         ),
         event_sink=writer,
+        writer_lease_held=True,
     )
     try:
         if repair_verdict_path is not None:

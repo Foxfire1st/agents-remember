@@ -216,7 +216,7 @@ class HostSeatBackend:
 
     @property
     def default_max_tokens(self) -> int:
-        return self._profile.max_tokens
+        return self._profile.effective_max_tokens
 
     @property
     def max_items_per_batch(self) -> int:
@@ -248,7 +248,9 @@ class HostSeatBackend:
 
     def prompt_budget(self, reserve_output_tokens: int | None = None) -> int:
         output_reserve = (
-            reserve_output_tokens if reserve_output_tokens is not None else self._profile.max_tokens
+            reserve_output_tokens
+            if reserve_output_tokens is not None
+            else self._profile.effective_max_tokens
         )
         return compute_prompt_budget(
             self._profile.max_context,
@@ -264,7 +266,7 @@ class HostSeatBackend:
                 "model": self._profile.model,
                 "effort": self._profile.effort,
                 "maxContext": self._profile.max_context,
-                "maxTokens": self._profile.max_tokens,
+                "maxTokens": self._profile.effective_max_tokens,
                 "maxItemsPerBatch": self.max_items_per_batch,
                 "reuseSession": self._profile.reuse_session,
                 "harnessOverheadTokens": self._profile.harness_overhead_tokens,
@@ -375,7 +377,9 @@ class HostSeatBackend:
 
     def _would_hit_rotation_threshold(self, request: LLMCallRequest) -> bool:
         output_reserve = (
-            request.max_tokens if request.max_tokens is not None else self._profile.max_tokens
+            request.max_tokens
+            if request.max_tokens is not None
+            else self._profile.effective_max_tokens
         )
         prefix_hash = _prefix_hash(request.shared_prefix)
         will_send_prefix = bool(request.shared_prefix) and (

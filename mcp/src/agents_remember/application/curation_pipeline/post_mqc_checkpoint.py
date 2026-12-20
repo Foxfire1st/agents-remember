@@ -2,7 +2,7 @@
 
 Writes ``post_mqc_checkpoint.json`` and its SHA-256 verified immutable scratch
 reference file ``checkpoint_refs.json`` at the end of Round 1 and every repair
-round. Restores exact ``stage3_rejudge`` inputs (file diffs, verified test IDs,
+round. Restores exact ``stage3.rejudge`` inputs (file diffs, verified test IDs,
 stored bases, invariant outcomes, catalog, committed handoff draft, baseline
 dispositions, provenance, and code/memory candidate tree SHAs) across detached
 worker processes, failing closed on digest corruption or live-tree drift.
@@ -24,9 +24,9 @@ from agents_remember.worktrees.modules.git import worktree_candidate_tree
 
 from .assembler import HandoffDraft, ProvenanceItem, ProvenanceLedger
 from .config import HarnessAbort, StopReason
-from .stage0_prep import Stage0State
-from .stage1_card_repair import Stage1Result
-from .stage2_knowledge import Stage2Result
+from .stage0.prep import Stage0State
+from .stage1.card_repair import Stage1Result
+from .stage2.knowledge import Stage2Result
 
 CHECKPOINT_SCHEMA = "ar-curation-post-mqc-checkpoint/v1"
 CHECKPOINT_FILENAME = "post_mqc_checkpoint.json"

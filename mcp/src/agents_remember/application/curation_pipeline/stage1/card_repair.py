@@ -13,15 +13,15 @@ from agents_remember.application.knowledge_worklist.unexplained import answering
 from agents_remember.memory_quality.knowledge_validator.rules_overviews import is_overview
 from agents_remember.worktrees.modules.onboarding_trace import counted_change
 
-from .ar_bridge import InProcessARBridge
-from .assembler import CallOrigin, EmittedBatch, HandoffDraft, ProvenanceLedger, register_emitted
-from .batching import (
+from ..ar_bridge import InProcessARBridge
+from ..assembler import CallOrigin, EmittedBatch, HandoffDraft, ProvenanceLedger, register_emitted
+from ..batching import (
     BatchModelClient,
     CallRecord,
     chunk_stale_refs,
     max_stale_refs_per_chunk,
 )
-from .card_editor import (
+from ..card_editor import (
     CardEditOutcome,
     TargetedEditHunk,
     apply_full_card_write,
@@ -33,9 +33,9 @@ from .card_editor import (
     verify_preserved_structure,
     wrap_newly_headerless_3col_citation_rows,
 )
-from .config import HarnessAbort, PipelineConfig, StopReason
-from .prompts import build_stage1_cards_prompt
-from .stage0_prep import Stage0State
+from ..config import HarnessAbort, PipelineConfig, StopReason, merge_strip_roots
+from ..prompts import build_stage1_cards_prompt
+from ..stage0.prep import Stage0State
 
 
 @dataclass
@@ -80,7 +80,7 @@ class _Stage1Context:
 
     @property
     def strip_roots(self) -> tuple[str, ...]:
-        return (str(self.cfg.code_root), str(self.cfg.memory_root), str(self.cfg.out_dir))
+        return merge_strip_roots(self.client, self.cfg)
 
 
 def _as_card_rel(path: str) -> str:

@@ -78,10 +78,17 @@ MODEL_STOP_WORDS: Final[dict[StopReason, str]] = {
 class HarnessAbort(Exception):
     """A fail-closed end carrying the guard that stopped the run and an operator-legible detail."""
 
-    def __init__(self, stop_reason: StopReason, detail: str) -> None:
+    def __init__(
+        self,
+        stop_reason: StopReason,
+        detail: str,
+        *,
+        overflow_kind: str | None = None,
+    ) -> None:
         super().__init__(detail)
         self.stop_reason = stop_reason
         self.detail = detail
+        self.overflow_kind: str | None = overflow_kind
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +130,7 @@ class PipelineConfig:
     max_card_repair_rounds: int = DEFAULT_MAX_CARD_REPAIR_ROUNDS
     allow_developer_raise: bool = False
     event_sink: PipelineEventSink | None = None
+    writer_lease_held: bool = False
 
     def __post_init__(self) -> None:
         for name in ("contract_path", "code_root", "memory_root", "out_dir", "config_path"):
@@ -135,6 +143,21 @@ class PipelineConfig:
             )
         if self.max_repair_rounds < 0 or self.max_card_repair_rounds < 0:
             raise ValueError("PipelineConfig repair round caps must be non-negative")
+
+
+def merge_strip_roots(client: Any, cfg: PipelineConfig) -> tuple[str, ...]:
+    """Combine client strip roots with the run's code, memory, and output roots in order."""
+    client_roots = getattr(client, "strip_roots", ()) or ()
+    return tuple(
+        dict.fromkeys(
+            (
+                *client_roots,
+                str(cfg.code_root),
+                str(cfg.memory_root),
+                str(cfg.out_dir),
+            )
+        )
+    )
 
 
 __all__ = [
@@ -150,4 +173,5 @@ __all__ = [
     "PipelineEventSink",
     "StopReason",
     "emit_pipeline_event",
+    "merge_strip_roots",
 ]

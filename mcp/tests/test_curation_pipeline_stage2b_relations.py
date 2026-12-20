@@ -6,10 +6,6 @@ import json
 from pathlib import Path
 from typing import Any, cast
 
-from agents_remember.application.curation_pipeline import (
-    stage2_knowledge,
-    stage2_relations,
-)
 from agents_remember.application.curation_pipeline.alignments import (
     sanitize_dependent_record,
 )
@@ -30,7 +26,9 @@ from agents_remember.application.curation_pipeline.prompts import (
     build_stage2a_knowledge_prompt,
     build_stage2b_prompt,
 )
-from agents_remember.application.curation_pipeline.stage2_relations import (
+from agents_remember.application.curation_pipeline.stage2 import knowledge as stage2_knowledge
+from agents_remember.application.curation_pipeline.stage2 import relations as stage2_relations
+from agents_remember.application.curation_pipeline.stage2.relations import (
     Stage2BInputs,
     run_stage2b,
 )

@@ -23,7 +23,7 @@ import json
 import math
 import subprocess
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final
 
@@ -470,34 +470,45 @@ def _contract_sides(request: BundleRequest) -> _Sides:
             f"contractPath {request.contract_path} names a {contract.kind} contract; the "
             "curation bundle reads one leaf's contract",
         )
-    if contract.memory_worktree is None:
+    if contract.memory_worktree is None and request.memory_worktree is None:
         raise BundleRefusal(
             "invalid-input",
             f"contractPath {request.contract_path} names no memory worktree, so no candidate "
             "memory can be compared",
         )
+    effective_memory = (
+        request.memory_worktree.resolve()
+        if request.memory_worktree is not None
+        else contract.memory_worktree
+    )
+    assert effective_memory is not None
+    effective_contract = (
+        replace(contract, memory_worktree=effective_memory)
+        if request.memory_worktree is not None
+        else contract
+    )
     try:
-        memory_base = recorded_memory_base(contract)
+        memory_base = recorded_memory_base(effective_contract)
     except RecordedMemoryBaseError as error:
         raise BundleIncomplete("K_B", str(error)) from error
     try:
-        expected_effects = leaf_expected_effects(contract)
-        maintenance_scope = leaf_maintenance_scope(contract)
-        consolidation = leaf_consolidation_list(contract)
+        expected_effects = leaf_expected_effects(effective_contract)
+        maintenance_scope = leaf_maintenance_scope(effective_contract)
+        consolidation = leaf_consolidation_list(effective_contract)
     except LeafDocumentUnresolved as error:
         raise BundleIncomplete("leaf task document", str(error)) from error
     return _sides(
         _SideSpec(
-            code_repository=contract.code_repo_path,
-            base=contract.code_base_commit,
+            code_repository=effective_contract.code_repo_path,
+            base=effective_contract.code_base_commit,
             candidate=None,
-            code_worktree=contract.code_worktree,
-            memory_repository=contract.memory_repo_path or contract.memory_worktree,
+            code_worktree=effective_contract.code_worktree,
+            memory_repository=effective_contract.memory_repo_path or effective_memory,
             memory_base=memory_base,
-            memory_candidate=contract.memory_worktree,
-            owner=contract.leaf_id or contract.task_name,
+            memory_candidate=effective_memory,
+            owner=effective_contract.leaf_id or effective_contract.task_name,
             contract_path=request.contract_path,
-            contract=contract,
+            contract=effective_contract,
             expected_effects=expected_effects,
             maintenance_scope=maintenance_scope,
             consolidation=consolidation,

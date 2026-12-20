@@ -408,8 +408,7 @@ def build_stage1_cards_prompt(
     payload = sanitize_prompt_value(list(cards), strip_roots=strip_roots)
     return (
         "=== STAGE 1: ONBOARDING CARD REVIEW ===\n"
-        f"Return ONE JSON object with key `items`: a list containing EXACTLY one entry per "
-        f"card_rel in {compact_json(expected_ids)}.\n"
+        "Return ONE JSON object with key `items`: EXACTLY one entry per listed `card_rel`.\n"
         "Each item schema:\n"
         '{"id": "<card_rel>", "action": "keep"|"update"|"create", "behavior_changed": bool, '
         '"summary": "<short>", "reason": "<short>", '
@@ -420,7 +419,9 @@ def build_stage1_cards_prompt(
         "repo-relative path(s) (e.g. `mcp/tests/foo.py` or `mcp/tests/foo.py:10-20`, "
         "semicolon-separated if multiple) — NEVER use scheme prefixes like `code:`, "
         "`memory:`, or `task:`.\n"
-        f"{stale_note}{range_note}{err_note}\n"
+        f"{stale_note}"
+        f"Expected card_rel IDs: {compact_json(expected_ids)}.\n"
+        f"{range_note}{err_note}\n"
         f"--- CARDS ---\n{compact_json(payload)}\n"
     )
 
@@ -437,22 +438,46 @@ class StagePromptContext:
     allow_developer_raise: bool = False
 
 
-def build_stage2a_knowledge_prompt(
-    batch_kind: str,
-    items: Sequence[Mapping[str, Any]],
-    ctx: StagePromptContext,
-) -> str:
-    """Build Stage 2A prompt for batched invariants, same-file candidates, or unexplained hunks."""
-    expected_ids = [str(item["id"]) for item in items]
-    header = (
-        f"=== STAGE 2A: KNOWLEDGE TRIAGE ({batch_kind}) ===\n"
-        f"Leaf: {ctx.leaf_id} | Task doc: {ctx.task_doc_ref}\n"
-        f"Return ONE JSON object with key `items`: EXACTLY one object per id in "
-        f"{compact_json(expected_ids)}.\n"
+def _stage2a_unexplained_schema() -> str:
+    criteria_list = "|".join(INVARIANT_CRITERIA)
+    admission_shape = '{"criteria": ["<' + criteria_list + '>"], "justification": "<one sentence>"}'
+    return (
+        "For each covered unexplained hunk/file, decide `no_invariant`, `attach`, or `author`:\n"
+        "  - `no_invariant` (DEFAULT): purely local implementation, import, docstring, "
+        "refactor, test/allowlist bookkeeping, or wiring on files whose invariants already "
+        "have shifted/existing realizations with no cross-cutting invariant "
+        "(REQUIRED for deleteOnly hunks).\n"
+        "  - `attach`: ONLY when the hunk introduces a genuinely new, distinct cross-location "
+        "realization of an existing live invariant's statement not already anchored by an "
+        "existing realization of that invariant (NEVER for single-line imports, docstrings, "
+        "or helper plumbing). REQUIRES both verbatim `diff_quote` (>=6 chars from that "
+        "hunk's diff) and verbatim `record_quote` (>=6 chars from the target invariant's "
+        "statement or proofs); ungrounded `attach` is deterministically downgraded to "
+        "`no_invariant`.\n"
+        "  - `author`: ONLY for a genuinely new cross-cutting architectural invariant with "
+        "no existing record (must satisfy admission criteria, `title` <=80 chars, `scope`, "
+        "and proofs from `verified_tests`).\n"
+        'Emit {"subject": "<row_subject>", "disposition": "no_invariant", "reason": "..."} '
+        "in `history_rows` ONLY when `decision` is `no_invariant`.\n"
+        "On `decision == 'author'`: emit ONLY `entries[]` (OMIT `invariant_id` — the writer "
+        "mints it; emit NO `records[]` item and NO `hunk:*` history row).\n"
+        "On `decision == 'attach'`: emit `entries[]` carrying the existing stored "
+        "`invariant_id` (and NO `hunk:*` history row).\n"
+        f"{ENTRY_KEEP_NOTE}"
+        "A new authored invariant entry also requires `title` (<=80 chars), "
+        '`scope: {"applicability": "...", "conditions": [...], "exclusions": [...]}`, '
+        f"and `admission: {admission_shape}` "
+        "(NEVER emit bare-string proofs or a separate `entries[]` item lacking `statement`).\n"
+        'Item schema: {"id": "<row_subject>", "decision": "no_invariant"|"attach"|"author", '
+        '"diff_quote": "<verbatim or empty>", "record_quote": "<verbatim or empty>", '
+        '"reason": "<concise>", "entries": [...], "records": [...], "history_rows": [...]}\n'
     )
+
+
+def _stage2a_schema(batch_kind: str) -> str:
     if batch_kind == "invariants":
         inv_disps = "|".join(LEAF_INVARIANT_DISPOSITIONS)
-        schema = (
+        return (
             "DEFAULT = `moved` when anchors shifted, `no_impact` when zero anchors shifted.\n"
             "`changed` and `extended` REQUIRE both verbatim `diff_quote` (>=6 chars from diff) "
             "and verbatim `record_quote` (>=6 chars from stored record).\n"
@@ -463,8 +488,8 @@ def build_stage2a_knowledge_prompt(
             '"record_quote": "<verbatim or empty>", "reasoning": "<concise>", '
             '"entries": [...], "records": [...], "history_row": {...}}\n'
         )
-    elif batch_kind == "same_file":
-        schema = (
+    if batch_kind == "same_file":
+        return (
             "DEFAULT = `not_affected`. Emit `changed` or `extended` ONLY with BOTH verbatim "
             "`diff_quote` AND verbatim `record_quote`.\n"
             f"{ENTRY_KEEP_NOTE}"
@@ -474,70 +499,103 @@ def build_stage2a_knowledge_prompt(
             '"record_quote": "<verbatim or empty>", "reasoning": "<concise>", '
             '"entries": [...], "records": [...], "history_row": {...}}\n'
         )
-    else:
-        criteria_list = "|".join(INVARIANT_CRITERIA)
-        admission_shape = (
-            '{"criteria": ["<' + criteria_list + '>"], "justification": "<one sentence>"}'
-        )
-        schema = (
-            "For each covered unexplained hunk/file, decide `no_invariant`, `attach`, or `author`:\n"
-            "  - `no_invariant` (DEFAULT): purely local implementation, import, docstring, "
-            "refactor, test/allowlist bookkeeping, or wiring on files whose invariants already "
-            "have shifted/existing realizations with no cross-cutting invariant "
-            "(REQUIRED for deleteOnly hunks).\n"
-            "  - `attach`: ONLY when the hunk introduces a genuinely new, distinct cross-location "
-            "realization of an existing live invariant's statement not already anchored by an "
-            "existing realization of that invariant (NEVER for single-line imports, docstrings, "
-            "or helper plumbing). REQUIRES both verbatim `diff_quote` (>=6 chars from that "
-            "hunk's diff) and verbatim `record_quote` (>=6 chars from the target invariant's "
-            "statement or proofs); ungrounded `attach` is deterministically downgraded to "
-            "`no_invariant`.\n"
-            "  - `author`: ONLY for a genuinely new cross-cutting architectural invariant with "
-            "no existing record (must satisfy admission criteria, `title` <=80 chars, `scope`, "
-            "and proofs from `verified_tests`).\n"
-            'Emit {"subject": "<row_subject>", "disposition": "no_invariant", "reason": "..."} '
-            "in `history_rows` ONLY when `decision` is `no_invariant`.\n"
-            "On `decision == 'author'`: emit ONLY `entries[]` (OMIT `invariant_id` — the writer "
-            "mints it; emit NO `records[]` item and NO `hunk:*` history row).\n"
-            "On `decision == 'attach'`: emit `entries[]` carrying the existing stored "
-            "`invariant_id` (and NO `hunk:*` history row).\n"
-            f"{ENTRY_KEEP_NOTE}"
-            "A new authored invariant entry also requires `title` (<=80 chars), "
-            '`scope: {"applicability": "...", "conditions": [...], "exclusions": [...]}`, '
-            f"and `admission: {admission_shape}` "
-            "(NEVER emit bare-string proofs or a separate `entries[]` item lacking `statement`).\n"
-            'Item schema: {"id": "<row_subject>", "decision": "no_invariant"|"attach"|"author", '
-            '"diff_quote": "<verbatim or empty>", "record_quote": "<verbatim or empty>", '
-            '"reason": "<concise>", "entries": [...], "records": [...], "history_rows": [...]}\n'
-        )
-    body_obj: dict[str, Any] = {
-        "items": list(items),
-        "verified_tests": {k: list(v) for k, v in sorted(ctx.verified_tests.items())},
-    }
-    if ctx.invariant_briefs:
-        body_obj["candidate_invariants"] = list(ctx.invariant_briefs)
-    clean_body = sanitize_prompt_value(body_obj, strip_roots=ctx.strip_roots)
-    return f"{header}{schema}\n--- INPUTS ---\n{compact_json(clean_body)}\n"
+    return _stage2a_unexplained_schema()
 
 
-def build_stage2b_prompt(
+def build_stage2a_knowledge_prompt(
     batch_kind: str,
     items: Sequence[Mapping[str, Any]],
     ctx: StagePromptContext,
 ) -> str:
-    """Build Stage 2B prompt for families, dependents, or generic worklist items."""
+    """Build Stage 2A prompt with static-first KV-cache ordering before per-batch items."""
     expected_ids = [str(item["id"]) for item in items]
-    header = (
-        f"=== STAGE 2B: {batch_kind.upper()} ===\n"
-        f"Leaf: {ctx.leaf_id} | Task doc: {ctx.task_doc_ref}\n"
-        f"Return ONE JSON object with key `items`: EXACTLY one object per id in "
-        f"{compact_json(expected_ids)}.\n"
+    static_header = (
+        f"=== STAGE 2A: KNOWLEDGE TRIAGE ({batch_kind}) ===\n"
+        "Return ONE JSON object with key `items`: EXACTLY one object per listed id.\n"
     )
+    schema = _stage2a_schema(batch_kind)
+    shared_ctx: dict[str, Any] = {
+        "verified_tests": {k: list(v) for k, v in sorted(ctx.verified_tests.items())},
+    }
+    if ctx.invariant_briefs:
+        shared_ctx["candidate_invariants"] = list(ctx.invariant_briefs)
+    clean_shared = sanitize_prompt_value(shared_ctx, strip_roots=ctx.strip_roots)
+    clean_items = sanitize_prompt_value({"items": list(items)}, strip_roots=ctx.strip_roots)
+    return (
+        f"{static_header}{schema}"
+        f"Leaf: {ctx.leaf_id} | Task doc: {ctx.task_doc_ref}\n"
+        f"\n--- SHARED CONTEXT ---\n{compact_json(clean_shared)}\n"
+        f"Expected IDs: {compact_json(expected_ids)}.\n"
+        f"\n--- INPUTS ---\n{compact_json(clean_items)}\n"
+    )
+
+
+def _stage2b_dependents_schema() -> str:
+    effects_vocab = "|".join(ADMITTED_EFFECT_LABELS)
+    return (
+        'Item schema: {"id": "<DPD-id>", "action": "confirm"|"skip_deferred_unedited"|'
+        '"retire"|"redefer", "reasoning": "<concise>", '
+        '"record": {"key": "<DPD-id>", "kind": "dependent", "id": "<DPD-id>", "fields": {...}}, '
+        '"history_row": {"subject": "<DPD-id>", "disposition": "changed", '
+        f'"effect": "<{effects_vocab}>", "reason": "..."}}\n'
+        'RecordRow rules: `action: "confirm"` updates the dependent record (bumping its '
+        "revision), so `history_row.disposition` MUST be `changed` with a model-chosen "
+        f"`effect` in `{effects_vocab}` (NEVER `no_impact` when emitting a `record` update). "
+        '`effect` MUST be `retire` on `action: "retire"` (`disposition: "retired"`), and '
+        "MUST be omitted on `no_impact` (only when no record is edited) or deferral "
+        'dispositions (`action: "redefer"`).\n'
+        f"{BECAUSE_FIELD_NOTE}"
+        "Use `skip_deferred_unedited` ONLY when `deferred` is `true` AND `document_edited` is "
+        "`false` (and not blocking); otherwise emit `confirm` (or `retire`/`redefer`).\n"
+        "Use `stands_on_patch` (never `stands_on` together with `stands_on_patch`), and "
+        "always include `fields.confirmed` on `confirm`.\n"
+        f"{STANDS_ON_LINK_SHAPES_NOTE}"
+        "Inspect `existing_stands_on` before editing: NEVER `add` an entry already in "
+        "`existing_stands_on`, and ONLY `remove` or `update.old` entries matching an exact "
+        "descriptor in `existing_stands_on` (preserving `kind`, nested `anchor`, `id`, "
+        "`heading`).\n"
+    )
+
+
+def _stage2b_misc_schema(ctx: StagePromptContext) -> str:
+    reconsider_disps = "|".join(RECONSIDER_DISPOSITIONS)
+    raise_note = (
+        f"Reconsideration dispositions: `{reconsider_disps}` (developer raise is permitted)."
+        if ctx.allow_developer_raise
+        else f"Reconsideration dispositions: `{reconsider_disps}` "
+        "(do NOT emit `raise` without developer approval; use `still_rejected`)."
+    )
+    ref_keys = "|".join(PLANNED_REF_KEYS)
+    record_prefixes = "/".join(RECORD_ROW_PREFIXES)
+    record_disps = "|".join(RECORD_DISPOSITIONS)
+    planned_disps = "|".join(PLANNED_DISPOSITIONS)
+    effects_vocab = "|".join(ADMITTED_EFFECT_LABELS)
+    return (
+        'Universal subject rule: ALWAYS set every `history_rows[].subject` to `item["subject"]` '
+        'verbatim — NEVER invent a prefix (e.g. emit `"WKN-..."`, NEVER `"weakness:WKN-..."`).\n'
+        f"For record items (`weakness_anchor`, `touched_record`; prefixes `{record_prefixes}`): "
+        f'emit a RecordRow with `subject: "<item.subject>"` and `disposition` in `{record_disps}` '
+        f"(`no_impact` omits `effect`; `changed` requires model-chosen `effect` in `{effects_vocab}`; "
+        '`retired` requires `effect: "retire"`; deferral dispositions apply to `DPD-*` only and omit `effect`).\n'
+        f"{BECAUSE_FIELD_NOTE}"
+        f"{raise_note}\n"
+        "For `reconsider:*` items, ALWAYS emit one non-empty `history_rows` entry "
+        '`{"subject": "reconsider:DEC-...#N", "disposition": "still_rejected", '
+        '"reason": "..."}` ONLY (NEVER empty `history_rows`; NO `ref`, NO `covers`).\n'
+        f"For `planned:*` items, `disposition` in `{planned_disps}`; where `ref` is admitted, "
+        f"`ref` MUST be a single-key object with one of ({ref_keys}), NEVER a bare string.\n"
+        "For `link_target` items, remove or restate the broken link via `records[]` (no history row answers it).\n"
+        'Item schema: {"id": "<item-id>", "reasoning": "<concise>", '
+        '"entries": [...], "records": [...], "history_rows": [...]}\n'
+    )
+
+
+def _stage2b_schema(batch_kind: str, ctx: StagePromptContext) -> str:
     if batch_kind == "families":
         fam_disps = "|".join(LEAF_FAMILY_DISPOSITIONS)
         mem_disps = "|".join(MEMBERSHIP_DISPOSITIONS)
         fam_no_because = f" {FAMILY_NO_BECAUSE_NOTE}" if FAMILY_NO_BECAUSE_NOTE else ""
-        schema = (
+        return (
             f"For `FAM-*` items: `disposition` in `{fam_disps}`; `history_row` is REQUIRED "
             "(non-null), and `history_row.examined` MUST list EVERY stored `INV-*` member "
             "in `family.members` (stored `INV-*` IDs ONLY; NEVER omit stored members, "
@@ -550,64 +608,30 @@ def build_stage2b_prompt(
             'Item schema: {"id": "<FAM-id or handoff:entry>", "disposition": "<see above>", '
             '"reasoning": "<concise>", "records": [...], "history_row": {...}|null}\n'
         )
-    elif batch_kind == "dependents":
-        effects_vocab = "|".join(ADMITTED_EFFECT_LABELS)
-        schema = (
-            'Item schema: {"id": "<DPD-id>", "action": "confirm"|"skip_deferred_unedited"|'
-            '"retire"|"redefer", "reasoning": "<concise>", '
-            '"record": {"key": "<DPD-id>", "kind": "dependent", "id": "<DPD-id>", "fields": {...}}, '
-            '"history_row": {"subject": "<DPD-id>", "disposition": "changed", '
-            f'"effect": "<{effects_vocab}>", "reason": "..."}}\n'
-            'RecordRow rules: `action: "confirm"` updates the dependent record (bumping its '
-            "revision), so `history_row.disposition` MUST be `changed` with a model-chosen "
-            f"`effect` in `{effects_vocab}` (NEVER `no_impact` when emitting a `record` update). "
-            '`effect` MUST be `retire` on `action: "retire"` (`disposition: "retired"`), and '
-            "MUST be omitted on `no_impact` (only when no record is edited) or deferral "
-            'dispositions (`action: "redefer"`).\n'
-            f"{BECAUSE_FIELD_NOTE}"
-            "Use `skip_deferred_unedited` ONLY when `deferred` is `true` AND `document_edited` is "
-            "`false` (and not blocking); otherwise emit `confirm` (or `retire`/`redefer`).\n"
-            "Use `stands_on_patch` (never `stands_on` together with `stands_on_patch`), and "
-            "always include `fields.confirmed` on `confirm`.\n"
-            f"{STANDS_ON_LINK_SHAPES_NOTE}"
-            "Inspect `existing_stands_on` before editing: NEVER `add` an entry already in "
-            "`existing_stands_on`, and ONLY `remove` or `update.old` entries matching an exact "
-            "descriptor in `existing_stands_on` (preserving `kind`, nested `anchor`, `id`, "
-            "`heading`).\n"
-        )
-    else:
-        reconsider_disps = "|".join(RECONSIDER_DISPOSITIONS)
-        raise_note = (
-            f"Reconsideration dispositions: `{reconsider_disps}` (developer raise is permitted)."
-            if ctx.allow_developer_raise
-            else f"Reconsideration dispositions: `{reconsider_disps}` "
-            "(do NOT emit `raise` without developer approval; use `still_rejected`)."
-        )
-        ref_keys = "|".join(PLANNED_REF_KEYS)
-        record_prefixes = "/".join(RECORD_ROW_PREFIXES)
-        record_disps = "|".join(RECORD_DISPOSITIONS)
-        planned_disps = "|".join(PLANNED_DISPOSITIONS)
-        effects_vocab = "|".join(ADMITTED_EFFECT_LABELS)
-        schema = (
-            'Universal subject rule: ALWAYS set every `history_rows[].subject` to `item["subject"]` '
-            'verbatim — NEVER invent a prefix (e.g. emit `"WKN-..."`, NEVER `"weakness:WKN-..."`).\n'
-            f"For record items (`weakness_anchor`, `touched_record`; prefixes `{record_prefixes}`): "
-            f'emit a RecordRow with `subject: "<item.subject>"` and `disposition` in `{record_disps}` '
-            f"(`no_impact` omits `effect`; `changed` requires model-chosen `effect` in `{effects_vocab}`; "
-            '`retired` requires `effect: "retire"`; deferral dispositions apply to `DPD-*` only and omit `effect`).\n'
-            f"{BECAUSE_FIELD_NOTE}"
-            f"{raise_note}\n"
-            "For `reconsider:*` items, ALWAYS emit one non-empty `history_rows` entry "
-            '`{"subject": "reconsider:DEC-...#N", "disposition": "still_rejected", '
-            '"reason": "..."}` ONLY (NEVER empty `history_rows`; NO `ref`, NO `covers`).\n'
-            f"For `planned:*` items, `disposition` in `{planned_disps}`; where `ref` is admitted, "
-            f"`ref` MUST be a single-key object with one of ({ref_keys}), NEVER a bare string.\n"
-            "For `link_target` items, remove or restate the broken link via `records[]` (no history row answers it).\n"
-            'Item schema: {"id": "<item-id>", "reasoning": "<concise>", '
-            '"entries": [...], "records": [...], "history_rows": [...]}\n'
-        )
+    if batch_kind == "dependents":
+        return _stage2b_dependents_schema()
+    return _stage2b_misc_schema(ctx)
+
+
+def build_stage2b_prompt(
+    batch_kind: str,
+    items: Sequence[Mapping[str, Any]],
+    ctx: StagePromptContext,
+) -> str:
+    """Build Stage 2B prompt with static-first KV-cache ordering before per-batch items."""
+    expected_ids = [str(item["id"]) for item in items]
+    static_header = (
+        f"=== STAGE 2B: {batch_kind.upper()} ===\n"
+        "Return ONE JSON object with key `items`: EXACTLY one object per listed id.\n"
+    )
+    schema = _stage2b_schema(batch_kind, ctx)
     clean_items = sanitize_prompt_value(list(items), strip_roots=ctx.strip_roots)
-    return f"{header}{schema}\n--- INPUTS ---\n{compact_json(clean_items)}\n"
+    return (
+        f"{static_header}{schema}"
+        f"Leaf: {ctx.leaf_id} | Task doc: {ctx.task_doc_ref}\n"
+        f"Expected IDs: {compact_json(expected_ids)}.\n"
+        f"\n--- INPUTS ---\n{compact_json(clean_items)}\n"
+    )
 
 
 def build_stage3_repair_prompt(
@@ -617,19 +641,24 @@ def build_stage3_repair_prompt(
     payload: Mapping[str, Any],
     strip_roots: Sequence[str] = (),
 ) -> str:
-    """Build sanitized Stage 3 writer/MQC repair patch prompt under the disposition-flip ban."""
-    clean_payload = sanitize_prompt_value(
-        {
-            "round": round_num,
-            "problems": list(payload.get("problems") or ()),
-            "affected": dict(payload.get("affected") or {}),
-            "context": dict(payload.get("context") or {}),
-        },
+    """Build sanitized Stage 3 repair patch prompt with static-first KV-cache ordering."""
+    raw_context = payload.get("context")
+    shared_context = sanitize_prompt_value(
+        dict(raw_context) if isinstance(raw_context, Mapping) else {},
         strip_roots=strip_roots,
     )
+    variable_raw: dict[str, Any] = {
+        "round": round_num,
+        "problems": list(payload.get("problems") or ()),
+        "affected": dict(payload.get("affected") or {}),
+    }
+    for key, value in payload.items():
+        if key not in ("context", "problems", "affected", "round"):
+            variable_raw[key] = value
+    variable_payload = sanitize_prompt_value(variable_raw, strip_roots=strip_roots)
     effects_vocab = "|".join(ADMITTED_EFFECT_LABELS)
     return (
-        f"=== STAGE 3: {stage_label} (ROUND {round_num}) ===\n"
+        f"=== STAGE 3: {stage_label} ===\n"
         "Return ONE JSON repair patch object with optional list keys:\n"
         '{"upsert_entries": [...], "upsert_records": [...], "upsert_history": [...], '
         '"remove_entry_ids": [...], "remove_record_keys": [...], '
@@ -650,7 +679,9 @@ def build_stage3_repair_prompt(
         "stale pre-commit `handoff:*` handles.\n"
         "For `unexplained_hunk` (`hunk:*`) or `unexplained_file` (`file:*`) findings, "
         '`upsert_history` MUST use `disposition: "no_invariant"` (NEVER `"no_impact"`).\n\n'
-        f"--- PROBLEMS & CONTEXT ---\n{compact_json(clean_payload)}\n"
+        f"--- SHARED CONTEXT ---\n{compact_json(shared_context)}\n\n"
+        f"Round: {round_num}\n\n"
+        f"--- PROBLEMS & AFFECTED ---\n{compact_json(variable_payload)}\n"
     )
 
 
@@ -662,12 +693,17 @@ def build_stage3_coherence_prompt(
     refusal: Mapping[str, Any] | None = None,
     strip_roots: Sequence[str] = (),
 ) -> str:
-    """Build Stage 3 curator_coherence batch prompt (and publish/coverage repair prompt)."""
-    payload = sanitize_prompt_value(
+    """Build Stage 3 curator_coherence batch prompt (static shared context before candidates)."""
+    shared = sanitize_prompt_value(
         {
-            "candidates": list(candidates),
             "changed_memory_files": list(changed_memory_files),
             "summaries": dict(summaries),
+        },
+        strip_roots=strip_roots,
+    )
+    variable = sanitize_prompt_value(
+        {
+            "candidates": list(candidates),
             **({"refusal": dict(refusal)} if refusal else {}),
         },
         strip_roots=strip_roots,
@@ -683,7 +719,8 @@ def build_stage3_coherence_prompt(
         "`memory:onboarding/<onboardingFile>` (explicit namespace; NEVER omit `onboarding/`), or "
         "cite an existing `code:<sourceFile>` / `task:<path>` file.\n"
         "Cover EVERY `(sourceFile, onboardingFile, classification)` candidate exactly once.\n\n"
-        f"--- CANDIDATES ---\n{compact_json(payload)}\n"
+        f"--- SHARED CONTEXT ---\n{compact_json(shared)}\n\n"
+        f"--- CANDIDATES ---\n{compact_json(variable)}\n"
     )
 
 

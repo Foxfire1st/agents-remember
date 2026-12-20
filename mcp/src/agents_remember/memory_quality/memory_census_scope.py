@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -250,16 +251,14 @@ def _memory_baseline(contract: WorktreeContract, repository: Path) -> str:
     return base
 
 
-def _memory_tree(contract: WorktreeContract, repository: Path) -> str:
-    return worktree_candidate_tree(
-        repository, contract.worktree_group / "reports" / ".memory-census.index"
-    )
+def _memory_tree(_contract: WorktreeContract, repository: Path) -> str:
+    with TemporaryDirectory(prefix=".memory-census-") as temporary_directory:
+        return worktree_candidate_tree(repository, Path(temporary_directory) / "index")
 
 
 def _code_tree(contract: WorktreeContract) -> str:
-    return worktree_candidate_tree(
-        contract.code_worktree, contract.worktree_group / "reports" / ".memory-census-code.index"
-    )
+    with TemporaryDirectory(prefix=".memory-census-code-") as temporary_directory:
+        return worktree_candidate_tree(contract.code_worktree, Path(temporary_directory) / "index")
 
 
 def _paths(changes: tuple[MemoryCensusPathChange, ...]) -> tuple[str, ...]:
@@ -268,6 +267,13 @@ def _paths(changes: tuple[MemoryCensusPathChange, ...]) -> tuple[str, ...]:
             {path for change in changes for path in change.paths}, key=lambda p: p.encode("utf-8")
         )
     )
+
+
+def diff_census_trees(
+    repository: Path, before: str, after: str
+) -> tuple[MemoryCensusPathChange, ...]:
+    """Compute exact Git path changes between two trees for census comparison."""
+    return _diff(repository, before, after)
 
 
 def _diff(repository: Path, before: str, after: str) -> tuple[MemoryCensusPathChange, ...]:
@@ -324,4 +330,5 @@ __all__ = [
     "MemoryCensusScope",
     "MemoryComparison",
     "capture_memory_census_scope",
+    "diff_census_trees",
 ]

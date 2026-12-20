@@ -1,16 +1,17 @@
 """Ratcheting anti-slop architectural rails for the curation and role pipelines.
 
-Enforces three structural invariants over ``application/curation_pipeline/`` and
+Enforces structural invariants over ``application/curation_pipeline/`` and
 ``cli/role_pipeline*`` / ``cli/pipeline/``:
 
-1. AST regex-call ceilings (both ``re.compile`` and inline ``re.<fn>`` calls),
-   initialized at the exact ``554c0da3c680`` baseline so no regression can creep in
-   before subsequent leaves ratchet the ceilings down.
-2. Zero occurrences of banned prose/think-tag scraping symbols repo-wide.
+1. AST regex-call ceilings (combined ``re.compile`` + inline ``re.<fn>`` calls):
+   ``application/curation_pipeline/backends/`` == 0, ``application/curation_pipeline/`` <= 36
+   aggregate (independent of compile/inline composition), and ``cli/role_pipeline*`` +
+   ``cli/pipeline/`` <= 9.
+2. Zero occurrences of banned prose/think-tag/snapshot/coherence-status slop symbols and
+   think-tag substrings repo-wide under ``mcp/src/``.
 3. Per-new-file size ceiling (``<= 650`` LOC) for new modules under
-   ``application/curation_pipeline/`` (paths absent at the ``554c0da3c680``
-   baseline) and all modules under ``cli/pipeline/``. Existing baseline modules
-   under ``application/curation_pipeline/`` are outside the new-file size guard.
+   ``application/curation_pipeline/`` and all modules under ``cli/pipeline/``, plus
+   ``<= 55`` LOC for ``backends/json_extract.py``.
 """
 
 from __future__ import annotations
@@ -28,16 +29,15 @@ INLINE_RE_METHODS: Final[frozenset[str]] = frozenset(
     {"match", "search", "sub", "subn", "fullmatch", "findall", "finditer", "split"}
 )
 
-# Exact 554c0da3c680 baseline ceilings so regex counts cannot grow before follow-up ratchets.
-CURATION_PIPELINE_COMPILE_CEILING: Final = 51
-CURATION_PIPELINE_INLINE_CEILING: Final = 3
+BACKENDS_REGEX_CEILING: Final = 0
+CURATION_PIPELINE_TOTAL_CEILING: Final = 36
 CLI_ROLE_PIPELINE_TOTAL_CEILING: Final = 9
 
 NEW_FILE_MAX_LOC: Final = 650
+JSON_EXTRACT_MAX_LOC: Final = 55
 
-# Existing application/curation_pipeline/ paths present at the 554c0da3c680 baseline.
-# The <= 650 LOC ceiling applies to new files in application/curation_pipeline/ and
-# all files in cli/pipeline/, never to pre-existing baseline modules.
+# Pre-existing baseline modules under application/curation_pipeline/ (including moved stage
+# files). New modules such as worktree_tx.py remain strictly gated by NEW_FILE_MAX_LOC.
 EXISTING_CURATION_PIPELINE_FILES: Final[frozenset[str]] = frozenset(
     {
         "__init__.py",
@@ -61,19 +61,19 @@ EXISTING_CURATION_PIPELINE_FILES: Final[frozenset[str]] = frozenset(
         "orchestrator.py",
         "post_mqc_checkpoint.py",
         "prompts.py",
-        "stage0_prep.py",
-        "stage1_card_repair.py",
-        "stage1_cards.py",
-        "stage2_knowledge.py",
-        "stage2_knowledge_validation.py",
-        "stage2_relations.py",
-        "stage2_relations_validation.py",
-        "stage3_coherence.py",
-        "stage3_mqc.py",
-        "stage3_publish.py",
-        "stage3_rejudge.py",
-        "stage3_repair_scope.py",
-        "stage3_review_repair.py",
+        "stage0/prep.py",
+        "stage1/card_repair.py",
+        "stage1/cards.py",
+        "stage2/knowledge.py",
+        "stage2/knowledge_validation.py",
+        "stage2/relations.py",
+        "stage2/relations_validation.py",
+        "stage3/coherence.py",
+        "stage3/mqc.py",
+        "stage3/publish.py",
+        "stage3/rejudge.py",
+        "stage3/repair_scope.py",
+        "stage3/review_repair.py",
     }
 )
 
@@ -83,7 +83,16 @@ BANNED_SLOP_SYMBOLS: Final[frozenset[str]] = frozenset(
         "_UNQUOTED_KEY_LINE_RE",
         "_INLINE_THINK_OPEN",
         "_INLINE_THINK_CLOSED",
+        "capture_memory_bytes_snapshot",
+        "restore_memory_bytes_snapshot",
+        "POST_WRITE_COHERENCE_STATUSES",
+        "observe_brief_writes",
     }
+)
+
+BANNED_SLOP_SUBSTRINGS: Final[tuple[str, ...]] = (
+    "<think",
+    "</think",
 )
 
 
@@ -181,24 +190,28 @@ def _iter_cli_pipeline_files(src_root: Path) -> list[Path]:
 
 
 def check_regex_ceilings(src_root: Path) -> list[str]:
-    """Check AST regex ceilings across curation_pipeline and CLI pipeline modules."""
+    """Check AST regex ceilings across curation_pipeline, backends, and CLI pipeline modules."""
 
     violations: list[str] = []
-    curation_compile = 0
-    curation_inline = 0
-    for path in _iter_python_files(src_root / "application" / "curation_pipeline"):
+    curation_root = src_root / "application" / "curation_pipeline"
+    backends_total = 0
+    for path in _iter_python_files(curation_root / "backends"):
         comp, inline = _count_regex_calls(path.read_text(encoding="utf-8"))
-        curation_compile += comp
-        curation_inline += inline
-    if curation_compile > CURATION_PIPELINE_COMPILE_CEILING:
+        backends_total += comp + inline
+    if backends_total > BACKENDS_REGEX_CEILING:
         violations.append(
-            f"application/curation_pipeline re.compile count {curation_compile} exceeds "
-            f"ceiling {CURATION_PIPELINE_COMPILE_CEILING}"
+            f"application/curation_pipeline/backends regex count {backends_total} exceeds "
+            f"ceiling {BACKENDS_REGEX_CEILING}"
         )
-    if curation_inline > CURATION_PIPELINE_INLINE_CEILING:
+
+    curation_total = 0
+    for path in _iter_python_files(curation_root):
+        comp, inline = _count_regex_calls(path.read_text(encoding="utf-8"))
+        curation_total += comp + inline
+    if curation_total > CURATION_PIPELINE_TOTAL_CEILING:
         violations.append(
-            f"application/curation_pipeline inline re.<fn> count {curation_inline} exceeds "
-            f"ceiling {CURATION_PIPELINE_INLINE_CEILING}"
+            f"application/curation_pipeline total regex count {curation_total} exceeds "
+            f"ceiling {CURATION_PIPELINE_TOTAL_CEILING}"
         )
 
     cli_total = 0
@@ -214,22 +227,34 @@ def check_regex_ceilings(src_root: Path) -> list[str]:
 
 
 def check_banned_slop_symbols(src_root: Path) -> list[str]:
-    """Check that banned slop symbols do not exist anywhere under ``src_root``."""
+    """Check that banned slop symbols and substrings do not exist anywhere under ``src_root``."""
 
     violations: list[str] = []
     for path in _iter_python_files(src_root):
-        found = _scan_banned_symbols(path.read_text(encoding="utf-8"))
-        for symbol in sorted(found):
-            rel = path.relative_to(src_root).as_posix()
+        text = path.read_text(encoding="utf-8")
+        rel = path.relative_to(src_root).as_posix()
+        for symbol in sorted(_scan_banned_symbols(text)):
             violations.append(f"banned slop symbol {symbol} found in {rel}")
+        lowered = text.lower()
+        for token in BANNED_SLOP_SUBSTRINGS:
+            if token in lowered:
+                violations.append(f"banned slop substring {token!r} found in {rel}")
     return violations
 
 
 def check_new_file_size_ceilings(src_root: Path) -> list[str]:
-    """Check <= 650 LOC ceiling on new curation_pipeline/ and cli/pipeline/ modules."""
+    """Check <= 650 LOC ceiling on new curation_pipeline/ and cli/pipeline/ modules + json_extract."""
 
     violations: list[str] = []
     curation_root = src_root / "application" / "curation_pipeline"
+    json_extract = curation_root / "backends" / "json_extract.py"
+    if json_extract.is_file():
+        je_loc = len(json_extract.read_text(encoding="utf-8").splitlines())
+        if je_loc > JSON_EXTRACT_MAX_LOC:
+            violations.append(
+                f"application/curation_pipeline/backends/json_extract.py has {je_loc} LOC "
+                f"(ceiling {JSON_EXTRACT_MAX_LOC})"
+            )
     for path in _iter_python_files(curation_root):
         rel = path.relative_to(curation_root).as_posix()
         if rel in EXISTING_CURATION_PIPELINE_FILES:
@@ -283,40 +308,24 @@ class CurationPipelineRailsTests(unittest.TestCase):
             _write_module(root, "cli/pipeline/clean.py", "Y = 2\n")
             self.assertEqual(check_all_rails(root), [])
 
-        with (
-            self.subTest("synthetic_curation_compile_ceiling_exceeded"),
-            tempfile.TemporaryDirectory() as raw,
-        ):
-            root = Path(raw)
-            body = "import re\n" + "".join(
-                f"P{i} = re.compile(r'x')\n" for i in range(CURATION_PIPELINE_COMPILE_CEILING + 1)
-            )
-            _write_module(root, "application/curation_pipeline/overflow.py", body)
-            violations = check_regex_ceilings(root)
-            self.assertTrue(
-                any("re.compile count" in msg for msg in violations),
-                violations,
-            )
+        self._check_synthetic_backends_and_cli_regex_rails()
+        self._check_synthetic_curation_aggregate_regex_rails()
+        self._check_synthetic_slop_and_size_rails()
 
-        with (
-            self.subTest("synthetic_curation_inline_ceiling_exceeded"),
-            tempfile.TemporaryDirectory() as raw,
-        ):
-            root = Path(raw)
-            body = (
-                "import re as regex\n"
-                "from re import search\n"
-                "regex.match('a', 'a')\n"
-                "regex.sub('a', 'b', 'a')\n"
-                "regex.findall('a', 'a')\n"
-                "search('a', 'a')\n"
-            )
-            _write_module(root, "application/curation_pipeline/inline_overflow.py", body)
-            violations = check_regex_ceilings(root)
-            self.assertTrue(
-                any("inline re.<fn> count" in msg for msg in violations),
-                violations,
-            )
+    def _check_synthetic_backends_and_cli_regex_rails(self) -> None:
+        with self.subTest("synthetic_backends_regex_ceiling_zero"):
+            for label, body in (
+                ("compiled", "import re\nP = re.compile(r'x')\n"),
+                ("inline", "from re import match\nmatch('a', 'a')\n"),
+            ):
+                with tempfile.TemporaryDirectory() as raw:
+                    root = Path(raw)
+                    _write_module(root, "application/curation_pipeline/backends/bad.py", body)
+                    violations = check_regex_ceilings(root)
+                    self.assertTrue(
+                        any("backends regex count" in msg for msg in violations),
+                        f"{label}: {violations}",
+                    )
 
         with (
             self.subTest("synthetic_cli_regex_ceiling_exceeded"),
@@ -333,7 +342,66 @@ class CurationPipelineRailsTests(unittest.TestCase):
                 violations,
             )
 
-        with self.subTest("synthetic_banned_slop_symbols_caught"):
+    def _check_synthetic_curation_aggregate_regex_rails(self) -> None:
+        with self.subTest("synthetic_curation_aggregate_boundary_composition_independent"):
+            passing_cases = (
+                (
+                    "36_compiled_0_inline",
+                    "import re\n"
+                    + "".join(
+                        f"P{i} = re.compile(r'x')\n" for i in range(CURATION_PIPELINE_TOTAL_CEILING)
+                    ),
+                ),
+                (
+                    "0_compiled_36_inline",
+                    "import re as regex\nfrom re import search\n"
+                    + "".join(
+                        "regex.match('a', 'a')\n" if i % 2 == 0 else "search('a', 'a')\n"
+                        for i in range(CURATION_PIPELINE_TOTAL_CEILING)
+                    ),
+                ),
+                (
+                    "35_compiled_1_inline",
+                    "import re\n"
+                    + "".join(
+                        f"P{i} = re.compile(r'x')\n"
+                        for i in range(CURATION_PIPELINE_TOTAL_CEILING - 1)
+                    )
+                    + "re.match('a', 'a')\n",
+                ),
+            )
+            for label, body in passing_cases:
+                with tempfile.TemporaryDirectory() as raw:
+                    root = Path(raw)
+                    _write_module(root, "application/curation_pipeline/at_ceiling.py", body)
+                    self.assertEqual(check_regex_ceilings(root), [], label)
+
+            failing_cases = (
+                (
+                    "36_compiled_1_inline",
+                    "import re\n"
+                    + "".join(
+                        f"P{i} = re.compile(r'x')\n" for i in range(CURATION_PIPELINE_TOTAL_CEILING)
+                    )
+                    + "re.match('a', 'a')\n",
+                ),
+                (
+                    "0_compiled_37_inline",
+                    "import re\n" + "re.search('a', 'a')\n" * (CURATION_PIPELINE_TOTAL_CEILING + 1),
+                ),
+            )
+            for label, body in failing_cases:
+                with tempfile.TemporaryDirectory() as raw:
+                    root = Path(raw)
+                    _write_module(root, "application/curation_pipeline/overflow.py", body)
+                    violations = check_regex_ceilings(root)
+                    self.assertTrue(
+                        any("total regex count 37 exceeds ceiling 36" in msg for msg in violations),
+                        f"{label}: {violations}",
+                    )
+
+    def _check_synthetic_slop_and_size_rails(self) -> None:
+        with self.subTest("synthetic_banned_slop_symbols_and_substrings_caught"):
             for symbol in sorted(BANNED_SLOP_SYMBOLS):
                 with tempfile.TemporaryDirectory() as raw:
                     root = Path(raw)
@@ -343,23 +411,36 @@ class CurationPipelineRailsTests(unittest.TestCase):
                         any(symbol in msg for msg in violations),
                         f"expected {symbol} violation, got {violations}",
                     )
+            for token in BANNED_SLOP_SUBSTRINGS:
+                with tempfile.TemporaryDirectory() as raw:
+                    root = Path(raw)
+                    _write_module(root, "application/other.py", f'X = "{token}>"\n')
+                    violations = check_banned_slop_symbols(root)
+                    self.assertTrue(
+                        any(token in msg for msg in violations),
+                        f"expected {token} violation, got {violations}",
+                    )
 
         with (
-            self.subTest("synthetic_new_file_size_ceilings_caught_and_existing_exempt"),
+            self.subTest("synthetic_new_file_and_json_extract_size_ceilings_caught"),
             tempfile.TemporaryDirectory() as raw,
         ):
             root = Path(raw)
             too_long = "x = 1\n" * (NEW_FILE_MAX_LOC + 1)
-            # Pre-existing baseline modules (both large and smaller) are NOT gated by the new-file rule.
             _write_module(root, "application/curation_pipeline/batching.py", "x = 1\n" * 659)
             _write_module(root, "application/curation_pipeline/lease.py", too_long)
             self.assertEqual(check_new_file_size_ceilings(root), [])
-            # Brand-new modules in either root exceeding 650 LOC are rejected.
             _write_module(root, "application/curation_pipeline/brand_new.py", too_long)
             _write_module(root, "cli/pipeline/brand_new.py", too_long)
+            _write_module(
+                root,
+                "application/curation_pipeline/backends/json_extract.py",
+                "x = 1\n" * (JSON_EXTRACT_MAX_LOC + 1),
+            )
             violations = check_new_file_size_ceilings(root)
-            self.assertEqual(len(violations), 2, violations)
+            self.assertEqual(len(violations), 3, violations)
             self.assertTrue(
                 any("application/curation_pipeline/brand_new.py" in msg for msg in violations)
             )
             self.assertTrue(any("cli/pipeline/brand_new.py" in msg for msg in violations))
+            self.assertTrue(any("json_extract.py" in msg for msg in violations))

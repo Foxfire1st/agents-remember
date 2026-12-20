@@ -245,7 +245,7 @@ def run_preflight_probe_branches(case: unittest.TestCase) -> None:
             case.assertNotIn("sk-secret-123", err["detail"])
 
             def _boom(_u: str, _h: dict[str, str], _t: float) -> tuple[int, str]:
-                raise RuntimeError("connect failed with sk-secret-123")
+                raise OSError("connect failed with sk-secret-123")
 
             exc = _probe_openai_endpoint(prof_key, http_get=_boom)
             case.assertEqual(exc["reason"], "unreachable")

@@ -7,10 +7,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
-from agents_remember.application.curation_pipeline import (
-    stage0_prep,
-    stage1_cards,
-)
 from agents_remember.application.curation_pipeline.assembler import (
     HandoffDraft,
     ProvenanceLedger,
@@ -30,7 +26,9 @@ from agents_remember.application.curation_pipeline.prompts import (
     build_system_contract,
     sanitize_prompt_text,
 )
-from agents_remember.application.curation_pipeline.stage1_cards import (
+from agents_remember.application.curation_pipeline.stage0 import prep as stage0_prep
+from agents_remember.application.curation_pipeline.stage1 import cards as stage1_cards
+from agents_remember.application.curation_pipeline.stage1.cards import (
     Stage1Result,
 )
 from agents_remember.models.curation_pipeline import LLMCallResult

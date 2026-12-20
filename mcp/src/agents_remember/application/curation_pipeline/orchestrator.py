@@ -11,7 +11,8 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -38,10 +39,19 @@ from .post_mqc_checkpoint import (
     write_post_mqc_checkpoint,
 )
 from .prompts import build_system_contract, contract_sha256
-from .stage0_prep import run_stage0
-from .stage1_cards import Stage1Inputs, run_stage1
-from .stage2_knowledge import Stage2Inputs, run_stage2
-from .stage3_publish import Stage3Inputs, run_stage3
+from .stage0.prep import run_stage0
+from .stage1.cards import Stage1Inputs, run_stage1
+from .stage2.knowledge import Stage2Inputs, run_stage2
+from .stage3.publish import Stage3Inputs, run_stage3
+from .worktree_tx import PublicationResult, Publisher, enter_scratch_transaction
+
+_REAL_IN_PROCESS_BRIDGE = InProcessARBridge
+
+
+def _manifest_dict(value: Any) -> dict[str, Any]:
+    if hasattr(value, "to_dict"):
+        return dict(value.to_dict())
+    return dict(value) if isinstance(value, Mapping) else {}
 
 
 @dataclass
@@ -65,6 +75,8 @@ class CurationRunResult:
     evidence_flushed: bool = True
     inner_seats_archived: bool = True
     handoff_delivered: bool | None = None
+    briefs_manifest: dict[str, Any] = field(default_factory=dict)
+    briefs_problem: str | None = None
 
     def to_document(self) -> dict[str, Any]:
         computation = self.ok if self.computation_ok is None else self.computation_ok
@@ -85,7 +97,12 @@ class CurationRunResult:
             "phases": self.phases,
             "counts": self.counts,
             "detail": self.detail,
+            "briefsManifest": _manifest_dict(self.briefs_manifest),
         }
+        if self.briefs_problem is not None:
+            doc["briefsProblem"] = self.briefs_problem
+        if isinstance(self.phases.get("publication"), Mapping):
+            doc["publication"] = dict(self.phases["publication"])
         if self.checkpoint_path:
             doc["checkpointPath"] = self.checkpoint_path
         if self.handoff_delivered is not None:
@@ -138,7 +155,7 @@ def _timed_env(env: _StageExecEnv, name: str, action: Any) -> Any:
     )
 
 
-def _execute_stages(env: _StageExecEnv) -> None:
+def _run_stages_body(env: _StageExecEnv) -> tuple[Any, Any, Any, Any]:
     s0 = _timed_env(
         env,
         "stage0_prep",
@@ -172,6 +189,25 @@ def _execute_stages(env: _StageExecEnv) -> None:
             Stage3Inputs(env.cfg, s0, s1, s2, env.bridge, env.client, env.draft, env.provenance)
         ),
     )
+    return s0, s1, s2, s3
+
+
+def _apply_publication_summary(env: _StageExecEnv, pub: PublicationResult | None) -> None:
+    if pub is None:
+        return
+    env.result.briefs_manifest = pub.briefs_manifest.to_dict()
+    env.result.briefs_problem = pub.briefs_problem
+    env.phases["publication"] = pub.to_summary()
+
+
+def _record_round1_outcomes(
+    env: _StageExecEnv,
+    s1: Any,
+    s2: Any,
+    s3: Any,
+    pub: PublicationResult | None,
+) -> None:
+    _apply_publication_summary(env, pub)
     env.result.ok = True
     env.result.state = "completed"
     env.result.stop_reason = MODEL_STOP_WORDS[StopReason.CLOSED]
@@ -184,6 +220,8 @@ def _execute_stages(env: _StageExecEnv) -> None:
         "llmCalls": len(env.client.calls),
         "itemReasks": env.client.telemetry.item_reasks,
         "sliceOverflows": env.client.telemetry.slice_overflows,
+        "batchHalvings": env.client.telemetry.batch_halvings,
+        "reasoningExhaustions": env.client.telemetry.reasoning_exhaustions,
         "quoteDowngrades": env.client.telemetry.quote_downgrades,
     }
     env.phases["stage1_cards"].update(
@@ -200,16 +238,22 @@ def _execute_stages(env: _StageExecEnv) -> None:
             "coherenceJudgments": s3.coherence_judgments,
         }
     )
+
+
+def _write_round1_checkpoint(
+    env: _StageExecEnv, s0: Any, s1: Any, s2: Any, promoted_memory_tree: str | None
+) -> None:
     code_tree = (
         capture_live_tree(env.cfg.code_root)
         if (env.cfg.code_root / ".git").exists()
         else "unreadable"
     )
-    memory_tree = (
+    memory_tree = promoted_memory_tree or (
         capture_live_tree(env.cfg.memory_root)
         if (env.cfg.memory_root / ".git").exists()
         else "unreadable"
     )
+    logged_ids = [c.call_id for c in env.client.calls if getattr(c, "ok", True)]
     ckpt = build_post_mqc_checkpoint(
         CheckpointBuildInputs(
             round_num=1,
@@ -222,7 +266,7 @@ def _execute_stages(env: _StageExecEnv) -> None:
             stage2=s2,
             draft=env.draft,
             provenance=env.provenance,
-            logged_call_ids=[c.call_id for c in env.client.calls],
+            logged_call_ids=logged_ids,
             stage_summaries={
                 "stage1": dict(env.phases.get("stage1_cards") or {}),
                 "stage2": dict(env.phases.get("stage2_knowledge") or {}),
@@ -233,6 +277,44 @@ def _execute_stages(env: _StageExecEnv) -> None:
         )
     )
     env.result.checkpoint_path = write_post_mqc_checkpoint(env.cfg.out_dir, ckpt).as_posix()
+
+
+def _execute_stages(env: _StageExecEnv) -> None:
+    pub: PublicationResult | None = None
+    if isinstance(env.bridge, _REAL_IN_PROCESS_BRIDGE) and env.bridge.transaction is None:
+        with enter_scratch_transaction(env.cfg, env.bridge, env.client) as (
+            tx,
+            scratch_cfg,
+            scratch_bridge,
+        ):
+            scratch_env = replace(env, cfg=scratch_cfg, bridge=scratch_bridge)
+            s0, s1, s2, s3 = _run_stages_body(scratch_env)
+            tx.record_authorized_effects(
+                paths=(*s0.r80_7_relocated_cards, *s1.edited_cards, *s1.created_cards)
+            )
+            off_target = tx.validate_authorized_effects(leaf_id=s0.leaf_id)
+            if off_target:
+                raise HarnessAbort(
+                    StopReason.REPAIR_TARGET_VIOLATION,
+                    f"Round 1 delta outside authorized writer effects: {off_target}",
+                )
+            try:
+                pub = _timed_env(
+                    env,
+                    "publish_transaction",
+                    lambda: Publisher().promote_and_finalize(
+                        tx,
+                        run_live_mqc=env.bridge.memory_quality_check,
+                        publish_live_coherence=env.bridge.publish_coherence_live,
+                    ),
+                )
+            except TerminationRequested:
+                _apply_publication_summary(env, tx.last_publication)
+                raise
+    else:
+        s0, s1, s2, s3 = _run_stages_body(env)
+    _record_round1_outcomes(env, s1, s2, s3, pub)
+    _write_round1_checkpoint(env, s0, s1, s2, None if pub is None else pub.live_memory_tree)
 
 
 def run_curation_pipeline(
@@ -335,7 +417,7 @@ class _FinalizeState:
 
 def _finalize_repair_run(state: _FinalizeState, out: OutputPaths) -> None:
     """Shared finalizer for scoped review-repair runs (supports cross-process call provenance)."""
-    state.result.computation_ok = bool(state.result.ok)
+    state.result.computation_ok = state.result.ok
     try:
         profile_fp = state.backend.profile_fingerprint()
     except Exception as exc:
@@ -444,7 +526,9 @@ def _write_handoff_if_needed(bundle: _FlushBundle) -> str | None:
     out, draft, provenance, client = bundle.out, bundle.draft, bundle.provenance, bundle.client
     if out.handoff.exists() or not (draft.entries or draft.records or draft.history):
         return None
-    logged = set(bundle.prior_logged_call_ids) | {c.call_id for c in client.calls}
+    logged = set(bundle.prior_logged_call_ids) | {
+        c.call_id for c in client.calls if getattr(c, "ok", True)
+    }
     try:
         write_strict_handoff(out.handoff, draft, provenance, logged)
     except HarnessAbort as abort:
@@ -457,6 +541,8 @@ def _build_provenance_document(bundle: _FlushBundle, handoff_err: str | None) ->
     telemetry: dict[str, Any] = {
         "itemReasks": client.telemetry.item_reasks,
         "sliceOverflows": client.telemetry.slice_overflows,
+        "batchHalvings": getattr(client.telemetry, "batch_halvings", 0),
+        "reasoningExhaustions": getattr(client.telemetry, "reasoning_exhaustions", 0),
         "quoteDowngrades": client.telemetry.quote_downgrades,
         "unexplainedAttachDowngrades": client.telemetry.unexplained_attach_downgrades,
     }
@@ -496,7 +582,12 @@ def _build_provenance_document(bundle: _FlushBundle, handoff_err: str | None) ->
         "codeRoot": cfg.code_root.as_posix(),
         "memoryRoot": cfg.memory_root.as_posix(),
         "bridgeStats": bundle.bridge_stats,
+        "briefsManifest": _manifest_dict(result.briefs_manifest),
     }
+    if result.briefs_problem is not None:
+        doc["briefsProblem"] = result.briefs_problem
+    if isinstance(result.phases.get("publication"), Mapping):
+        doc["publication"] = dict(result.phases["publication"])
     if handoff_err is not None:
         doc["handoffWriteError"] = handoff_err
     return doc

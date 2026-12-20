@@ -105,7 +105,9 @@ def resolve_pipeline_choice(
     if profile.max_context is None:
         raise ValueError(f"Profile {profile_name!r} is missing maxContext.")
     overhead = profile.harness_overhead_tokens if profile.kind == "host_seat" else 0
-    compute_prompt_budget(profile.max_context, profile.max_tokens, overhead_tokens=overhead)
+    compute_prompt_budget(
+        profile.max_context, profile.effective_max_tokens, overhead_tokens=overhead
+    )
     agent_source = "start call" if call_agent == CURATOR_PIPELINE_HARNESS else "our settings"
     model_source = (
         "start call"
@@ -266,7 +268,9 @@ def _curator_profile_refusal(
         return f"Configured curator-pipeline profile {profile_name!r} is missing maxContext."
     overhead = profile.harness_overhead_tokens if profile.kind == "host_seat" else 0
     try:
-        compute_prompt_budget(profile.max_context, profile.max_tokens, overhead_tokens=overhead)
+        compute_prompt_budget(
+            profile.max_context, profile.effective_max_tokens, overhead_tokens=overhead
+        )
     except ValueError as error:
         return str(error)
     return None
@@ -425,7 +429,9 @@ def _validate_pipeline_profile_for_start(
         if profile.max_context is None:
             raise CurationBackendError(f"Profile {profile_name!r} is missing maxContext.")
         overhead = profile.harness_overhead_tokens if profile.kind == "host_seat" else 0
-        compute_prompt_budget(profile.max_context, profile.max_tokens, overhead_tokens=overhead)
+        compute_prompt_budget(
+            profile.max_context, profile.effective_max_tokens, overhead_tokens=overhead
+        )
     except (CurationBackendError, ValueError) as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     return profile_name, profile

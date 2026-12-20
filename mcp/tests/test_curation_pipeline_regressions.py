@@ -10,11 +10,6 @@ import pytest
 from agents_remember.application.curation_pipeline import (
     ar_bridge,
     orchestrator,
-    stage0_prep,
-    stage2_knowledge,
-    stage2_relations,
-    stage3_coherence,
-    stage3_publish,
 )
 from agents_remember.application.curation_pipeline.alignments import (
     HANDOFF_RECORD_KEYS,
@@ -52,23 +47,28 @@ from agents_remember.application.curation_pipeline.prompts import (
     build_stage2a_knowledge_prompt,
     build_stage2b_prompt,
 )
-from agents_remember.application.curation_pipeline.stage1_cards import (
+from agents_remember.application.curation_pipeline.stage0 import prep as stage0_prep
+from agents_remember.application.curation_pipeline.stage1.cards import (
     Stage1Result,
 )
-from agents_remember.application.curation_pipeline.stage2_knowledge import (
+from agents_remember.application.curation_pipeline.stage2 import knowledge as stage2_knowledge
+from agents_remember.application.curation_pipeline.stage2 import relations as stage2_relations
+from agents_remember.application.curation_pipeline.stage2.knowledge import (
     Stage2Result,
     normalize_invariant_effect,
 )
-from agents_remember.application.curation_pipeline.stage2_relations import Stage2BInputs
-from agents_remember.application.curation_pipeline.stage3_mqc import (
+from agents_remember.application.curation_pipeline.stage2.relations import Stage2BInputs
+from agents_remember.application.curation_pipeline.stage3 import coherence as stage3_coherence
+from agents_remember.application.curation_pipeline.stage3 import publish as stage3_publish
+from agents_remember.application.curation_pipeline.stage3.mqc import (
     _commit_added_covers,
     _run_prewrite_alignments,
 )
-from agents_remember.application.curation_pipeline.stage3_publish import (
+from agents_remember.application.curation_pipeline.stage3.publish import (
     Stage3Inputs,
     run_stage3,
 )
-from agents_remember.application.curation_pipeline.stage3_rejudge import (
+from agents_remember.application.curation_pipeline.stage3.rejudge import (
     Stage3Result,
     _Stage3Context,
 )

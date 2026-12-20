@@ -6,14 +6,11 @@ import json
 from pathlib import Path
 from typing import Any, cast, get_args
 
+import httpx
 import pytest
 from agents_remember.application.citation_fix_converted import converted_citation_fix
 from agents_remember.application.curation_pipeline import (
     ar_bridge,
-    stage0_prep,
-    stage1_cards,
-    stage2_knowledge,
-    stage2_relations,
 )
 from agents_remember.application.curation_pipeline.alignments import (
     align_kb_revision_kept_rows,
@@ -39,6 +36,9 @@ from agents_remember.application.curation_pipeline.assembler import (
     register_emitted,
     write_strict_handoff,
 )
+from agents_remember.application.curation_pipeline.backends.openai_compat import (
+    OpenAICompatBackend,
+)
 from agents_remember.application.curation_pipeline.backends.token_gate import count_tokens
 from agents_remember.application.curation_pipeline.batching import (
     OUTPUT_TOKENS_CARD,
@@ -46,8 +46,10 @@ from agents_remember.application.curation_pipeline.batching import (
     BatchExecutionConfig,
     BatchModelClient,
     DualBoundSpec,
+    _is_diff_header,
     execute_batched_items,
     max_items_by_output_budget,
+    normalize_quote_line,
     pack_batches,
     validate_quote_grounding,
 )
@@ -60,8 +62,14 @@ from agents_remember.application.curation_pipeline.card_editor import (
 from agents_remember.application.curation_pipeline.config import (
     HarnessAbort,
     StopReason,
+    merge_strip_roots,
 )
 from agents_remember.application.curation_pipeline.orchestrator import run_curation_pipeline
+from agents_remember.application.curation_pipeline.post_mqc_checkpoint import (
+    CheckpointBuildInputs,
+    build_post_mqc_checkpoint,
+    write_post_mqc_checkpoint,
+)
 from agents_remember.application.curation_pipeline.prompts import (
     CANONICAL_VOCABULARIES,
     StagePromptContext,
@@ -73,18 +81,26 @@ from agents_remember.application.curation_pipeline.prompts import (
     build_system_contract,
     contract_sha256,
 )
-from agents_remember.application.curation_pipeline.stage0_prep import (
+from agents_remember.application.curation_pipeline.stage0 import prep as stage0_prep
+from agents_remember.application.curation_pipeline.stage0.prep import (
     SharedPrefixInputs,
+    Stage0State,
     build_shared_prefix_if_fits,
     scan_test_files,
     validate_bundle_worklist_kinds,
     verify_registry_kinds,
 )
+from agents_remember.application.curation_pipeline.stage1 import cards as stage1_cards
+from agents_remember.application.curation_pipeline.stage1.card_repair import Stage1Result
+from agents_remember.application.curation_pipeline.stage2 import knowledge as stage2_knowledge
+from agents_remember.application.curation_pipeline.stage2 import relations as stage2_relations
+from agents_remember.application.curation_pipeline.stage2.knowledge import Stage2Result
 from agents_remember.application.knowledge_curation_bundle.view import (
     BundleRequest,
     build_for_request,
 )
 from agents_remember.application.knowledge_writer.handoff import WRITER_OWNED_FIELDS
+from agents_remember.models.curation_pipeline import OpenAICompatProfileConfig
 from agents_remember.models.knowledge.effect import ADMITTED_EFFECT_LABELS
 from agents_remember.models.knowledge_files.history import (
     FAMILY_DISPOSITIONS,
@@ -139,56 +155,141 @@ def test_system_contract_vocabularies_match_ar_literals_and_token_budget() -> No
     assert len(contract_sha256()) == 64
 
 
+def _build_all_prompts_for_root(root: Path, ts: str, digest: str) -> tuple[str, str, str, str, str]:
+    strip = (str(root),)
+    p1 = build_stage1_cards_prompt(
+        [{"id": "onboarding/a.md", "path": f"{root}/onboarding/a.md", "ts": ts}],
+        strip_roots=strip,
+    )
+    ctx = StagePromptContext(
+        leaf_id="261210-GCP-L3",
+        task_doc_ref="leaf.json",
+        strip_roots=strip,
+        verified_tests={"tests/t.py": ["tests/t.py::test_a"]},
+    )
+    p2a = build_stage2a_knowledge_prompt(
+        "invariants",
+        [{"id": "INV-1", "loc": f"{root}/src/a.py", "sha": digest}],
+        ctx,
+    )
+    p2b = build_stage2b_prompt(
+        "dependents",
+        [{"id": "DPD-1", "doc": f"{root}/docs/a.md", "at": ts}],
+        ctx,
+    )
+    p3r = build_stage3_repair_prompt(
+        stage_label="MQC",
+        round_num=1,
+        payload={
+            "problems": [f"err at {root}/x.json ({digest})"],
+            "affected": {},
+            "context": {},
+        },
+        strip_roots=strip,
+    )
+    p3c = build_stage3_coherence_prompt(
+        [{"sourceFile": "src/a.py", "onboardingFile": f"{root}/onboarding/a.md"}],
+        changed_memory_files=[f"{root}/onboarding/a.md"],
+        summaries={"digest": digest, "at": ts},
+        strip_roots=strip,
+    )
+    return p1, p2a, p2b, p3r, p3c
+
+
+def _kv_cache_prompt_cases() -> list[tuple[str, str, str, str]]:
+    kv_ctx = StagePromptContext(
+        leaf_id="261210-GCP-L3",
+        task_doc_ref="leaf.json",
+        verified_tests={"tests/t.py": ["tests/t.py::test_a"]},
+        invariant_briefs=[{"id": "INV-1", "statement": "Keep invariants grounded."}],
+    )
+    shared = {"leaf_id": "SHARED", "verified_tests": {"tests/t.py": ["tests/t.py::test_a"]}}
+    return [
+        (
+            "stage1_clean",
+            build_stage1_cards_prompt([{"card_rel": "onboarding/a.md", "body": "alpha"}]),
+            build_stage1_cards_prompt([{"card_rel": "onboarding/b.md", "body": "beta"}]),
+            "Expected card_rel IDs:",
+        ),
+        (
+            "stage1_stale",
+            build_stage1_cards_prompt([{"card_rel": "onboarding/a.md", "stale_ref_nums": ["1"]}]),
+            build_stage1_cards_prompt([{"card_rel": "onboarding/b.md", "stale_ref_nums": ["2"]}]),
+            "Expected card_rel IDs:",
+        ),
+        *[
+            (
+                f"stage2a_{kind}",
+                build_stage2a_knowledge_prompt(kind, [{"id": f"{kind}-1", "body": "a"}], kv_ctx),
+                build_stage2a_knowledge_prompt(kind, [{"id": f"{kind}-2", "body": "b"}], kv_ctx),
+                "Expected IDs:",
+            )
+            for kind in ("invariants", "same_file", "unexplained")
+        ],
+        *[
+            (
+                f"stage2b_{kind}",
+                build_stage2b_prompt(kind, [{"id": f"{kind}-1", "body": "a"}], kv_ctx),
+                build_stage2b_prompt(kind, [{"id": f"{kind}-2", "body": "b"}], kv_ctx),
+                "Expected IDs:",
+            )
+            for kind in ("families", "dependents", "misc")
+        ],
+        (
+            "stage3_repair",
+            build_stage3_repair_prompt(
+                stage_label="MQC",
+                round_num=1,
+                payload={
+                    "problems": ["missing cover"],
+                    "affected": {"id": "VAR_A"},
+                    "context": shared,
+                },
+            ),
+            build_stage3_repair_prompt(
+                stage_label="MQC",
+                round_num=2,
+                payload={
+                    "problems": ["stale family"],
+                    "affected": {"id": "VAR_B"},
+                    "context": shared,
+                },
+            ),
+            "Round:",
+        ),
+    ]
+
+
+def _assert_kv_cache_static_prefixes() -> None:
+    for label, prompt_1, prompt_2, boundary in _kv_cache_prompt_cases():
+        prefix_1, sep_1, tail_1 = prompt_1.partition(boundary)
+        prefix_2, sep_2, tail_2 = prompt_2.partition(boundary)
+        assert sep_1 == boundary and sep_2 == boundary, f"{label}: missing boundary {boundary!r}"
+        assert len(prefix_1) > 80, f"{label}: static prefix unexpectedly short"
+        assert prefix_1.encode("utf-8") == prefix_2.encode("utf-8"), (
+            f"{label}: static prefix bytes diverged across batches"
+        )
+        assert tail_1 != tail_2, f"{label}: variable tails should differ across batches"
+        if label.startswith("stage2a_"):
+            assert "--- SHARED CONTEXT ---" in prefix_1 and "--- INPUTS ---" in tail_1
+        elif label.startswith("stage2b_"):
+            assert "--- INPUTS ---" in tail_1
+        elif label == "stage3_repair":
+            assert "--- SHARED CONTEXT ---" in prefix_1 and "SHARED" in prefix_1
+            assert "--- PROBLEMS & AFFECTED ---" in tail_1 and "Round: 1" in f"{sep_1}{tail_1}"
+            assert prompt_1.find("SHARED") < prompt_1.find("VAR_A")
+
+
 def test_prompt_determinism_across_two_temp_roots(tmp_path: Path) -> None:
     root_a = tmp_path / "run-alpha-1111"
     root_b = tmp_path / "run-beta-9999"
-
-    def _build_all(root: Path, ts: str, digest: str) -> tuple[str, str, str, str, str]:
-        strip = (str(root),)
-        p1 = build_stage1_cards_prompt(
-            [{"id": "onboarding/a.md", "path": f"{root}/onboarding/a.md", "ts": ts}],
-            strip_roots=strip,
-        )
-        ctx = StagePromptContext(
-            leaf_id="261210-GCP-L3",
-            task_doc_ref="leaf.json",
-            strip_roots=strip,
-            verified_tests={"tests/t.py": ["tests/t.py::test_a"]},
-        )
-        p2a = build_stage2a_knowledge_prompt(
-            "invariants",
-            [{"id": "INV-1", "loc": f"{root}/src/a.py", "sha": digest}],
-            ctx,
-        )
-        p2b = build_stage2b_prompt(
-            "dependents",
-            [{"id": "DPD-1", "doc": f"{root}/docs/a.md", "at": ts}],
-            ctx,
-        )
-        p3r = build_stage3_repair_prompt(
-            stage_label="MQC",
-            round_num=1,
-            payload={
-                "problems": [f"err at {root}/x.json ({digest})"],
-                "affected": {},
-                "context": {},
-            },
-            strip_roots=strip,
-        )
-        p3c = build_stage3_coherence_prompt(
-            [{"sourceFile": "src/a.py", "onboardingFile": f"{root}/onboarding/a.md"}],
-            changed_memory_files=[f"{root}/onboarding/a.md"],
-            summaries={"digest": digest, "at": ts},
-            strip_roots=strip,
-        )
-        return p1, p2a, p2b, p3r, p3c
-
-    prompts_a = _build_all(root_a, "2026-12-11T10:00:00Z", "a" * 64)
-    prompts_b = _build_all(root_b, "2026-12-11T15:30:45Z", "f" * 64)
+    prompts_a = _build_all_prompts_for_root(root_a, "2026-12-11T10:00:00Z", "a" * 64)
+    prompts_b = _build_all_prompts_for_root(root_b, "2026-12-11T15:30:45Z", "f" * 64)
     assert prompts_a == prompts_b
     for prompt in prompts_a:
         assert str(root_a) not in prompt
         assert str(root_b) not in prompt
+    _assert_kv_cache_static_prefixes()
 
 
 def test_dual_bound_packing_output_cap_and_overbudget_fail_closed() -> None:
@@ -273,18 +374,193 @@ def test_execute_batched_items_omitted_id_single_reask_and_exhaustion() -> None:
     assert exc.value.stop_reason is StopReason.LLM_SCHEMA_INVALID
 
 
+def _assert_diff_header_classification(multi_file: dict[str, str]) -> None:
+    genuine_headers = [
+        "diff --git a/gate.py b/gate.py",
+        "index 1234567..abcdef0 100644",
+        "index 1234567890..abcdef0123",
+        "new file mode 100644",
+        "deleted file mode 100644",
+        "old mode 100644",
+        "new mode 100755",
+        "similarity index 95%",
+        "dissimilarity index 12%",
+        "rename from old.py",
+        "rename to new.py",
+        "copy from src.py",
+        "copy to dst.py",
+        "--- a/gate.py",
+        "--- /dev/null",
+        "+++ b/gate.py",
+        "+++ /dev/null",
+        "@@ -1,3 +1,5 @@ def compute_prompt_budget():",
+        "@@ -20 +22,2 @@",
+        r"\ No newline at end of file",
+    ]
+    for hdr in genuine_headers:
+        assert _is_diff_header(hdr), f"expected diff header: {hdr!r}"
+        assert not validate_quote_grounding(hdr, multi_file), f"header grounded: {hdr!r}"
+
+    non_headers = [
+        "--- custom divider line",
+        "+++ custom banner line",
+        "index = first..second",
+        "index 123..456",
+        "index ABCDEF0..1234567",
+        "index 1234567..abcdef0 notamode",
+        "diff --git onlyone",
+        "diff --git  extra_space b",
+        "@@ -1,2 +3,4",
+        "@@ not a hunk @@",
+        "new file mode abc",
+        "similarity index high%",
+        "rename from ",
+    ]
+    for line in non_headers:
+        assert not _is_diff_header(line), f"code line misclassified as header: {line!r}"
+
+
+def _assert_quote_grounding_boundaries(multi_file: dict[str, str]) -> None:
+    assert not validate_quote_grounding("hallucinated_symbol_name()", multi_file)
+    assert not validate_quote_grounding("abc", multi_file)
+    assert not validate_quote_grounding("", multi_file)
+    assert not validate_quote_grounding("   \n", multi_file)
+    assert not validate_quote_grounding("def compute_prompt_budget(max_context: int) -> int:", "")
+    assert not validate_quote_grounding(
+        "index = first..second\ndef legacy_helper(value: int) -> int:",
+        multi_file,
+    )
+    assert not validate_quote_grounding(
+        "def modern_helper(value: int) -> int:\ndef second_file_fn(flag: bool) -> bool:",
+        multi_file,
+    )
+
+    record_corpus = {
+        "statement": "Gate checks require positive input.\nReject negative values immediately.",
+    }
+    assert validate_quote_grounding("require positive input", record_corpus, is_diff=False)
+    assert validate_quote_grounding(
+        "Gate checks require positive input.\nReject negative values immediately.",
+        record_corpus,
+        is_diff=False,
+    )
+    assert not validate_quote_grounding("equire positive", record_corpus, is_diff=False)
+    assert not validate_quote_grounding("require positiv", record_corpus, is_diff=False)
+    assert not validate_quote_grounding("positive", record_corpus, is_diff=False)
+
+
 def test_quote_grounding_substring_exact_and_diff_prefixes() -> None:
     diff_corpus = (
-        "+def compute_prompt_budget(max_context: int) -> int:\n+    return max_context - 4096\n"
+        "diff --git a/gate.py b/gate.py\n"
+        "old mode 100644\n"
+        "new mode 100755\n"
+        "index 1234567..abcdef0 100644\n"
+        "--- a/gate.py\n"
+        "+++ b/gate.py\n"
+        "@@ -1,3 +1,5 @@ def compute_prompt_budget():\n"
+        "+def compute_prompt_budget(max_context: int) -> int:\n"
+        "+    return max_context - 4096\n"
+        "+--- custom divider line\n"
+        "+index = first..second\n"
+        "@@ -20 +22,2 @@\n"
+        "-def legacy_helper(value: int) -> int:\n"
+        "+def modern_helper(value: int) -> int:\n"
+        r"\ No newline at end of file" + "\n"
     )
+    second_file_diff = (
+        "diff --git a/other.py b/other.py\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/other.py\n"
+        "@@ -0,0 +1,2 @@\n"
+        "+def second_file_fn(flag: bool) -> bool:\n"
+        "+    return not flag\n"
+    )
+    multi_file = {"gate.py": diff_corpus, "other.py": second_file_diff}
+
     assert validate_quote_grounding(
         "def compute_prompt_budget(max_context: int) -> int:", diff_corpus
     )
     assert validate_quote_grounding(
         "+def compute_prompt_budget(max_context: int) -> int:", diff_corpus
     )
-    assert not validate_quote_grounding("hallucinated_symbol_name()", diff_corpus)
-    assert not validate_quote_grounding("abc", diff_corpus)
+    assert validate_quote_grounding(
+        "\n+def compute_prompt_budget(max_context: int) -> int:\n+    return max_context - 4096\n",
+        multi_file,
+    )
+    assert validate_quote_grounding("--- custom divider line", multi_file)
+    assert validate_quote_grounding("index = first..second", multi_file)
+    assert normalize_quote_line("+--- custom divider line", is_diff_body=True) == (
+        "--- custom divider line"
+    )
+    assert normalize_quote_line("--- custom divider line", is_diff_body=False) == (
+        "--- custom divider line"
+    )
+    _assert_diff_header_classification(multi_file)
+    _assert_quote_grounding_boundaries(multi_file)
+
+
+def _assert_provider_reasoning_telemetry_only(tmp_path: Path) -> None:
+    profile = OpenAICompatProfileConfig(
+        base_url="http://127.0.0.1:8080/v1", model="qwen3", max_context=32_768
+    )
+    for alias in ("reasoning_content", "reasoning"):
+        marker = f"TELEMETRY_MARKER_{alias}"
+        chat_resp = {
+            "choices": [
+                {
+                    "message": {
+                        "content": '{"items":[{"id":"INV-1"}],"reasoning":"authored"}',
+                        alias: marker,
+                    },
+                    "finish_reason": "stop",
+                }
+            ]
+        }
+        with OpenAICompatBackend(
+            profile,
+            transport=httpx.MockTransport(lambda _r, b=chat_resp: httpx.Response(200, json=b)),
+            sleep=lambda _s: None,
+        ) as backend:
+            client = BatchModelClient(backend=backend, system_prompt="sys")
+            rec = client.call_json(
+                phase="stage2a_invariants", slice_label=alias, user_prompt="items"
+            )
+        assert rec.reasoning_text == "authored" and rec.reasoning_chars == len(marker)
+        assert marker not in rec.reasoning_text
+        tel_draft, tel_prov = HandoffDraft(), ProvenanceLedger()
+        register_emitted(
+            tel_draft,
+            tel_prov,
+            EmittedBatch(history_rows=[{"subject": "INV-1", "disposition": "no_impact"}]),
+            CallOrigin(rec.call_id, rec.phase, rec.prompt_sha256, rec.reasoning_text),
+        )
+        assert tel_prov.items[0].model_reasoning == "authored"
+        sub_out = tmp_path / f"tel_{alias}"
+        sub_out.mkdir()
+        h_path = sub_out / "handoff.json"
+        write_strict_handoff(h_path, tel_draft, tel_prov, {rec.call_id})
+        ckpt = build_post_mqc_checkpoint(
+            CheckpointBuildInputs(
+                round_num=1,
+                run_id=f"run-{alias}",
+                contract_path=tmp_path / "contract.md",
+                code_root=tmp_path,
+                memory_root=tmp_path,
+                stage0=Stage0State("L108", "leaf.json", "abc", {}, {}, {}, [], {}),
+                stage1=Stage1Result(),
+                stage2=Stage2Result(),
+                draft=tel_draft,
+                provenance=tel_prov,
+                logged_call_ids=[rec.call_id],
+                code_tree_id="code-tree",
+                memory_tree_id="mem-tree",
+            )
+        )
+        ckpt_path = write_post_mqc_checkpoint(sub_out, ckpt)
+        assert marker not in h_path.read_text(encoding="utf-8")
+        assert marker not in ckpt_path.read_text(encoding="utf-8")
+        assert '"authored"' in ckpt_path.read_text(encoding="utf-8")
 
 
 def test_assembler_strict_handoff_namespacing_and_flip_ban(tmp_path: Path) -> None:
@@ -352,6 +628,7 @@ def test_assembler_strict_handoff_namespacing_and_flip_ban(tmp_path: Path) -> No
     assert set(handoff) == {"entries", "records", "history"}
     assert "source_call_id" not in handoff["entries"][0]
     assert handoff["history"][0]["because"] == ["updated"]
+    _assert_provider_reasoning_telemetry_only(tmp_path)
 
 
 def test_alignments_keep_covers_kb_revision_and_family_routes(tmp_path: Path) -> None:
@@ -585,11 +862,11 @@ def test_orchestrator_end_to_end_and_always_flush_provenance_on_abort(
         lambda _cfg: stub_bridge,
     )
     monkeypatch.setattr(
-        "agents_remember.application.curation_pipeline.stage0_prep.capture_file_diffs",
+        "agents_remember.application.curation_pipeline.stage0.prep.capture_file_diffs",
         lambda _root, _base: ([], {}),
     )
     monkeypatch.setattr(
-        "agents_remember.application.curation_pipeline.stage0_prep.leaf_document_ref",
+        "agents_remember.application.curation_pipeline.stage0.prep.leaf_document_ref",
         lambda _contract: "leaf.json",
     )
     backend = _ScriptedBackend(replies=[])
@@ -622,10 +899,7 @@ def test_orchestrator_end_to_end_and_always_flush_provenance_on_abort(
     assert abort_prov["profileFingerprint"]["kind"] == "scripted"
 
 
-def test_edge_helpers_bridge_card_editor_stage0_and_alignments(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # ar_bridge check findings fallback, _normalize_citation_fix, and leaf_document_ref
+def _assert_bridge_and_card_edge_helpers(tmp_path: Path) -> Path:
     findings = extract_structured_mqc_findings(
         {"checks": {"links": {"findings": [{"document": "a.md", "reason": "broken"}]}}}
     )
@@ -651,7 +925,6 @@ def test_edge_helpers_bridge_card_editor_stage0_and_alignments(
     )()
     assert ar_bridge.leaf_document_ref(cast(Any, fake_contract)) == "task/03_leaf.json"
 
-    # card_editor missing hunk diagnostics & trailing-break lifting
     missing = apply_targeted_hunks("alpha line\nbeta line\n", [TargetedEditHunk("alpha linx", "z")])
     assert not missing.ok and "not found verbatim" in (missing.error or "")
     lifted, moved = relocate_overview_r80_7_citations(
@@ -659,7 +932,6 @@ def test_edge_helpers_bridge_card_editor_stage0_and_alignments(
     )
     assert moved >= 1 and not check_overview_citations_at_end(lifted)
 
-    # stage1_cards sidecar loader & hunk validation errors
     mem = tmp_path / "mem"
     sc = mem / "onboarding" / "src" / "a.py.json"
     sc.parent.mkdir(parents=True)
@@ -686,8 +958,12 @@ def test_edge_helpers_bridge_card_editor_stage0_and_alignments(
         wrap_headerless_on_retry=True,
     )
     assert ok_hunk.ok and ok_hunk.changed
+    return mem
 
-    # stage0_prep capture_file_diffs (mocked git) & _relocate_bundle_overviews
+
+def _assert_stage0_stage2_and_alignment_edge_helpers(
+    tmp_path: Path, mem: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     (tmp_path / "code").mkdir()
     (tmp_path / "code" / "new.py").write_text("a = 1\n", encoding="utf-8")
     outputs = iter(["tracked.py\n", "new.py\n", "+diff line\n"])
@@ -718,7 +994,6 @@ def test_edge_helpers_bridge_card_editor_stage0_and_alignments(
     )
     assert reloc == ["onboarding/overview.md"]
 
-    # stage2_knowledge _collect_invariant_items merges linkedItems + stale_invariant
     merged_invs = stage2_knowledge._collect_invariant_items(
         {
             "linkedItems": [
@@ -734,7 +1009,6 @@ def test_edge_helpers_bridge_card_editor_stage0_and_alignments(
     )
     assert len(merged_invs) == 2
 
-    # alignments dict unresolvable links
     dep = sanitize_dependent_record(
         {"fields": {}},
         "DPD-2",
@@ -747,6 +1021,25 @@ def test_edge_helpers_bridge_card_editor_stage0_and_alignments(
         ],
     )
     assert len(dep["fields"]["stands_on_patch"]["remove"]) == 3
+
+    root_cfg = _make_cfg(tmp_path / "roots")
+    merged = merge_strip_roots(
+        type("_Client", (), {"strip_roots": ("/extra", str(root_cfg.memory_root))})(),
+        root_cfg,
+    )
+    assert merged == (
+        "/extra",
+        str(root_cfg.memory_root),
+        str(root_cfg.code_root),
+        str(root_cfg.out_dir),
+    )
+
+
+def test_edge_helpers_bridge_card_editor_stage0_and_alignments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mem = _assert_bridge_and_card_edge_helpers(tmp_path)
+    _assert_stage0_stage2_and_alignment_edge_helpers(tmp_path, mem, monkeypatch)
 
 
 def test_in_process_ar_bridge_write_and_coherence_routes(

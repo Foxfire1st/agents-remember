@@ -8,9 +8,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .alignments import sanitize_record_for_store
-from .ar_bridge import InProcessARBridge
-from .assembler import (
+from ..alignments import sanitize_record_for_store
+from ..ar_bridge import InProcessARBridge
+from ..assembler import (
     CallOrigin,
     DispositionFlipRecord,
     EmittedBatch,
@@ -18,12 +18,12 @@ from .assembler import (
     ProvenanceLedger,
     register_emitted,
 )
-from .batching import BatchModelClient, validate_quote_grounding
-from .config import HarnessAbort, PipelineConfig, StopReason
-from .prompts import StagePromptContext, build_stage2a_knowledge_prompt
-from .stage0_prep import Stage0State
-from .stage1_cards import Stage1Result
-from .stage2_knowledge import (
+from ..batching import BatchModelClient, validate_quote_grounding
+from ..config import HarnessAbort, PipelineConfig, StopReason, merge_strip_roots
+from ..prompts import StagePromptContext, build_stage2a_knowledge_prompt
+from ..stage0.prep import Stage0State
+from ..stage1.cards import Stage1Result
+from ..stage2.knowledge import (
     VALID_INVARIANT_DISPOSITIONS,
     Stage2Result,
     normalize_invariant_effect,
@@ -64,11 +64,13 @@ class _Stage3Context:
 
     @property
     def strip_roots(self) -> tuple[str, ...]:
-        return (str(self.cfg.code_root), str(self.cfg.memory_root), str(self.cfg.out_dir))
+        return merge_strip_roots(self.client, self.cfg)
 
     @property
     def logged_ids(self) -> set[str]:
-        return set(self.prior_logged_call_ids) | {c.call_id for c in self.client.calls}
+        return set(self.prior_logged_call_ids) | {
+            c.call_id for c in self.client.calls if getattr(c, "ok", True)
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,8 +102,100 @@ def _refresh_route_index(ctx: _Stage3Context) -> None:
         )
 
 
+def _problem_dedup_key(item: Any) -> str:
+    if isinstance(item, Mapping):
+        return json.dumps(dict(item), sort_keys=True, ensure_ascii=False, default=str)
+    return f"raw:{item!r}"
+
+
+def _problem_matches_validation(prob: Mapping[str, Any], vp: Mapping[str, Any]) -> bool:
+    msg = str(prob.get("message") or "").strip()
+    if not msg or msg != str(vp.get("message") or "").strip():
+        return False
+    where = str(prob.get("where") or "").strip()
+    vp_where = str(vp.get("where") or "").strip()
+    if vp_where and where and vp_where != where:
+        return False
+    sec, idx = str(vp.get("where_section") or ""), vp.get("where_index")
+    if (
+        sec in {"entries", "records", "history"}
+        and isinstance(idx, int)
+        and where.startswith(f"{sec}[")
+        and not where.startswith(f"{sec}[{idx}]")
+    ):
+        return False
+    tid = str(vp.get("target_id") or "").strip()
+    return not (tid and "(" in where and ")" in where and tid not in where)
+
+
+def _violation_matches_validation(viol: Mapping[str, Any], vp: Mapping[str, Any]) -> bool:
+    msg = str(viol.get("message") or "").strip()
+    if not msg or msg != str(vp.get("message") or "").strip():
+        return False
+    return (
+        str(viol.get("rule") or viol.get("code") or "") == str(vp.get("code") or "")
+        and str(viol.get("path") or viol.get("target_id") or "") == str(vp.get("target_id") or "")
+        and str(viol.get("field") or viol.get("where_field") or "")
+        == str(vp.get("where_field") or "")
+    )
+
+
 def _extract_reply_problems(reply: Mapping[str, Any]) -> list[Any]:
-    return [*list(reply.get("problems") or ()), *list(reply.get("violations") or ())]
+    """Collect typed ``validationProblems`` alongside ``problems`` and ``violations``."""
+    collected: list[Any] = []
+    seen: set[str] = set()
+    typed_vps: list[dict[str, Any]] = []
+    for raw in reply.get("validationProblems") or ():
+        item: Any = (
+            {k: v for k, v in raw.items() if v is not None} if isinstance(raw, Mapping) else raw
+        )
+        key = _problem_dedup_key(item)
+        if key not in seen:
+            seen.add(key)
+            collected.append(item)
+            if isinstance(item, dict):
+                typed_vps.append(item)
+    _append_unmatched_problems(reply.get("problems") or (), typed_vps, seen, collected)
+    for raw in reply.get("violations") or ():
+        if isinstance(raw, Mapping) and any(
+            _violation_matches_validation(raw, vp) for vp in typed_vps
+        ):
+            continue
+        key = _problem_dedup_key(raw)
+        if key not in seen:
+            seen.add(key)
+            collected.append(dict(raw) if isinstance(raw, Mapping) else raw)
+    return collected
+
+
+def _append_unmatched_problems(
+    raw_problems: Any,
+    typed_vps: list[dict[str, Any]],
+    seen: set[str],
+    collected: list[Any],
+) -> None:
+    matched_vp_ids: set[int] = set()
+    for raw in raw_problems:
+        key = _problem_dedup_key(raw)
+        if key in seen:
+            continue
+        if isinstance(raw, Mapping):
+            matched = next(
+                (
+                    i
+                    for i, vp in enumerate(typed_vps)
+                    if i not in matched_vp_ids and _problem_matches_validation(raw, vp)
+                ),
+                None,
+            )
+            if matched is not None:
+                matched_vp_ids.add(matched)
+                seen.add(key)
+                if raw.get("where") and "where" not in typed_vps[matched]:
+                    typed_vps[matched]["where"] = raw["where"]
+                continue
+        seen.add(key)
+        collected.append(dict(raw) if isinstance(raw, Mapping) else raw)
 
 
 def _sync_aligned_moved_outcomes(ctx: _Stage3Context, aligned: list[str]) -> None:

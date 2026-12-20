@@ -20,7 +20,7 @@ from agents_remember.models.knowledge_files.history import (
 )
 from agents_remember.models.knowledge_files.ids import RECORD_PREFIXES
 
-from .alignments import (
+from ..alignments import (
     align_kb_revision_kept_rows,
     align_unreanchored_moved_rows,
     normalize_history_row_for_handoff,
@@ -31,8 +31,8 @@ from .alignments import (
     sync_family_member_routes,
     validate_history_because,
 )
-from .ar_bridge import extract_structured_mqc_findings
-from .assembler import (
+from ..ar_bridge import extract_structured_mqc_findings
+from ..assembler import (
     HANDOFF_RECORD_KEYS,
     HANDOFF_ROW_KEYS,
     CallOrigin,
@@ -43,12 +43,12 @@ from .assembler import (
     detect_unauthorized_disposition_flips,
     write_strict_handoff,
 )
-from .batching import DualBoundSpec, pack_batches
-from .card_editor import relocate_overview_r80_7_citations, resolve_confined_card_path
-from .config import HarnessAbort, StopReason, emit_pipeline_event
-from .prompts import build_stage3_repair_prompt, refusal_with_got
-from .stage1_cards import citation_fix_clean
-from .stage3_rejudge import (
+from ..batching import BatchRunTelemetry, DualBoundSpec, pack_batches, run_halving_batches
+from ..card_editor import relocate_overview_r80_7_citations, resolve_confined_card_path
+from ..config import HarnessAbort, StopReason, emit_pipeline_event
+from ..prompts import build_stage3_repair_prompt, refusal_with_got
+from ..stage1.cards import citation_fix_clean
+from .rejudge import (
     _execute_rejudgments,
     _extract_reply_problems,
     _refresh_route_index,
@@ -272,7 +272,12 @@ def _check_patch_history_rows(patch: Mapping[str, Any]) -> list[dict[str, Any]]:
     if shape_doc["entries"] or shape_doc["history"]:
         _, problems = read_handoff_shapes(shape_doc)
         for prob in problems:
-            errors.append({"where": prob.where, "message": prob.message})
+            errors.append(
+                {
+                    **prob.to_validation_problem().model_dump(mode="json", exclude_none=True),
+                    "where": prob.where,
+                }
+            )
     return errors
 
 
@@ -466,7 +471,12 @@ def _run_one_mqc_repair_batch(
         )
         return key_errors
     origin = CallOrigin(call.call_id, "stage3_mqc_repair", call.prompt_sha256, call.reasoning_text)
-    return _stage_and_commit_mqc_patch(ctx, call.parsed_json, origin, batch, round_num)
+    try:
+        return _stage_and_commit_mqc_patch(ctx, call.parsed_json, origin, batch, round_num)
+    except HarnessAbort as err:
+        if err.stop_reason is StopReason.SLICE_OVERFLOW and getattr(err, "overflow_kind", None):
+            raise HarnessAbort(err.stop_reason, err.detail) from err
+        raise
 
 
 def _run_one_mqc_repair_round(
@@ -485,10 +495,20 @@ def _run_one_mqc_repair_round(
     if prior_refusals:
         context["previous_write_refusals"] = list(prior_refusals)
     batches = _pack_mqc_finding_batches(ctx, findings, round_num, context)
+    telemetry = getattr(ctx.client, "telemetry", None) or BatchRunTelemetry()
     refusals: list[Any] = []
     for idx, batch in enumerate(batches, start=1):
         label = f"round_{round_num}" if len(batches) == 1 else f"round_{round_num}_b{idx}"
-        refusals.extend(_run_one_mqc_repair_batch(ctx, batch, round_num, label, context))
+        slice_refusals = run_halving_batches(
+            batch,
+            lambda sub, sub_label: _run_one_mqc_repair_batch(
+                ctx, sub, round_num, sub_label, context
+            ),
+            telemetry=telemetry,
+            label_prefix=label,
+        )
+        for batch_refusals in slice_refusals:
+            refusals.extend(batch_refusals)
     return refusals
 
 
