@@ -4,14 +4,23 @@ Enforces structural invariants over ``application/curation_pipeline/`` and
 ``cli/role_pipeline*`` / ``cli/pipeline/``:
 
 1. AST regex-call ceilings (combined ``re.compile`` + inline ``re.<fn>`` calls):
-   ``application/curation_pipeline/backends/`` == 0, ``application/curation_pipeline/`` <= 36
-   aggregate (independent of compile/inline composition), and ``cli/role_pipeline*`` +
-   ``cli/pipeline/`` <= 9.
+   ``backends/`` == 0, ``repair/`` == 0, ``stage1/`` == 0,
+   ``application/curation_pipeline/`` <= 12 aggregate, and
+   ``cli/role_pipeline*`` + ``cli/pipeline/`` <= 9.
 2. Zero occurrences of banned prose/think-tag/snapshot/coherence-status slop symbols and
    think-tag substrings repo-wide under ``mcp/src/``.
-3. Per-new-file size ceiling (``<= 650`` LOC) for new modules under
-   ``application/curation_pipeline/`` and all modules under ``cli/pipeline/``, plus
-   ``<= 55`` LOC for ``backends/json_extract.py``.
+3. File modularity ceilings:
+   ``repair/scoped_repair.py`` <= 450, ``backends/json_extract.py`` <= 55, and
+   <= 650 LOC for every file under ``application/curation_pipeline/`` (except untouched
+   ``batching.py`` and ``backends/host_seat.py``) and ``cli/pipeline/``.
+4. Prohibited regex-use guard: zero regex calls in prompt/draft/stage/repair/backend modules
+   and zero regexes applied over prose, verdicts, error strings, diffs, or model output, even
+   below the aggregate numeric ceiling.
+5. Deleted legacy modules stay deleted and subpackage ``__init__.py`` files stay docstring-only
+   (zero compatibility re-export shims).
+6. Stage modules (``stage0/``..``stage3/``) perform zero direct filesystem writes (covering
+   ``Path.open`` and built-in ``open`` write modes); all mutations route through the
+   transactional write boundary (``apply.py``, ``ar_bridge.py``, ``worktree_tx.py``).
 """
 
 from __future__ import annotations
@@ -30,52 +39,103 @@ INLINE_RE_METHODS: Final[frozenset[str]] = frozenset(
 )
 
 BACKENDS_REGEX_CEILING: Final = 0
-CURATION_PIPELINE_TOTAL_CEILING: Final = 36
+REPAIR_REGEX_CEILING: Final = 0
+STAGE1_REGEX_CEILING: Final = 0
+CURATION_PIPELINE_TOTAL_CEILING: Final = 12
 CLI_ROLE_PIPELINE_TOTAL_CEILING: Final = 9
 
 NEW_FILE_MAX_LOC: Final = 650
+SCOPED_REPAIR_MAX_LOC: Final = 450
 JSON_EXTRACT_MAX_LOC: Final = 55
 
-# Pre-existing baseline modules under application/curation_pipeline/ (including moved stage
-# files). New modules such as worktree_tx.py remain strictly gated by NEW_FILE_MAX_LOC.
-EXISTING_CURATION_PIPELINE_FILES: Final[frozenset[str]] = frozenset(
+# Only untouched baseline modules exceeding 650 LOC are exempt from NEW_FILE_MAX_LOC.
+EXEMPT_OVER_650_CURATION_FILES: Final[frozenset[str]] = frozenset(
     {
-        "__init__.py",
-        "alignments.py",
-        "ar_bridge.py",
-        "assembler.py",
-        "backends/__init__.py",
-        "backends/factory.py",
-        "backends/host_seat.py",
-        "backends/host_seat_scratch.py",
-        "backends/host_seat_wait.py",
-        "backends/json_extract.py",
-        "backends/openai_compat.py",
-        "backends/preflight.py",
-        "backends/protocol.py",
-        "backends/token_gate.py",
         "batching.py",
-        "card_editor.py",
-        "config.py",
-        "lease.py",
+        "backends/host_seat.py",
+    }
+)
+
+DELETED_LEGACY_MODULES: Final[tuple[str, ...]] = (
+    "card_editor.py",
+    "stage1/card_repair.py",
+    "alignments.py",
+    "assembler.py",
+    "stage2/knowledge_validation.py",
+    "stage2/relations_validation.py",
+    "stage3/repair_scope.py",
+    "stage3/review_repair.py",
+)
+
+DOCSTRING_ONLY_INITS: Final[tuple[str, ...]] = (
+    "stage0/__init__.py",
+    "stage1/__init__.py",
+    "stage2/__init__.py",
+    "stage3/__init__.py",
+    "repair/__init__.py",
+)
+
+STAGE_SUBPACKAGES: Final[tuple[str, ...]] = ("stage0", "stage1", "stage2", "stage3")
+
+PROHIBITED_REGEX_SUBPACKAGES: Final[frozenset[str]] = frozenset(
+    {"backends", "repair", "stage1", "stage2", "stage3"}
+)
+PROHIBITED_REGEX_MODULES: Final[frozenset[str]] = frozenset(
+    {
+        "apply.py",
+        "draft.py",
         "orchestrator.py",
         "post_mqc_checkpoint.py",
         "prompts.py",
-        "stage0/prep.py",
-        "stage1/card_repair.py",
-        "stage1/cards.py",
-        "stage2/knowledge.py",
-        "stage2/knowledge_validation.py",
-        "stage2/relations.py",
-        "stage2/relations_validation.py",
-        "stage3/coherence.py",
-        "stage3/mqc.py",
-        "stage3/publish.py",
-        "stage3/rejudge.py",
-        "stage3/repair_scope.py",
-        "stage3/review_repair.py",
+        "publisher.py",
+        "scratch_routes.py",
+        "worktree_tx.py",
     }
 )
+FORBIDDEN_REGEX_DOMAIN_TOKENS: Final[tuple[str, ...]] = (
+    "prose",
+    "verdict",
+    "error",
+    "refusal",
+    "diff",
+    "prompt",
+    "model",
+    "reply",
+    "output",
+    "response",
+    "draft",
+    "rationale",
+    "summary",
+    "markdown",
+    "card",
+    "note",
+    "body",
+    "finding",
+    "reason",
+    "statement",
+    "description",
+    "handoff",
+    "problem",
+    "retry",
+)
+
+FORBIDDEN_STAGE_WRITE_METHODS: Final[frozenset[str]] = frozenset(
+    {"write_text", "write_bytes", "unlink"}
+)
+FORBIDDEN_STAGE_WRITE_CALLS: Final[frozenset[str]] = frozenset(
+    {
+        "atomic_write_text",
+        "atomic_write_bytes",
+        "replace",
+        "remove",
+        "copy",
+        "copy2",
+        "copyfile",
+        "move",
+        "rmtree",
+    }
+)
+WRITE_OPEN_MODES: Final[frozenset[str]] = frozenset({"w", "a", "x", "+"})
 
 BANNED_SLOP_SYMBOLS: Final[frozenset[str]] = frozenset(
     {
@@ -189,25 +249,33 @@ def _iter_cli_pipeline_files(src_root: Path) -> list[Path]:
     return sorted(set(files))
 
 
+def _subpackage_regex_total(root: Path) -> int:
+    total = 0
+    for path in _iter_python_files(root):
+        comp, inline = _count_regex_calls(path.read_text(encoding="utf-8"))
+        total += comp + inline
+    return total
+
+
 def check_regex_ceilings(src_root: Path) -> list[str]:
-    """Check AST regex ceilings across curation_pipeline, backends, and CLI pipeline modules."""
+    """Check AST regex ceilings across curation_pipeline, subpackages, and CLI pipeline modules."""
 
     violations: list[str] = []
     curation_root = src_root / "application" / "curation_pipeline"
-    backends_total = 0
-    for path in _iter_python_files(curation_root / "backends"):
-        comp, inline = _count_regex_calls(path.read_text(encoding="utf-8"))
-        backends_total += comp + inline
-    if backends_total > BACKENDS_REGEX_CEILING:
-        violations.append(
-            f"application/curation_pipeline/backends regex count {backends_total} exceeds "
-            f"ceiling {BACKENDS_REGEX_CEILING}"
-        )
+    subpkg_rails = (
+        ("backends", BACKENDS_REGEX_CEILING),
+        ("repair", REPAIR_REGEX_CEILING),
+        ("stage1", STAGE1_REGEX_CEILING),
+    )
+    for subpkg, ceiling in subpkg_rails:
+        count = _subpackage_regex_total(curation_root / subpkg)
+        if count > ceiling:
+            violations.append(
+                f"application/curation_pipeline/{subpkg} regex count {count} exceeds "
+                f"ceiling {ceiling}"
+            )
 
-    curation_total = 0
-    for path in _iter_python_files(curation_root):
-        comp, inline = _count_regex_calls(path.read_text(encoding="utf-8"))
-        curation_total += comp + inline
+    curation_total = _subpackage_regex_total(curation_root)
     if curation_total > CURATION_PIPELINE_TOTAL_CEILING:
         violations.append(
             f"application/curation_pipeline total regex count {curation_total} exceeds "
@@ -243,28 +311,34 @@ def check_banned_slop_symbols(src_root: Path) -> list[str]:
 
 
 def check_new_file_size_ceilings(src_root: Path) -> list[str]:
-    """Check <= 650 LOC ceiling on new curation_pipeline/ and cli/pipeline/ modules + json_extract."""
+    """Check scoped_repair/json_extract caps and <= 650 LOC file ceiling."""
 
     violations: list[str] = []
     curation_root = src_root / "application" / "curation_pipeline"
-    json_extract = curation_root / "backends" / "json_extract.py"
-    if json_extract.is_file():
-        je_loc = len(json_extract.read_text(encoding="utf-8").splitlines())
-        if je_loc > JSON_EXTRACT_MAX_LOC:
-            violations.append(
-                f"application/curation_pipeline/backends/json_extract.py has {je_loc} LOC "
-                f"(ceiling {JSON_EXTRACT_MAX_LOC})"
-            )
+    special_caps = (
+        ("backends/json_extract.py", JSON_EXTRACT_MAX_LOC),
+        ("repair/scoped_repair.py", SCOPED_REPAIR_MAX_LOC),
+    )
+    for rel, cap in special_caps:
+        target = curation_root / rel
+        if target.is_file():
+            loc = len(target.read_text(encoding="utf-8").splitlines())
+            if loc > cap:
+                violations.append(
+                    f"application/curation_pipeline/{rel} has {loc} LOC (ceiling {cap})"
+                )
+
     for path in _iter_python_files(curation_root):
         rel = path.relative_to(curation_root).as_posix()
-        if rel in EXISTING_CURATION_PIPELINE_FILES:
-            continue
         loc = len(path.read_text(encoding="utf-8").splitlines())
+        if rel in EXEMPT_OVER_650_CURATION_FILES:
+            continue
         if loc > NEW_FILE_MAX_LOC:
             violations.append(
                 f"application/curation_pipeline/{rel} has {loc} LOC "
                 f"(new-file ceiling {NEW_FILE_MAX_LOC})"
             )
+
     cli_pipeline_root = src_root / "cli" / "pipeline"
     for path in _iter_python_files(cli_pipeline_root):
         rel = path.relative_to(cli_pipeline_root).as_posix()
@@ -276,13 +350,221 @@ def check_new_file_size_ceilings(src_root: Path) -> list[str]:
     return violations
 
 
+def check_deleted_legacy_and_shims(src_root: Path) -> list[str]:
+    """Verify deleted legacy modules stay absent and subpackage __init__.py files stay docstring-only."""
+
+    violations: list[str] = []
+    curation_root = src_root / "application" / "curation_pipeline"
+    for rel in DELETED_LEGACY_MODULES:
+        if (curation_root / rel).exists():
+            violations.append(
+                f"deleted legacy module reappeared: application/curation_pipeline/{rel}"
+            )
+    for rel in DOCSTRING_ONLY_INITS:
+        target = curation_root / rel
+        if not target.is_file():
+            continue
+        tree = ast.parse(target.read_text(encoding="utf-8"))
+        for stmt in tree.body:
+            is_doc = (
+                isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, str)
+            )
+            if not is_doc:
+                violations.append(
+                    f"subpackage init must be docstring-only (no compatibility shims): "
+                    f"application/curation_pipeline/{rel}"
+                )
+                break
+    return violations
+
+
+def _compiled_regex_names(
+    tree: ast.AST, re_aliases: set[str], direct_compile: set[str]
+) -> set[str]:
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            if _classify_re_call(node.value.func, re_aliases, direct_compile, set())[0]:
+                names.update(t.id for t in node.targets if isinstance(t, ast.Name))
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and isinstance(node.value, ast.Call)
+            and _classify_re_call(node.value.func, re_aliases, direct_compile, set())[0]
+        ):
+            names.add(node.target.id)
+    return names
+
+
+def _regex_calls_in_node(
+    node: ast.AST,
+    re_aliases: set[str],
+    direct_compile: set[str],
+    direct_inline: set[str],
+    compiled_names: set[str],
+) -> list[ast.Call]:
+    calls: list[ast.Call] = []
+    for sub in ast.walk(node):
+        if not isinstance(sub, ast.Call):
+            continue
+        comp, inline = _classify_re_call(sub.func, re_aliases, direct_compile, direct_inline)
+        if (
+            comp
+            or inline
+            or (
+                isinstance(sub.func, ast.Attribute)
+                and isinstance(sub.func.value, ast.Name)
+                and sub.func.value.id in compiled_names
+                and sub.func.attr in INLINE_RE_METHODS
+            )
+        ):
+            calls.append(sub)
+    return calls
+
+
+def _call_input_tokens(call: ast.Call) -> list[str]:
+    tokens: list[str] = []
+    for arg in (*call.args, *(kw.value for kw in call.keywords)):
+        for sub in ast.walk(arg):
+            if isinstance(sub, ast.Name):
+                tokens.append(sub.id)
+            elif isinstance(sub, ast.Attribute):
+                tokens.append(sub.attr)
+            elif isinstance(sub, ast.Subscript):
+                sl = sub.slice
+                if isinstance(sl, ast.Constant) and isinstance(sl.value, str):
+                    tokens.append(sl.value)
+            elif (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and sub.func.attr == "get"
+                and sub.args
+                and isinstance(sub.args[0], ast.Constant)
+                and isinstance(sub.args[0].value, str)
+            ):
+                tokens.append(sub.args[0].value)
+    return tokens
+
+
+def _domain_match(ident: str) -> str | None:
+    low = ident.lower()
+    for tok in FORBIDDEN_REGEX_DOMAIN_TOKENS:
+        if tok in low:
+            return tok
+    return None
+
+
+def check_prohibited_regex_uses(src_root: Path) -> list[str]:
+    """Catch prohibited regex modules and regexes over prose/verdicts/errors/diffs/model output."""
+
+    violations: list[str] = []
+    curation_root = src_root / "application" / "curation_pipeline"
+    for path in _iter_python_files(curation_root):
+        rel = path.relative_to(curation_root).as_posix()
+        source = path.read_text(encoding="utf-8")
+        comp, inline = _count_regex_calls(source)
+        if comp + inline == 0:
+            continue
+        top = rel.split("/", 1)[0]
+        if rel in PROHIBITED_REGEX_MODULES or top in PROHIBITED_REGEX_SUBPACKAGES:
+            violations.append(
+                f"prohibited regex use in application/curation_pipeline/{rel} ({comp + inline} call(s))"
+            )
+            continue
+        tree = ast.parse(source)
+        re_aliases, direct_compile, direct_inline = _collect_re_bindings(tree)
+        compiled_names = _compiled_regex_names(tree, re_aliases, direct_compile)
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            rcalls = _regex_calls_in_node(
+                node, re_aliases, direct_compile, direct_inline, compiled_names
+            )
+            if not rcalls:
+                continue
+            idents = [
+                node.name,
+                *(a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)),
+                *(tok for rc in rcalls for tok in _call_input_tokens(rc)),
+            ]
+            if hits := sorted({tok for ident in idents if (tok := _domain_match(ident))}):
+                violations.append(
+                    f"prohibited regex over {hits} in application/curation_pipeline/{rel}:"
+                    f"{node.lineno} ({node.name})"
+                )
+    return violations
+
+
+def _is_write_open_call(node: ast.Call) -> bool:
+    mode_idx: int | None = None
+    if isinstance(node.func, ast.Name) and node.func.id == "open":
+        mode_idx = 1
+    elif isinstance(node.func, ast.Attribute) and node.func.attr == "open":
+        mode_idx = 0
+    if mode_idx is None:
+        return False
+    mode_node: ast.expr | None = node.args[mode_idx] if len(node.args) > mode_idx else None
+    for kw in node.keywords:
+        if kw.arg == "mode":
+            mode_node = kw.value
+            break
+    if isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str):
+        return any(ch in mode_node.value for ch in WRITE_OPEN_MODES)
+    return False
+
+
+def check_no_direct_stage_writes(src_root: Path) -> list[str]:
+    """Verify stage0..stage3 modules perform no direct filesystem writes."""
+
+    violations: list[str] = []
+    curation_root = src_root / "application" / "curation_pipeline"
+    for subpkg in STAGE_SUBPACKAGES:
+        for path in _iter_python_files(curation_root / subpkg):
+            rel = path.relative_to(curation_root).as_posix()
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                if isinstance(node.func, ast.Attribute):
+                    if node.func.attr in FORBIDDEN_STAGE_WRITE_METHODS:
+                        violations.append(
+                            f"direct stage file write .{node.func.attr}() in {rel}:{node.lineno}"
+                        )
+                    elif (
+                        isinstance(node.func.value, ast.Name)
+                        and node.func.value.id in {"os", "shutil"}
+                        and node.func.attr in FORBIDDEN_STAGE_WRITE_CALLS
+                    ):
+                        violations.append(
+                            f"direct stage file write {node.func.value.id}.{node.func.attr}() "
+                            f"in {rel}:{node.lineno}"
+                        )
+                elif isinstance(node.func, ast.Name) and node.func.id in {
+                    "atomic_write_text",
+                    "atomic_write_bytes",
+                }:
+                    violations.append(
+                        f"direct stage file write {node.func.id}() in {rel}:{node.lineno}"
+                    )
+                if _is_write_open_call(node):
+                    violations.append(
+                        f"direct stage file write open(..., write mode) in {rel}:{node.lineno}"
+                    )
+    return violations
+
+
 def check_all_rails(src_root: Path) -> list[str]:
     """Run every curation-pipeline architectural rail over ``src_root``."""
 
     return [
         *check_regex_ceilings(src_root),
+        *check_prohibited_regex_uses(src_root),
         *check_banned_slop_symbols(src_root),
         *check_new_file_size_ceilings(src_root),
+        *check_deleted_legacy_and_shims(src_root),
+        *check_no_direct_stage_writes(src_root),
     ]
 
 
@@ -305,27 +587,30 @@ class CurationPipelineRailsTests(unittest.TestCase):
         ):
             root = Path(raw)
             _write_module(root, "application/curation_pipeline/clean.py", "X = 1\n")
+            _write_module(root, "application/curation_pipeline/stage1/__init__.py", '"""S1."""\n')
             _write_module(root, "cli/pipeline/clean.py", "Y = 2\n")
             self.assertEqual(check_all_rails(root), [])
 
-        self._check_synthetic_backends_and_cli_regex_rails()
+        self._check_synthetic_subpackage_and_cli_regex_rails()
         self._check_synthetic_curation_aggregate_regex_rails()
         self._check_synthetic_slop_and_size_rails()
+        self._check_synthetic_legacy_shim_and_stage_write_rails()
 
-    def _check_synthetic_backends_and_cli_regex_rails(self) -> None:
-        with self.subTest("synthetic_backends_regex_ceiling_zero"):
-            for label, body in (
-                ("compiled", "import re\nP = re.compile(r'x')\n"),
-                ("inline", "from re import match\nmatch('a', 'a')\n"),
-            ):
-                with tempfile.TemporaryDirectory() as raw:
-                    root = Path(raw)
-                    _write_module(root, "application/curation_pipeline/backends/bad.py", body)
-                    violations = check_regex_ceilings(root)
-                    self.assertTrue(
-                        any("backends regex count" in msg for msg in violations),
-                        f"{label}: {violations}",
-                    )
+    def _check_synthetic_subpackage_and_cli_regex_rails(self) -> None:
+        with self.subTest("synthetic_zero_regex_subpackages"):
+            for subpkg in ("backends", "repair", "stage1"):
+                for label, body in (
+                    ("compiled", "import re\nP = re.compile(r'x')\n"),
+                    ("inline", "from re import match\nmatch('a', 'a')\n"),
+                ):
+                    with tempfile.TemporaryDirectory() as raw:
+                        root = Path(raw)
+                        _write_module(root, f"application/curation_pipeline/{subpkg}/bad.py", body)
+                        violations = check_regex_ceilings(root)
+                        self.assertTrue(
+                            any(f"/{subpkg} regex count" in msg for msg in violations),
+                            f"{subpkg}/{label}: {violations}",
+                        )
 
         with (
             self.subTest("synthetic_cli_regex_ceiling_exceeded"),
@@ -346,14 +631,14 @@ class CurationPipelineRailsTests(unittest.TestCase):
         with self.subTest("synthetic_curation_aggregate_boundary_composition_independent"):
             passing_cases = (
                 (
-                    "36_compiled_0_inline",
+                    "12_compiled_0_inline",
                     "import re\n"
                     + "".join(
                         f"P{i} = re.compile(r'x')\n" for i in range(CURATION_PIPELINE_TOTAL_CEILING)
                     ),
                 ),
                 (
-                    "0_compiled_36_inline",
+                    "0_compiled_12_inline",
                     "import re as regex\nfrom re import search\n"
                     + "".join(
                         "regex.match('a', 'a')\n" if i % 2 == 0 else "search('a', 'a')\n"
@@ -361,7 +646,7 @@ class CurationPipelineRailsTests(unittest.TestCase):
                     ),
                 ),
                 (
-                    "35_compiled_1_inline",
+                    "11_compiled_1_inline",
                     "import re\n"
                     + "".join(
                         f"P{i} = re.compile(r'x')\n"
@@ -378,7 +663,7 @@ class CurationPipelineRailsTests(unittest.TestCase):
 
             failing_cases = (
                 (
-                    "36_compiled_1_inline",
+                    "12_compiled_1_inline",
                     "import re\n"
                     + "".join(
                         f"P{i} = re.compile(r'x')\n" for i in range(CURATION_PIPELINE_TOTAL_CEILING)
@@ -386,7 +671,7 @@ class CurationPipelineRailsTests(unittest.TestCase):
                     + "re.match('a', 'a')\n",
                 ),
                 (
-                    "0_compiled_37_inline",
+                    "0_compiled_13_inline",
                     "import re\n" + "re.search('a', 'a')\n" * (CURATION_PIPELINE_TOTAL_CEILING + 1),
                 ),
             )
@@ -396,7 +681,11 @@ class CurationPipelineRailsTests(unittest.TestCase):
                     _write_module(root, "application/curation_pipeline/overflow.py", body)
                     violations = check_regex_ceilings(root)
                     self.assertTrue(
-                        any("total regex count 37 exceeds ceiling 36" in msg for msg in violations),
+                        any(
+                            f"total regex count {CURATION_PIPELINE_TOTAL_CEILING + 1} "
+                            f"exceeds ceiling {CURATION_PIPELINE_TOTAL_CEILING}" in msg
+                            for msg in violations
+                        ),
                         f"{label}: {violations}",
                     )
 
@@ -422,13 +711,13 @@ class CurationPipelineRailsTests(unittest.TestCase):
                     )
 
         with (
-            self.subTest("synthetic_new_file_and_json_extract_size_ceilings_caught"),
+            self.subTest("synthetic_file_and_package_size_ceilings_caught"),
             tempfile.TemporaryDirectory() as raw,
         ):
             root = Path(raw)
             too_long = "x = 1\n" * (NEW_FILE_MAX_LOC + 1)
             _write_module(root, "application/curation_pipeline/batching.py", "x = 1\n" * 659)
-            _write_module(root, "application/curation_pipeline/lease.py", too_long)
+            _write_module(root, "application/curation_pipeline/backends/host_seat.py", too_long)
             self.assertEqual(check_new_file_size_ceilings(root), [])
             _write_module(root, "application/curation_pipeline/brand_new.py", too_long)
             _write_module(root, "cli/pipeline/brand_new.py", too_long)
@@ -437,10 +726,105 @@ class CurationPipelineRailsTests(unittest.TestCase):
                 "application/curation_pipeline/backends/json_extract.py",
                 "x = 1\n" * (JSON_EXTRACT_MAX_LOC + 1),
             )
-            violations = check_new_file_size_ceilings(root)
-            self.assertEqual(len(violations), 3, violations)
-            self.assertTrue(
-                any("application/curation_pipeline/brand_new.py" in msg for msg in violations)
+            _write_module(
+                root,
+                "application/curation_pipeline/repair/scoped_repair.py",
+                "x = 1\n" * (SCOPED_REPAIR_MAX_LOC + 1),
             )
+            violations = check_new_file_size_ceilings(root)
+            self.assertEqual(len(violations), 4, violations)
+            self.assertTrue(any("brand_new.py" in msg for msg in violations))
             self.assertTrue(any("cli/pipeline/brand_new.py" in msg for msg in violations))
             self.assertTrue(any("json_extract.py" in msg for msg in violations))
+            self.assertTrue(any("scoped_repair.py" in msg for msg in violations))
+
+    def _check_synthetic_legacy_shim_and_stage_write_rails(self) -> None:
+        with (
+            self.subTest("synthetic_deleted_legacy_module_caught"),
+            tempfile.TemporaryDirectory() as raw,
+        ):
+            root = Path(raw)
+            _write_module(root, "application/curation_pipeline/card_editor.py", "X = 1\n")
+            violations = check_deleted_legacy_and_shims(root)
+            self.assertTrue(any("card_editor.py" in msg for msg in violations), violations)
+
+        with (
+            self.subTest("synthetic_subpackage_init_shim_caught"),
+            tempfile.TemporaryDirectory() as raw,
+        ):
+            root = Path(raw)
+            _write_module(
+                root,
+                "application/curation_pipeline/stage2/__init__.py",
+                "from .dtos import StoredId\n",
+            )
+            violations = check_deleted_legacy_and_shims(root)
+            self.assertTrue(any("docstring-only" in msg for msg in violations), violations)
+
+        with self.subTest("synthetic_prohibited_regex_use_below_ceiling_caught"):
+            for label, rel, code in (
+                (
+                    "prompts_scrub",
+                    "application/curation_pipeline/prompts.py",
+                    "import re\nP = re.compile(r'/tmp/\\S+')\n",
+                ),
+                (
+                    "stage2_regex",
+                    "application/curation_pipeline/stage2/bad.py",
+                    "import re\nre.search(r'x', 'x')\n",
+                ),
+                (
+                    "stage3_regex",
+                    "application/curation_pipeline/stage3/bad.py",
+                    "import re\nre.sub(r'x', '', 'x')\n",
+                ),
+                (
+                    "prose_verdict_func",
+                    "application/curation_pipeline/stage0/extra.py",
+                    "import re\nP = re.compile(r'MF-\\d+')\ndef parse_verdict(verdict_text: str):\n    return P.findall(verdict_text)\n",
+                ),
+                (
+                    "error_diff_func",
+                    "application/curation_pipeline/helper.py",
+                    "import re\ndef clean(error_msg: str, diff_text: str):\n    return re.sub(r'a', 'b', error_msg + diff_text)\n",
+                ),
+                (
+                    "neutral_subscript_error_batching",
+                    "application/curation_pipeline/batching.py",
+                    "import re\ndef clean(item):\n    return re.sub('x', '', item['error'])\n",
+                ),
+            ):
+                with tempfile.TemporaryDirectory() as raw:
+                    root = Path(raw)
+                    _write_module(root, rel, code)
+                    self.assertEqual(
+                        check_regex_ceilings(root), [], f"{label} should be below ceiling"
+                    )
+                    violations = check_prohibited_regex_uses(root)
+                    self.assertTrue(violations, f"expected prohibited regex violation for {label}")
+
+        with self.subTest("synthetic_direct_stage_write_caught"):
+            for label, code in (
+                ("write_text", "from pathlib import Path\nPath('a').write_text('x')\n"),
+                ("atomic", "atomic_write_text('a', 'x')\n"),
+                ("open_w", "open('a', 'w')\n"),
+                ("open_kw_a", "open('a', mode='a')\n"),
+                ("path_open_w", "from pathlib import Path\nPath('a').open('w')\n"),
+                ("var_open_a", "p.open('a+')\n"),
+                ("path_open_kw_w", "from pathlib import Path\nPath('a').open(mode='w')\n"),
+                ("os_replace", "import os\nos.replace('a', 'b')\n"),
+            ):
+                with tempfile.TemporaryDirectory() as raw:
+                    root = Path(raw)
+                    _write_module(root, "application/curation_pipeline/stage1/bad.py", code)
+                    violations = check_no_direct_stage_writes(root)
+                    self.assertTrue(violations, f"expected stage write violation for {label}")
+            for label, code in (
+                ("open_r", "open('a', 'r')\n"),
+                ("path_open_r", "from pathlib import Path\nPath('a').open('r')\n"),
+                ("path_open_default", "from pathlib import Path\nPath('a').open()\n"),
+            ):
+                with tempfile.TemporaryDirectory() as raw:
+                    root = Path(raw)
+                    _write_module(root, "application/curation_pipeline/stage1/ok.py", code)
+                    self.assertEqual(check_no_direct_stage_writes(root), [], label)

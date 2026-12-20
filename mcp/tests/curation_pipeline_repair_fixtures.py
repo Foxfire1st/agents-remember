@@ -17,15 +17,15 @@ from unittest.mock import patch
 from agents_remember.application.curation_pipeline import lease as curation_lease
 from agents_remember.application.curation_pipeline import worktree_tx as wt_mod
 from agents_remember.application.curation_pipeline.ar_bridge import InProcessARBridge
-from agents_remember.application.curation_pipeline.assembler import (
-    HandoffDraft,
-    ProvenanceItem,
-    ProvenanceLedger,
-)
 from agents_remember.application.curation_pipeline.config import (
     HarnessAbort,
     PipelineARSettings,
     PipelineConfig,
+)
+from agents_remember.application.curation_pipeline.draft import (
+    HandoffDraft,
+    ProvenanceItem,
+    ProvenanceLedger,
 )
 from agents_remember.application.curation_pipeline.post_mqc_checkpoint import (
     CheckpointBuildInputs,
@@ -34,7 +34,7 @@ from agents_remember.application.curation_pipeline.post_mqc_checkpoint import (
     write_post_mqc_checkpoint,
 )
 from agents_remember.application.curation_pipeline.stage0.prep import Stage0State
-from agents_remember.application.curation_pipeline.stage1.card_repair import Stage1Result
+from agents_remember.application.curation_pipeline.stage1.cards import Stage1Result
 from agents_remember.application.curation_pipeline.stage2.knowledge import Stage2Result
 from agents_remember.application.file_briefs.folder import WriteReport as BriefWriteReport
 from agents_remember.application.memory_quality import controller as mq_controller
@@ -49,7 +49,7 @@ from agents_remember.kernel.agentic_settings import (
 )
 from agents_remember.kernel.coordination_context.models import StorageSettings
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig, RepositoryScope
-from agents_remember.models.curation_pipeline import LLMCallRequest, LLMCallResult
+from agents_remember.models.curation_pipeline import LLMCallRequest, LLMCallResult, RepairDirective
 from agents_remember.models.knowledge_files import canonical_text
 from agents_remember.models.knowledge_files.documents import file_sidecar_path
 from agents_remember.models.role_launcher import RoleSelection
@@ -346,7 +346,7 @@ def sample_checkpoint(contract: WorktreeContract, out_dir: Path) -> tuple[Path, 
         history=[
             {"subject": "INV-AAA111", "disposition": "moved", "reason": "shifted lines"},
             {"subject": "INV-BBB222", "disposition": "no_impact", "reason": "untouched"},
-            {"subject": "DPD-DOC111", "disposition": "no_impact", "reason": "initial"},
+            {"subject": "DPD-222BBB", "disposition": "no_impact", "reason": "initial"},
         ],
     )
     prov = ProvenanceLedger(
@@ -355,12 +355,12 @@ def sample_checkpoint(contract: WorktreeContract, out_dir: Path) -> tuple[Path, 
             ProvenanceItem("entry", "ENT-BBB", "call-001", "stage2a_invariants", "sha-1"),
             ProvenanceItem("history", "INV-AAA111", "call-001", "stage2a_invariants", "sha-1"),
             ProvenanceItem("history", "INV-BBB222", "call-001", "stage2a_invariants", "sha-1"),
-            ProvenanceItem("history", "DPD-DOC111", "call-002", "stage2b_dependents", "sha-2"),
+            ProvenanceItem("history", "DPD-222BBB", "call-002", "stage2b_dependents", "sha-2"),
         ],
         baseline_dispositions={
             "INV-AAA111": "moved",
             "INV-BBB222": "no_impact",
-            "DPD-DOC111": "no_impact",
+            "DPD-222BBB": "no_impact",
         },
     )
     ckpt = build_post_mqc_checkpoint(
@@ -404,7 +404,19 @@ def make_review_state(
         for idx in range(1, rounds + 1)
     ]
     findings = (
-        [ReviewFinding(findingId="MF-1", description="Fix onboarding/src/app.py.md")]
+        [
+            ReviewFinding(
+                findingId="MF-1",
+                description="Fix onboarding/src/app.py.md",
+                directives=[
+                    RepairDirective(
+                        action="edit_card",
+                        target="onboarding/src/app.py.md",
+                        reason="Fix onboarding/src/app.py.md prose.",
+                    )
+                ],
+            )
+        ]
         if actionable
         else []
     )
@@ -596,13 +608,32 @@ def write_repair_verdict_fixture(
     verdict_text = (
         "# Memory Review — Round 1\n\n**Verdict:** BLOCK\n"
         "- MF-1: Fix onboarding/src/app.py.md prose.\n"
-        "- MF-2: Re-evaluate INV-AAA111 and defer DPD-DOC111 (OM-6).\n"
+        "- MF-2: Re-evaluate INV-AAA111 and defer DPD-222BBB (OM-6).\n"
         "- MF-10: Closed check on INV-BBB222 and onboarding/src/other.py.md (must stay excluded).\n"
     )
     verdict_md.write_text(verdict_text, encoding="utf-8")
     verdict_md_sha = hashlib.sha256(verdict_text.encode("utf-8")).hexdigest()
     base_state = make_review_state(mem_tree, rounds=1, actionable=True)
     updated_rounds = [base_state.recordedRounds[0].model_copy(update={"verdictRef": "block-v.md"})]
+    mf1_dirs = [
+        RepairDirective(
+            action="edit_card",
+            target="onboarding/src/app.py.md",
+            reason="Fix onboarding/src/app.py.md prose.",
+        )
+    ]
+    mf2_dirs = [
+        RepairDirective(
+            action="rejudge_invariant",
+            target="INV-AAA111",
+            reason="Re-evaluate INV-AAA111.",
+        ),
+        RepairDirective(
+            action="update_record",
+            target="DPD-222BBB",
+            reason="Defer DPD-222BBB (OM-6).",
+        ),
+    ]
     write_mem_state(
         task_dir,
         base_state.model_copy(
@@ -611,11 +642,14 @@ def write_repair_verdict_fixture(
                 "remainingFindingIds": ["MF-1", "MF-2"],
                 "baselineFindings": [
                     ReviewFinding(
-                        findingId="MF-1", description="Fix onboarding/src/app.py.md prose."
+                        findingId="MF-1",
+                        description="Fix onboarding/src/app.py.md prose.",
+                        directives=mf1_dirs,
                     ),
                     ReviewFinding(
                         findingId="MF-2",
-                        description="Re-evaluate INV-AAA111 and defer DPD-DOC111 (OM-6).",
+                        description="Re-evaluate INV-AAA111 and defer DPD-222BBB (OM-6).",
+                        directives=mf2_dirs,
                     ),
                 ],
             }
@@ -638,10 +672,15 @@ def write_repair_verdict_fixture(
             "remainingFindingIds": ["MF-1", "MF-2"],
             "allSealedFindingIds": ["MF-1", "MF-2", "MF-10"],
             "sealedFindings": [
-                {"findingId": "MF-1", "description": "Fix onboarding/src/app.py.md prose."},
+                {
+                    "findingId": "MF-1",
+                    "description": "Fix onboarding/src/app.py.md prose.",
+                    "directives": [d.model_dump(mode="json") for d in mf1_dirs],
+                },
                 {
                     "findingId": "MF-2",
-                    "description": "Re-evaluate INV-AAA111 and defer DPD-DOC111 (OM-6).",
+                    "description": "Re-evaluate INV-AAA111 and defer DPD-222BBB (OM-6).",
+                    "directives": [d.model_dump(mode="json") for d in mf2_dirs],
                 },
             ],
         }
@@ -654,30 +693,33 @@ def build_full_repair_backend(*, include_bad_first_card: bool = False) -> Script
     items: list[dict[str, Any]] = []
     if include_bad_first_card:
         items.append(
-            {"items": [{"id": "onboarding/src/app.py.md", "action": "edit", "full_markdown": ""}]}
+            {
+                "items": [
+                    {
+                        "card": "onboarding/src/app.py.md",
+                        "action": "delete",
+                        "summary": "invalid delete when edit_card requested",
+                    }
+                ]
+            }
         )
     items.extend(
         [
             {
                 "items": [
                     {
-                        "id": "onboarding/src/app.py.md",
-                        "action": "edit",
-                        "full_markdown": "# app.py\n\n## Purpose\n\nRuns app returning 2.\n",
+                        "card": "onboarding/src/app.py.md",
+                        "action": "update",
+                        "summary": "Update Purpose for return 2.",
+                        "section_edits": [
+                            {
+                                "heading": "## Purpose",
+                                "operation": "replace",
+                                "body": "Runs app returning 2.",
+                            }
+                        ],
                     }
                 ]
-            },
-            {
-                "upsert_history": [
-                    {
-                        "subject": "DPD-DOC111",
-                        "disposition": "deferred",
-                        "reason": "OM-6 deferral recorded for untouched doc.",
-                    }
-                ],
-                "request_fresh_rejudgment_subjects": [
-                    {"subject": "INV-AAA111", "trigger": "reviewer_directed_changed"}
-                ],
             },
             {
                 "items": [
@@ -698,6 +740,23 @@ def build_full_repair_backend(*, include_bad_first_card: bool = False) -> Script
                         },
                     }
                 ]
+            },
+            {
+                "upsert_records": [
+                    {
+                        "key": "DPD-222BBB",
+                        "kind": "dependent",
+                        "id": "DPD-222BBB",
+                        "fields": {"title": "Untouched doc deferral"},
+                    }
+                ],
+                "upsert_history": [
+                    {
+                        "subject": "DPD-222BBB",
+                        "disposition": "deferred",
+                        "reason": "OM-6 deferral recorded for untouched doc.",
+                    }
+                ],
             },
         ]
     )
@@ -994,7 +1053,7 @@ def make_r1_fake_stages_body(leaf_id: str, app_md: str) -> Any:
             changed_files=[],
             verified_test_nodeids={},
         )
-        s1 = ns(edited_cards=[app_md], created_cards=[], post_stage1_bundle={})
+        s1 = ns(edited_cards=[app_md], created_cards=[], deleted_cards=[], post_stage1_bundle={})
         s2 = ns(
             invariant_outcomes={},
             family_outcomes={},

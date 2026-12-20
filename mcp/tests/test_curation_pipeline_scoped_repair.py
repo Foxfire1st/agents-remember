@@ -1,4 +1,4 @@
-"""Subtest-packed tests for scoped repair confinement, MemoryTransaction isolation, and Publisher."""
+"""Subtest-packed tests for typed scoped repair, prose invariance, MemoryTransaction, and Publisher."""
 
 from __future__ import annotations
 
@@ -16,42 +16,54 @@ from typing import Any
 from unittest.mock import patch
 
 import curation_pipeline_repair_fixtures as fx
+from agents_remember.application.curation_pipeline import apply as cp_apply
+from agents_remember.application.curation_pipeline import draft as cp_draft
 from agents_remember.application.curation_pipeline import lease as curation_lease
+from agents_remember.application.curation_pipeline import orchestrator as cp_orch
+from agents_remember.application.curation_pipeline import (
+    post_mqc_checkpoint as cp_ckpt,
+)
 from agents_remember.application.curation_pipeline import publisher as pub_mod
 from agents_remember.application.curation_pipeline import worktree_tx as wt_mod
-from agents_remember.application.curation_pipeline.ar_bridge import (
-    InProcessARBridge,
-    extract_structured_mqc_findings,
-)
-from agents_remember.application.curation_pipeline.assembler import HandoffDraft, ProvenanceLedger
+from agents_remember.application.curation_pipeline.ar_bridge import InProcessARBridge
 from agents_remember.application.curation_pipeline.batching import BatchModelClient
 from agents_remember.application.curation_pipeline.config import (
     HarnessAbort,
     PipelineConfig,
     StopReason,
 )
+from agents_remember.application.curation_pipeline.draft import HandoffDraft, ProvenanceLedger
 from agents_remember.application.curation_pipeline.orchestrator import run_curation_pipeline
 from agents_remember.application.curation_pipeline.post_mqc_checkpoint import (
     CHECKPOINT_FILENAME,
     capture_live_tree,
     load_post_mqc_checkpoint,
 )
+from agents_remember.application.curation_pipeline.repair import scoped_repair as sr
 from agents_remember.application.curation_pipeline.stage0.prep import Stage0State
+from agents_remember.application.curation_pipeline.stage1 import cards as s1_cards
+from agents_remember.application.curation_pipeline.stage1 import renderer as s1_r
 from agents_remember.application.curation_pipeline.stage1.cards import Stage1Result
 from agents_remember.application.curation_pipeline.stage2.knowledge import Stage2Result
 from agents_remember.application.curation_pipeline.stage3 import coherence as s3_coh
+from agents_remember.application.curation_pipeline.stage3 import mqc as s3_mqc
 from agents_remember.application.curation_pipeline.stage3 import publish as s3_pub
-from agents_remember.application.curation_pipeline.stage3 import repair_scope as rs
-from agents_remember.application.curation_pipeline.stage3 import review_repair as rr
+from agents_remember.application.curation_pipeline.stage3.mqc import (
+    extract_structured_mqc_findings,
+)
+from agents_remember.cli import role_pipeline_notifications as rp_notifs
 from agents_remember.cli.curate_execution import execute_pipeline_receipt
 from agents_remember.errors import CuratorCoherenceError
+from agents_remember.kernel import route_index as kernel_route_index
 from agents_remember.kernel.file_lock import try_file_lease
 from agents_remember.kernel.route_index import build_route_indexes
-from agents_remember.models.curation_pipeline import CoherencePublicationOutcome
+from agents_remember.models.curation_pipeline import CoherencePublicationOutcome, RepairDirective
 from agents_remember.models.lifecycles import curator_coherence as cc_models
+from agents_remember.tasks.route_review import AddedFindingRef, ReviewFinding
 from agents_remember.worktrees.integration.closeout import curator_coherence_judgments as ccj
 from agents_remember.worktrees.integration.closeout import curator_coherence_paths as ccp
 from agents_remember.worktrees.integration.lifecycle import lifecycle_operation_location as loc_mod
+from agents_remember.worktrees.review import directives as review_directives
 from agents_remember.worktrees.worktree_contract import WorktreeContract
 from curator_coherence_test_support import write_curator_attestation, write_curator_task_topology
 
@@ -60,7 +72,7 @@ _MQC_GATE = {"state": "pass", "openItemCount": 0, "violationCount": 0}
 _MQC_OK: dict[str, Any] = {"ok": True, "blockingCount": 0, "knowledgeGateSummary": _MQC_GATE}
 _MQC_OK["qualityChecklistStatus"] = "ready-for-closeout"
 _WT = "agents_remember.application.curation_pipeline.worktree_tx"
-_RR = "agents_remember.application.curation_pipeline.stage3.review_repair"
+_REJ = "agents_remember.application.curation_pipeline.stage3.rejudge"
 _CE = "agents_remember.cli.curate_execution"
 _ORCH = "agents_remember.application.curation_pipeline.orchestrator"
 _APP_MD, _APP_SC = "onboarding/src/app.py.md", "onboarding/src/app.py.json"
@@ -80,14 +92,9 @@ def _sc(rlz: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     return {**s, "references": {}, "realizes": list(rlz or ())}
 
 
-def _ent(eid: str = "ENT-1", **kw: Any) -> dict[str, Any]:
-    b = dict(id=eid, statement="Rule.", kind="clause", disposition="satisfied", evidence="ev")
-    return {**b, "found_at": [], **kw}
-
-
 def _run_rep(cfg: PipelineConfig, vj: Path, vs: str, be: Any) -> Any:
     kw: dict[str, Any] = dict(repair_verdict_path=vj, expected_verdict_sha256=vs, backend=be)
-    return rr.run_scoped_review_repair(cfg, **kw)
+    return sr.run_scoped_review_repair(cfg, **kw)
 
 
 def _pub_abort(tc: unittest.TestCase, tx: Any, **kw: Any) -> Any:
@@ -96,86 +103,358 @@ def _pub_abort(tc: unittest.TestCase, tx: Any, **kw: Any) -> Any:
     return err.exception.stop_reason
 
 
-def _assert_scoped_reask_formatting(tc: unittest.TestCase) -> None:
-    chk, fmt, eq = rr._check_scoped_record_errors, rr._format_scoped_record_errors, tc.assertEqual
-    cases = (
-        ({"path": "secret/file.py", "locator": {"kind": "file"}}, "Received an object."),
-        ("secret-raw-target", "Received a string."),
-        (42, "Received a number."),
-        (True, "Received a boolean."),
-    )
-    for raw_t, phrase in cases:
-        p = {"upsert_entries": [_ent(target=raw_t)]}
-        s = fmt(chk(p), p)
-        tc.assertTrue("upsert_entries[1] (ENT-1)" in s and phrase in s)
-        tc.assertIn("'target' must be a JSON array, even for a single target.", s)
-        tc.assertTrue(all(bad not in s for bad in ("secret/file.py", "secret-raw-target", " | ")))
-    ok_t = [dict(path="src/app.py", locator={"kind": "file"}, rationale="Owns rule.")]
-    valid = _ent(target=ok_t)
-    eq(chk({"upsert_entries": [valid]}), [])
-    mix = {"upsert_entries": [valid, _ent("ENT-2", target={"path": "x.py"})]}
-    ms = fmt(chk(mix), mix)
-    tc.assertTrue("upsert_entries[2] (ENT-2)" in ms and "Received an object." in ms)
-    evp = {"upsert_entries": [_ent("ENT-EV", target=[], evidence={"k": "secret"})]}
-    es = fmt(chk(evp), evp)
-    tc.assertIn("'evidence' must be a JSON string or a JSON array of strings.", es)
-    tc.assertNotIn("secret", es)
-    h = dict(subject="INV-AAA111", disposition="kept", reason="ok", ref="raw", considered="raw")
-    hs = fmt(chk({"upsert_history": [h]}), {"upsert_history": [h]})
-    tc.assertTrue("upsert_history[1] (INV-AAA111)" in hs and "'ref' must be a JSON object" in hs)
-    tc.assertTrue("'considered' must be a JSON array" in hs and "raw" not in hs)
-    e1, e2 = (
-        dict(where="entries[9] (ENT-X)", message="'target' is a list"),
-        dict(where="entries[1] (ENT-Y)", message="other"),
-    )
-    ns = fmt([e1, e2], {})
-    tc.assertTrue("upsert_entries[9] (ENT-X)" in ns and "Received " not in ns)
-    tc.assertIn("upsert_entries[1] (ENT-Y): other", ns)
-
-
-def _assert_scoped_reask_roundtrip(
-    tc: unittest.TestCase, root: Path, cfg: PipelineConfig, ct: WorktreeContract, td: Path
-) -> None:
+def _assert_prose_invariance_and_directive_semantics(tc: unittest.TestCase, root: Path) -> None:
+    """Executable prose-invariance property test across all 7 RepairAction kinds + fail-closed checks."""
+    eq = tc.assertEqual
+    _c, _r, ct, td = fx.build_leaf_world(root)
     assert ct.memory_worktree is not None
-    eq, mw = tc.assertEqual, ct.memory_worktree
-    ck, ctree, mtree = fx.sample_checkpoint(ct, root / "round-1-reask")
-    vj, vs = fx.write_repair_verdict_fixture(root, ck, ctree, mtree, td)
-    emp: dict[str, Any] = {"upsert_records": [], "upsert_history": []}
-    tobj = dict(path="src/app.py", locator={"kind": "file"}, rationale="secret-a1")
-    bad1 = {**emp, "upsert_entries": [_ent("ENT-R100", invariant_id="INV-AAA111", target=tobj)]}
-    bad2 = {
-        **emp,
-        "upsert_entries": [_ent("ENT-R100", invariant_id="INV-AAA111", target="secret-a2")],
-    }
-    pre, fbe = _cap(mw), fx.ScriptedBackend([{"items": []}, bad1, bad2])
-    rf = _run_rep(cfg, vj, vs, fbe)
-    eq((rf.stop_reason, rf.phases["stop"]["reason"]), ("gate_failed", "repair_exhausted"))
-    pr = fbe.calls[-1].user_prompt
-    tc.assertTrue("upsert_entries[1] (ENT-R100)" in pr and "Received an object." in pr)
-    tc.assertTrue('"target": [{"path": "relative/file.py"' in pr and "secret-a1" not in pr)
-    tc.assertTrue("Received a string." in rf.detail and "secret-a2" not in rf.detail)
-    eq(_cap(mw), pre)
-    brec = {"upsert_records": [dict(id="INV-UNLISTED", kind="invariant", statement="x")]}
-    eq(
-        _run_rep(cfg, vj, vs, fx.ScriptedBackend([{"items": []}, bad1, brec])).stop_reason,
-        "repair_target_violation",
+    mw = ct.memory_worktree
+
+    # Seed a history file with ROW-ABCD12 and a sidecar with reference note 1 for semantic delta tests.
+    _wj(
+        mw / _HIST,
+        {
+            "rows": [
+                {
+                    "id": "ROW-ABCD12",
+                    "subject": "INV-ROW999",
+                    "disposition": "moved",
+                    "reason": "v1",
+                },
+                {
+                    "id": "ROW-OTHER1",
+                    "subject": "INV-KEEP00",
+                    "disposition": "no_impact",
+                    "reason": "v1",
+                },
+            ]
+        },
     )
-    ok_t = [dict(path="src/app.py", locator={"kind": "file"}, rationale="Owns rule.")]
-    val2 = {**emp, "upsert_entries": [_ent("ENT-R100", invariant_id="INV-AAA111", target=ok_t)]}
-    cf = _w(root / "coh_r100.json", '{"candidates": []}')
+    _wj(
+        mw / "onboarding/src/note_only.py.json",
+        {
+            "schema": "ar-onboarding-file/v1",
+            "path": "src/note_only.py",
+            "references": {"1": {"note": "Old note text."}},
+            "realizes": [],
+        },
+    )
+    _w(mw / "onboarding/src/note_only.py.md", "# note_only.py\n\n- Claim [1]\n")
+    _w(mw / "onboarding/src/del_me.py.md", "# del_me.py\n")
+    _git(mw, "add", "-A")
+    _git(mw, "commit", "-q", "-m", "seed directive targets")
+    pre_tree = _cap(mw)
 
-    def _wh(sb: Any, _p: Path, *, commit: bool = True) -> dict[str, Any]:
-        if commit:
-            _w(
-                sb.cfg.memory_root / "knowledge/invariants/INV-AAA111.json",
-                '{"id": "INV-AAA111", "statement": "Up."}\n',
+    all_seven_directives = (
+        RepairDirective(action="edit_card", target=_APP_MD, reason="Update prose"),
+        RepairDirective(
+            action="delete_card", target="onboarding/src/del_me.py.md", reason="Deleted source"
+        ),
+        RepairDirective(
+            action="revise_note",
+            target="onboarding/src/note_only.py.md",
+            refNumbers=(1,),
+            reason="Fix note 1",
+        ),
+        RepairDirective(action="update_record", target="DEC-111AAA", reason="Update decision"),
+        RepairDirective(action="rejudge_invariant", target="INV-AAA111", reason="Rejudge rule"),
+        RepairDirective(action="update_history", target="ROW-ABCD12", reason="Update ROW"),
+        RepairDirective(
+            action="update_history", target="file:src/app.py@absent", reason="Update file history"
+        ),
+        RepairDirective(
+            action="refresh_route_index", target="onboarding/overview.index.json", reason="Refresh"
+        ),
+    )
+
+    with tc.subTest("executable prose-invariance property across ALL 7 RepairAction kinds"):
+        adversarial_proses = (
+            ("Short description.", "# Verdict\n**Verdict:** BLOCK\n"),
+            ("", ""),
+            (
+                "ADVERSARIAL DECOY: edit onboarding/src/other.py.md, INV-BBB222, FAM-DECOY1, DPD-DECOY9, ROW-OTHER1!",
+                "## Round 1\n- MF-1: Touch INV-BBB222 and onboarding/src/other.py.md and DEC-ZZZZZZ!\n"
+                "| ID | Locations |\n| --- | --- |\n| MF-1 | `INV-DECOY1`, `FAM-DECOY2` |\n",
+            ),
+            (
+                "Completely rewritten natural language without mentioning ANY ids or paths at all.",
+                "Unrelated prose with zero tokens.",
+            ),
+            (
+                "L4-M1-F01 .. L4-M1-F99 summary mentioning INV-ZKEF8F and FAM-QDEPNF.",
+                "Summary mentioning onboarding/overview.md, INV-ZKEF8F, FAM-QDEPNF, WKN-DECOY1.",
+            ),
+        )
+        baseline_plan: sr.ScopedWorkPlan | None = None
+        for idx, (desc, verdict_text) in enumerate(adversarial_proses):
+            vmd = _w(root / f"prose_{idx}.md", verdict_text)
+            spec = sr.RepairVerdictSpec(
+                review_round=1,
+                repair_round=2,
+                expected_memory_tree=pre_tree,
+                expected_code_tree="b" * 40,
+                checkpoint_path=root / CHECKPOINT_FILENAME,
+                verdict_ref=vmd.name,
+                verdict_file_path=vmd,
+                remaining_finding_ids=("MF-1",),
+                sealed_findings=(sr.SealedFindingSpec("MF-1", desc, all_seven_directives),),
+                verdict_file_text=verdict_text,
             )
-        return {"ok": True, "state": "written", "problems": []}
+            plan = sr.plan_scoped_repair(mw, spec)
+            if baseline_plan is None:
+                baseline_plan = plan
+            else:
+                eq(plan, baseline_plan, f"prose mutation #{idx} changed ScopedWorkPlan!")
 
-    with _patch_br(wh=_wh, mqc=_MQC_OK, coh=_coh_seq(cf, "dig-r100"), kic=_kic_ok()):
-        rok = _run_rep(cfg, vj, vs, fx.ScriptedBackend([{"items": []}, bad1, val2]))
-    tc.assertTrue(rok.ok and rok.counts["itemReasks"] == 1, rok.detail)
-    tc.assertTrue((mw / "knowledge/invariants/INV-AAA111.json").is_file())
+        assert baseline_plan is not None
+        eq(baseline_plan.edit_cards, frozenset({_APP_MD}))
+        eq(baseline_plan.delete_cards, frozenset({"onboarding/src/del_me.py.md"}))
+        eq(baseline_plan.revise_notes, {"onboarding/src/note_only.py.md": (1,)})
+        eq(baseline_plan.update_records, frozenset({"DEC-111AAA"}))
+        eq(baseline_plan.rejudge_invariants, {"INV-AAA111": "reviewer_finding:MF-1"})
+        eq(baseline_plan.update_history_rows, {"ROW-ABCD12": (_HIST, "INV-ROW999")})
+        tc.assertTrue(
+            {"file:src/app.py@absent", "INV-ROW999"}.issubset(baseline_plan.update_history_subjects)
+        )
+        eq(baseline_plan.refresh_route_indexes, frozenset({"onboarding/overview.index.json"}))
+        for decoy in (
+            "INV-BBB222",
+            "INV-DECOY1",
+            "FAM-DECOY1",
+            "FAM-QDEPNF",
+            "DEC-ZZZZZZ",
+            "WKN-DECOY1",
+        ):
+            tc.assertNotIn(decoy, baseline_plan.allowed_record_ids)
+        tc.assertNotIn(_OTH_MD, baseline_plan.allowed_cards)
+        tc.assertNotIn("onboarding/src/note_only.py.md", baseline_plan.allowed_cards)
+
+    _assert_unstructured_block_fails_closed(tc, root, (_c, ct, td), mw, pre_tree)
+    _assert_directive_delta_semantics(tc, root, mw, pre_tree, baseline_plan)
+
+
+def _assert_unstructured_block_fails_closed(
+    tc: unittest.TestCase,
+    root: Path,
+    world: tuple[Any, Any, Path],
+    mw: Path,
+    pre_tree: str,
+) -> None:
+    eq, (c, ct, td) = tc.assertEqual, world
+    with tc.subTest("legacy unstructured BLOCK without RepairDirectives fails closed"):
+        for bad_dirs in (None, ()):
+            spec_un = sr.RepairVerdictSpec(
+                1,
+                2,
+                pre_tree,
+                "b" * 40,
+                root / CHECKPOINT_FILENAME,
+                "u.md",
+                root / "u.md",
+                ("MF-1",),
+                (sr.SealedFindingSpec("MF-1", f"Fix {_APP_MD}", bad_dirs),),
+            )
+            with tc.assertRaises(HarnessAbort) as ab:
+                sr.plan_scoped_repair(mw, spec_un)
+            eq(ab.exception.stop_reason, StopReason.UNSTRUCTURED_REVIEW_DIRECTIVES)
+
+        # End-to-end run_scoped_review_repair on unstructured verdict fails closed with zero calls/writes.
+        ck, ctree, mtree = fx.sample_checkpoint(ct, root / "r1-unstruct")
+        vj_u, _ = fx.write_repair_verdict_fixture(root, ck, ctree, mtree, td)
+        raw_v = json.loads(vj_u.read_text("utf-8"))
+        for f in raw_v["sealedFindings"]:
+            f["directives"] = None
+        v_bytes = json.dumps(raw_v).encode("utf-8")
+        vj_u.write_bytes(v_bytes)
+        vs_u = hashlib.sha256(v_bytes).hexdigest()
+        leaf_p = td / "01_leaf.json"
+        ldoc = json.loads(leaf_p.read_text("utf-8"))
+        for bf in ldoc["memoryReviewState"]["baselineFindings"]:
+            bf["directives"] = None
+        leaf_p.write_text(json.dumps(ldoc), "utf-8")
+        be_u = fx.ScriptedBackend([])
+        cfg_u = _leaf_cfg(ct, c.config_path, c.coordination_root, root / "r2-unstruct")
+        res_u = _run_rep(cfg_u, vj_u, vs_u, be_u)
+        eq(
+            (res_u.ok, res_u.stop_reason, len(be_u.calls), _cap(mw)),
+            (False, "unstructured_review_directives", 0, mtree),
+        )
+
+
+def _assert_directive_delta_semantics(
+    tc: unittest.TestCase,
+    root: Path,
+    mw: Path,
+    pre_tree: str,
+    baseline_plan: sr.ScopedWorkPlan,
+) -> None:
+    eq = tc.assertEqual
+    with tc.subTest(
+        "revise_note .md confinement, ROW-* semantic delta, delete_card & route_index checks"
+    ):
+        # revise_note modifying .md fails BOTH changed-paths confinement AND verify_directive_deltas!
+        eq(
+            sr.check_changed_paths_confinement(
+                ["onboarding/src/note_only.py.md", "onboarding/src/note_only.py.json"],
+                baseline_plan,
+                leaf_id=_LEAF,
+            ),
+            ["onboarding/src/note_only.py.md"],
+        )
+        eq(
+            sr.check_changed_paths_confinement(
+                ["onboarding/src/note_only.py.json", _APP_SC, _HIST],
+                baseline_plan,
+                leaf_id=_LEAF,
+            ),
+            [],
+        )
+        # Mutate ONLY ROW-OTHER1 in history and leave note 1 unchanged -> ROW-ABCD12 & revise_note fail!
+        _wj(
+            mw / _HIST,
+            {
+                "rows": [
+                    {
+                        "id": "ROW-ABCD12",
+                        "subject": "INV-ROW999",
+                        "disposition": "moved",
+                        "reason": "v1",
+                    },
+                    {
+                        "id": "ROW-OTHER1",
+                        "subject": "INV-KEEP00",
+                        "disposition": "no_impact",
+                        "reason": "v2",
+                    },
+                ]
+            },
+        )
+        delta_bad = wt_mod.TreeDelta(
+            pre_tree=pre_tree,
+            candidate_tree="c" * 40,
+            written=(
+                _APP_MD,
+                "onboarding/src/note_only.py.md",
+                "onboarding/src/note_only.py.json",
+                _HIST,
+            ),
+            removed=(),
+        )
+        errs_bad = sr.verify_directive_deltas(
+            mw, delta_bad, baseline_plan, pre_tree=pre_tree, route_index_refreshed=False
+        )
+        tc.assertTrue(
+            any("revise_note:onboarding/src/note_only.py.md modified .md" in e for e in errs_bad)
+        )
+        tc.assertTrue(
+            any("revise_note:onboarding/src/note_only.py.md[1] unchanged" in e for e in errs_bad)
+        )
+        tc.assertTrue(
+            any("delete_card:onboarding/src/del_me.py.md not removed" in e for e in errs_bad)
+        )
+        tc.assertTrue(any("update_history:ROW-ABCD12 row unchanged" in e for e in errs_bad))
+        tc.assertTrue(any("refresh_route_index" in e for e in errs_bad))
+
+        # Now apply real semantic deltas for all 7 admissible kinds -> verify_directive_deltas == []!
+        (mw / "onboarding/src/del_me.py.md").unlink()
+        _wj(
+            mw / "onboarding/src/note_only.py.json",
+            {
+                "schema": "ar-onboarding-file/v1",
+                "path": "src/note_only.py",
+                "references": {"1": {"note": "Revised note text."}},
+                "realizes": [],
+            },
+        )
+        _wj(mw / "knowledge/decisions/DEC-111AAA-demo.json", {"id": "DEC-111AAA", "revision": 2})
+        _wj(
+            mw / _HIST,
+            {
+                "rows": [
+                    {
+                        "id": "ROW-ABCD12",
+                        "subject": "INV-ROW999",
+                        "disposition": "no_impact",
+                        "reason": "v2",
+                    },
+                    {
+                        "id": "ROW-OTHER1",
+                        "subject": "INV-KEEP00",
+                        "disposition": "no_impact",
+                        "reason": "v1",
+                    },
+                    {
+                        "id": "ROW-INV111",
+                        "subject": "INV-AAA111",
+                        "disposition": "changed",
+                        "effect": "clarify",
+                        "reason": "rejudged",
+                    },
+                    {
+                        "id": "ROW-FILE1",
+                        "subject": "file:src/app.py@absent",
+                        "disposition": "no_invariant",
+                        "reason": "updated",
+                    },
+                ]
+            },
+        )
+        _wj(mw / "onboarding/overview.index.json", {"schemaVersion": 1})
+        delta_ok = wt_mod.TreeDelta(
+            pre_tree=pre_tree,
+            candidate_tree="d" * 40,
+            written=(
+                _APP_MD,
+                "onboarding/src/note_only.py.json",
+                "knowledge/decisions/DEC-111AAA-demo.json",
+                "onboarding/overview.index.json",
+                _HIST,
+            ),
+            removed=("onboarding/src/del_me.py.md",),
+        )
+        eq(
+            sr.verify_directive_deltas(
+                mw,
+                delta_ok,
+                baseline_plan,
+                pre_tree=pre_tree,
+                route_index_refreshed={
+                    "ok": True,
+                    "writtenIndexes": ["overview.index.json"],
+                    "indexes": ["overview.index.json"],
+                    "staleIndexes": ["overview.index.json"],
+                },
+            ),
+            [],
+        )
+        # Real kernel/route_index.py output (refreshed index appears in BOTH staleIndexes & writtenIndexes).
+        ri_root = root / "ri-real"
+        (ri_root / "src").mkdir(parents=True)
+        (ri_root / "src" / "overview.md").write_text("# Source\n", encoding="utf-8")
+        ri_survey = kernel_route_index._RouteIndexSurvey(
+            ri_root, "app", {"src": "src/overview.md"}, {}, {}, {}
+        )
+        ri_res = kernel_route_index._build_indexes(ri_survey, dry_run=False, build_missing=False)
+        ri_ref = {**ri_res.to_dict(), "ok": True, "writtenIndexes": ri_res.written_indexes}
+        eq(sr._check_route_index("onboarding/src/overview.index.json", ri_ref, frozenset()), [])
+        # Exact record ID matching rejects prefix-overlapping IDs and update_record requires a record file.
+        tc.assertFalse(
+            sr._matches_record_path("knowledge/invariants/INV-11111122-name.json", "INV-111111")
+        )
+        tc.assertTrue(
+            sr._matches_record_path("knowledge/invariants/INV-111111-name.json", "INV-111111")
+        )
+        # Canonical grammar check on admitted update_record ID DPD-222BBB.
+        review_directives._check_grammar(
+            "MF-2", RepairDirective(action="update_record", target="DPD-222BBB")
+        )
+        # Invalid verdict JSON schema fails closed.
+        _w(root / "bad_verdict.json", '{"schema": "wrong"}')
+        with tc.assertRaises(HarnessAbort):
+            sr.load_repair_verdict_spec(root / "bad_verdict.json")
+        # Onboarding record rejected by pre-check.
+        onb_rec = {"upsert_records": [dict(kind="onboarding", id="onboarding:src/app.py")]}
+        tc.assertTrue(s3_mqc._validate_patch_pre(onb_rec))
 
 
 def _assert_full_scoped_repair(
@@ -187,7 +466,22 @@ def _assert_full_scoped_repair(
 
     def _wh(sb: Any, hp: Path, *, commit: bool = True) -> dict[str, Any]:
         if commit:
-            _w(sb.cfg.memory_root / _HIST, hp.read_text(encoding="utf-8"))
+            hp_dst = sb.cfg.memory_root / _HIST
+            cur = json.loads(hp_dst.read_text(encoding="utf-8")) if hp_dst.is_file() else {}
+            inc = json.loads(hp.read_text(encoding="utf-8"))
+            by_s = {
+                r["subject"]: r
+                for r in (cur.get("rows") or cur.get("history") or ())
+                if isinstance(r, dict) and r.get("subject")
+            }
+            for r in inc.get("history") or ():
+                if isinstance(r, dict) and r.get("subject"):
+                    by_s[r["subject"]] = r
+            _wj(hp_dst, {"rows": list(by_s.values())})
+            for rec in inc.get("records") or ():
+                if isinstance(rec, dict) and (rid := str(rec.get("id") or "")):
+                    sub = cp_draft.RECORD_SUBDIR_BY_PREFIX.get(rid.partition("-")[0], "records")
+                    _wj(sb.cfg.memory_root / "knowledge" / sub / f"{rid}.json", rec)
         return {"ok": True, "state": "written"}
 
     debt = dict(rule="R22.3", path="onboarding/old.json", subject="old", message="debt")
@@ -211,10 +505,14 @@ def _assert_full_scoped_repair(
     ckpt = load_post_mqc_checkpoint(Path(res.checkpoint_path))
     logged = set(ckpt.logged_call_ids)
     tc.assertTrue({"call-001", "call-002"}.issubset(logged))
-    eq(len([c for c in logged if c.startswith("r2-call-")]), 4)
+    eq(
+        len([c for c in logged if c.startswith("r2-call-")]),
+        4,
+        f"logged={logged} calls={[c['phase'] for c in prov['calls']]}",
+    )
     invs = [f for f in prov["dispositionFlips"] if f["subject"] == "INV-AAA111"]
-    dpds = [f for f in prov["dispositionFlips"] if f["subject"] == "DPD-DOC111"]
-    tc.assertTrue(len(invs) == 1 and invs[0]["trigger"].startswith("reviewer_finding:MF-2:"))
+    dpds = [f for f in prov["dispositionFlips"] if f["subject"] == "DPD-222BBB"]
+    tc.assertTrue(len(invs) == 1 and invs[0]["trigger"] == "reviewer_finding:MF-2")
     eq((dpds[0]["afterDisposition"], ckpt.round_num), ("deferred", 2))
     tc.assertNotEqual(ckpt.memory_tree_id, mtree)
 
@@ -244,76 +542,6 @@ def _assert_inprocess_kic(
         tc.assertTrue(ref["violations"] == [] and ref["detail"])
 
 
-def _assert_verdict_scoping_and_confinement(tc: unittest.TestCase, root: Path) -> None:
-    _c, _r, ct, _td = fx.build_leaf_world(root)
-    assert ct.memory_worktree is not None
-    mem, SF, eq = ct.memory_worktree, rs.SealedFindingSpec, tc.assertEqual
-
-    def _sp(
-        md: Path, fids: tuple[str, ...], sl: tuple[rs.SealedFindingSpec, ...]
-    ) -> rs.RepairVerdictSpec:
-        return rs.RepairVerdictSpec(
-            1, 2, "a" * 40, "b" * 40, root / CHECKPOINT_FILENAME, md.name, md, fids, sl
-        )
-
-    with tc.subTest("< 8KB verdict excludes passed targets, MF-1 vs MF-10 & subjects"):
-        body = (
-            f"# Memory Review — Round 1\n\n## Passed checks\n- INV-BBB222 clean; DPD-OLD999 clean; {_OTH_MD} clean.\n\n"
-            f"## Findings\n- MF-10 (closed): Fix INV-CCC333 and {_OTH_MD}.\n"
-            f"- MF-1: Update {_APP_MD} card prose.\n- MF-2: Re-evaluate INV-AAA111 and defer DPD-DOC111.\n"
-        )
-        vmd = _w(root / "short_verdict.md", body)
-        sl = (
-            SF("MF-1", f"Update {_APP_MD}"),
-            SF("MF-2", "Re-evaluate INV-AAA111 and defer DPD-DOC111"),
-        )
-        sc = rs.derive_repair_target_scope(mem, _sp(vmd, ("MF-1", "MF-2"), sl))
-        eq(sc.allowed_cards, frozenset({_APP_MD}))
-        tc.assertTrue({"INV-AAA111", "DPD-DOC111"}.issubset(sc.allowed_record_ids))
-        tc.assertTrue(
-            all(b not in sc.allowed_record_ids for b in ("INV-BBB222", "INV-CCC333", "DPD-OLD999"))
-        )
-        tc.assertNotIn(_OTH_MD, sc.allowed_cards)
-        eq(sc.allowed_rejudgment_subjects, {"INV-AAA111": "MF-2"})
-        eq(sc.allowed_record_findings["DPD-DOC111"], "MF-2")
-
-    with tc.subTest("unrelated verdict rejected; card-only MF-1 skips knowledge repair"):
-        unrel = _w(root / "unrelated.md", "# Unrelated\nNo findings.\n")
-        mf1 = (SF("MF-1", f"Check {_APP_MD}"),)
-        with tc.assertRaises(HarnessAbort) as ab:
-            rs.derive_repair_target_scope(mem, _sp(unrel, ("MF-1",), mf1))
-        eq(ab.exception.stop_reason, StopReason.REPAIR_TARGET_VIOLATION)
-        co = _w(root / "card_only.md", "# Memory Review Verdict: BLOCK\n- MF-1: check app.py.md\n")
-        co_sc = rs.derive_repair_target_scope(mem, _sp(co, ("MF-1",), mf1))
-        tc.assertFalse(co_sc.needs_knowledge_repair)
-        onb_rec = {"upsert_records": [dict(kind="onboarding", id="onboarding:src/app.py")]}
-        tc.assertTrue(rr._check_scoped_record_errors(onb_rec))
-
-    with tc.subTest("patch, merged-work & changed-paths confinement guards"):
-        de = [
-            {"id": "ENT-AAA", "invariant_id": "INV-AAA111"},
-            {"id": "ENT-BBB", "invariant_id": "INV-BBB222"},
-        ]
-        ur = [{"id": "INV-AAA111", "key": "INV-BBB222", "kind": "invariant"}]
-        bp = dict(upsert_entries=[{}], upsert_records=ur, remove_entry_ids=["ENT-BBB", ""])
-        bp["remove_record_keys"] = [""]
-        tc.assertGreaterEqual(len(rs.check_patch_target_confinement(bp, sc, draft_entries=de)), 5)
-        mw_errs = rs.check_merged_work_confinement(
-            [], [{"id": "INV-BBB222", "kind": "invariant"}], [], sc
-        )
-        eq(len(mw_errs), 1)
-        okp = [_APP_SC, _HIST]
-        offp = ["knowledge/history/261210-OTHER-L9.json", "onboarding/src/other.py.json"]
-        eq(rs.check_changed_paths_confinement(okp, sc, leaf_id=_LEAF), [])
-        eq(rs.check_changed_paths_confinement([*okp, *offp], sc, leaf_id=_LEAF), offp)
-        _w(root / "bad_verdict.json", '{"schema": "wrong"}')
-        with tc.assertRaises(HarnessAbort):
-            rs.load_repair_verdict_spec(root / "bad_verdict.json")
-
-    with tc.subTest("scoped reask formatting"):
-        _assert_scoped_reask_formatting(tc)
-
-
 def _assert_rollback_and_noop(
     tc: unittest.TestCase, root: Path, cfg: PipelineConfig, ct: WorktreeContract, td: Path
 ) -> tuple[Path, str, str]:
@@ -324,40 +552,80 @@ def _assert_rollback_and_noop(
     vj, vs = fx.write_repair_verdict_fixture(root, ck, ctree, mtree, td)
     orig = sc.read_bytes()
 
-    def _mut(sb: Any, *_a: Any, **_kw: Any) -> dict[str, Any]:
-        _w(sb.cfg.memory_root / _APP_SC, '{"path":"src/app.py","v":2}\n')
-        return dict(_CITE_OK)
+    def _wh_off(sb: Any, hp: Path, *, commit: bool = True) -> dict[str, Any]:
+        if commit:
+            _w(sb.cfg.memory_root / "knowledge/invariants/INV-BBB222.json", '{"id":"INV-BBB222"}\n')
+            _w(sb.cfg.memory_root / _HIST, hp.read_text(encoding="utf-8"))
+        return {"ok": True, "state": "written"}
 
     with tc.subTest("off-target record, KIC new report & MQC failure leave live untouched"):
         r0 = [dict(subject="INV-AAA111", disposition="changed", effect="clarify", reason="ok")]
         off = (r0, [dict(id="INV-BBB222", kind="invariant", fields={"statement": "sneaky"})], [])
         with (
-            _patch_br(cite=_mut, route_index=False, kic=_kic_ok()),
-            patch(f"{_RR}._execute_rejudgments", return_value=off),
+            _patch_br(cite=_CITE_OK, wh=_wh_off, kic=_kic_ok()),
+            patch(f"{_REJ}._execute_rejudgments", return_value=off),
         ):
             roff = _run_rep(cfg, vj, vs, fx.build_full_repair_backend())
-        eq((roff.stop_reason, capture_live_tree(mw)), ("repair_target_violation", mtree))
+        eq(
+            (roff.stop_reason, capture_live_tree(mw)),
+            ("repair_target_violation", mtree),
+            roff.detail,
+        )
         eq(sc.read_bytes(), orig)
 
         cand = _w(root / "coh_kic.json", '{"candidates": []}')
         v1 = dict(rule="R99", path=_APP_SC, field="references.0.targets.0", message="m")
         kics = [_kic_ok([v1]), _kic_ok([v1, {**v1, "field": "references.1.targets.0"}])]
-        wh_ok = {"ok": True, "state": "written"}
-        with _patch_br(cite=_mut, wh=wh_ok, mqc=_MQC_OK, coh=_coh_seq(cand, "d"), kic=kics):
+
+        def _wh_hist(sb: Any, hp: Path, *, commit: bool = True) -> dict[str, Any]:
+            if commit:
+                hp_dst = sb.cfg.memory_root / _HIST
+                cur = json.loads(hp_dst.read_text(encoding="utf-8")) if hp_dst.is_file() else {}
+                inc = json.loads(hp.read_text(encoding="utf-8"))
+                by_s = {
+                    r["subject"]: r
+                    for r in (cur.get("rows") or cur.get("history") or ())
+                    if isinstance(r, dict) and r.get("subject")
+                }
+                for r in inc.get("history") or ():
+                    if isinstance(r, dict) and r.get("subject"):
+                        by_s[r["subject"]] = r
+                _wj(hp_dst, {"rows": list(by_s.values())})
+                for rec in inc.get("records") or ():
+                    if isinstance(rec, dict) and (rid := str(rec.get("id") or "")):
+                        sub = cp_draft.RECORD_SUBDIR_BY_PREFIX.get(rid.partition("-")[0], "records")
+                        _wj(sb.cfg.memory_root / "knowledge" / sub / f"{rid}.json", rec)
+            return {"ok": True, "state": "written"}
+
+        with _patch_br(cite=_CITE_OK, wh=_wh_hist, mqc=_MQC_OK, coh=_coh_seq(cand, "d"), kic=kics):
             rk = _run_rep(cfg, vj, vs, fx.build_full_repair_backend())
         eq((rk.ok, rk.phases["knowledge_integrity_check"]["newReportCount"]), (False, 1))
         eq((capture_live_tree(mw), sc.read_bytes()), (mtree, orig))
 
         bmqc = dict(ok=False, blockingCount=1, qualityChecklistStatus="blocked", repairFindings=[])
-        with _patch_br(cite=_CITE_OK, wh=wh_ok, mqc=bmqc, kic=_kic_ok()):
+        with _patch_br(cite=_CITE_OK, wh=_wh_hist, mqc=bmqc, kic=_kic_ok()):
             rm = _run_rep(replace(cfg, max_repair_rounds=0), vj, vs, fx.build_full_repair_backend())
         eq((rm.stop_reason, rm.phases["stop"]["reason"]), ("gate_failed", "mqc_repair_exhausted"))
         eq((capture_live_tree(mw), sc.read_bytes()), (mtree, orig))
 
     with tc.subTest("zero net progress fails closed with repair_no_progress"):
+        nop_card = {"card": _APP_MD, "action": "update", "summary": "noop", "section_edits": []}
+        nop_rejudge = {
+            "items": [
+                {
+                    "id": "INV-AAA111",
+                    "disposition": "moved",
+                    "history_row": {
+                        "subject": "INV-AAA111",
+                        "disposition": "moved",
+                        "reason": "noop",
+                    },
+                }
+            ]
+        }
         nop_p = dict(upsert_entries=[], upsert_records=[], upsert_history=[])
-        noop = fx.ScriptedBackend([{"items": [dict(id=_APP_MD, action="keep")]}, nop_p])
-        with _patch_br(kic=_kic_ok()):
+        noop = fx.ScriptedBackend([{"items": [nop_card]}, nop_rejudge, nop_p])
+        with _patch_br(wh={"ok": True, "state": "written"}, kic=_kic_ok()):
             res = _run_rep(cfg, vj, vs, noop)
         eq((res.stop_reason, noop.closed), ("repair_no_progress", True))
     return vj, vs, mtree
@@ -909,11 +1177,12 @@ def _assert_f05_judgment_time_evidence_drift(tc: unittest.TestCase, w: _TxWorld)
             be = fx.SingleBatchBackend(
                 [{"judgments": [j1]}, {"judgments": [j2]}], on_call=_edit_between
             )
-            s0 = Stage0State(_LEAF, "261210_demo/01_leaf.json", "abc", {}, {}, {}, [], {})
+            base_c = w.contract.code_base_commit or ""
+            s0 = Stage0State(_LEAF, "261210_demo/01_leaf.json", base_c, {}, {}, {}, [], {})
             cli = BatchModelClient(backend=be, system_prompt="sys")
-            res3 = s3_pub.Stage3Result(handoff_path=w.root / "h.json")
+            res3 = s3_pub.Stage3Result()
             a1 = (s_cfg, s0, Stage1Result(), Stage2Result(), sb, cli)
-            s3_ctx = s3_pub._Stage3Context(*a1, HandoffDraft(), ProvenanceLedger(), res3)
+            s3_ctx = s3_pub.Stage3Inputs(*a1, HandoffDraft(), ProvenanceLedger(), res3)
             with tc.assertRaises(HarnessAbort) as berr:
                 s3_coh._run_coherence(s3_ctx)
             eq(berr.exception.stop_reason, StopReason.CHECKPOINT_DRIFT)
@@ -1066,8 +1335,23 @@ def _assert_r1_orchestrator_partial_briefs(tc: unittest.TestCase, base: Path, w:
 def _assert_zero_live_writes_on_failures(tc: unittest.TestCase, w: _TxWorld) -> None:
     eq, base = tc.assertEqual, _surface(w.contract)
     ids = frozenset({"INV-AAA111", "onboarding:src/app.py"})
-    m2 = {"INV-AAA111": "MF-2"}
-    sc = rs.RepairTargetScope(frozenset({_APP_MD}), ids, m2, m2, True, True, True, ())
+    sc = sr.ScopedWorkPlan(
+        directives=(
+            RepairDirective(action="edit_card", target=_APP_MD, reason="r"),
+            RepairDirective(action="rejudge_invariant", target="INV-AAA111", reason="r"),
+        ),
+        edit_cards=frozenset({_APP_MD}),
+        delete_cards=frozenset(),
+        revise_notes={},
+        update_records=frozenset(),
+        rejudge_invariants={"INV-AAA111": "reviewer_finding:MF-2"},
+        update_history_subjects=frozenset(),
+        update_history_rows={},
+        refresh_route_indexes=frozenset(),
+        allowed_cards=frozenset({_APP_MD}),
+        allowed_record_ids=ids,
+        allowed_history_subjects=ids,
+    )
     with tc.subTest("zero live writes on exception, scratch MQC, KIC, and confinement"):
         with tc.assertRaises(RuntimeError), _Tx(w.tx_cfg) as tx:
             _w(tx.active_memory_root / _APP_MD, "# mut\n")
@@ -1145,11 +1429,573 @@ def _assert_shared_publisher(tc: unittest.TestCase, w: _TxWorld) -> None:
         eq((ca.exception.stop_reason, (lm / _APP_MD).read_bytes()), (SR.MQC_REPAIR_EXHAUSTED, v2b))
 
 
+def _assert_f01_f02_f03_f04_f16_contracts(tc: unittest.TestCase, root: Path) -> None:
+    """Executable proofs for final-delta checks, note/patch confinement, canonical authority, and scaling."""
+    c, _r, ct, td = fx.build_leaf_world(root)
+    assert ct.memory_worktree is not None
+    mw = ct.memory_worktree
+    note_md, note_sc = "onboarding/src/two.py.md", "onboarding/src/two.py.json"
+    _w(mw / note_md, "# two.py\n\n## Role\n\n- A [1]\n- B [2]\n")
+    _wj(
+        mw / note_sc,
+        {
+            "schema": "ar-onboarding-file/v1",
+            "path": "src/two.py",
+            "references": {
+                "1": {"note": "Old 1", "targets": [{"kind": "file", "path": "src/app.py"}]},
+                "2": {"note": "Old 2", "targets": [{"kind": "file", "path": "src/app.py"}]},
+            },
+            "realizes": [],
+        },
+    )
+    _wj(
+        mw / _HIST,
+        {
+            "rows": [
+                {
+                    "id": "ROW-TGT001",
+                    "subject": "INV-SAME01",
+                    "disposition": "moved",
+                    "reason": "v1",
+                },
+                {
+                    "id": "ROW-SIB002",
+                    "subject": "INV-SAME01",
+                    "disposition": "moved",
+                    "reason": "v1",
+                },
+            ]
+        },
+    )
+    _git(mw, "add", "-A")
+    _git(mw, "commit", "-q", "-m", "seed hardening targets")
+    pre_tree = _cap(mw)
+    _assert_hardening_final_deltas(tc, root, (c, ct, td, mw), pre_tree)
+    _assert_hardening_notes_and_patches(tc, root, (ct, mw), (note_md, note_sc))
+    _assert_hardening_authority_and_notices(tc, root, (c, ct, td))
+    _assert_hardening_scaling(tc, root, ct.code_worktree)
+
+
+def _assert_hardening_final_deltas(
+    tc: unittest.TestCase, root: Path, world: tuple[Any, ...], pre_tree: str
+) -> None:
+    eq, (c, ct, td, mw) = tc.assertEqual, world
+    with tc.subTest(
+        "same-subject sibling ROW, partial 1-of-2 history, unrelated index, reverted MQC delta"
+    ):
+        dirs_f01 = (
+            RepairDirective(action="update_history", target="ROW-TGT001", reason="Fix target row"),
+            RepairDirective(action="update_history", target="file:a.py@absent", reason="Row A"),
+            RepairDirective(action="update_history", target="file:b.py@absent", reason="Row B"),
+            RepairDirective(
+                action="refresh_route_index",
+                target="onboarding/src/overview.index.json",
+                reason="Refresh src index",
+            ),
+        )
+        v_f01 = sr.RepairVerdictSpec(
+            1,
+            2,
+            pre_tree,
+            "b" * 40,
+            root / CHECKPOINT_FILENAME,
+            "v",
+            root / "v",
+            ("MF-1",),
+            (sr.SealedFindingSpec("MF-1", "repair", dirs_f01),),
+        )
+        plan_f01 = sr.plan_scoped_repair(mw, v_f01)
+        # Mutate ONLY sibling ROW-SIB002 (same subject!) + file:a.py@absent + unrelated other index.
+        _wj(
+            mw / _HIST,
+            {
+                "rows": [
+                    {
+                        "id": "ROW-TGT001",
+                        "subject": "INV-SAME01",
+                        "disposition": "moved",
+                        "reason": "v1",
+                    },
+                    {
+                        "id": "ROW-SIB002",
+                        "subject": "INV-SAME01",
+                        "disposition": "no_impact",
+                        "reason": "v2",
+                    },
+                    {
+                        "id": "ROW-FILEA",
+                        "subject": "file:a.py@absent",
+                        "disposition": "no_invariant",
+                        "reason": "a",
+                    },
+                ]
+            },
+        )
+        delta_part = wt_mod.TreeDelta(
+            pre_tree, "c" * 40, written=(_HIST, "onboarding/other/overview.index.json")
+        )
+        errs_part = sr.verify_directive_deltas(
+            mw,
+            delta_part,
+            plan_f01,
+            pre_tree=pre_tree,
+            route_index_refreshed={
+                "ok": True,
+                "writtenIndexes": ["other/overview.index.json"],
+                "indexes": ["other/overview.index.json"],
+                "staleIndexes": [],
+            },
+        )
+        tc.assertTrue(any("ROW-TGT001" in e for e in errs_part), errs_part)
+        tc.assertTrue(any("file:b.py@absent" in e for e in errs_part), errs_part)
+        tc.assertTrue(any("onboarding/src/overview.index.json" in e for e in errs_part), errs_part)
+        # Reverted effect after MQC: MQC reverts _APP_MD back to pre_tree -> final delta fails before promote!
+        _git(mw, "checkout", "--", _HIST)
+        (root / "rev").mkdir(parents=True, exist_ok=True)
+        ck_rev, ct_rev, mt_rev = fx.sample_checkpoint(ct, root / "r1-rev")
+        vj_rev, vs_rev = fx.write_repair_verdict_fixture(root / "rev", ck_rev, ct_rev, mt_rev, td)
+        cfg_rev = _leaf_cfg(ct, c.config_path, c.coordination_root, root / "r2-rev")
+        orig_app_bytes = (mw / _APP_MD).read_bytes()
+
+        seen_scopes: list[Any] = []
+
+        def _revert_in_mqc(sctx: Any, *, patch_scope: Any = None) -> None:
+            seen_scopes.append(patch_scope)
+            (sctx.cfg.memory_root / _APP_MD).write_bytes(orig_app_bytes)
+
+        cj_rev = _w(root / "coh-rev.json", '{"candidates": []}')
+
+        def _wh_merge(sb: Any, hp: Path, *, commit: bool = True) -> dict[str, Any]:
+            if commit:
+                dst = sb.cfg.memory_root / _HIST
+                cur = json.loads(dst.read_text("utf-8")) if dst.is_file() else {}
+                inc = json.loads(hp.read_text("utf-8"))
+                by_k = {
+                    (r.get("id") or r["subject"]): r
+                    for r in (cur.get("rows") or ())
+                    if isinstance(r, dict)
+                }
+                for r in inc.get("history") or ():
+                    by_k[r["subject"]] = r
+                _wj(dst, {"rows": list(by_k.values())})
+                for rec in inc.get("records") or ():
+                    if isinstance(rec, dict) and (rid := str(rec.get("id") or "")):
+                        sub = cp_draft.RECORD_SUBDIR_BY_PREFIX.get(rid.partition("-")[0], "records")
+                        _wj(sb.cfg.memory_root / "knowledge" / sub / f"{rid}.json", rec)
+            return {"ok": True, "state": "written"}
+
+        with (
+            _patch_br(
+                cite=_CITE_OK, wh=_wh_merge, mqc=_MQC_OK, coh=_coh_seq(cj_rev), kic=_kic_ok()
+            ),
+            patch(
+                "agents_remember.application.curation_pipeline.stage3.mqc._run_mqc_gate",
+                side_effect=_revert_in_mqc,
+            ),
+        ):
+            res_rev = _run_rep(cfg_rev, vj_rev, vs_rev, fx.build_full_repair_backend())
+        eq((res_rev.ok, res_rev.stop_reason, _cap(mw)), (False, "repair_no_progress", mt_rev))
+        tc.assertTrue(seen_scopes and seen_scopes[0] is not None)
+
+
+def _assert_hardening_notes_and_patches(
+    tc: unittest.TestCase, root: Path, world: tuple[Any, ...], note_pair: tuple[str, str]
+) -> None:
+    eq, (ct, mw), (note_md, note_sc) = tc.assertEqual, world, note_pair
+    with tc.subTest(
+        "two-ref sidecar note confinement at plan, apply, tx, post-MQC & overlapping edit"
+    ):
+        w_note = s1_cards._CardWork(
+            note_md, (mw / note_md).read_text("utf-8"), {}, [], {}, ("1",), (1,), ("update",), True
+        )
+        _, bad_np, bad_ne = s1_cards._parse_and_plan(
+            w_note,
+            {
+                "action": "update",
+                "card": note_md,
+                "revise_notes": [{"ref": 1, "note": "N1"}, {"ref": 2, "note": "N2"}],
+            },
+            ct.code_worktree,
+        )
+        tc.assertIsNone(bad_np)
+        tc.assertIn("outside allowed refNumbers", bad_ne or "")
+        # Transaction confinement catches unrequested ref 2 mutation (both note-only AND overlapping edit_card).
+        tx_w = _build_tx_world(root / "tx-note")
+        _w(tx_w.live_mem / note_md, "# two.py\n\n## Role\n\n- A [1]\n- B [2]\n")
+        _wj(
+            tx_w.live_mem / note_sc,
+            {
+                "schema": "ar-onboarding-file/v1",
+                "path": "src/two.py",
+                "references": {
+                    "1": {"note": "Old 1", "targets": [{"kind": "file", "path": "src/app.py"}]},
+                    "2": {"note": "Old 2", "targets": [{"kind": "file", "path": "src/app.py"}]},
+                },
+                "realizes": [],
+            },
+        )
+        _git(tx_w.live_mem, "add", "-A")
+        _git(tx_w.live_mem, "commit", "-q", "-m", "seed two ref")
+        for label, dirs_n in (
+            (
+                "note_only",
+                (
+                    RepairDirective(
+                        action="revise_note", target=note_md, refNumbers=(1,), reason="Fix 1"
+                    ),
+                ),
+            ),
+            (
+                "overlapping_edit",
+                (
+                    RepairDirective(action="edit_card", target=note_md, reason="Edit prose"),
+                    RepairDirective(
+                        action="revise_note", target=note_md, refNumbers=(1,), reason="Fix 1"
+                    ),
+                ),
+            ),
+        ):
+            v_n = sr.RepairVerdictSpec(
+                1,
+                2,
+                _cap(tx_w.live_mem),
+                "b" * 40,
+                root / "ck",
+                "v",
+                root / "v",
+                ("MF-N",),
+                (sr.SealedFindingSpec("MF-N", "note", dirs_n),),
+            )
+            plan_n = sr.plan_scoped_repair(tx_w.live_mem, v_n)
+            with _Tx(tx_w.tx_cfg) as tx:
+                sc_p = tx.active_memory_root / note_sc
+                doc_m = json.loads(sc_p.read_text("utf-8"))
+                doc_m["references"]["1"]["note"] = "New 1"
+                doc_m["references"]["2"]["note"] = "SNEAKY 2"
+                sc_p.write_text(json.dumps(doc_m), encoding="utf-8")
+                bad_tx = tx.validate_confinement(plan_n, leaf_id=_LEAF)
+                tc.assertTrue(any("references[2]" in b for b in bad_tx), f"{label}: {bad_tx}")
+            # Overlapping edit_card + revise_note[1] also refuses removing sibling ref [2]!
+            with _Tx(tx_w.tx_cfg) as tx:
+                sc_p = tx.active_memory_root / note_sc
+                doc_rm = json.loads(sc_p.read_text("utf-8"))
+                doc_rm["references"]["1"]["note"] = "New 1"
+                doc_rm["references"].pop("2")
+                sc_p.write_text(json.dumps(doc_rm), encoding="utf-8")
+                bad_rm = tx.validate_confinement(plan_n, leaf_id=_LEAF)
+                tc.assertTrue(any("references[2]" in b for b in bad_rm), f"{label} rm: {bad_rm}")
+        # Renderer also refuses withdraw_refs under overlapping edit_card + revise_note scope.
+        with tc.assertRaises(ValueError):
+            s1_r.plan_card_decision(
+                (mw / note_md).read_text("utf-8"),
+                s1_r.CardDecision(
+                    card=note_md,
+                    action="update",
+                    revise_notes=[s1_r.NoteRevisionEdit(ref=1, note="N1")],
+                    withdraw_refs=[2],
+                ),
+                scope=s1_r.CardPlanScope(allowed_note_refs=frozenset({1}), note_only=False),
+            )
+
+    with tc.subTest("scoped patch mixed removal, remove/re-add bypass, INV flip ban & snapshot"):
+        dr_p = HandoffDraft(
+            entries=[
+                {"id": "ENT-A", "invariant_id": "INV-A"},
+                {"id": "ENT-B", "invariant_id": "INV-B"},
+            ],
+            records=[{"key": "FAM-B", "id": "FAM-B", "kind": "family", "fields": {}}],
+            history=[
+                {"subject": "INV-A", "disposition": "moved", "reason": "r1"},
+                {"subject": "INV-B", "disposition": "no_impact", "reason": "r1"},
+            ],
+        )
+        pr_p = ProvenanceLedger(baseline_dispositions={"INV-A": "moved", "INV-B": "no_impact"})
+        scope_a = cp_draft.PatchScope(
+            allowed_record_ids=frozenset({"INV-A"}),
+            allowed_history_subjects=frozenset({"INV-A"}),
+            allowed_rejudgment_subjects=frozenset(),
+            allowed_entry_ids=frozenset({"ENT-A"}),
+            authorized_flip_subjects=frozenset(),
+        )
+        orig_c = cp_draft.CallOrigin("c1", "repair", "sha")
+        # Mixed patch changing A while removing unrelated B fails pre-mutation!
+        res_rm = cp_draft.apply_scoped_repair_patch(
+            dr_p,
+            {
+                "upsert_history": [{"subject": "INV-A", "disposition": "moved", "reason": "r2"}],
+                "remove_history_subjects": ["INV-B"],
+                "remove_entry_ids": ["ENT-B"],
+                "remove_record_keys": ["FAM-B"],
+            },
+            pr_p,
+            orig_c,
+            scope_a,
+        )
+        tc.assertFalse(res_rm.applied)
+        eq(len(res_rm.schema_errors), 3)
+        tc.assertTrue(any(h["subject"] == "INV-B" for h in dr_p.history))
+        # Remove + re-add bypass trying to flip INV-A disposition without fresh rejudgment is refused!
+        res_flip = cp_draft.apply_scoped_repair_patch(
+            dr_p,
+            {
+                "remove_history_subjects": ["INV-A"],
+                "upsert_history": [
+                    {"subject": "INV-A", "disposition": "no_impact", "reason": "sneak"}
+                ],
+            },
+            pr_p,
+            orig_c,
+            scope_a,
+        )
+        tc.assertFalse(res_flip.applied)
+        tc.assertTrue(res_flip.unauthorized_flips)
+        eq(next(h["disposition"] for h in dr_p.history if h["subject"] == "INV-A"), "moved")
+        # Unscoped apply_repair_patch_guarded also refuses remove_record_keys without explicit authorization.
+        dr_u = HandoffDraft(records=[{"id": "DEC-111111", "key": "DEC-111111"}])
+        res_u = cp_draft.apply_repair_patch_guarded(
+            dr_u, {"remove_record_keys": ["DEC-111111"]}, ProvenanceLedger(), orig_c
+        )
+        tc.assertFalse(res_u.applied)
+        tc.assertTrue(any("remove_record_keys" in e for e in res_u.schema_errors))
+        eq(len(dr_u.records), 1)
+
+
+def _assert_hardening_authority_and_notices(
+    tc: unittest.TestCase, root: Path, world: tuple[Any, ...]
+) -> None:
+    eq, (c, ct, td) = tc.assertEqual, world
+    with tc.subTest(
+        "canonical authority drift, addedFindings, zero stale handoff, fallback OSError, notices"
+    ):
+        (root / "auth").mkdir(parents=True, exist_ok=True)
+        ck_a, ct_a, mt_a = fx.sample_checkpoint(ct, root / "r1-auth")
+        vj_a, vs_a = fx.write_repair_verdict_fixture(root / "auth", ck_a, ct_a, mt_a, td)
+        cfg_a = _leaf_cfg(ct, c.config_path, c.coordination_root, root / "r2-auth")
+        leaf_p = td / "01_leaf.json"
+        saved_leaf = leaf_p.read_bytes()
+        # 1) Missing canonical task doc -> CHECKPOINT_DRIFT (never falls back to cached verdict!).
+        leaf_p.unlink()
+        res_miss = _run_rep(cfg_a, vj_a, vs_a, fx.ScriptedBackend([]))
+        eq((res_miss.ok, res_miss.stop_reason), (False, "checkpoint_drift"))
+        leaf_p.write_bytes(saved_leaf)
+        # 2) Drifted canonical directives vs cached -> CHECKPOINT_DRIFT.
+        ldoc = json.loads(saved_leaf.decode("utf-8"))
+        ldoc["memoryReviewState"]["baselineFindings"][0]["directives"] = [
+            RepairDirective(action="edit_card", target=_OTH_MD, reason="Drifted").model_dump(
+                mode="json"
+            )
+        ]
+        leaf_p.write_text(json.dumps(ldoc), encoding="utf-8")
+        res_dr = _run_rep(cfg_a, vj_a, vs_a, fx.ScriptedBackend([]))
+        eq((res_dr.ok, res_dr.stop_reason), (False, "checkpoint_drift"))
+        # 3) Empty canonical directives override populated cached directives AND emit ZERO stale handoff.json!
+        ldoc2 = json.loads(saved_leaf.decode("utf-8"))
+        for bf in ldoc2["memoryReviewState"]["baselineFindings"]:
+            bf["directives"] = []
+        leaf_p.write_text(json.dumps(ldoc2), encoding="utf-8")
+        out_leg = root / "r2-legacy-clean"
+        res_leg = _run_rep(replace(cfg_a, out_dir=out_leg), vj_a, vs_a, fx.ScriptedBackend([]))
+        eq((res_leg.ok, res_leg.stop_reason), (False, "unstructured_review_directives"))
+        tc.assertFalse(
+            (out_leg / "handoff.json").exists(), "legacy refusal must not flush stale handoff"
+        )
+        # 4) Real persisted review_history shape: typed directives in baselineFindings + route-only AddedFindingRef in addedFindings.
+        ldoc3 = json.loads(saved_leaf.decode("utf-8"))
+        ldoc3["memoryReviewState"]["remainingFindingIds"] = ["AF-1"]
+        ldoc3["memoryReviewState"]["baselineFindings"] = [
+            ReviewFinding(
+                findingId="AF-1",
+                description="Added card fix",
+                directives=[
+                    RepairDirective(action="edit_card", target=_APP_MD, reason="Fix added")
+                ],
+            ).model_dump(mode="json")
+        ]
+        ldoc3["memoryReviewState"]["addedFindings"] = [
+            AddedFindingRef(findingId="AF-1", route="curator").model_dump(mode="json")
+        ]
+        leaf_p.write_text(json.dumps(ldoc3), encoding="utf-8")
+        v_af = sr.RepairVerdictSpec(
+            1,
+            2,
+            mt_a,
+            ct_a,
+            ck_a,
+            "v",
+            root / "v",
+            ("AF-1",),
+            (sr.SealedFindingSpec("AF-1", "Added", None),),
+        )
+        hyd = sr._hydrate_canonical_directives(cfg_a, "261210_demo/01_leaf.json", v_af)
+        eq(hyd.sealed_findings[0].directives[0].target, _APP_MD)  # type: ignore[index]
+        leaf_p.write_bytes(saved_leaf)
+        # 5) OSError in fallback handoff writing still flushes llm_calls.jsonl and run_provenance.json!
+        out_io = root / "r2-io"
+        out_io.mkdir(parents=True, exist_ok=True)
+        out_paths = cp_orch.OutputPaths(out_io)
+        be_io = fx.ScriptedBackend([])
+        cl_io = BatchModelClient(be_io, "sys")
+        res_io = cp_orch.CurationRunResult(True, "completed", "completed", "r-io")
+        env_io = cp_orch._StageExecEnv(
+            cfg_a,
+            InProcessARBridge(cfg_a),
+            be_io,
+            cl_io,
+            HandoffDraft(history=[{"subject": "INV-1", "disposition": "no_impact", "reason": "r"}]),
+            ProvenanceLedger(),
+            "sys",
+            {},
+            res_io,
+        )
+        with patch(f"{_ORCH}.write_strict_handoff", side_effect=OSError("disk full")):
+            cp_orch._finalize_run(env_io, out_paths)
+        tc.assertFalse(res_io.evidence_flushed)
+        tc.assertTrue(out_paths.llm_calls.is_file() and out_paths.provenance.is_file())
+        # 6) Failure notices for unstructured_review_directives carry typed-directive & step_up guidance to BOTH roles.
+        rec_stub = {
+            "agentId": "cur-1234",
+            "requestId": "req-1",
+            "pipelineLaunchSpec": {"leafId": _LEAF, "profileName": "P", "profileModel": "M"},
+            "pipelineOutcome": {"evidenceFlushed": True, "innerSeatsArchived": True},
+        }
+        for role_name in ("reviewer", "manager"):
+            intent_u = {
+                "recipientRole": role_name,
+                "stopReason": "unstructured_review_directives",
+                "internalReason": "unstructured_review_directives",
+                "repairRound": 2,
+                "detail": "missing directives",
+            }
+            _, body = rp_notifs._compose_failure_notice(
+                c, rec_stub, intent_u, {"agent": "antigravity"}
+            )
+            tc.assertIn("RepairDirectives", body, role_name)
+            tc.assertIn("step_up", body, role_name)
+
+
+def _assert_hardening_scaling(tc: unittest.TestCase, root: Path, code_wt: Path) -> None:
+    eq = tc.assertEqual
+    orig_read = cp_draft.read_json_dict
+    orig_sval = cp_draft.sval
+    orig_wct = cp_apply._ca.worktree_candidate_tree
+    with tc.subTest(
+        "scaling proof N=10 vs N=100: indexed draft, single-pass ROW scan, shared code scope"
+    ):
+        for n in (10, 100):
+            dr_s, pr_s = HandoffDraft(), ProvenanceLedger()
+            for i in range(n):
+                dr_s.upsert_history(
+                    {"subject": f"INV-{i:06d}", "disposition": "no_impact", "reason": "ok"}
+                )
+                pr_s.record(cp_draft.ProvenanceItem("history", f"INV-{i:06d}", "c1", "s2a", "sha"))
+            eq(
+                (
+                    len(dr_s.history),
+                    len(pr_s.items),
+                    pr_s.verify_handoff_coverage(dr_s.to_strict_dict(), {"c1"}),
+                ),
+                (n, n, []),
+            )
+            h_dir = root / f"scale-{n}" / "knowledge" / "history"
+            h_dir.mkdir(parents=True, exist_ok=True)
+            _wj(
+                h_dir / "L1.json",
+                {"rows": [{"id": f"ROW-{i:06d}", "subject": f"INV-{i:06d}"} for i in range(n)]},
+            )
+            read_counter = [0]
+
+            def _counted_read(p: Path, cnt: list[int] = read_counter) -> dict[str, Any]:
+                cnt[0] += 1
+                return orig_read(p)
+
+            dirs_s = tuple(
+                RepairDirective(action="update_history", target=f"ROW-{i:06d}", reason="r")
+                for i in range(n)
+            )
+            v_s = sr.RepairVerdictSpec(
+                1,
+                2,
+                "a" * 40,
+                "b" * 40,
+                root / "ck",
+                "v",
+                root / "v",
+                ("MF-S",),
+                (sr.SealedFindingSpec("MF-S", "scale", dirs_s),),
+            )
+            with patch.object(cp_draft, "read_json_dict", side_effect=_counted_read):
+                pl_s = sr.plan_scoped_repair(root / f"scale-{n}", v_s)
+            eq((len(pl_s.update_history_rows), read_counter[0]), (n, 1))
+            # Linear O(N) row-ID indexing during delta verification: exactly 2*N id reads (10 -> 20, 100 -> 200).
+            hf_rel = "knowledge/history/L1.json"
+            pre_rows = [
+                {"id": f"ROW-{i:06d}", "subject": "file:a.py@absent", "r": "a"} for i in range(n)
+            ]
+            post_rows = [{**r, "r": "b"} for r in pre_rows]
+            id_reads = [0]
+
+            def _counted_sval(row: Any, key: str, *args: Any, cnt: list[int] = id_reads) -> str:
+                if key == "id":
+                    cnt[0] += 1
+                return orig_sval(row, key, *args)
+
+            pair_docs = ({"rows": pre_rows}, {"rows": post_rows})
+            with patch.object(cp_draft, "sval", side_effect=_counted_sval):
+                hcache = cp_ckpt.HistoryDiffCache(lambda _f, d=pair_docs: d)
+                for d_i in dirs_s:
+                    eq(
+                        sr._check_history_delta(
+                            hcache, frozenset({hf_rel}), (hf_rel,), pl_s, d_i.target
+                        ),
+                        [],
+                    )
+            eq(id_reads[0], 2 * n)
+        # Actual citation authoring inside shared_card_authoring_scope builds code inventory once at 2 & 5 cards.
+        for n_cards in (2, 5):
+            smem = root / f"cite-scale-{n_cards}"
+            _wj(
+                smem / "knowledge" / "layout.json",
+                {"schema": "ar-memory-layout/v2", "conversion": "1"},
+            )
+            tree_calls = [0]
+
+            def _counted_wct(*args: Any, cnt: list[int] = tree_calls, **kw: Any) -> str:
+                cnt[0] += 1
+                return orig_wct(*args, **kw)
+
+            with (
+                patch.object(cp_apply._ca, "worktree_candidate_tree", side_effect=_counted_wct),
+                cp_apply.shared_card_authoring_scope(code_wt),
+            ):
+                for i in range(n_cards):
+                    crel = f"onboarding/src/c{i}.py.md"
+                    plan_c = s1_r.plan_card_decision(
+                        None,
+                        s1_r.CardDecision(
+                            card=crel,
+                            action="create",
+                            add_citations=[
+                                s1_r.StructuredCitation(
+                                    finding="App entrypoint.",
+                                    anchor="def run",
+                                    source="src/app.py",
+                                )
+                            ],
+                        ),
+                        code_root=code_wt,
+                        scope=s1_r.CardPlanScope(code_root=code_wt, memory_root=smem),
+                    )
+                    ar = cp_apply.apply_card_plan(smem, code_wt, plan_c, author="test")
+                    tc.assertTrue(ar.ok, ar.error)
+            eq(tree_calls[0], 1)
+
+
 class CurationPipelineScopedRepairTests(unittest.TestCase):
-    def test_scoped_repair_scoping_confinement_renewal_and_receipts(self) -> None:
+    def test_scoped_repair_prose_invariance_confinement_renewal_and_receipts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base, root = Path(tmp), Path(tmp) / "repair"
-            _assert_verdict_scoping_and_confinement(self, base / "scope")
+            _assert_prose_invariance_and_directive_semantics(self, base / "scope")
+            _assert_f01_f02_f03_f04_f16_contracts(self, base / "hardening")
             c, _r, ct, td = fx.build_leaf_world(root)
             ck, ct_t, mt = fx.sample_checkpoint(ct, root / "round-1")
             vj0, _ = fx.write_repair_verdict_fixture(root, ck, ct_t, mt, td)
@@ -1161,8 +2007,6 @@ class CurationPipelineScopedRepairTests(unittest.TestCase):
             vj, vs, mt2 = _assert_rollback_and_noop(self, root, cfg, ct, td)
             with self.subTest("full 3-class repair + partial briefs receipt + KIC delta 0 new"):
                 _assert_full_scoped_repair(self, root, cfg, (vj, vs), mt2)
-            with self.subTest("scoped knowledge reask carries where/entry/example"):
-                _assert_scoped_reask_roundtrip(self, root, cfg, ct, td)
             _assert_receipt_repair_flow(self, base / "receipt")
 
 

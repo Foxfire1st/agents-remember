@@ -28,6 +28,7 @@ from agents_remember.application.file_briefs.triggers import (
 )
 from agents_remember.kernel.file_lock import exclusive_file_lock
 from agents_remember.kernel.git_command import run_git
+from agents_remember.memory_quality.converted_cards import card_sidecar_path
 from agents_remember.models.curation_pipeline import WriteManifest
 from agents_remember.models.knowledge_files.documents import owner_history_attempt
 from agents_remember.worktrees.modules.git import (
@@ -56,7 +57,7 @@ from .publisher import (
 if TYPE_CHECKING:
     from .ar_bridge import InProcessARBridge
     from .batching import BatchModelClient
-    from .stage3.repair_scope import RepairTargetScope
+    from .repair.scoped_repair import ScopedWorkPlan
 
 _SCRATCH_PREFIX = "tx-"
 _COMMON_DIR_LOCK_RESOURCE = "curation transaction worktree"
@@ -264,18 +265,62 @@ def _is_confined_inv_only_sidecar_edit(
     return changed_any
 
 
-def _check_shared_json_rows(
-    scratch_memory: Path,
-    delta: TreeDelta,
+@dataclass(frozen=True, slots=True)
+class _SharedJsonBounds:
+    allowed_history: set[str]
+    allowed_invariants: frozenset[str]
+    leaf_id: str
+    note_sidecars: Mapping[str, tuple[frozenset[str], bool]] = field(default_factory=dict)
+
+
+def _strip_note(val: Any) -> Any:
+    return {k: v for k, v in val.items() if k != "note"} if isinstance(val, Mapping) else val
+
+
+def check_sidecar_note_confinement(
+    rel: str,
+    pre_doc: Mapping[str, Any],
+    post_doc: Mapping[str, Any],
+    allowed_refs: frozenset[str],
     *,
-    allowed_history: set[str],
-    allowed_invariants: frozenset[str],
-    leaf_id: str,
+    allow_broad_edit: bool,
+) -> list[str]:
+    raw_pre, raw_post = pre_doc.get("references"), post_doc.get("references")
+    pre_r: Mapping[str, Any] = raw_pre if isinstance(raw_pre, Mapping) else {}
+    post_r: Mapping[str, Any] = raw_post if isinstance(raw_post, Mapping) else {}
+    if allow_broad_edit:
+        bad: list[str] = []
+        for k, pv in sorted(pre_r.items()):
+            if k not in post_r:
+                bad.append(f"{rel}::references[{k}].removed")
+            elif k not in allowed_refs and pv != post_r[k]:
+                bad.append(f"{rel}::references[{k}]")
+            elif k in allowed_refs and _strip_note(pv) != _strip_note(post_r[k]):
+                bad.append(f"{rel}::references[{k}].non-note")
+        return bad
+    skip = {"references", "realizes", "proves"}
+    bad = (
+        [f"{rel}::sidecar-metadata"]
+        if {k: v for k, v in pre_doc.items() if k not in skip}
+        != {k: v for k, v in post_doc.items() if k not in skip}
+        else []
+    )
+    for k in sorted(set(pre_r) | set(post_r)):
+        pv, qv = pre_r.get(k), post_r.get(k)
+        if k not in allowed_refs and pv != qv:
+            bad.append(f"{rel}::references[{k}]")
+        elif k in allowed_refs and _strip_note(pv) != _strip_note(qv):
+            bad.append(f"{rel}::references[{k}].non-note")
+    return bad
+
+
+def _check_shared_json_rows(
+    scratch_memory: Path, delta: TreeDelta, bounds: _SharedJsonBounds
 ) -> tuple[list[str], set[str]]:
     violations: list[str] = []
     exempt_inv_sidecars: set[str] = set()
     for rel in delta.changed_paths:
-        is_hist = (leaf_id and owner_history_attempt(rel, leaf_id) is not None) or (
+        is_hist = (bounds.leaf_id and owner_history_attempt(rel, bounds.leaf_id) is not None) or (
             rel.startswith("knowledge/history/") and rel.endswith(".json")
         )
         is_sidecar = rel.startswith("onboarding/") and rel.endswith(".json")
@@ -290,7 +335,7 @@ def _check_shared_json_rows(
             violations.extend(
                 f"{rel}::subject:{subj}"
                 for subj in sorted(set(pre_r) | set(post_r))
-                if pre_r.get(subj) != post_r.get(subj) and subj not in allowed_history
+                if pre_r.get(subj) != post_r.get(subj) and subj not in bounds.allowed_history
             )
             continue
         for section in ("realizes", "proves"):
@@ -299,9 +344,17 @@ def _check_shared_json_rows(
             violations.extend(
                 f"{rel}::{section}:{inv_id}"
                 for inv_id in sorted(set(pre_m) | set(post_m))
-                if pre_m.get(inv_id) != post_m.get(inv_id) and inv_id not in allowed_invariants
+                if pre_m.get(inv_id) != post_m.get(inv_id)
+                and inv_id not in bounds.allowed_invariants
             )
-        if _is_confined_inv_only_sidecar_edit(pre_doc, post_doc, allowed_invariants):
+        if rel in bounds.note_sidecars:
+            allowed_refs, allow_broad = bounds.note_sidecars[rel]
+            violations.extend(
+                check_sidecar_note_confinement(
+                    rel, pre_doc, post_doc, allowed_refs, allow_broad_edit=allow_broad
+                )
+            )
+        if _is_confined_inv_only_sidecar_edit(pre_doc, post_doc, bounds.allowed_invariants):
             exempt_inv_sidecars.add(rel)
     return violations, exempt_inv_sidecars
 
@@ -417,18 +470,17 @@ class MemoryTransaction:
         if delta.is_empty:
             return []
         file_bad = [rel for rel in delta.changed_paths if rel not in self.authorized_effects.paths]
-        json_bad, _ = _check_shared_json_rows(
-            self.active_memory_root,
-            delta,
-            allowed_history=self.authorized_effects.history_subjects,
-            allowed_invariants=frozenset(self.authorized_effects.invariant_ids),
-            leaf_id=leaf_id,
+        bounds = _SharedJsonBounds(
+            self.authorized_effects.history_subjects,
+            frozenset(self.authorized_effects.invariant_ids),
+            leaf_id,
         )
+        json_bad, _ = _check_shared_json_rows(self.active_memory_root, delta, bounds)
         return [*file_bad, *json_bad]
 
-    def validate_confinement(self, scope: RepairTargetScope, *, leaf_id: str = "") -> list[str]:
+    def validate_confinement(self, scope: ScopedWorkPlan, *, leaf_id: str = "") -> list[str]:
         """Validate file-level Git diff AND sub-file shared-JSON confinement on scratch bytes."""
-        from .stage3.repair_scope import check_changed_paths_confinement  # noqa: PLC0415
+        from .repair.scoped_repair import check_changed_paths_confinement  # noqa: PLC0415
 
         delta = self.candidate_delta()
         allowed_history = set(scope.allowed_record_ids) | set(scope.allowed_cards)
@@ -436,13 +488,14 @@ class MemoryTransaction:
             f"onboarding:{c.removeprefix('onboarding/').removesuffix('.md')}"
             for c in scope.allowed_cards
         )
-        json_bad, exempt = _check_shared_json_rows(
-            self.active_memory_root,
-            delta,
-            allowed_history=allowed_history,
-            allowed_invariants=scope.allowed_record_ids,
-            leaf_id=leaf_id,
+        note_sidecars = {
+            card_sidecar_path(c): (frozenset(str(n) for n in nums), c in scope.allowed_cards)
+            for c, nums in scope.revise_notes.items()
+        }
+        bounds = _SharedJsonBounds(
+            allowed_history, scope.allowed_record_ids, leaf_id, note_sidecars
         )
+        json_bad, exempt = _check_shared_json_rows(self.active_memory_root, delta, bounds)
         file_bad = [
             rel
             for rel in check_changed_paths_confinement(delta.changed_paths, scope, leaf_id=leaf_id)

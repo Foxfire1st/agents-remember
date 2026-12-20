@@ -1,206 +1,105 @@
-"""Stage 3: deterministic dry-run alignment, handoff commit, structured MQC repair, and coherence."""
+"""Stage 3 publication pipeline: prewrite closure, dry-run, commit, MQC, and coherence (0 regexes)."""
 
 from __future__ import annotations
 
 import copy
+from collections.abc import Sequence
 from typing import Any
 
-from ..alignments import (
-    align_kb_revision_kept_rows,
-    align_unreanchored_moved_rows,
-    cleanup_superseded_same_file_hunks,
-)
-from ..assembler import (
-    CallOrigin,
-    apply_repair_patch_guarded,
-    write_strict_handoff,
-)
-from ..config import HarnessAbort, StopReason
+from .. import config as _cfg
+from ..draft import CallOrigin, apply_repair_patch_guarded, as_map, write_strict_handoff
 from ..prompts import build_stage3_repair_prompt
-from .coherence import (
-    _CoherenceEnv,
-    _judge_one_coherence_batch,
-    _run_coherence,
-    _tuple_key,
-    _validate_coherence_evidence_ref,
-)
-from .mqc import (
-    _check_patch_because_errors,
-    _check_patch_history_rows,
-    _check_patch_record_keys,
-    _dedupe_family_members,
-    _pack_mqc_finding_batches,
-    _run_mqc_gate,
-    _run_prewrite_alignments,
-    _select_affected,
-    _select_affected_committed,
-    _stage_and_commit_mqc_patch,
-)
-from .rejudge import (
-    Stage3Inputs,
-    Stage3Result,
-    _execute_rejudgments,
-    _extract_reply_problems,
-    _refresh_route_index,
-    _Stage3Context,
-    _sync_aligned_moved_outcomes,
-)
+from ..stage2 import closure as _cl
+from . import mqc as _mqc
+from . import rejudge as _rej
+from .coherence import _run_coherence
+
+Stage3Inputs = _rej.Stage3Inputs
+Stage3Result = _rej.Stage3Result
 
 
-def run_stage3(inputs: Stage3Inputs) -> Stage3Result:
-    result = Stage3Result(handoff_path=inputs.cfg.out_dir / "handoff.json")
-    ctx = _Stage3Context(
-        inputs.cfg,
-        inputs.stage0,
-        inputs.stage1,
-        inputs.stage2,
-        inputs.bridge,
-        inputs.client,
-        inputs.draft,
-        inputs.provenance,
-        result,
-    )
-    _run_prewrite_alignments(ctx, inputs.draft)
-    _dry_run_cleanup(ctx)
-    _commit_with_bounded_repair(ctx)
-    _refresh_route_index(ctx)
-    _run_mqc_gate(ctx)
-    _run_coherence(ctx)
-    return result
+def _try_align(ctx: Stage3Inputs, problems: Sequence[Any]) -> bool:
+    aligned = _cl.align_unreanchored_moved_rows(ctx.draft, problems, ctx.provenance)
+    _rej._sync_aligned_moved_outcomes(ctx, aligned)
+    return bool(aligned)
 
 
-def _dry_run_cleanup(ctx: _Stage3Context) -> None:
-    write_strict_handoff(ctx.result.handoff_path, ctx.draft, ctx.provenance, ctx.logged_ids)
-    dry = ctx.bridge.write_handoff(ctx.result.handoff_path, commit=False)
-    if dry.get("ok"):
-        return
-    problems = _extract_reply_problems(dry)
-    cleanup_superseded_same_file_hunks(
-        ctx.draft, dry, ctx.stage2.same_file_entry_ids, ctx.provenance
-    )
-    aligned = align_unreanchored_moved_rows(ctx.draft, problems, ctx.provenance)
-    _sync_aligned_moved_outcomes(ctx, aligned)
-    align_kb_revision_kept_rows(
-        ctx.draft, problems, ctx.provenance, stored_base_by_id=ctx.stage2.stored_base_by_id
-    )
-
-
-def _try_deterministic_writer_alignment(ctx: _Stage3Context, problems: list[Any]) -> bool:
-    """Apply bounded zero-LLM deterministic alignments; return True iff draft changed."""
-    superseded = cleanup_superseded_same_file_hunks(
-        ctx.draft, {"problems": problems}, ctx.stage2.same_file_entry_ids, ctx.provenance
-    )
-    aligned_moved = align_unreanchored_moved_rows(ctx.draft, problems, ctx.provenance)
-    if aligned_moved:
-        _sync_aligned_moved_outcomes(ctx, aligned_moved)
-    aligned_kb = align_kb_revision_kept_rows(
-        ctx.draft, problems, ctx.provenance, stored_base_by_id=ctx.stage2.stored_base_by_id
-    )
-    return bool(superseded or aligned_moved or aligned_kb)
-
-
-def _submit_handoff_commit(ctx: _Stage3Context) -> dict[str, Any]:
-    write_strict_handoff(ctx.result.handoff_path, ctx.draft, ctx.provenance, ctx.logged_ids)
-    reply = ctx.bridge.write_handoff(ctx.result.handoff_path, commit=True)
-    ctx.result.write_report = reply
-    return reply
-
-
-def _commit_with_bounded_repair(ctx: _Stage3Context) -> None:
-    for round_num in range(0, ctx.cfg.max_repair_rounds + 1):
-        reply = _submit_handoff_commit(ctx)
-        if reply.get("ok") and reply.get("state") == "written":
-            return
-        problems = _extract_reply_problems(reply)
-        if _try_deterministic_writer_alignment(ctx, problems):
-            reply = _submit_handoff_commit(ctx)
-            if reply.get("ok") and reply.get("state") == "written":
-                return
-            problems = _extract_reply_problems(reply)
-        if round_num >= ctx.cfg.max_repair_rounds:
-            break
-        ctx.result.writer_repair_rounds = round_num + 1
-        _run_one_writer_repair_round(ctx, problems, round_num + 1)
-    raise HarnessAbort(
-        StopReason.REPAIR_EXHAUSTED,
-        f"leaf_write_report refused after {ctx.cfg.max_repair_rounds} repair rounds",
-    )
-
-
-def _run_one_writer_repair_round(ctx: _Stage3Context, problems: list[Any], round_num: int) -> None:
-    prompt = build_stage3_repair_prompt(
-        stage_label="WRITER REFUSAL REPAIR",
-        round_num=round_num,
-        payload={
-            "problems": problems,
-            "affected": _select_affected(ctx.draft, problems),
-            "context": {
-                "leaf_id": ctx.stage0.leaf_id,
-                "verified_tests": ctx.stage0.verified_test_nodeids,
-            },
-        },
-        strip_roots=ctx.strip_roots,
-    )
-    call = ctx.client.call_json(
-        phase="stage3_writer_repair",
-        slice_label=f"round_{round_num}",
-        user_prompt=prompt,
-        use_shared_prefix=False,
-    )
-    because_errs = _check_patch_because_errors(call.parsed_json)
-    if because_errs:
-        ctx.client.telemetry.item_reasks += 1
-        msg = "; ".join(str(e.get("message") or "") for e in because_errs)
+def _run_writer_repair_round(ctx: Stage3Inputs, problems: Sequence[Any], rn: int) -> list[str]:
+    aff = _mqc._select_affected(ctx.draft, problems)
+    pay: dict[str, Any] = {
+        "context": {"leaf_id": ctx.stage0.leaf_id},
+        "problems": list(problems),
+        "affected": aff,
+    }
+    call, patch, pre = None, {}, ["missing repair patch"]
+    for att in (1, 2):
+        phase = "stage3_writer_repair" if att == 1 else "stage3_writer_repair_reask"
+        pr = build_stage3_repair_prompt(
+            stage_label="WRITER REFUSAL REPAIR",
+            round_num=rn,
+            payload=pay,
+            strip_roots=ctx.strip_roots,
+        )
         call = ctx.client.call_json(
-            phase="stage3_writer_repair_reask",
-            slice_label=f"round_{round_num}_reask",
-            user_prompt=f"{prompt}\n\nPREVIOUS REPAIR PATCH INVALID: {msg}\nFix and return JSON.",
-            use_shared_prefix=False,
+            phase=phase, slice_label=f"r{rn}_a{att}", user_prompt=pr, use_shared_prefix=False
         )
-    applied = apply_repair_patch_guarded(
-        ctx.draft,
-        call.parsed_json,
-        ctx.provenance,
-        CallOrigin(call.call_id, "stage3_writer_repair", call.prompt_sha256, call.reasoning_text),
-    )
-    rejudged_rows, _rejudged_recs, _rejudged_entries = _execute_rejudgments(
-        ctx, applied.requested_rejudgments, round_num
-    )
-    if not applied.applied and not rejudged_rows:
-        raise HarnessAbort(
-            StopReason.REPAIR_EXHAUSTED,
-            f"writer repair round {round_num} refused (flips={applied.unauthorized_flips})",
-        )
-    snapshot = copy.deepcopy(ctx.draft)
-    post_flips = _run_prewrite_alignments(ctx, ctx.draft, problems, enforce_flip_ban=True)
-    if post_flips:
-        ctx.draft.entries, ctx.draft.records, ctx.draft.history = (
-            snapshot.entries,
-            snapshot.records,
-            snapshot.history,
-        )
-        raise HarnessAbort(
-            StopReason.REPAIR_EXHAUSTED,
-            f"writer repair round {round_num} post-alignment flips blocked: {post_flips}",
-        )
+        patch = dict(as_map(call.parsed_json))
+        pre = _mqc._validate_patch_pre(patch, ctx.draft)
+        if not pre:
+            break
+        pay["previous_patch_errors"] = pre
+    if pre or call is None:
+        return pre
+    try:
+        bound = _mqc._bind_patch_payload(ctx, patch, rn)
+    except ValueError as err:
+        return [f"patch handle binding failed: {err}"]
+    orig = CallOrigin(call.call_id, call.phase, call.prompt_sha256, call.reasoning_text)
+    snap, psnap = copy.deepcopy(ctx.draft), copy.deepcopy(ctx.provenance)
+    res = apply_repair_patch_guarded(ctx.draft, bound, ctx.provenance, orig)
+    if not res.applied:
+        ctx.draft.replace_from(snap)
+        ctx.provenance = psnap
+        return [f"unauthorized disposition flips: {res.unauthorized_flips}"]
+    _rej._execute_rejudgments(ctx, res.requested_rejudgments, rn)
+    if flips := _mqc._run_prewrite_alignments(ctx, ctx.draft, enforce_flip_ban=True):
+        ctx.draft.replace_from(snap)
+        ctx.provenance = psnap
+        return [f"post-alignment disposition flips: {flips}"]
+    ctx.provenance.snapshot_baseline_dispositions(ctx.draft.to_strict_dict())
+    return []
 
 
-__all__ = [
-    "Stage3Inputs",
-    "Stage3Result",
-    "_CoherenceEnv",
-    "_Stage3Context",
-    "_check_patch_because_errors",
-    "_check_patch_history_rows",
-    "_check_patch_record_keys",
-    "_dedupe_family_members",
-    "_judge_one_coherence_batch",
-    "_pack_mqc_finding_batches",
-    "_select_affected",
-    "_select_affected_committed",
-    "_stage_and_commit_mqc_patch",
-    "_sync_aligned_moved_outcomes",
-    "_tuple_key",
-    "_validate_coherence_evidence_ref",
-    "run_stage3",
-]
+def _commit_with_bounded_repair(ctx: Stage3Inputs) -> None:
+    hp = ctx.cfg.out_dir / "handoff.json"
+    ctx.provenance.snapshot_baseline_dispositions(ctx.draft.to_strict_dict())
+    for rn in range(ctx.cfg.max_repair_rounds + 1):
+        ok, probs = _rej.commit_draft_with_align(ctx, ctx.draft, hp)
+        if ok:
+            return
+        if rn < ctx.cfg.max_repair_rounds:
+            ctx.result.writer_repair_rounds = rn + 1
+            if patch_errs := _run_writer_repair_round(ctx, probs, rn + 1):
+                msg = f"writer repair patch refused: {'; '.join(patch_errs)}"
+                _cfg.abort(_cfg.StopReason.REPAIR_EXHAUSTED, msg)
+    msg = f"handoff commit failed after {ctx.cfg.max_repair_rounds} rounds: {ctx.result.commit}"
+    _cfg.abort(_cfg.StopReason.REPAIR_EXHAUSTED, msg)
+
+
+def run_stage3(ctx: Stage3Inputs) -> Stage3Result:
+    _mqc._run_prewrite_alignments(ctx, ctx.draft, enforce_flip_ban=False)
+    hp = ctx.cfg.out_dir / "handoff.json"
+    write_strict_handoff(hp, ctx.draft, ctx.provenance, ctx.logged_ids)
+    dry = ctx.bridge.write_handoff(hp, commit=False)
+    ctx.result.dry_run = dry
+    if not (dry.get("ok") and dry.get("state") in ("planned", "written")):
+        _cl.cleanup_superseded_same_file_hunks(
+            ctx.draft, dry, ctx.stage2.same_file_entry_ids, ctx.provenance
+        )
+        _try_align(ctx, _rej._extract_reply_problems(dry))
+    _commit_with_bounded_repair(ctx)
+    _rej._refresh_route_index(ctx)
+    _mqc._run_mqc_gate(ctx)
+    _run_coherence(ctx)
+    ctx.result.allocator_state = ctx.handle_allocator.to_state()
+    return ctx.result

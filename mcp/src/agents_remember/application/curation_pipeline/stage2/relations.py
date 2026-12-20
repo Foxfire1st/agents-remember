@@ -1,586 +1,502 @@
-"""Stage 2B: dual-bound reconciliation of families, dependent documents, and generic worklist items."""
+"""Stage 2B: typed family, membership, dependent, and generic record triage (0 regexes, 0 writes)."""
 
 from __future__ import annotations
 
-import json
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from agents_remember.application.knowledge_writer.handoff import read_locator
-from agents_remember.application.knowledge_writer.stands_on_patch import parse_patch_target
+from agents_remember.application.knowledge_worklist.route_conditions import family_of
+from agents_remember.models.knowledge.effect import ADMITTED_EFFECT_LABELS
+from agents_remember.models.knowledge_files import history as _hist
 
-from ..alignments import sanitize_dependent_record, sanitize_record_for_store
-from ..assembler import CallOrigin, EmittedBatch, HandoffDraft, ProvenanceLedger, register_emitted
-from ..batching import (
-    OUTPUT_TOKENS_DEPENDENT,
-    OUTPUT_TOKENS_FAMILY,
-    OUTPUT_TOKENS_GENERIC,
-    BatchExecutionConfig,
-    BatchModelClient,
-    execute_batched_items,
-)
-from ..config import HarnessAbort, PipelineConfig, StopReason, merge_strip_roots
-from ..prompts import StagePromptContext, build_stage2b_prompt
-from ..stage0.prep import Stage0State
-from .relations_validation import (
-    _can_skip_deferred_unedited,
-    _canonical_family_subject,
-    _canonical_generic_subject,
-    _is_membership_item_id,
-    _stored_family_member_ids,
-    _validate_dependent_reply,
-    _validate_family_history_row,
-    _validate_family_reply,
-    _validate_generic_record_row,
-    _validate_generic_reply,
-    _validate_record_row_effect,
-    _validate_stands_on_patch,
-)
+from .. import batching as _batch
+from .. import draft as _d
+from .. import prompts as _pr
+from . import closure as _cl
+from . import dtos as _dtos
+from .candidate_briefs import build_family_candidate_briefs
 
-_STAGE2_GENERIC_SKIP = frozenset(
-    {
-        "onboarding_trace",
-        "unexplained_file",
-        "unexplained_hunk",
-        "touched_invariant",
-        "stale_invariant",
-        "reached_family",
-        "family_route_condition",
-        "unassigned_invariant",
-        "changed_document",
-        "touched_stale_dependent",
-    }
-)
+if TYPE_CHECKING:
+    from .knowledge import Stage2Inputs, Stage2Result
+
+_FAMILY_DISPS = frozenset(_pr.LEAF_FAMILY_DISPOSITIONS)
+_MEM_DISPS = frozenset(_hist.MEMBERSHIP_DISPOSITIONS)
+_REC_DISPS = frozenset(_hist.RECORD_DISPOSITIONS)
+_RECONSIDER_DISPS = frozenset(_hist.RECONSIDER_DISPOSITIONS)
+_EFFECT_SET = frozenset(ADMITTED_EFFECT_LABELS)
+_GENERIC_KINDS = frozenset(
+    {"weakness_anchor", "touched_record", "reconsideration_candidate"}
+) | frozenset({"link_target", "planned_untouched", "consolidation_target"})
 
 
-@dataclass(frozen=True, slots=True)
-class Stage2BInputs:
-    cfg: PipelineConfig
-    stage0: Stage0State
-    bundle: Mapping[str, Any]
-    client: BatchModelClient
-    draft: HandoffDraft
-    provenance: ProvenanceLedger
-    invariant_outcomes: Mapping[str, dict[str, Any]]
-    same_file_flagged: set[str]
-    family_outcomes: dict[str, dict[str, Any]]
-    dependent_outcomes: dict[str, dict[str, Any]]
-    generic_outcomes: dict[str, dict[str, Any]]
-
-    @property
-    def use_shared(self) -> bool:
-        return bool(self.stage0.shared_prefix)
-
-    @property
-    def strip_roots(self) -> tuple[str, ...]:
-        return merge_strip_roots(self.client, self.cfg)
+def _is_retired(doc: Mapping[str, Any]) -> bool:
+    return _d.sval(doc, "state").lower() == "retired" or _d.sval(doc, "status").lower() == "retired"
 
 
-def run_stage2b(ctx: Stage2BInputs) -> None:
-    """Execute Stage 2B: families + spillover + new memberships, dependents, and generic items."""
-    _run_families(ctx)
-    _run_dependents(ctx)
-    _run_generic(ctx)
+def _emit2b(
+    inp: Stage2Inputs,
+    scope: str,
+    recs: list[_d.Row],
+    hrows: list[_d.Row],
+    call: _batch.CallRecord,
+) -> None:
+    alloc = inp.allocator or _dtos.LocalHandleAllocator.from_draft(inp.draft, run_tag="s2b")
+    _, bound_r, bound_h, _ = alloc.bind_item_handles(scope, [], recs, hrows)
+    orig = _d.CallOrigin(call.call_id, call.phase, call.prompt_sha256, call.reasoning_text)
+    _d.register_emitted(inp.draft, inp.provenance, _d.EmittedBatch([], bound_r, bound_h), orig)
 
 
-def _build_family_history_rows(
-    tid: str, disp: str, ans: Mapping[str, Any], provenance: ProvenanceLedger
-) -> list[dict[str, Any]]:
-    row = ans.get("history_row") if isinstance(ans.get("history_row"), dict) else None
-    if row is None or (_is_membership_item_id(tid) and disp == "assigned"):
-        return []
-    fixed = {**row, "subject": _canonical_family_subject(tid, disp), "disposition": disp}
-    if "because" in fixed and not fixed["because"]:
-        fixed.pop("because")
-    if disp == "changed" and not fixed.get("effect") and ans.get("effect"):
-        fixed["effect"] = str(ans["effect"]).strip()
-    elif disp != "changed" and "effect" in fixed:
-        stripped = fixed.pop("effect")
-        provenance.deterministic_alignments.append(
-            {
-                "kind": "strip_family_non_changed_effect",
-                "subject": fixed["subject"],
-                "disposition": disp,
-                "stripped_effect": stripped,
-            }
-        )
-    return [fixed]
+def _prep_recs_for_validation(
+    recs: Sequence[_d.Row], *, default_id: str = "", default_kind: str = ""
+) -> list[_d.Row]:
+    out: list[_d.Row] = []
+    for i, r in enumerate(recs):
+        c = dict(r)
+        rid = _d.sval(c, "id") or default_id
+        if rid and not c.get("id"):
+            c["id"] = rid
+        if not c.get("key"):
+            c["key"] = rid or f"rec-{i}"
+        if default_kind and not c.get("kind"):
+            c["kind"] = default_kind
+        if isinstance(f := c.get("fields"), Mapping) and "stands_on_patch" in f:
+            c["fields"] = {k: v for k, v in f.items() if k != "stands_on_patch"}
+        out.append(c)
+    return out
 
 
-def _run_families(ctx: Stage2BInputs) -> None:
-    items = _build_family_batch(ctx)
-    if not items:
-        return
-    prompt_ctx = StagePromptContext(
-        leaf_id=ctx.stage0.leaf_id,
-        task_doc_ref=ctx.stage0.task_doc_rel_str,
-        strip_roots=ctx.strip_roots,
-    )
-    resolved = execute_batched_items(
-        ctx.client,
-        items,
-        BatchExecutionConfig(
-            phase="stage2b_families",
-            build_prompt=lambda b: build_stage2b_prompt("families", b, prompt_ctx),
-            est_output_per_item=OUTPUT_TOKENS_FAMILY,
-            validate_item=_validate_family_reply,
-            use_shared_prefix=ctx.use_shared,
-        ),
-    )
-    for item, ans, call in resolved:
-        tid = str(item.get("id") or "").strip()
-        if not tid:
-            raise HarnessAbort(StopReason.LLM_SCHEMA_INVALID, "family item has blank id/subject")
-        disp = str(ans.get("disposition") or "no_impact").strip().lower()
-        rows = _build_family_history_rows(tid, disp, ans, ctx.provenance)
-        register_emitted(
-            ctx.draft,
-            ctx.provenance,
-            EmittedBatch(
-                records=[
-                    sanitize_record_for_store(r, ctx.cfg.memory_root, default_kind="family")
-                    for r in (ans.get("records") or ())
-                    if isinstance(r, dict)
-                ],
-                history_rows=rows,
-            ),
-            CallOrigin(
-                call.call_id,
-                "stage2b_families",
-                call.prompt_sha256,
-                str(ans.get("reasoning") or ""),
-            ),
-        )
-        ctx.family_outcomes[tid] = {"disposition": disp}
-
-
-def _build_family_batch(ctx: Stage2BInputs) -> list[dict[str, Any]]:
-    raw_cat = ctx.bundle.get("familyCatalog")
-    fam_cat: Mapping[str, Any] = raw_cat if isinstance(raw_cat, Mapping) else {}
-    families = _reached_families(ctx.bundle)
-    spillover = _find_spillover_families(
-        ctx.cfg.memory_root, set(ctx.invariant_outcomes) | ctx.same_file_flagged, set(families)
-    )
-    families.update(spillover)
-    resolved_fams = {
-        fid: dict(fam_cat.get(fid) or spillover.get(fid) or families.get(fid) or {"id": fid})
-        for fid in sorted(families)
-    }
-    items: list[dict[str, Any]] = [
-        {"id": fid, "family": fam, "invariant_outcomes": dict(ctx.invariant_outcomes)}
-        for fid, fam in resolved_fams.items()
-    ]
-    candidate_families = [
-        {
-            "id": fid,
-            "title": fam.get("title"),
-            "guarantee": fam.get("guarantee"),
-            "members": _stored_family_member_ids(fam),
-        }
-        for fid, fam in resolved_fams.items()
-    ]
-    items.extend(_membership_batch_items(ctx, candidate_families))
-    return items
-
-
-def _membership_batch_items(
-    ctx: Stage2BInputs, candidate_families: list[dict[str, Any]]
-) -> list[dict[str, Any]]:
-    items: list[dict[str, Any]] = []
-    seen_ids: set[str] = set()
-    for entry in ctx.draft.entries:
-        eid = str(entry.get("id") or "").strip()
-        if eid and not entry.get("invariant_id") and str(entry.get("kind") or "clause") == "clause":
-            hid = f"handoff:{eid}"
-            seen_ids.add(hid)
-            items.append(
-                {
-                    "id": hid,
-                    "new_invariant_entry": entry,
-                    "candidate_families": candidate_families,
-                }
-            )
-    for wl_item in _unassigned_invariant_items(ctx.bundle):
-        inv_id = str(wl_item.get("subject") or "").strip().removeprefix("membership:").strip()
-        if inv_id and inv_id not in seen_ids:
-            seen_ids.add(inv_id)
-            items.append(
-                {
-                    "id": inv_id,
-                    "unassigned_invariant": dict(wl_item),
-                    "candidate_families": candidate_families,
-                }
-            )
-    return items
-
-
-def _unassigned_invariant_items(bundle: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    raw_obs = bundle.get("obligations")
-    obligations: Mapping[str, Any] = raw_obs if isinstance(raw_obs, Mapping) else {}
-    return [
-        item
-        for item in (obligations.get("worklistItems") or ())
-        if isinstance(item, Mapping)
-        and item.get("kind") == "unassigned_invariant"
-        and not item.get("satisfiedBy")
-    ]
-
-
-def _load_existing_stands_on(memory_root: Path, dep_id: str) -> list[dict[str, Any]]:
-    dep_dir = memory_root / "knowledge" / "dependents"
-    if not dep_dir.is_dir():
-        return []
-    for candidate in sorted(dep_dir.glob(f"{dep_id}*.json")):
-        try:
-            raw = json.loads(candidate.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if isinstance(raw, Mapping) and str(raw.get("id") or "") == dep_id:
-            out: list[dict[str, Any]] = []
-            for link in raw.get("stands_on") or ():
-                parsed, err = parse_patch_target(link, read_locator)
-                if err is None and parsed is not None:
-                    out.append(parsed.descriptor)
-            return out
-    return []
-
-
-def _run_dependents(ctx: Stage2BInputs) -> None:
-    targets = _collect_dependent_targets(ctx.bundle)
-    if not targets:
-        return
-    by_id = {str(t["recordId"]): t for t in targets}
-    items = [
-        _dependent_batch_item(ctx.cfg.code_root, ctx.cfg.memory_root, ctx.stage0, t, ctx.use_shared)
-        for t in targets
-    ]
-    prompt_ctx = StagePromptContext(
-        leaf_id=ctx.stage0.leaf_id,
-        task_doc_ref=ctx.stage0.task_doc_rel_str,
-        strip_roots=ctx.strip_roots,
-    )
-    resolved = execute_batched_items(
-        ctx.client,
-        items,
-        BatchExecutionConfig(
-            phase="stage2b_dependents",
-            build_prompt=lambda b: build_stage2b_prompt("dependents", b, prompt_ctx),
-            est_output_per_item=OUTPUT_TOKENS_DEPENDENT,
-            validate_item=lambda it, ans: _validate_dependent_reply(by_id, it, ans),
-            use_shared_prefix=ctx.use_shared,
-        ),
-    )
-    for item, ans, call in resolved:
-        _apply_dependent_decision(
-            ctx, by_id[str(item["id"])], bool(item["document_edited"]), ans, call
-        )
-
-
-def _dependent_batch_item(
-    code_root: Path,
-    memory_root: Path,
-    stage0: Stage0State,
-    target: dict[str, Any],
-    use_shared: bool,
-) -> dict[str, Any]:
-    dep_id, doc = str(target["recordId"]), str(target.get("document") or "")
-    edited = doc in stage0.file_diffs
-    if edited and use_shared and doc in stage0.shared_diff_files:
-        body = f"<see LEAF SHARED CONTEXT diff for {doc}>"
-    elif edited:
-        body = stage0.file_diffs[doc]
+def _check_membership(
+    bag: _dtos.ProblemBag, disp: str, hrow: Mapping[str, Any] | None, recs: list[_d.Row]
+) -> str | None:
+    if disp == "assigned":
+        if hrow is not None or not recs:
+            msg = "assigned needs FAM-* record + null row"
+            bag.add("invalid_assigned_membership", msg, sec="records")
+        else:
+            prepped = _prep_recs_for_validation(recs, default_kind="family")
+            bag.extend(_dtos.validate_handoff_payload_problems([], prepped, []))
+    elif disp in _MEM_DISPS:
+        if hrow is None or _d.sval(hrow, "disposition") != disp:
+            bag.add("missing_membership_row", "requires matching membership history_row")
+        else:
+            if hrow.get("covers"):
+                bag.add("membership_forbids_covers", "membership row forbids covers", "covers")
+            norm = _cl.normalize_history_row_for_handoff({**dict(hrow), "subject": bag.target})
+            prepped = _prep_recs_for_validation(recs, default_kind="family")
+            bag.extend(_dtos.validate_handoff_payload_problems([], prepped, [norm]))
     else:
-        p = code_root / doc
-        body = (
-            p.read_text(encoding="utf-8", errors="replace") if p.is_file() else f"<absent: {doc}>"
+        bag.add("invalid_membership_disposition", f"expected assigned or {sorted(_MEM_DISPS)}")
+    return bag.format()
+
+
+def _stored_family_member_ids(fam: Mapping[str, Any]) -> list[str]:
+    raw = [*(fam.get("members") or ()), *(_d.as_map(fam.get("facts")).get("members") or ())]
+    out = [
+        v
+        for m in raw
+        if (v := (_d.sval(m, "id") if isinstance(m, Mapping) else str(m).strip())).startswith(
+            "INV-"
         )
+    ]
+    return list(dict.fromkeys(out))
+
+
+def _check_map_list(bag: _dtos.ProblemBag, ans: Mapping[str, Any], name: str) -> bool:
+    raw = ans.get(name)
+    if raw is not None and (
+        not isinstance(raw, list) or any(not isinstance(x, Mapping) for x in raw)
+    ):
+        sec = "records" if name == "records" else "history"
+        bag.add(f"invalid_{name}_shape", f"{name} must be a list of objects", name, sec=sec)
+        return False
+    return True
+
+
+def _check_family_row(
+    bag: _dtos.ProblemBag, item: Mapping[str, Any], tid: str, disp: str, hrow: Mapping[str, Any]
+) -> None:
+    if (hs := _d.sval(hrow, "subject")) and hs != tid:
+        bag.add("family_subject_mismatch", f"row subject {hs!r} != {tid!r}", "subject")
+    if (hd := _d.sval(hrow, "disposition")) and hd != disp:
+        bag.add("family_disposition_mismatch", f"row disposition {hd!r} != {disp!r}")
+    examined = {s for x in (hrow.get("examined") or ()) if (s := str(x).strip())}
+    if any(x.startswith("handoff:") for x in examined):
+        bag.add("handoff_in_examined", "examined[] forbids handoff:*", "examined")
+    req = item.get("required_members") or _stored_family_member_ids(_d.as_map(item.get("family")))
+    if missing := sorted(set(req) - examined):
+        bag.add("incomplete_family_examined", f"examined[] missing {missing}", "examined")
+    bag.extend(_dtos.validate_because_problems(hrow, subject=tid))
+
+
+def _validate_family_reply(item: Mapping[str, Any], ans: Mapping[str, Any]) -> str | None:
+    tid, disp = _d.sval(item, "id"), _d.sval(ans, "disposition")
+    bag = _dtos.ProblemBag(tid, "history")
+    if not _check_map_list(bag, ans, "records"):
+        return bag.format()
+    hrow = ans.get("history_row") if isinstance(ans.get("history_row"), Mapping) else None
+    recs = _d.as_maps(ans.get("records"))
+    if tid.startswith(("handoff:", "membership:")):
+        return _check_membership(bag, disp, hrow, recs)
+    if disp not in _FAMILY_DISPS:
+        bag.add("invalid_family_disposition", f"bad disposition {disp!r}")
+    if hrow is None:
+        bag.add("missing_family_history_row", "FAM-* needs history_row")
+    else:
+        _check_family_row(bag, item, tid, disp, hrow)
+    if not bag.items and hrow is not None:
+        norm = _cl.normalize_history_row_for_handoff(
+            {**dict(hrow), "subject": tid, "disposition": disp}
+        )
+        if disp != "changed":
+            norm.pop("effect", None)
+        prepped = _prep_recs_for_validation(recs, default_id=tid, default_kind="family")
+        bag.extend(_dtos.validate_handoff_payload_problems([], prepped, [norm]))
+    return bag.format()
+
+
+def _validate_dependent_reply(item: Mapping[str, Any], ans: Mapping[str, Any]) -> str | None:
+    dep_id, act = _d.sval(item, "id"), _d.sval(ans, "action")
+    bag = _dtos.ProblemBag(dep_id, "history")
+    if act not in ("confirm", "skip_deferred_unedited", "retire", "redefer"):
+        bag.add("invalid_dependent_action", f"bad action {act!r}")
+        return bag.format()
+    if act == "skip_deferred_unedited":
+        if not (bool(item.get("deferred")) and not bool(item.get("document_edited"))):
+            bag.add("invalid_skip_deferred", "skip_deferred_unedited forbidden")
+        return bag.format()
+    rec = ans.get("record") if isinstance(ans.get("record"), Mapping) else None
+    hrow = ans.get("history_row") if isinstance(ans.get("history_row"), Mapping) else None
+    if hrow is None:
+        bag.add("missing_dependent_history", f"{act!r} requires history_row")
+    else:
+        disp, eff = _d.sval(hrow, "disposition"), _d.sval(hrow, "effect")
+        if act == "confirm" and rec is not None and (disp != "changed" or eff not in _EFFECT_SET):
+            bag.add(
+                "dependent_confirm_requires_changed",
+                "confirm+record needs changed+effect",
+                "effect",
+            )
+        elif act == "retire" and (disp != "retired" or eff != "retire"):
+            bag.add("dependent_retire_requires_retire", "retire needs retired+retire", "effect")
+        elif act == "redefer" and (disp not in ("deferred", "re_deferred") or eff):
+            bag.add("dependent_redefer_requires_deferred", "redefer forbids effect", "effect")
+        bag.extend(_dtos.validate_because_problems(hrow, subject=dep_id))
+    if rec is not None:
+        ex = _d.as_maps(item.get("existing_stands_on"))
+        bag.extend(_dtos.validate_stands_on_patch_problems(rec, ex, dep_id=dep_id))
+    if not bag.items and hrow is not None:
+        norm_h = _cl.normalize_history_row_for_handoff({**dict(hrow), "subject": dep_id})
+        recs_in = (
+            _prep_recs_for_validation([dict(rec)], default_id=dep_id, default_kind="dependent")
+            if rec is not None
+            else []
+        )
+        bag.extend(_dtos.validate_handoff_payload_problems([], recs_in, [norm_h]))
+    return bag.format()
+
+
+def _norm_gen_subj(raw: str, allowed: str) -> str:
+    s = raw.strip()
+    return allowed if (s == f"weakness:{allowed}" and allowed.startswith("WKN-")) else s
+
+
+def _check_generic_row(
+    bag: _dtos.ProblemBag, r: _d.Row, i: int, allowed: str, allow_raise: bool
+) -> None:
+    subj, disp = _norm_gen_subj(_d.sval(r, "subject"), allowed), _d.sval(r, "disposition")
+    if subj != allowed:
+        bag.add("subject_mismatch", f"subject {subj!r} != {allowed!r}", idx=i)
+    elif subj.startswith("reconsider:"):
+        if disp not in _RECONSIDER_DISPS or (disp == "raise" and not allow_raise):
+            bag.add("invalid_reconsider_disposition", f"bad disposition {disp!r}", idx=i)
+    elif subj.partition("-")[0] in _hist.RECORD_ROW_PREFIXES:
+        if disp not in _REC_DISPS or (disp == "deferred" and not subj.startswith("DPD-")):
+            bag.add("invalid_record_disposition", f"bad disposition {disp!r}", idx=i)
+        elif disp == "changed" and _d.sval(r, "effect") not in _EFFECT_SET:
+            bag.add("missing_effect", "changed requires effect", "effect", i)
+    bag.extend(_dtos.validate_because_problems(r, subject=subj, index=i))
+
+
+def _validate_generic_reply(
+    item: Mapping[str, Any], ans: Mapping[str, Any], *, allow_raise: bool
+) -> str | None:
+    allowed = _d.sval(item, "subject") or _d.sval(item, "id")
+    bag = _dtos.ProblemBag(allowed, "history")
+    _check_map_list(bag, ans, "history_rows")
+    _check_map_list(bag, ans, "records")
+    hrows, recs = _d.as_maps(ans.get("history_rows")), _d.as_maps(ans.get("records"))
+    if allowed.startswith("reconsider:") and not hrows:
+        bag.add("missing_reconsider_row", "requires history row")
+    for i, r in enumerate(hrows):
+        _check_generic_row(bag, r, i, allowed, allow_raise)
+    if not bag.items:
+        norm_h = [
+            _cl.normalize_history_row_for_handoff(
+                {**h, "subject": _norm_gen_subj(_d.sval(h, "subject"), allowed)}
+            )
+            for h in hrows
+        ]
+        bag.extend(
+            _dtos.validate_handoff_payload_problems([], _prep_recs_for_validation(recs), norm_h)
+        )
+    return bag.format()
+
+
+def _load_existing_stands_on(memory_root: Path, dep_id: str) -> list[_d.Row]:
+    doc = _d.load_stored_record(memory_root, dep_id) or {}
+    return [_cl._strip_link(it) for it in _d.as_maps(doc.get("stands_on"))]
+
+
+def _disk_spillover_families(memory_root: Path, active: set[str]) -> list[_d.Row]:
+    fdir = memory_root / "knowledge" / "families"
+    if not active or not fdir.is_dir():
+        return []
+    out: list[_d.Row] = []
+    for p in sorted(fdir.glob("FAM-*.json")):
+        doc = _d.read_json_dict(p)
+        if (
+            not _is_retired(doc)
+            and _d.sval(doc, "id")
+            and (set(_stored_family_member_ids(doc)) & active)
+        ):
+            out.append(doc)
+    return out
+
+
+def _proposal_summary(entry: Mapping[str, Any]) -> _d.Row:
     return {
-        "id": dep_id,
-        "dependent": target,
-        "existing_stands_on": _load_existing_stands_on(memory_root, dep_id),
-        "document_edited": edited,
-        "document_body": body,
+        "id": _d.sval(entry, "id"),
+        "title": _d.sval(entry, "title"),
+        "statement": _d.sval(entry, "statement"),
+        "scope": dict(_d.as_map(entry.get("scope"))),
+        "target_paths": sorted(
+            {p for t in _d.as_maps(entry.get("target")) if (p := _d.sval(t, "path"))}
+        ),
     }
 
 
-def _resolve_dependent_action(
-    target: Mapping[str, Any], edited: bool, ans: Mapping[str, Any]
-) -> str:
-    dep_id = str(target["recordId"])
-    action = str(ans.get("action") or "confirm").strip()
-    can_skip = _can_skip_deferred_unedited(target, edited)
-    if can_skip and action == "confirm":
-        action = "skip_deferred_unedited"
-    if action == "skip_deferred_unedited" and not can_skip:
-        raise HarnessAbort(
-            StopReason.LLM_SCHEMA_INVALID,
-            f"dependent {dep_id} cannot skip_deferred_unedited "
-            f"(deferred={bool(target.get('deferred'))}, edited={edited})",
-        )
-    return action
-
-
-def _apply_dependent_decision(
-    ctx: Stage2BInputs,
-    target: dict[str, Any],
-    edited: bool,
-    ans: Mapping[str, Any],
-    call: Any,
+def _merge_family_entry(
+    by_id: dict[str, _d.Row],
+    fid: str,
+    kind: str,
+    req_members: list[str],
+    facts: Mapping[str, Any],
 ) -> None:
-    dep_id, doc = str(target["recordId"]), str(target.get("document") or "")
-    action = _resolve_dependent_action(target, edited, ans)
-    ctx.dependent_outcomes[dep_id] = {"action": action}
-    if action == "skip_deferred_unedited":
-        return
-    raw_rec, raw_hist = ans.get("record"), ans.get("history_row")
-    if not isinstance(raw_rec, dict) or not isinstance(raw_hist, dict):
-        raise HarnessAbort(
-            StopReason.LLM_SCHEMA_INVALID,
-            f"dependent {dep_id} returned {action!r} without record and history_row",
-        )
-    rec = sanitize_dependent_record(
-        raw_rec,
-        dep_id,
-        doc,
-        leaf_id=ctx.stage0.leaf_id,
-        unresolvable_links=list(target.get("unresolvableLinks") or ()),
-    )
-    hist = {**raw_hist, "subject": dep_id}
-    if action == "confirm":
-        hist.setdefault("disposition", "changed")
-        fields = rec.setdefault("fields", {})
-        if (
-            edited
-            and target.get("deferralIds")
-            and isinstance(fields, dict)
-            and not fields.get("resolveDeferrals")
-            and not fields.get("redefer")
-        ):
-            fields["resolveDeferrals"] = list(target["deferralIds"])
-    register_emitted(
-        ctx.draft,
-        ctx.provenance,
-        EmittedBatch(records=[rec], history_rows=[hist]),
-        CallOrigin(
-            call.call_id, "stage2b_dependents", call.prompt_sha256, str(ans.get("reasoning") or "")
-        ),
-    )
-
-
-def _collect_generic_items(ctx: Stage2BInputs) -> list[dict[str, Any]]:
-    raw_obs = ctx.bundle.get("obligations")
-    obligations: Mapping[str, Any] = raw_obs if isinstance(raw_obs, Mapping) else {}
-    return [
-        {
-            "id": f"{raw.get('kind')}:{raw.get('subject')}",
-            "item": raw,
-            "record": _load_record(ctx.cfg.memory_root, raw),
+    if fid not in by_id:
+        by_id[fid] = {
+            "id": fid,
+            "kind": kind,
+            "required_members": list(dict.fromkeys(req_members)),
+            "facts": dict(facts),
         }
-        for raw in (obligations.get("worklistItems") or ())
-        if isinstance(raw, dict)
-        and not raw.get("satisfiedBy")
-        and str(raw.get("kind") or "") not in _STAGE2_GENERIC_SKIP
-    ]
-
-
-def _run_generic(ctx: Stage2BInputs) -> None:
-    items = _collect_generic_items(ctx)
-    if not items:
         return
-    prompt_ctx = StagePromptContext(
-        leaf_id=ctx.stage0.leaf_id,
-        task_doc_ref=ctx.stage0.task_doc_rel_str,
-        strip_roots=ctx.strip_roots,
-        allow_developer_raise=ctx.cfg.allow_developer_raise,
-    )
-    resolved = execute_batched_items(
-        ctx.client,
-        items,
-        BatchExecutionConfig(
-            phase="stage2b_generic",
-            build_prompt=lambda b: build_stage2b_prompt("generic_worklist", b, prompt_ctx),
-            est_output_per_item=OUTPUT_TOKENS_GENERIC,
-            validate_item=_validate_generic_reply,
-            use_shared_prefix=ctx.use_shared,
-        ),
-    )
-    for item, ans, call in resolved:
-        raw_val = item.get("item")
-        raw_item: Mapping[str, Any] = raw_val if isinstance(raw_val, Mapping) else {}
-        allowed_subj = str(raw_item.get("subject") or "").strip()
-        rows: list[dict[str, Any]] = []
-        for raw_row in ans.get("history_rows") or ():
-            if not isinstance(raw_row, dict):
-                continue
-            raw_subj = str(raw_row.get("subject") or "").strip()
-            canon, normalized = _canonical_generic_subject(raw_subj, allowed_subj)
-            if canon is None:
-                continue
-            if normalized:
-                ctx.provenance.deterministic_alignments.append(
-                    {
-                        "kind": "generic_subject_prefix_normalized",
-                        "item_id": str(item["id"]),
-                        "raw_subject": raw_subj,
-                        "normalized_subject": canon,
-                    }
+    ex = by_id[fid]
+    ex["required_members"] = list(dict.fromkeys([*ex.get("required_members", ()), *req_members]))
+    if kind == "family_route_condition":
+        conds = list(ex.get("route_conditions") or ())
+        conds.append(dict(facts))
+        ex["route_conditions"] = conds
+    else:
+        ex["facts"] = {**dict(facts), **dict(_d.as_map(ex.get("facts")))}
+
+
+def _collect_wl_families(
+    wl: Sequence[_d.Row],
+    cat_by_id: Mapping[str, _d.Row],
+    fam_by_id: dict[str, _d.Row],
+    unassigned: dict[str, _d.Row],
+) -> None:
+    for w in wl:
+        if w.get("satisfiedBy"):
+            continue
+        k, s = _d.sval(w, "kind"), _d.sval(w, "subject")
+        if not s:
+            continue
+        if k in ("reached_family", "family_route_condition"):
+            fid = family_of(s) if "#" in s else s
+            f = _d.as_map(w.get("facts"))
+            req_m = list(
+                dict.fromkeys(
+                    [
+                        *_stored_family_member_ids(w),
+                        *_stored_family_member_ids(cat_by_id.get(fid) or {}),
+                    ]
                 )
-            rows.append({**raw_row, "subject": canon})
-        register_emitted(
-            ctx.draft,
-            ctx.provenance,
-            EmittedBatch(
-                entries=[e for e in (ans.get("entries") or ()) if isinstance(e, dict)],
-                records=[
-                    sanitize_record_for_store(r, ctx.cfg.memory_root)
-                    for r in (ans.get("records") or ())
-                    if isinstance(r, dict)
-                ],
-                history_rows=rows,
-            ),
-            CallOrigin(
-                call.call_id, "stage2b_generic", call.prompt_sha256, str(ans.get("reasoning") or "")
-            ),
-        )
-        ctx.generic_outcomes[str(item["id"])] = {"handled": True}
+            )
+            _merge_family_entry(fam_by_id, fid, k, req_m, f)
+            if k == "family_route_condition" and "route_conditions" not in fam_by_id[fid]:
+                fam_by_id[fid]["route_conditions"] = [dict(f)]
+        elif k == "unassigned_invariant" and s not in unassigned:
+            unassigned[s] = {"id": s, "kind": k, "facts": dict(_d.as_map(w.get("facts")))}
 
 
-def _reached_families(bundle: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-    found: dict[str, dict[str, Any]] = {}
-    raw_cat = bundle.get("familyCatalog")
-    fam_cat: Mapping[str, Any] = raw_cat if isinstance(raw_cat, Mapping) else {}
-    for fid, entry in fam_cat.items():
-        if (
-            isinstance(entry, Mapping)
-            and str(fid).startswith("FAM-")
-            and str(entry.get("status") or "").lower() != "retired"
-        ):
-            found[str(fid)] = dict(entry)
-    raw_obs = bundle.get("obligations")
-    obligations: Mapping[str, Any] = raw_obs if isinstance(raw_obs, Mapping) else {}
-    for it in obligations.get("worklistItems") or ():
-        if (
-            isinstance(it, dict)
-            and it.get("kind") in ("reached_family", "family_route_condition")
-            and not it.get("satisfiedBy")
-        ):
-            subj = str(it.get("subject") or "").split("#", 1)[0]
-            if subj.startswith("FAM-"):
-                found.setdefault(subj, it)
-    return found
+def _active_family_briefs(inp: Stage2Inputs, res: Stage2Result) -> list[_d.Row]:
+    fam_cat = [
+        f
+        for f in _d.catalog_items(inp.bundle.get("familyCatalog"))
+        if f.get("id") and not _is_retired(f)
+    ]
+    active = set(res.invariant_outcomes) | res.same_file_flagged
+    return build_family_candidate_briefs(fam_cat, active_inv_ids=sorted(active))
 
 
-def _find_spillover_families(
-    memory_root: Path, emitted_invs: set[str], existing: set[str]
-) -> dict[str, dict[str, Any]]:
-    fam_dir = memory_root / "knowledge" / "families"
-    if not emitted_invs or not fam_dir.is_dir():
-        return {}
-    found: dict[str, dict[str, Any]] = {}
-    for fam_file in sorted(fam_dir.glob("FAM-*.json")):
-        rec = _read_json(fam_file)
-        if not rec or str(rec.get("status") or "").lower() == "retired":
-            continue
-        fid, members = str(rec.get("id") or ""), [str(m) for m in (rec.get("members") or ())]
-        if fid and fid not in existing and (set(members) & emitted_invs):
-            found[fid] = {
-                "id": fid,
-                "title": rec.get("title"),
-                "guarantee": rec.get("guarantee"),
-                "members": members,
-                "routes": rec.get("routes") or [],
-            }
-    return found
+def _collect_family_items(
+    inp: Stage2Inputs, res: Stage2Result, wl: Sequence[_d.Row]
+) -> list[_d.Row]:
+    fam_cat = [
+        f
+        for f in _d.catalog_items(inp.bundle.get("familyCatalog"))
+        if f.get("id") and not _is_retired(f)
+    ]
+    active = set(res.invariant_outcomes) | res.same_file_flagged
+    fam_by_id, unassigned = dict[str, _d.Row](), dict[str, _d.Row]()
+    _collect_wl_families(wl, {_d.sval(f, "id"): f for f in fam_cat}, fam_by_id, unassigned)
+    for fam in (*fam_cat, *_disk_spillover_families(inp.cfg.memory_root, active)):
+        if (fid := _d.sval(fam, "id")) and fid not in fam_by_id:
+            _merge_family_entry(
+                fam_by_id, fid, "reached_family", _stored_family_member_ids(fam), fam
+            )
+    for e in inp.draft.entries:
+        if not e.get("invariant_id") and (eid := _d.sval(e, "id")):
+            hid = f"handoff:{eid}"
+            unassigned.setdefault(hid, {"id": hid, "kind": "unassigned_invariant"})
+            unassigned[hid].setdefault("proposal", _proposal_summary(e))
+    return [*fam_by_id.values(), *unassigned.values()]
 
 
-def _collect_dependent_targets(bundle: Mapping[str, Any]) -> list[dict[str, Any]]:
-    raw_obs = bundle.get("obligations")
-    obligations: Mapping[str, Any] = raw_obs if isinstance(raw_obs, Mapping) else {}
-    by_id: dict[str, dict[str, Any]] = {}
-    _add_changed_doc_targets(obligations, by_id)
-    _add_stale_dep_targets(obligations, by_id)
-    return [by_id[k] for k in sorted(by_id)]
-
-
-def _add_changed_doc_targets(
-    obligations: Mapping[str, Any], by_id: dict[str, dict[str, Any]]
+def _run_families(
+    inp: Stage2Inputs,
+    res: Stage2Result,
+    wl: Sequence[_d.Row],
+    pctx: _pr.StagePromptContext,
+    run_b: Callable[..., Any],
 ) -> None:
-    for item in obligations.get("worklistItems") or ():
+    items, briefs = _collect_family_items(inp, res, wl), _active_family_briefs(inp, res)
+    mem, fctx = inp.cfg.memory_root, replace(pctx, family_briefs=briefs)
+    for item, ans, call in run_b(inp, "families", items, fctx, (_validate_family_reply,)):
+        tid, disp = str(item["id"]), _d.sval(ans, "disposition")
+        recs = [
+            _cl.sanitize_record_for_store(r, mem, default_kind="family")
+            for r in _d.as_maps(ans.get("records"))
+        ]
+        hrows: list[_d.Row] = []
+        if isinstance(hrow := ans.get("history_row"), Mapping):
+            ch = _cl.normalize_history_row_for_handoff(
+                {**dict(hrow), "subject": tid, "disposition": disp}
+            )
+            if tid.startswith("FAM-") and disp != "changed" and "effect" in ch:
+                ch.pop("effect", None)
+                al = {"kind": "strip_family_non_changed_effect", "subject": tid}
+                inp.provenance.deterministic_alignments.append(al)
+            hrows.append(ch)
+        _emit2b(inp, f"fam:{tid}", recs, hrows, call)
+        res.family_outcomes[tid] = {"disposition": disp, "call_id": call.call_id}
+
+
+def _collect_dependent_items(inp: Stage2Inputs, wl: Sequence[_d.Row]) -> list[_d.Row]:
+    by_id: dict[str, _d.Row] = {}
+    for w in wl:
         if (
-            not isinstance(item, dict)
-            or item.get("kind") != "changed_document"
-            or item.get("satisfiedBy")
+            w.get("kind") == "changed_document"
+            and not w.get("satisfiedBy")
+            and (d := _d.sval(w, "subject"))
         ):
-            continue
-        dep_id = str(item.get("subject") or "")
-        if not dep_id:
-            continue
-        facts = item.get("facts") if isinstance(item.get("facts"), dict) else {}
-        by_id[dep_id] = {
-            "recordId": dep_id,
-            "document": str(facts.get("document") or facts.get("recordedDocument") or ""),
-            "blockingChangedDocument": True,
-            "deferred": False,
-            "deferralIds": [],
-            "unresolvableLinks": [],
-            "standsOnTargets": list(item.get("standsOnTargets") or ()),
-        }
+            by_id[d] = dict(_d.as_map(w.get("facts")))
+    obs = _d.as_map(inp.bundle.get("obligations"))
+    for x in _d.as_maps(obs.get("touchedStaleDependents")):
+        if d := _d.sval(x, "recordId") or _d.sval(x, "id") or _d.sval(x, "dependentId"):
+            by_id[d] = {**by_id.get(d, {}), **x}
+    items: list[_d.Row] = []
+    for did, f in by_id.items():
+        doc_p = _d.sval(f, "document")
+        ed = bool(f.get("inChangedDocument")) or doc_p in inp.stage0.changed_files
+        dids = [str(z) for z in (f.get("deferralIds") or ()) if str(z).strip()]
+        it: _d.Row = {"id": did, "document": doc_p, "deferred": bool(f.get("deferred"))}
+        it |= {"document_edited": ed, "deferral_ids": dids, "facts": f}
+        it["existing_stands_on"] = _load_existing_stands_on(inp.cfg.memory_root, did)
+        it["unresolvable_links"] = list(f.get("unresolvableLinks") or ())
+        items.append(it)
+    return items
 
 
-def _add_stale_dep_targets(
-    obligations: Mapping[str, Any], by_id: dict[str, dict[str, Any]]
+def _run_dependents(
+    inp: Stage2Inputs,
+    res: Stage2Result,
+    wl: Sequence[_d.Row],
+    pctx: _pr.StagePromptContext,
+    run_b: Callable[..., Any],
 ) -> None:
-    for entry in obligations.get("touchedStaleDependents") or ():
-        if not isinstance(entry, dict) or not (dep_id := str(entry.get("recordId") or "")):
+    items, lid = _collect_dependent_items(inp, wl), inp.stage0.leaf_id
+    for item, ans, call in run_b(inp, "dependents", items, pctx, (_validate_dependent_reply,)):
+        did, act = str(item["id"]), _d.sval(ans, "action")
+        res.dependent_outcomes[did] = {"action": act, "call_id": call.call_id}
+        if act == "skip_deferred_unedited":
             continue
-        target = by_id.setdefault(
-            dep_id,
-            {
-                "recordId": dep_id,
-                "document": str(entry.get("document") or ""),
-                "blockingChangedDocument": bool(entry.get("inChangedDocument")),
-                "deferred": bool(entry.get("deferred")),
-                "deferralIds": list(entry.get("deferralIds") or ()),
-                "unresolvableLinks": list(entry.get("unresolvableLinks") or ()),
-                "standsOnTargets": list(entry.get("standsOnTargets") or ()),
-            },
-        )
-        if entry.get("unresolvableLinks"):
-            target["unresolvableLinks"] = list(entry["unresolvableLinks"])
-        if entry.get("deferralIds") and not target.get("deferralIds"):
-            target["deferralIds"] = list(entry["deferralIds"])
-        if entry.get("deferred"):
-            target["deferred"] = True
+        recs: list[_d.Row] = []
+        if isinstance(rec := ans.get("record"), Mapping):
+            unres = item.get("unresolvable_links") or ()
+            san = _cl.sanitize_dependent_record(
+                dict(rec), did, str(item["document"]), leaf_id=lid, unresolvable_links=unres
+            )
+            if act == "confirm" and item.get("document_edited") and item.get("deferral_ids"):
+                san["fields"].setdefault("resolveDeferrals", list(item["deferral_ids"]))
+            recs = [san]
+        hrows: list[_d.Row] = []
+        if isinstance(hrow := ans.get("history_row"), Mapping):
+            hrows.append(_cl.normalize_history_row_for_handoff({**dict(hrow), "subject": did}))
+        _emit2b(inp, f"dep:{did}", recs, hrows, call)
 
 
-def _load_record(memory_root: Path, item: Mapping[str, Any]) -> dict[str, Any] | None:
-    raw_facts = item.get("facts")
-    facts: Mapping[str, Any] = raw_facts if isinstance(raw_facts, Mapping) else {}
-    rel = str(item.get("recordPath") or facts.get("recordPath") or "").strip()
-    return _read_json(memory_root / rel) if rel else None
+def _run_generic(
+    inp: Stage2Inputs,
+    res: Stage2Result,
+    wl: Sequence[_d.Row],
+    pctx: _pr.StagePromptContext,
+    run_b: Callable[..., Any],
+) -> None:
+    items: list[_d.Row] = []
+    for w in wl:
+        if (
+            _d.sval(w, "kind") in _GENERIC_KINDS
+            and not w.get("satisfiedBy")
+            and (iid := _d.sval(w, "subject") or _d.sval(w, "id"))
+        ):
+            it: _d.Row = {"id": iid, "subject": _d.sval(w, "subject"), "kind": w.get("kind")}
+            it["facts"] = dict(_d.as_map(w.get("facts")))
+            items.append(it)
+    mem, ar = inp.cfg.memory_root, inp.cfg.allow_developer_raise
+    val = (lambda it, a: _validate_generic_reply(it, a, allow_raise=ar),)
+    for item, ans, call in run_b(inp, "generic", items, pctx, val):
+        allowed = str(item["subject"])
+        recs = [_cl.sanitize_record_for_store(r, mem) for r in _d.as_maps(ans.get("records"))]
+        hrows: list[_d.Row] = []
+        for h in _d.as_maps(ans.get("history_rows")):
+            raw_s = _d.sval(h, "subject")
+            ns = _norm_gen_subj(raw_s, allowed)
+            if ns != raw_s:
+                al = {
+                    "kind": "generic_subject_prefix_normalized",
+                    "raw_subject": raw_s,
+                    "normalized_subject": ns,
+                }
+                inp.provenance.deterministic_alignments.append(al)
+            hrows.append(_cl.normalize_history_row_for_handoff({**h, "subject": ns}))
+        _emit2b(inp, f"gen:{allowed}", recs, hrows, call)
+        res.generic_outcomes[allowed] = {"call_id": call.call_id}
 
 
-def _read_json(path: Path) -> dict[str, Any] | None:
-    if not path.is_file():
-        return None
-    try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    return doc if isinstance(doc, dict) else None
-
-
-__all__ = [
-    "Stage2BInputs",
-    "_stored_family_member_ids",
-    "_validate_dependent_reply",
-    "_validate_family_history_row",
-    "_validate_family_reply",
-    "_validate_generic_record_row",
-    "_validate_generic_reply",
-    "_validate_record_row_effect",
-    "_validate_stands_on_patch",
-    "run_stage2b",
-]
+def run_stage2b(
+    inp: Stage2Inputs,
+    res: Stage2Result,
+    pctx: _pr.StagePromptContext,
+    run_b: Callable[..., Any],
+    alloc: _dtos.LocalHandleAllocator | None = None,
+) -> None:
+    wl = _d.as_maps(_d.as_map(inp.bundle.get("obligations")).get("worklistItems"))
+    a = alloc or inp.allocator or _dtos.LocalHandleAllocator.from_draft(inp.draft, run_tag="s2b")
+    scoped_inp = replace(inp, allocator=a)
+    _run_families(scoped_inp, res, wl, pctx, run_b)
+    _run_dependents(scoped_inp, res, wl, pctx, run_b)
+    _run_generic(scoped_inp, res, wl, pctx, run_b)

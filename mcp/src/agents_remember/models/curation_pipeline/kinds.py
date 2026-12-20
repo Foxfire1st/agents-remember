@@ -23,4 +23,5 @@ type StopReason = Literal[
     "permission_refused",
     "stall_limit",
     "gate_failed",
+    "unstructured_review_directives",
 ]

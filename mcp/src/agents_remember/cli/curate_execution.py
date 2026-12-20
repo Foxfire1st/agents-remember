@@ -40,7 +40,7 @@ from agents_remember.application.curation_pipeline.orchestrator import (
     CurationRunResult,
     run_curation_pipeline,
 )
-from agents_remember.application.curation_pipeline.stage3.review_repair import (
+from agents_remember.application.curation_pipeline.repair.scoped_repair import (
     run_scoped_review_repair,
 )
 from agents_remember.application.task_docs.task_doc_route_review import (

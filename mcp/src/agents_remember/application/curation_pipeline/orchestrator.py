@@ -1,17 +1,11 @@
-"""Clean 4-stage guided curation orchestrator with always-flush provenance and profile pinning.
-
-Orders Stage 0 (deterministic prep) -> Stage 1 (onboarding cards) -> Stage 2 (batched knowledge
-triage) -> Stage 3 (assembly, commit, MQC, coherence), and guarantees in ``finally:`` that the
-backend is closed and ``llm_calls.jsonl`` plus ``run_provenance.json`` (including the backend's
-pinned, hashed ``profileFingerprint``) are written exclusively under ``cfg.out_dir``.
-"""
+"""Clean 4-stage guided curation orchestrator with always-flush provenance and profile pinning."""
 
 from __future__ import annotations
 
 import json
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -20,44 +14,43 @@ from agents_remember.application.curation_pipeline.backends.factory import build
 from agents_remember.application.curation_pipeline.backends.protocol import CurationModelBackend
 from agents_remember.kernel.agentic_settings import load_agentic_settings
 
+from . import config as _cfg
+from . import draft as _d
+from . import post_mqc_checkpoint as _ckpt
 from .ar_bridge import InProcessARBridge
-from .assembler import HandoffDraft, ProvenanceLedger, write_strict_handoff
 from .batching import BatchModelClient
-from .config import (
-    MODEL_STOP_WORDS,
-    HarnessAbort,
-    PipelineConfig,
-    PipelineEventSink,
-    StopReason,
-    emit_pipeline_event,
-)
+from .draft import write_strict_handoff
 from .lease import TerminationRequested
-from .post_mqc_checkpoint import (
-    CheckpointBuildInputs,
-    build_post_mqc_checkpoint,
-    capture_live_tree,
-    write_post_mqc_checkpoint,
-)
 from .prompts import build_system_contract, contract_sha256
-from .stage0.prep import run_stage0
-from .stage1.cards import Stage1Inputs, run_stage1
-from .stage2.knowledge import Stage2Inputs, run_stage2
-from .stage3.publish import Stage3Inputs, run_stage3
-from .worktree_tx import PublicationResult, Publisher, enter_scratch_transaction
+from .stage0.prep import Stage0State, run_stage0
+from .stage1.cards import Stage1Inputs, Stage1Result, run_stage1
+from .stage2.dtos import LocalHandleAllocator
+from .stage2.knowledge import Stage2Inputs, Stage2Result, run_stage2
+from .stage3.publish import Stage3Inputs, Stage3Result, run_stage3
+from .worktree_tx import MemoryTransaction, PublicationResult, Publisher, enter_scratch_transaction
 
-_REAL_IN_PROCESS_BRIDGE = InProcessARBridge
+_REAL_BRIDGE = InProcessARBridge
+_R1 = ("ok", "evidence_flushed", "inner_seats_archived", "state", "stop_reason", "run_id")
+_R2 = ("leaf_id", "out_dir", "llm_calls_path", "provenance_path", "handoff_path")
+_RUN_ATTRS = (*_R1, *_R2, "phases", "counts", "detail")
+_RUN_DOC_FIELDS = tuple(
+    (a, (p := a.split("_"))[0] + "".join(w.title() for w in p[1:])) for a in _RUN_ATTRS
+)
+_PROV_DROP = frozenset({"outDir", "llmCallsPath", "provenancePath"}) | frozenset(
+    {"handoffPath", "checkpointPath", "handoffDelivered"}
+)
 
 
-def _manifest_dict(value: Any) -> dict[str, Any]:
-    if hasattr(value, "to_dict"):
-        return dict(value.to_dict())
-    return dict(value) if isinstance(value, Mapping) else {}
+def _manifest_dict(val: Any) -> _d.Row:
+    return (
+        dict(val.to_dict())
+        if hasattr(val, "to_dict")
+        else (dict(val) if isinstance(val, Mapping) else {})
+    )
 
 
 @dataclass
 class CurationRunResult:
-    """One run's receipt: whether it closed, what stopped it, and where its artifacts live."""
-
     ok: bool
     state: str
     stop_reason: str
@@ -68,41 +61,25 @@ class CurationRunResult:
     provenance_path: str = ""
     handoff_path: str = ""
     checkpoint_path: str = ""
-    phases: dict[str, Any] = field(default_factory=dict)
+    phases: _d.Row = field(default_factory=dict)
     counts: dict[str, int] = field(default_factory=dict)
     detail: str = ""
     computation_ok: bool | None = None
     evidence_flushed: bool = True
     inner_seats_archived: bool = True
     handoff_delivered: bool | None = None
-    briefs_manifest: dict[str, Any] = field(default_factory=dict)
+    briefs_manifest: _d.Row = field(default_factory=dict)
     briefs_problem: str | None = None
 
-    def to_document(self) -> dict[str, Any]:
-        computation = self.ok if self.computation_ok is None else self.computation_ok
-        doc: dict[str, Any] = {
-            "schema": "ar-curation-run/v1",
-            "ok": self.ok,
-            "computationOk": computation,
-            "evidenceFlushed": self.evidence_flushed,
-            "innerSeatsArchived": self.inner_seats_archived,
-            "state": self.state,
-            "stopReason": self.stop_reason,
-            "runId": self.run_id,
-            "leafId": self.leaf_id,
-            "outDir": self.out_dir,
-            "llmCallsPath": self.llm_calls_path,
-            "provenancePath": self.provenance_path,
-            "handoffPath": self.handoff_path,
-            "phases": self.phases,
-            "counts": self.counts,
-            "detail": self.detail,
-            "briefsManifest": _manifest_dict(self.briefs_manifest),
-        }
+    def to_document(self) -> _d.Row:
+        comp = self.ok if self.computation_ok is None else self.computation_ok
+        doc: _d.Row = {"schema": "ar-curation-run/v1", "computationOk": comp}
+        doc.update({jk: getattr(self, a) for a, jk in _RUN_DOC_FIELDS})
+        doc["briefsManifest"] = _manifest_dict(self.briefs_manifest)
         if self.briefs_problem is not None:
             doc["briefsProblem"] = self.briefs_problem
-        if isinstance(self.phases.get("publication"), Mapping):
-            doc["publication"] = dict(self.phases["publication"])
+        if isinstance(pub := self.phases.get("publication"), Mapping):
+            doc["publication"] = dict(pub)
         if self.checkpoint_path:
             doc["checkpointPath"] = self.checkpoint_path
         if self.handoff_delivered is not None:
@@ -112,8 +89,6 @@ class CurationRunResult:
 
 @dataclass(frozen=True, slots=True)
 class OutputPaths:
-    """The three durable run outputs, all strictly beneath ``cfg.out_dir``."""
-
     directory: Path
 
     @property
@@ -128,490 +103,355 @@ class OutputPaths:
     def handoff(self) -> Path:
         return self.directory / "handoff.json"
 
-    def ensure(self) -> None:
-        self.directory.mkdir(parents=True, exist_ok=True)
+    @classmethod
+    def from_dir(cls, d: Path) -> OutputPaths:
+        d.mkdir(parents=True, exist_ok=True)
+        return cls(d)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass
 class _StageExecEnv:
-    cfg: PipelineConfig
+    cfg: _cfg.PipelineConfig
     bridge: InProcessARBridge
     backend: CurationModelBackend
     client: BatchModelClient
-    draft: HandoffDraft
-    provenance: ProvenanceLedger
+    draft: _d.HandoffDraft
+    provenance: _d.ProvenanceLedger
     system_prompt: str
-    phases: dict[str, Any]
+    phases: _d.Row
     result: CurationRunResult
+    prior_logged_call_ids: frozenset[str] = frozenset()
 
 
 def _timed_env(env: _StageExecEnv, name: str, action: Any) -> Any:
-    return _timed(
-        env.phases,
-        name,
-        action,
-        sink=getattr(env.cfg, "event_sink", None),
-        run_id=env.result.run_id,
-    )
+    sink, rid, t0 = getattr(env.cfg, "event_sink", None), env.result.run_id, time.perf_counter()
+    _cfg.emit_pipeline_event(sink, "stage_started", stage=name, runId=rid)
+    try:
+        val = action()
+    except BaseException as exc:
+        el = round(time.perf_counter() - t0, 3)
+        ev = {"stage": name, "runId": rid, "ok": False, "seconds": el, "detail": str(exc)}
+        _cfg.emit_pipeline_event(sink, "stage_completed", **ev)
+        raise
+    el = round(time.perf_counter() - t0, 3)
+    env.phases[name] = {"seconds": el}
+    _cfg.emit_pipeline_event(sink, "stage_completed", stage=name, runId=rid, ok=True, seconds=el)
+    return val
 
 
-def _run_stages_body(env: _StageExecEnv) -> tuple[Any, Any, Any, Any]:
+def _run_stages_body(
+    env: _StageExecEnv,
+) -> tuple[Stage0State, Stage1Result, Stage2Result, Stage3Result]:
+    bud = env.backend.prompt_budget()
+    cfg, br, cl, dr, pr = env.cfg, env.bridge, env.client, env.draft, env.provenance
+    alloc = LocalHandleAllocator(run_tag="s2")
     s0 = _timed_env(
         env,
         "stage0_prep",
-        lambda: run_stage0(
-            env.cfg,
-            env.bridge,
-            system_prompt=env.system_prompt,
-            prompt_budget=env.backend.prompt_budget(),
-        ),
+        lambda: run_stage0(cfg, br, system_prompt=env.system_prompt, prompt_budget=bud),
     )
-    env.result.leaf_id = s0.leaf_id
-    env.client.shared_prefix = s0.shared_prefix
-    s1 = _timed_env(
-        env,
-        "stage1_cards",
-        lambda: run_stage1(
-            Stage1Inputs(env.cfg, s0, env.bridge, env.client, env.draft, env.provenance)
-        ),
-    )
+    env.result.leaf_id, cl.shared_prefix = s0.leaf_id, s0.shared_prefix
+    s1 = _timed_env(env, "stage1_cards", lambda: run_stage1(Stage1Inputs(cfg, s0, br, cl, dr, pr)))
     s2 = _timed_env(
         env,
         "stage2_knowledge",
-        lambda: run_stage2(
-            Stage2Inputs(env.cfg, s0, s1.post_stage1_bundle, env.client, env.draft, env.provenance)
-        ),
+        lambda: run_stage2(Stage2Inputs(cfg, s0, s1.post_stage1_bundle, cl, dr, pr, alloc)),
     )
     s3 = _timed_env(
         env,
         "stage3_publish",
-        lambda: run_stage3(
-            Stage3Inputs(env.cfg, s0, s1, s2, env.bridge, env.client, env.draft, env.provenance)
-        ),
+        lambda: run_stage3(Stage3Inputs(cfg, s0, s1, s2, br, cl, dr, pr, allocator=alloc)),
     )
     return s0, s1, s2, s3
 
 
 def _apply_publication_summary(env: _StageExecEnv, pub: PublicationResult | None) -> None:
-    if pub is None:
-        return
-    env.result.briefs_manifest = pub.briefs_manifest.to_dict()
-    env.result.briefs_problem = pub.briefs_problem
-    env.phases["publication"] = pub.to_summary()
+    if pub is not None:
+        env.result.briefs_manifest = pub.briefs_manifest.to_dict()
+        env.result.briefs_problem = pub.briefs_problem
+        env.phases["publication"] = pub.to_summary()
+
+
+def _promote_tx(
+    env: _StageExecEnv,
+    tx: MemoryTransaction,
+    *,
+    after_finalize: Callable[[PublicationResult], None] | None = None,
+    timed: bool = False,
+) -> PublicationResult:
+    mqc_fn, coh_fn = env.bridge.memory_quality_check, env.bridge.publish_coherence_live
+
+    def _go() -> PublicationResult:
+        return Publisher().promote_and_finalize(
+            tx, run_live_mqc=mqc_fn, publish_live_coherence=coh_fn, after_finalize=after_finalize
+        )
+
+    try:
+        pub: PublicationResult = _timed_env(env, "publish_transaction", _go) if timed else _go()
+    except TerminationRequested:
+        _apply_publication_summary(env, tx.last_publication)
+        raise
+    _apply_publication_summary(env, pub)
+    return pub
+
+
+def promote_repair_transaction(
+    env: _StageExecEnv,
+    out: OutputPaths,
+    tx: MemoryTransaction,
+    sctx: Stage3Inputs,
+    rn: int,
+) -> None:
+    od = env.cfg.out_dir
+    arts = (out.handoff, od / _ckpt.CHECKPOINT_FILENAME, od / _ckpt.CHECKPOINT_REFS_FILENAME)
+    prior_art = {p: (p.read_bytes() if p.is_file() else None) for p in arts}
+
+    def _after(pub: PublicationResult) -> None:
+        env.draft, env.provenance = sctx.draft, sctx.provenance
+        ast = sctx.handle_allocator.to_state()
+        meta = _ckpt.EnvCheckpointMeta(
+            rn, sorted(sctx.logged_ids), {"repair": {"round": rn}}, pub.live_memory_tree, ast
+        )
+        stgs = (sctx.stage0, sctx.stage1, sctx.stage2)
+        env.result.checkpoint_path = _ckpt.write_env_checkpoint(env, stgs, meta)
+        write_strict_handoff(out.handoff, sctx.draft, sctx.provenance, sctx.logged_ids)
+
+    try:
+        _promote_tx(env, tx, after_finalize=_after)
+    except BaseException:
+        if not tx.promoted:
+            env.result.checkpoint_path, env.draft = "", _d.HandoffDraft()
+            for p, data in prior_art.items():
+                p.unlink(missing_ok=True) if data is None else p.write_bytes(data)
+        raise
+    env.result.ok, env.result.state = True, "completed"
+    env.result.stop_reason = _cfg.MODEL_STOP_WORDS[_cfg.StopReason.CLOSED]
+    t = env.client.telemetry
+    env.result.counts = {
+        "repairRound": rn,
+        "itemReasks": t.item_reasks,
+        "llmCalls": len(env.client.calls),
+    }
 
 
 def _record_round1_outcomes(
     env: _StageExecEnv,
-    s1: Any,
-    s2: Any,
-    s3: Any,
+    s1: Stage1Result,
+    s2: Stage2Result,
+    s3: Stage3Result,
     pub: PublicationResult | None,
 ) -> None:
     _apply_publication_summary(env, pub)
-    env.result.ok = True
-    env.result.state = "completed"
-    env.result.stop_reason = MODEL_STOP_WORDS[StopReason.CLOSED]
-    env.result.counts = {
-        "editedCards": len(s1.edited_cards),
-        "invariantDecisions": len(s2.invariant_outcomes),
-        "writerRepairRounds": s3.writer_repair_rounds,
-        "mqcRepairRounds": s3.mqc_repair_rounds,
-        "coherenceJudgments": s3.coherence_judgments,
-        "llmCalls": len(env.client.calls),
-        "itemReasks": env.client.telemetry.item_reasks,
-        "sliceOverflows": env.client.telemetry.slice_overflows,
-        "batchHalvings": env.client.telemetry.batch_halvings,
-        "reasoningExhaustions": env.client.telemetry.reasoning_exhaustions,
-        "quoteDowngrades": env.client.telemetry.quote_downgrades,
-    }
+    env.result.ok, env.result.state = True, "completed"
+    env.result.stop_reason = _cfg.MODEL_STOP_WORDS[_cfg.StopReason.CLOSED]
+    t = env.client.telemetry
+    cts = {"editedCards": len(s1.edited_cards), "invariantDecisions": len(s2.invariant_outcomes)}
+    cts |= {"writerRepairRounds": s3.writer_repair_rounds, "mqcRepairRounds": s3.mqc_repair_rounds}
+    cts |= {"coherenceJudgments": s3.coherence_judgments, "llmCalls": len(env.client.calls)}
+    cts |= {"itemReasks": t.item_reasks, "sliceOverflows": t.slice_overflows}
+    cts |= {"batchHalvings": t.batch_halvings, "reasoningExhaustions": t.reasoning_exhaustions}
+    cts["quoteDowngrades"] = t.quote_downgrades
+    env.result.counts = cts
     env.phases["stage1_cards"].update(
-        {"editedCards": len(s1.edited_cards), "createdCards": len(s1.created_cards)}
+        editedCards=len(s1.edited_cards), createdCards=len(s1.created_cards)
     )
     env.phases["stage2_knowledge"].update(
-        {"invariants": len(s2.invariant_outcomes), "families": len(s2.family_outcomes)}
+        invariants=len(s2.invariant_outcomes), families=len(s2.family_outcomes)
     )
-    env.phases["stage3_publish"].update(
-        {
-            "writerRepairRounds": s3.writer_repair_rounds,
-            "mqcRepairRounds": s3.mqc_repair_rounds,
-            "coherenceCandidates": s3.coherence_candidates,
-            "coherenceJudgments": s3.coherence_judgments,
-        }
-    )
-
-
-def _write_round1_checkpoint(
-    env: _StageExecEnv, s0: Any, s1: Any, s2: Any, promoted_memory_tree: str | None
-) -> None:
-    code_tree = (
-        capture_live_tree(env.cfg.code_root)
-        if (env.cfg.code_root / ".git").exists()
-        else "unreadable"
-    )
-    memory_tree = promoted_memory_tree or (
-        capture_live_tree(env.cfg.memory_root)
-        if (env.cfg.memory_root / ".git").exists()
-        else "unreadable"
-    )
-    logged_ids = [c.call_id for c in env.client.calls if getattr(c, "ok", True)]
-    ckpt = build_post_mqc_checkpoint(
-        CheckpointBuildInputs(
-            round_num=1,
-            run_id=env.result.run_id,
-            contract_path=env.cfg.contract_path,
-            code_root=env.cfg.code_root,
-            memory_root=env.cfg.memory_root,
-            stage0=s0,
-            stage1=s1,
-            stage2=s2,
-            draft=env.draft,
-            provenance=env.provenance,
-            logged_call_ids=logged_ids,
-            stage_summaries={
-                "stage1": dict(env.phases.get("stage1_cards") or {}),
-                "stage2": dict(env.phases.get("stage2_knowledge") or {}),
-                "stage3": dict(env.phases.get("stage3_publish") or {}),
-            },
-            code_tree_id=code_tree,
-            memory_tree_id=memory_tree,
-        )
-    )
-    env.result.checkpoint_path = write_post_mqc_checkpoint(env.cfg.out_dir, ckpt).as_posix()
+    s3p = {"writerRepairRounds": s3.writer_repair_rounds, "mqcRepairRounds": s3.mqc_repair_rounds}
+    s3p |= {
+        "coherenceCandidates": s3.coherence_candidates,
+        "coherenceJudgments": s3.coherence_judgments,
+    }
+    env.phases["stage3_publish"].update(s3p)
 
 
 def _execute_stages(env: _StageExecEnv) -> None:
     pub: PublicationResult | None = None
-    if isinstance(env.bridge, _REAL_IN_PROCESS_BRIDGE) and env.bridge.transaction is None:
-        with enter_scratch_transaction(env.cfg, env.bridge, env.client) as (
-            tx,
-            scratch_cfg,
-            scratch_bridge,
-        ):
-            scratch_env = replace(env, cfg=scratch_cfg, bridge=scratch_bridge)
-            s0, s1, s2, s3 = _run_stages_body(scratch_env)
-            tx.record_authorized_effects(
-                paths=(*s0.r80_7_relocated_cards, *s1.edited_cards, *s1.created_cards)
+    if isinstance(env.bridge, _REAL_BRIDGE) and env.bridge.transaction is None:
+        with enter_scratch_transaction(env.cfg, env.bridge, env.client) as (tx, scfg, sbr):
+            s0, s1, s2, s3 = _run_stages_body(replace(env, cfg=scfg, bridge=sbr))
+            paths = (
+                *s0.r80_7_relocated_cards,
+                *s1.edited_cards,
+                *s1.created_cards,
+                *s1.deleted_cards,
             )
-            off_target = tx.validate_authorized_effects(leaf_id=s0.leaf_id)
-            if off_target:
-                raise HarnessAbort(
-                    StopReason.REPAIR_TARGET_VIOLATION,
-                    f"Round 1 delta outside authorized writer effects: {off_target}",
-                )
-            try:
-                pub = _timed_env(
-                    env,
-                    "publish_transaction",
-                    lambda: Publisher().promote_and_finalize(
-                        tx,
-                        run_live_mqc=env.bridge.memory_quality_check,
-                        publish_live_coherence=env.bridge.publish_coherence_live,
-                    ),
-                )
-            except TerminationRequested:
-                _apply_publication_summary(env, tx.last_publication)
-                raise
+            tx.record_authorized_effects(paths=paths)
+            if off := tx.validate_authorized_effects(leaf_id=s0.leaf_id):
+                _cfg.abort(_cfg.StopReason.REPAIR_TARGET_VIOLATION, f"Round 1 off-target: {off}")
+            pub = _promote_tx(env, tx, timed=True)
     else:
         s0, s1, s2, s3 = _run_stages_body(env)
     _record_round1_outcomes(env, s1, s2, s3, pub)
-    _write_round1_checkpoint(env, s0, s1, s2, None if pub is None else pub.live_memory_tree)
+    keys = (
+        ("stage1", "stage1_cards"),
+        ("stage2", "stage2_knowledge"),
+        ("stage3", "stage3_publish"),
+    )
+    sums = {k: dict(env.phases.get(pk) or {}) for k, pk in keys}
+    ids = [c.call_id for c in env.client.calls if getattr(c, "ok", True)]
+    ast = getattr(s3, "allocator_state", {})
+    meta = _ckpt.EnvCheckpointMeta(1, ids, sums, None if pub is None else pub.live_memory_tree, ast)
+    env.result.checkpoint_path = _ckpt.write_env_checkpoint(env, (s0, s1, s2), meta)
+
+
+def _run_managed_curation(
+    cfg: _cfg.PipelineConfig,
+    *,
+    run_prefix: str,
+    backend: CurationModelBackend | None,
+    fail_fast: bool,
+    body: Callable[[_StageExecEnv, OutputPaths], None],
+) -> CurationRunResult:
+    ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    rid = f"{run_prefix}-{ts}-{uuid.uuid4().hex[:8]}"
+    out, bridge = OutputPaths.from_dir(cfg.out_dir), InProcessARBridge(cfg)
+    if backend is None:
+        rt = bridge.runtime
+        mb = build_backend(load_agentic_settings(rt.coordination_root, rt.workspace_root), rt)
+    else:
+        mb = backend
+    sp = build_system_contract()
+    roots = (str(cfg.code_root), str(cfg.memory_root), str(cfg.out_dir))
+    client = BatchModelClient(
+        mb, sp, strip_roots=roots, event_sink=getattr(cfg, "event_sink", None)
+    )
+    od, lcp, pp, hp = (
+        cfg.out_dir.as_posix(),
+        out.llm_calls.as_posix(),
+        out.provenance.as_posix(),
+        out.handoff.as_posix(),
+    )
+    res = CurationRunResult(False, "running", "", rid, "", od, lcp, pp, hp)
+    env = _StageExecEnv(
+        cfg, bridge, mb, client, _d.HandoffDraft(), _d.ProvenanceLedger(), sp, {}, res
+    )
+    try:
+        body(env, out)
+    except _cfg.HarnessAbort as ab:
+        res.ok, res.state, res.detail = False, "stopped", ab.detail
+        res.stop_reason = _cfg.MODEL_STOP_WORDS.get(ab.stop_reason, ab.stop_reason.value)
+        env.phases["stop"] = {"reason": ab.stop_reason.value, "detail": ab.detail}
+        if fail_fast:
+            raise
+    except TerminationRequested as exc:
+        res.ok, res.state, res.stop_reason, res.detail = False, "stopped", "terminated", str(exc)
+        env.phases["stop"] = {"reason": "TerminationRequested", "detail": str(exc)}
+        exc.run_result = res
+        raise
+    except Exception as exc:
+        res.ok, res.state = False, "error"
+        res.stop_reason = _cfg.MODEL_STOP_WORDS[_cfg.StopReason.BACKEND_ERROR]
+        res.detail = f"{type(exc).__name__}: {exc}"
+        env.phases["stop"] = {"reason": type(exc).__name__, "detail": str(exc)}
+        raise
+    finally:
+        res.phases = env.phases
+        _finalize_run(env, out)
+    return res
 
 
 def run_curation_pipeline(
-    cfg: PipelineConfig,
+    cfg: _cfg.PipelineConfig,
     *,
     backend: CurationModelBackend | None = None,
     fail_fast: bool = False,
 ) -> CurationRunResult:
-    """Execute Stages 0-3 end-to-end; always closes backend and flushes run provenance."""
-    run_id = f"curate-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{uuid.uuid4().hex[:8]}"
-    out = OutputPaths(cfg.out_dir)
-    out.ensure()
-    if out.handoff.exists():
-        out.handoff.unlink()
-    bridge = InProcessARBridge(cfg)
-    model_backend = backend or build_backend(
-        load_agentic_settings(bridge.runtime.coordination_root, bridge.runtime.workspace_root),
-        bridge.runtime,
-    )
-    system_prompt = build_system_contract()
-    client = BatchModelClient(
-        backend=model_backend,
-        system_prompt=system_prompt,
-        strip_roots=(str(cfg.code_root), str(cfg.memory_root), str(cfg.out_dir)),
-        event_sink=getattr(cfg, "event_sink", None),
-    )
-    draft = HandoffDraft()
-    provenance = ProvenanceLedger()
-    phases: dict[str, Any] = {}
-    result = CurationRunResult(
-        ok=False,
-        state="running",
-        stop_reason="",
-        run_id=run_id,
-        out_dir=cfg.out_dir.as_posix(),
-        llm_calls_path=out.llm_calls.as_posix(),
-        provenance_path=out.provenance.as_posix(),
-        handoff_path=out.handoff.as_posix(),
-    )
-    env = _StageExecEnv(
-        cfg, bridge, model_backend, client, draft, provenance, system_prompt, phases, result
-    )
-    emit_pipeline_event(getattr(cfg, "event_sink", None), "run_started", runId=run_id, round=1)
-    try:
+    def _body(env: _StageExecEnv, out: OutputPaths) -> None:
+        out.handoff.unlink(missing_ok=True)
+        _cfg.emit_pipeline_event(
+            getattr(cfg, "event_sink", None), "run_started", runId=env.result.run_id, round=1
+        )
         _execute_stages(env)
-    except HarnessAbort as abort:
-        result.state = "stopped"
-        result.stop_reason = MODEL_STOP_WORDS.get(abort.stop_reason, abort.stop_reason.value)
-        result.detail = abort.detail
-        phases["stop"] = {"reason": abort.stop_reason.value, "detail": abort.detail}
-        if fail_fast:
-            raise
-    except TerminationRequested as exc:
-        result.ok = False
-        result.state = "stopped"
-        result.stop_reason = "terminated"
-        result.detail = str(exc)
-        phases["stop"] = {"reason": "TerminationRequested", "detail": str(exc)}
-        exc.run_result = result
-        raise
-    except Exception as exc:
-        result.state = "error"
-        result.stop_reason = MODEL_STOP_WORDS[StopReason.BACKEND_ERROR]
-        result.detail = f"{type(exc).__name__}: {exc}"
-        phases["stop"] = {"reason": type(exc).__name__, "detail": str(exc)}
-        raise
-    finally:
-        result.phases = phases
-        _finalize_run(env, out)
-    return result
+
+    return _run_managed_curation(
+        cfg, run_prefix="curate", backend=backend, fail_fast=fail_fast, body=_body
+    )
 
 
 def _reconcile_finalize_status(result: CurationRunResult, owed_seats: tuple[str, ...]) -> None:
     if not result.computation_ok or (result.evidence_flushed and result.inner_seats_archived):
         return
-    result.ok = False
-    result.state = "error"
+    result.ok, result.state = False, "error"
     if not result.evidence_flushed:
         result.stop_reason = "evidence_flush_failed"
         result.detail = str(result.phases.get("flushError") or "Failed to flush curation evidence.")
     else:
         result.stop_reason = "inner_seat_archive_owed"
-        result.detail = str(
-            result.phases.get("closeError")
-            or f"Inner seats remain owed archival: {', '.join(owed_seats)}"
-        )
+        fb = f"Inner seats owed archival: {', '.join(owed_seats)}"
+        result.detail = str(result.phases.get("closeError") or fb)
 
 
-@dataclass(frozen=True, slots=True)
-class _FinalizeState:
-    cfg: PipelineConfig
-    bridge: InProcessARBridge
-    backend: CurationModelBackend
-    client: BatchModelClient
-    draft: HandoffDraft
-    provenance: ProvenanceLedger
-    result: CurationRunResult
-    prior_logged_call_ids: frozenset[str] = frozenset()
-
-
-def _finalize_repair_run(state: _FinalizeState, out: OutputPaths) -> None:
-    """Shared finalizer for scoped review-repair runs (supports cross-process call provenance)."""
-    state.result.computation_ok = state.result.ok
-    try:
-        profile_fp = state.backend.profile_fingerprint()
-    except Exception as exc:
-        profile_fp = {"error": f"{type(exc).__name__}: {exc}"}
-    close_ok = True
-    try:
-        state.client.close()
-    except Exception as exc:
-        close_ok = False
-        state.result.phases["closeError"] = f"{type(exc).__name__}: {exc}"
-    owed_seats = tuple(getattr(state.backend, "owed_seat_ids", ()))
-    state.result.inner_seats_archived = close_ok and not owed_seats
-    bundle = _FlushBundle(
-        cfg=state.cfg,
-        out=out,
-        client=state.client,
-        draft=state.draft,
-        provenance=state.provenance,
-        bridge_stats=state.bridge.stats.summary(),
-        profile_fingerprint=profile_fp,
-        result=state.result,
-        prior_logged_call_ids=state.prior_logged_call_ids,
-    )
-    flush_ok = True
-    try:
-        handoff_err = _flush_outputs(bundle, owed_seats)
-        if handoff_err is not None:
-            flush_ok = False
-    except Exception as exc:
-        flush_ok = False
-        state.result.phases["flushError"] = f"{type(exc).__name__}: {exc}"
-    state.result.evidence_flushed = flush_ok
-    _reconcile_finalize_status(state.result, owed_seats)
-    emit_pipeline_event(
-        getattr(state.cfg, "event_sink", None),
-        "round_finished",
-        runId=state.result.run_id,
-        ok=state.result.ok,
-        state=state.result.state,
-        stopReason=state.result.stop_reason,
-        counts=dict(state.result.counts),
-        detail=state.result.detail,
-    )
-
-
-def _finalize_run(env: _StageExecEnv, out: OutputPaths) -> None:
-    """Isolate profile fingerprinting, client close, and provenance flush so each always runs."""
-    _finalize_repair_run(
-        _FinalizeState(
-            cfg=env.cfg,
-            bridge=env.bridge,
-            backend=env.backend,
-            client=env.client,
-            draft=env.draft,
-            provenance=env.provenance,
-            result=env.result,
-        ),
-        out,
-    )
-
-
-def _timed(
-    phases: dict[str, Any],
-    name: str,
-    action: Any,
-    *,
-    sink: PipelineEventSink | None = None,
-    run_id: str = "",
-) -> Any:
-    emit_pipeline_event(sink, "stage_started", stage=name, runId=run_id)
-    started = time.perf_counter()
-    try:
-        value = action()
-    except BaseException as exc:
-        elapsed = round(time.perf_counter() - started, 3)
-        emit_pipeline_event(
-            sink,
-            "stage_completed",
-            stage=name,
-            runId=run_id,
-            ok=False,
-            seconds=elapsed,
-            detail=str(exc),
-        )
-        raise
-    elapsed = round(time.perf_counter() - started, 3)
-    phases[name] = {"seconds": elapsed}
-    emit_pipeline_event(sink, "stage_completed", stage=name, runId=run_id, ok=True, seconds=elapsed)
-    return value
-
-
-@dataclass(frozen=True, slots=True)
-class _FlushBundle:
-    cfg: PipelineConfig
-    out: OutputPaths
-    client: BatchModelClient
-    draft: HandoffDraft
-    provenance: ProvenanceLedger
-    bridge_stats: dict[str, Any]
-    profile_fingerprint: dict[str, Any]
-    result: CurationRunResult
-    prior_logged_call_ids: frozenset[str] = frozenset()
-
-
-def _write_handoff_if_needed(bundle: _FlushBundle) -> str | None:
-    out, draft, provenance, client = bundle.out, bundle.draft, bundle.provenance, bundle.client
-    if out.handoff.exists() or not (draft.entries or draft.records or draft.history):
-        return None
-    logged = set(bundle.prior_logged_call_ids) | {
-        c.call_id for c in client.calls if getattr(c, "ok", True)
-    }
-    try:
-        write_strict_handoff(out.handoff, draft, provenance, logged)
-    except HarnessAbort as abort:
-        return abort.detail
-    return None
-
-
-def _build_provenance_document(bundle: _FlushBundle, handoff_err: str | None) -> dict[str, Any]:
-    cfg, client, provenance, result = bundle.cfg, bundle.client, bundle.provenance, bundle.result
-    telemetry: dict[str, Any] = {
-        "itemReasks": client.telemetry.item_reasks,
-        "sliceOverflows": client.telemetry.slice_overflows,
-        "batchHalvings": getattr(client.telemetry, "batch_halvings", 0),
-        "reasoningExhaustions": getattr(client.telemetry, "reasoning_exhaustions", 0),
-        "quoteDowngrades": client.telemetry.quote_downgrades,
-        "unexplainedAttachDowngrades": client.telemetry.unexplained_attach_downgrades,
-    }
-    session_fn = getattr(client.backend, "session_telemetry", None)
-    if callable(session_fn):
-        raw_session = session_fn()
-        if isinstance(raw_session, dict):
-            telemetry["hostSeat"] = dict(raw_session)
-            for key in ("retainedTokens", "peakRetainedTokens", "billedTokens", "seatRotations"):
-                if key in raw_session:
-                    telemetry[key] = raw_session[key]
-    doc: dict[str, Any] = {
-        "schema": "ar-curation-provenance/v1",
-        "runId": result.run_id,
-        "leafId": result.leaf_id,
-        "ok": result.ok,
-        "computationOk": result.ok if result.computation_ok is None else result.computation_ok,
-        "evidenceFlushed": result.evidence_flushed,
-        "innerSeatsArchived": result.inner_seats_archived,
-        "state": result.state,
-        "stopReason": result.stop_reason,
-        "detail": result.detail,
-        "startedAt": provenance.started_at,
-        "finishedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "contractSha256": contract_sha256(),
-        "profileFingerprint": bundle.profile_fingerprint,
-        "callCount": len(client.calls),
-        "itemCount": len(provenance.items),
-        "telemetry": telemetry,
-        "phases": result.phases,
-        "counts": result.counts,
-        "calls": [call.to_document() for call in client.calls],
-        "items": [item.to_document() for item in provenance.items],
-        "deterministicAlignments": provenance.deterministic_alignments,
-        "dispositionFlips": provenance.disposition_flips,
-        "contractPath": cfg.contract_path.as_posix(),
-        "codeRoot": cfg.code_root.as_posix(),
-        "memoryRoot": cfg.memory_root.as_posix(),
-        "bridgeStats": bundle.bridge_stats,
-        "briefsManifest": _manifest_dict(result.briefs_manifest),
-    }
-    if result.briefs_problem is not None:
-        doc["briefsProblem"] = result.briefs_problem
-    if isinstance(result.phases.get("publication"), Mapping):
-        doc["publication"] = dict(result.phases["publication"])
+def _build_provenance_doc(
+    env: _StageExecEnv, profile_fp: _d.Row, handoff_err: str | None
+) -> _d.Row:
+    cl, prov, res, t = env.client, env.provenance, env.result, env.client.telemetry
+    tel: _d.Row = {"itemReasks": t.item_reasks, "sliceOverflows": t.slice_overflows}
+    tel |= {"batchHalvings": getattr(t, "batch_halvings", 0), "quoteDowngrades": t.quote_downgrades}
+    tel["reasoningExhaustions"] = getattr(t, "reasoning_exhaustions", 0)
+    tel["unexplainedAttachDowngrades"] = t.unexplained_attach_downgrades
+    if callable(sfn := getattr(cl.backend, "session_telemetry", None)) and isinstance(
+        rs := sfn(), dict
+    ):
+        tel["hostSeat"] = dict(rs)
+        for k in ("retainedTokens", "peakRetainedTokens", "billedTokens", "seatRotations"):
+            if k in rs:
+                tel[k] = rs[k]
+    doc = {k: v for k, v in res.to_document().items() if k not in _PROV_DROP}
+    fin = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    doc |= {"schema": "ar-curation-provenance/v1", "startedAt": prov.started_at, "finishedAt": fin}
+    doc |= {"contractSha256": contract_sha256(), "profileFingerprint": profile_fp, "telemetry": tel}
+    doc |= {"callCount": len(cl.calls), "itemCount": len(prov.items)}
+    doc["calls"] = [c.to_document() for c in cl.calls]
+    doc["items"] = [i.to_document() for i in prov.items]
+    doc["deterministicAlignments"] = prov.deterministic_alignments
+    doc["dispositionFlips"] = prov.disposition_flips
+    doc["contractPath"] = env.cfg.contract_path.as_posix()
+    doc |= {"codeRoot": env.cfg.code_root.as_posix(), "memoryRoot": env.cfg.memory_root.as_posix()}
+    doc["bridgeStats"] = env.bridge.stats.summary()
     if handoff_err is not None:
         doc["handoffWriteError"] = handoff_err
     return doc
 
 
-def _flush_outputs(bundle: _FlushBundle, owed_seats: tuple[str, ...] = ()) -> str | None:
-    handoff_err = _write_handoff_if_needed(bundle)
-    bundle.result.handoff_path = (
-        bundle.out.handoff.as_posix() if bundle.out.handoff.is_file() else ""
-    )
-    if handoff_err is not None:
-        bundle.result.phases["flushError"] = handoff_err
-        bundle.result.evidence_flushed = False
-    else:
-        bundle.result.evidence_flushed = True
-    _reconcile_finalize_status(bundle.result, owed_seats)
-    with bundle.out.llm_calls.open("w", encoding="utf-8") as stream:
-        for call in bundle.client.calls:
-            stream.write(json.dumps(call.to_document(), ensure_ascii=False) + "\n")
-    doc = _build_provenance_document(bundle, handoff_err)
-    bundle.out.provenance.write_text(
-        json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
-    return handoff_err
-
-
-__all__ = ["CurationRunResult", "OutputPaths", "run_curation_pipeline"]
+def _finalize_run(env: _StageExecEnv, out: OutputPaths) -> None:
+    res = env.result
+    res.computation_ok = res.ok
+    try:
+        fp = env.backend.profile_fingerprint()
+    except Exception as exc:
+        fp = {"error": f"{type(exc).__name__}: {exc}"}
+    close_ok = True
+    try:
+        env.client.close()
+    except Exception as exc:
+        close_ok, res.phases["closeError"] = False, f"{type(exc).__name__}: {exc}"
+    owed = tuple(getattr(env.backend, "owed_seat_ids", ()))
+    res.inner_seats_archived = close_ok and not owed
+    herr: str | None = None
+    if not out.handoff.exists() and (env.draft.entries or env.draft.records or env.draft.history):
+        logged = set(getattr(env, "prior_logged_call_ids", ())) | {
+            c.call_id for c in env.client.calls if getattr(c, "ok", True)
+        }
+        try:
+            write_strict_handoff(out.handoff, env.draft, env.provenance, logged)
+        except (_cfg.HarnessAbort, ValueError, OSError) as err:
+            herr = str(err)
+    res.handoff_path = out.handoff.as_posix() if out.handoff.is_file() else ""
+    res.evidence_flushed = herr is None
+    if herr is not None:
+        res.phases["flushError"] = herr
+    _reconcile_finalize_status(res, owed)
+    try:
+        lines = "".join(
+            json.dumps(c.to_document(), ensure_ascii=False) + "\n" for c in env.client.calls
+        )
+        out.llm_calls.write_text(lines, encoding="utf-8")
+        pdoc = json.dumps(_build_provenance_doc(env, fp, herr), indent=2, ensure_ascii=False) + "\n"
+        out.provenance.write_text(pdoc, encoding="utf-8")
+    except Exception as exc:
+        res.evidence_flushed, res.phases["flushError"] = False, str(exc)
+        _reconcile_finalize_status(res, owed)
+    ev = {"runId": res.run_id, "ok": res.ok, "stopReason": res.stop_reason}
+    _cfg.emit_pipeline_event(getattr(env.cfg, "event_sink", None), "round_finished", **ev)

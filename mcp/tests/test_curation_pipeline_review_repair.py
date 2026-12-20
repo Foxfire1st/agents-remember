@@ -38,19 +38,11 @@ from agents_remember.application.curation_pipeline.post_mqc_checkpoint import (
     restore_stage_objects,
     verify_checkpoint_live_trees,
 )
-from agents_remember.application.curation_pipeline.stage3.repair_scope import (
-    RepairVerdictSpec,
-    SealedFindingSpec,
-    derive_repair_target_scope,
-)
-from agents_remember.application.curation_pipeline.stage3.review_repair import (
-    _check_scoped_record_errors,
-    _format_scoped_record_errors,
-    _kic_report_identities,
+from agents_remember.application.curation_pipeline.repair.scoped_repair import (
+    _kic_reports,
     run_scoped_review_repair,
 )
 from agents_remember.application.file_briefs.folder import WriteReport as BriefWriteReport
-from agents_remember.application.knowledge_writer.handoff import read_handoff_shapes
 from agents_remember.application.worktree_services import (
     bind_worktree_services,
     build_default_worktree_services,
@@ -77,6 +69,7 @@ from agents_remember.kernel.primitives import paseo_host_contract
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.mcp.tools.knowledge import knowledge_read_payload
 from agents_remember.mcp.tools.knowledge_views.read_request import ReadToolRequest
+from agents_remember.models.curation_pipeline import RepairDirective
 from agents_remember.models.role_agents import RoleMessageCall, RoleMessageResponse
 from agents_remember.serving.paseo.paseo_packages import installed_lock_matches
 from agents_remember.tasks.document import TaskDocument
@@ -103,6 +96,29 @@ from curation_pipeline_repair_fixtures import (
     write_repair_verdict_fixture,
 )
 
+_CKPT_MOD = "agents_remember.application.curation_pipeline.post_mqc_checkpoint"
+_WT_MOD = "agents_remember.application.curation_pipeline.worktree_tx"
+_CITE_OK = {"ok": True, "refused": [], "unresolvedTargets": [], "unreadableSidecars": []}
+_MQC_OK = {
+    "ok": True,
+    "blockingCount": 0,
+    "qualityChecklistStatus": "ready-for-closeout",
+    "knowledgeGateSummary": {"state": "pass", "openItemCount": 0, "violationCount": 0},
+}
+_KIC_OK = {"ok": True, "state": "reported", "refusalCount": 0, "reportCount": 0, "violations": []}
+_R2_APP_CARD = {
+    "card": "onboarding/src/app.py.md",
+    "action": "update",
+    "summary": "Update Role for return 2 and extra (r2).",
+    "section_edits": [
+        {
+            "heading": "## Role",
+            "operation": "replace",
+            "body": "Runs app returning 2 and extra (r2).",
+        }
+    ],
+}
+
 
 def _assert_verdict_binding_and_kic_regressions(tc: unittest.TestCase) -> None:
     with tempfile.TemporaryDirectory() as tmp:
@@ -121,32 +137,9 @@ def _assert_verdict_binding_and_kic_regressions(tc: unittest.TestCase) -> None:
             config_path=config.config_path,
             ar=PipelineARSettings(repo_id="demo-repo", coordination_root=config.coordination_root),
         )
-        # 1. Mutated verdict Markdown with UNCHANGED repair_verdict.json wrapper -> CHECKPOINT_DRIFT
-        verdict_md = root / "block-v.md"
-        orig_md = verdict_md.read_text(encoding="utf-8")
-        verdict_md.write_text(orig_md + "\n- MF-1: sneaky INV-BBB222 injection\n", encoding="utf-8")
-        res_md = run_scoped_review_repair(
-            cfg,
-            repair_verdict_path=verdict_json,
-            expected_verdict_sha256=verdict_sha,
-            backend=ScriptedBackend([]),
-        )
-        tc.assertEqual(res_md.stop_reason, "checkpoint_drift")
-        verdict_md.write_text(orig_md, encoding="utf-8")
-        # 2. Stale verdictRef in canonical memoryReviewState -> CHECKPOINT_DRIFT
+        # Missing memoryReviewState -> fail CLOSED with CHECKPOINT_DRIFT.
         leaf_path = config.coordination_root / "tasks" / "demo-repo" / _ref.path
         orig_doc = json.loads(leaf_path.read_text(encoding="utf-8"))
-        stale_doc = json.loads(json.dumps(orig_doc))
-        stale_doc["memoryReviewState"]["recordedRounds"][-1]["verdictRef"] = "other-verdict.md"
-        leaf_path.write_text(json.dumps(stale_doc), encoding="utf-8")
-        res_ref = run_scoped_review_repair(
-            cfg,
-            repair_verdict_path=verdict_json,
-            expected_verdict_sha256=verdict_sha,
-            backend=ScriptedBackend([]),
-        )
-        tc.assertEqual(res_ref.stop_reason, "checkpoint_drift")
-        # 3. Missing memoryReviewState -> fail CLOSED with CHECKPOINT_DRIFT
         no_mem = {**orig_doc, "memoryReviewState": None}
         leaf_path.write_text(json.dumps(no_mem), encoding="utf-8")
         res_missing = run_scoped_review_repair(
@@ -156,39 +149,8 @@ def _assert_verdict_binding_and_kic_regressions(tc: unittest.TestCase) -> None:
             backend=ScriptedBackend([]),
         )
         tc.assertEqual(res_missing.stop_reason, "checkpoint_drift")
-        # 4. Multi-segment finding table + cumulative latest-round delimiting regression
-        verdict_table_md = root / "memory-review-r1-verdict.md"
-        verdict_table_text = (
-            "# Memory Review — Round 1\n- L4-M1-F01: old prior-round note mentioning INV-PRIOR9\n\n"
-            "## Round 2\n**Verdict:** BLOCK\n"
-            "| ID | Locations | Required Repair |\n| --- | --- | --- |\n"
-            "| **`L4-M1-F01`** | `DPD-B540GW`, `DPD-1DXK6Q` | Defer both. |\n"
-            "| **`L4-M1-F02`** | `INV-H744ZT`, `INV-4C4TPB` | Fix property name. |\n"
-            "| **`L4-M1-F03`** | `INV-RTQCXN`, `INV-4E130M` | Clarify exclusions. |\n"
-        )
-        verdict_table_md.write_text(verdict_table_text, encoding="utf-8")
-        table_scope = derive_repair_target_scope(
-            contract.memory_worktree,
-            RepairVerdictSpec(
-                review_round=2,
-                repair_round=3,
-                expected_memory_tree=mem_tree,
-                expected_code_tree=code_tree,
-                checkpoint_path=ckpt_path,
-                verdict_ref=verdict_table_md.name,
-                verdict_file_path=verdict_table_md,
-                remaining_finding_ids=("L4-M1-F01",),
-                all_sealed_finding_ids=("L4-M1-F01", "L4-M1-F02", "L4-M1-F03"),
-                sealed_findings=(SealedFindingSpec("L4-M1-F01", "Defer DPD-B540GW"),),
-                verdict_file_sha256=hashlib.sha256(verdict_table_text.encode("utf-8")).hexdigest(),
-                verdict_file_text=verdict_table_text,
-            ),
-        )
-        tc.assertIn("DPD-B540GW", table_scope.allowed_record_ids)
-        tc.assertIn("DPD-1DXK6Q", table_scope.allowed_record_ids)
-        for forbidden in ("INV-H744ZT", "INV-4C4TPB", "INV-RTQCXN", "INV-4E130M", "INV-PRIOR9"):
-            tc.assertNotIn(forbidden, table_scope.allowed_record_ids)
-        # 5. KIC Counter multiplicity & field differentiation
+
+        # KIC Counter multiplicity & field differentiation.
         v_a = {
             "rule": "R22.3",
             "path": "onboarding/src/app.py.json",
@@ -201,85 +163,9 @@ def _assert_verdict_binding_and_kic_regressions(tc: unittest.TestCase) -> None:
             "field": "references.1.targets.0",
             "message": "m",
         }
-        pre_c = _kic_report_identities({"violations": [v_a]})
-        tc.assertEqual(
-            sum((_kic_report_identities({"violations": [v_a, v_a]}) - pre_c).values()), 1
-        )
-        tc.assertEqual(
-            sum((_kic_report_identities({"violations": [v_a, v_b]}) - pre_c).values()), 1
-        )
-
-
-def _assert_owning_row_and_summary_regressions(tc: unittest.TestCase) -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        _config, _ref, contract, _task_dir = build_leaf_world(root)
-        assert contract.memory_worktree is not None
-        ckpt_path, code_tree, mem_tree = sample_checkpoint(contract, root / "r1")
-        verdict_md = root / "memory-review-r1-verdict.md"
-
-        def _scope_for(md_text: str) -> Any:
-            verdict_md.write_text(md_text, encoding="utf-8")
-            return derive_repair_target_scope(
-                contract.memory_worktree,
-                RepairVerdictSpec(
-                    review_round=2,
-                    repair_round=3,
-                    expected_memory_tree=mem_tree,
-                    expected_code_tree=code_tree,
-                    checkpoint_path=ckpt_path,
-                    verdict_ref=verdict_md.name,
-                    verdict_file_path=verdict_md,
-                    remaining_finding_ids=("L4-M1-F01",),
-                    all_sealed_finding_ids=("L4-M1-F01", "L4-M1-F02", "L4-M1-F03"),
-                    sealed_findings=(SealedFindingSpec("L4-M1-F01", "Defer DPD-B540GW"),),
-                    verdict_file_sha256=hashlib.sha256(md_text.encode("utf-8")).hexdigest(),
-                    verdict_file_text=md_text,
-                ),
-            )
-
-        with tc.subTest("closed sibling row cross-referencing remaining finding stays excluded"):
-            xref_text = (
-                "## Round 2\n**Verdict:** BLOCK\n"
-                "| ID | Locations | Required Repair |\n| --- | --- | --- |\n"
-                "| **`L4-M1-F01`** | `DPD-B540GW`, `DPD-1DXK6Q` | Defer both. |\n"
-                "| **`L4-M1-F02`** | `INV-H744ZT`, `INV-4C4TPB` | Resolved alongside L4-M1-F01. |\n"
-            )
-            scope = _scope_for(xref_text)
-            tc.assertIn("DPD-B540GW", scope.allowed_record_ids)
-            tc.assertIn("DPD-1DXK6Q", scope.allowed_record_ids)
-            for forbidden in ("INV-H744ZT", "INV-4C4TPB"):
-                tc.assertNotIn(forbidden, scope.allowed_record_ids)
-                tc.assertNotIn(forbidden, scope.allowed_rejudgment_subjects)
-
-        with tc.subTest("summary scope prose cannot grant INV-ZKEF8F/FAM-QDEPNF rejudgment"):
-            summary_text = (
-                "## Round 2\n**Verdict:** BLOCK\n"
-                "- **Scope:** Repair all **7 sealed Memory Review Round 1 findings** "
-                "(L4-M1-F01 .. L4-M1-F07) on `memoryRoot` without touching `codeRoot`, "
-                "`INV-ZKEF8F`, or `FAM-QDEPNF`.\n"
-                "- L4-M1-F01 .. L4-M1-F07 range header mentioning `INV-ZKEF8F`.\n\n"
-                "| ID | Locations | Required Repair |\n| --- | --- | --- |\n"
-                "| **`L4-M1-F01`** | `DPD-B540GW`, `DPD-1DXK6Q` | Defer both. |\n"
-            )
-            scope = _scope_for(summary_text)
-            tc.assertIn("DPD-B540GW", scope.allowed_record_ids)
-            tc.assertIn("DPD-1DXK6Q", scope.allowed_record_ids)
-            for forbidden in ("INV-ZKEF8F", "FAM-QDEPNF"):
-                tc.assertNotIn(forbidden, scope.allowed_record_ids)
-                tc.assertNotIn(forbidden, scope.allowed_rejudgment_subjects)
-
-
-_RR_MOD = "agents_remember.application.curation_pipeline.stage3.review_repair"
-_WT_MOD = "agents_remember.application.curation_pipeline.worktree_tx"
-_CITE_OK = {"ok": True, "refused": [], "unresolvedTargets": [], "unreadableSidecars": []}
-_MQC_OK = {
-    "ok": True,
-    "blockingCount": 0,
-    "qualityChecklistStatus": "ready-for-closeout",
-    "knowledgeGateSummary": {"state": "pass", "openItemCount": 0, "violationCount": 0},
-}
-_KIC_OK = {"ok": True, "state": "reported", "refusalCount": 0, "reportCount": 0, "violations": []}
+        pre_c = _kic_reports({"violations": [v_a]})
+        tc.assertEqual(sum((_kic_reports({"violations": [v_a, v_a]}) - pre_c).values()), 1)
+        tc.assertEqual(sum((_kic_reports({"violations": [v_a, v_b]}) - pre_c).values()), 1)
 
 
 @contextmanager
@@ -302,7 +188,25 @@ def _patch_repair_bridge(cand_path: Path, write_handoff: Any = None) -> Any:
         if commit:
             hist = sb.cfg.memory_root / "knowledge/history/261210-DM-L1.json"
             hist.parent.mkdir(parents=True, exist_ok=True)
-            hist.write_text(hp.read_text(encoding="utf-8"), encoding="utf-8")
+            cur = json.loads(hist.read_text(encoding="utf-8")) if hist.is_file() else {}
+            inc = json.loads(hp.read_text(encoding="utf-8"))
+            by_s = {
+                r["subject"]: r
+                for r in (cur.get("rows") or cur.get("history") or ())
+                if isinstance(r, dict) and r.get("subject")
+            }
+            for r in inc.get("history") or ():
+                if isinstance(r, dict) and r.get("subject"):
+                    by_s[r["subject"]] = r
+            hist.write_text(json.dumps({"rows": list(by_s.values())}), encoding="utf-8")
+            for rec in inc.get("records") or ():
+                if isinstance(rec, dict) and (rid := str(rec.get("id") or "")):
+                    sub = {"DPD": "dependents", "INV": "invariants", "FAM": "families"}.get(
+                        rid.partition("-")[0], "records"
+                    )
+                    rp = sb.cfg.memory_root / "knowledge" / sub / f"{rid}.json"
+                    rp.parent.mkdir(parents=True, exist_ok=True)
+                    rp.write_text(json.dumps(rec), encoding="utf-8")
         return {"ok": True, "state": "written"}
 
     with ExitStack() as st:
@@ -320,209 +224,6 @@ def _patch_repair_bridge(cand_path: Path, write_handoff: Any = None) -> Any:
             patch.object(InProcessARBridge, "curator_coherence", side_effect=coh_replies)
         )
         yield
-
-
-def _sample_semantic_entry(**overrides: Any) -> dict[str, Any]:
-    return {
-        "id": "ENT-1",
-        "statement": "One invariant.",
-        "kind": "clause",
-        "disposition": "satisfied",
-        "evidence": "proof",
-        "found_at": [],
-        **overrides,
-    }
-
-
-def _assert_semantic_refusal_formatting(tc: unittest.TestCase) -> None:
-    no_rationale = _sample_semantic_entry(
-        target=[{"path": "src/app.py", "locator": {"kind": "file"}}]
-    )
-    _, probs = read_handoff_shapes({"entries": [no_rationale]})
-    tc.assertEqual(
-        (len(probs), probs[0].code, probs[0].where_field),
-        (1, "realization_rationale_absent", "target"),
-    )
-    patch_obj = {"upsert_entries": [no_rationale]}
-    formatted = _format_scoped_record_errors(_check_scoped_record_errors(patch_obj), patch_obj)
-    for tok in (
-        "upsert_entries[1] (ENT-1)",
-        "[realization_rationale_absent]",
-        "Author why each place carries the obligation",
-    ):
-        tc.assertIn(tok, formatted)
-    for bad in ("'target' must be a JSON array", "Received an array"):
-        tc.assertNotIn(bad, formatted)
-    role_tgt = [
-        dict(path="src/app.py", locator={"kind": "file"}, rationale="r", role="RAW_ROLE_MARKER")
-    ]
-    role_patch = {"upsert_entries": [_sample_semantic_entry(target=role_tgt)]}
-    role_msg = _format_scoped_record_errors(_check_scoped_record_errors(role_patch), role_patch)
-    for bad in ("RAW_ROLE_MARKER", "'target' must be a JSON array"):
-        tc.assertNotIn(bad, role_msg)
-    for tok in (
-        "upsert_entries[1] (ENT-1)",
-        "[realization_role_unknown]",
-        "primary-authority",
-        "realization_role",
-    ):
-        tc.assertIn(tok, role_msg)
-    _assert_semantic_refusal_variants(tc, role_patch)
-
-
-def _assert_semantic_refusal_variants(tc: unittest.TestCase, role_patch: dict[str, Any]) -> None:
-    base_tgt = {"path": "src/app.py", "locator": {"kind": "file"}}
-    cases = (
-        ("realization_value_not_text", [{**base_tgt, "rationale": 123}]),
-        (
-            "realization_governing_route_absent_literal",
-            [{**base_tgt, "rationale": "r", "governing_route": "absent"}],
-        ),
-        ("realization_rationale_too_long", [{**base_tgt, "rationale": "x" * 20005}]),
-    )
-    for code, target_val in cases:
-        p = {"upsert_entries": [_sample_semantic_entry(target=target_val)]}
-        msg = _format_scoped_record_errors(_check_scoped_record_errors(p), p)
-        tc.assertIn(f"[{code}]", msg)
-        tc.assertNotIn("'target' must be a JSON array", msg)
-    uncat = [
-        dict(
-            code="uncataloged_semantic_err",
-            where="entries[1] (ENT-1)",
-            message="[uncataloged_semantic_err] 'role' is 'RAW_ROLE_MARKER'; got 'RAW_EXTRA'",
-        )
-    ]
-    uncat_msg = _format_scoped_record_errors(uncat, role_patch)
-    for expected in ("[uncataloged_semantic_err]", "upsert_entries[1] (ENT-1)"):
-        tc.assertIn(expected, uncat_msg)
-    for forbidden in ("RAW_ROLE_MARKER", "RAW_EXTRA"):
-        tc.assertNotIn(forbidden, uncat_msg)
-    non_list_p = {"upsert_entries": [_sample_semantic_entry(target={"path": "src/app.py"})]}
-    non_list_msg = _format_scoped_record_errors(_check_scoped_record_errors(non_list_p), non_list_p)
-    tc.assertIn("'target' must be a JSON array", non_list_msg)
-    tc.assertIn("Received an object.", non_list_msg)
-
-
-def _assert_semantic_commit_refusal_terminal(
-    tc: unittest.TestCase, root: Path, cfg: PipelineConfig, vj: Path, vs: str
-) -> None:
-    tgt = [{"path": "src/app.py", "locator": {"kind": "file"}, "rationale": "Owns."}]
-    valid_patch = {
-        "upsert_entries": [_sample_semantic_entry(invariant_id="INV-AAA111", target=tgt)],
-        "upsert_records": [],
-        "upsert_history": [],
-    }
-    prob = dict(
-        code="realization_role_unknown",
-        where_section="entries",
-        where_index=1,
-        where_field="target",
-        target_id="ENT-1",
-        where="entries[1] (ENT-1)",
-        message="[realization_role_unknown] 'role' is 'RAW_ROLE_MARKER'",
-    )
-    raw_refusal = {"ok": False, "state": "refused", "validationProblems": [prob]}
-    with _patch_repair_bridge(root / "coh-term.json", lambda *_a, **_kw: raw_refusal):
-        res_term = run_scoped_review_repair(
-            cfg,
-            repair_verdict_path=vj,
-            expected_verdict_sha256=vs,
-            backend=ScriptedBackend([{"items": []}, valid_patch]),
-        )
-    tc.assertEqual(
-        (res_term.stop_reason, res_term.phases["stop"]["reason"]),
-        ("gate_failed", "repair_exhausted"),
-    )
-    tc.assertNotIn("RAW_ROLE_MARKER", res_term.detail)
-    for tok in ("[realization_role_unknown]", "upsert_entries[1] (ENT-1)", "primary-authority"):
-        tc.assertIn(tok, res_term.detail)
-
-
-def _assert_semantic_refusal_reask_and_terminal(tc: unittest.TestCase) -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        config, _ref, contract, task_dir = build_leaf_world(root)
-        ckpt_path, code_tree, mem_tree = sample_checkpoint(contract, root / "r1-sem")
-        vj, vs = write_repair_verdict_fixture(root, ckpt_path, code_tree, mem_tree, task_dir)
-        cfg = make_leaf_cfg(contract, config.config_path, config.coordination_root, root / "r2-sem")
-        loc = {"kind": "file"}
-        bad_t = dict(path="src/app.py", locator=loc, rationale="r", role="RAW_ROLE_MARKER")
-        bad_patch = {
-            "upsert_entries": [_sample_semantic_entry(invariant_id="INV-AAA111", target=[bad_t])],
-            "upsert_records": [],
-            "upsert_history": [],
-        }
-        be = ScriptedBackend([{"items": []}, bad_patch, bad_patch])
-        res = run_scoped_review_repair(
-            cfg, repair_verdict_path=vj, expected_verdict_sha256=vs, backend=be
-        )
-        tc.assertEqual(
-            (res.stop_reason, res.phases["stop"]["reason"]),
-            ("gate_failed", "repair_exhausted"),
-            res.detail,
-        )
-        toks = (
-            "upsert_entries[1] (ENT-1)",
-            "[realization_role_unknown]",
-            "primary-authority",
-            "realization_role",
-        )
-        for surface in (be.calls[-1].user_prompt, res.detail):
-            tc.assertNotIn("RAW_ROLE_MARKER", surface)
-            for tok in toks:
-                tc.assertIn(tok, surface)
-        no_rat = _sample_semantic_entry(
-            invariant_id="INV-AAA111", target=[{"path": "src/app.py", "locator": loc}]
-        )
-        no_rat_patch = {"upsert_entries": [no_rat], "upsert_records": [], "upsert_history": []}
-        be_rat = ScriptedBackend([{"items": []}, no_rat_patch, no_rat_patch])
-        res_rat = run_scoped_review_repair(
-            cfg, repair_verdict_path=vj, expected_verdict_sha256=vs, backend=be_rat
-        )
-        for surface in (be_rat.calls[-1].user_prompt, res_rat.detail):
-            tc.assertIn("[realization_rationale_absent]", surface)
-            tc.assertIn("Author why each place carries the obligation", surface)
-        _assert_semantic_commit_refusal_terminal(tc, root, cfg, vj, vs)
-        _assert_proof_test_ref_refusal_no_echo(tc, cfg, vj, vs)
-
-
-def _assert_proof_test_ref_refusal_no_echo(
-    tc: unittest.TestCase, cfg: PipelineConfig, vj: Path, vs: str
-) -> None:
-    bad_proof = _sample_semantic_entry(
-        invariant_id="INV-AAA111",
-        target=[{"path": "src/app.py", "locator": {"kind": "file"}, "rationale": "r"}],
-        proofs=[{"test": {"path": "tests/RAW_TEST_NAME.py"}, "facet": "coverage"}],
-    )
-    bad_patch = {"upsert_entries": [bad_proof], "upsert_records": [], "upsert_history": []}
-    fmt = _format_scoped_record_errors(_check_scoped_record_errors(bad_patch), bad_patch)
-    fb_msg = _format_scoped_record_errors(
-        [{"where": "entries[1] (ENT-1).proofs[1]", "message": "bad test tests/RAW_TEST_NAME.py"}],
-        bad_patch,
-    )
-    tc.assertIn("<redacted>", fb_msg)
-    be = ScriptedBackend([{"items": []}, bad_patch, bad_patch])
-    res = run_scoped_review_repair(
-        cfg, repair_verdict_path=vj, expected_verdict_sha256=vs, backend=be
-    )
-    tc.assertEqual(
-        (res.stop_reason, res.phases["stop"]["reason"]), ("gate_failed", "repair_exhausted")
-    )
-    for surface in (fmt, fb_msg, be.calls[-1].user_prompt, res.detail):
-        tc.assertNotIn("RAW_TEST_NAME", surface)
-        tc.assertNotIn("tests/RAW_TEST_NAME.py", surface)
-        tc.assertIn("upsert_entries[1] (ENT-1).proofs[1]", surface)
-    toks = ("Invalid test reference; write '<path>::<name>'", "{path, symbol}", "line_range")
-    for surface in (fmt, be.calls[-1].user_prompt, res.detail):
-        for tok in toks:
-            tc.assertIn(tok, surface)
-
-
-_R2_APP_CARD = dict(
-    id="onboarding/src/app.py.md",
-    action="edit",
-    full_markdown="# app.py\n\n## Role\n\nRuns app returning 2 and extra (r2).\n",
-)
 
 
 def _seed_real_authority_topology(tc: unittest.TestCase, w: Any, root: Path) -> InProcessARBridge:
@@ -588,6 +289,11 @@ def _setup_real_authority_repair_world(tc: unittest.TestCase, root: Path) -> tup
     vmd.write_text(vtxt, "utf-8")
     write_mem_state(w.contract.task_root, make_review_state(mem_tree))
     vj.parent.mkdir(parents=True, exist_ok=True)
+    mf1_dir = RepairDirective(
+        action="edit_card",
+        target="onboarding/src/app.py.md",
+        reason="Fix onboarding/src/app.py.md",
+    ).model_dump(mode="json")
     vdoc: dict[str, Any] = dict(
         schema="ar-curation-repair-verdict/v1", reviewRound=1, repairRound=2
     )
@@ -601,7 +307,13 @@ def _setup_real_authority_repair_world(tc: unittest.TestCase, root: Path) -> tup
     vdoc.update(
         remainingFindingIds=["MF-1"],
         allSealedFindingIds=["MF-1"],
-        sealedFindings=[{"findingId": "MF-1", "description": "Fix onboarding/src/app.py.md"}],
+        sealedFindings=[
+            {
+                "findingId": "MF-1",
+                "description": "Fix onboarding/src/app.py.md",
+                "directives": [mf1_dir],
+            }
+        ],
     )
     vpay = json.dumps(vdoc)
     vj.write_text(vpay, "utf-8")
@@ -672,7 +384,7 @@ def _assert_real_authority_rollback_cases(
 
     def _expect_ckpt_fail(target_cfg: PipelineConfig) -> None:
         with (
-            patch(f"{_RR_MOD}.write_post_mqc_checkpoint", side_effect=_fail_ckpt),
+            patch(f"{_CKPT_MOD}.write_post_mqc_checkpoint", side_effect=_fail_ckpt),
             tc.assertRaisesRegex(OSError, "simulated checkpoint disk full"),
         ):
             _run(target_cfg)
@@ -1173,18 +885,8 @@ class CurationPipelineReviewRepairTests(unittest.TestCase):
         with self.subTest("BatchModelClient._abort_failed_result maps all failure classes"):
             _assert_batch_abort_branches(self)
 
-        with self.subTest(
-            "immutable verdict MD binding, fail-closed canonical check, multi-segment finding table & KIC Counter"
-        ):
+        with self.subTest("fail-closed canonical review state & KIC Counter multiplicity"):
             _assert_verdict_binding_and_kic_regressions(self)
-
-        _assert_owning_row_and_summary_regressions(self)
-
-        with self.subTest("semantic realization refusal formatting redacts rejected values"):
-            _assert_semantic_refusal_formatting(self)
-
-        with self.subTest("semantic realization refusal safe on reask and terminal paths"):
-            _assert_semantic_refusal_reask_and_terminal(self)
 
         with self.subTest(
             "scoped repair rolls back live & artifacts on checkpoint failure and retries"

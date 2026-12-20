@@ -59,7 +59,7 @@ class VerifiedBlockTrigger:
     verdict_file_path: Path
     checkpoint_path: Path
     remaining_finding_ids: tuple[str, ...]
-    sealed_findings: tuple[dict[str, str], ...]
+    sealed_findings: tuple[dict[str, Any], ...]
     contract: WorktreeContract
     all_sealed_finding_ids: tuple[str, ...] = ()
     verdict_file_sha256: str = ""
@@ -133,7 +133,7 @@ def _check_review_round_budget(
 
 def _extract_sealed_findings(
     mem_state: Any, latest: Any, agent_id: str
-) -> tuple[tuple[str, ...], tuple[dict[str, str], ...], tuple[str, ...]]:
+) -> tuple[tuple[str, ...], tuple[dict[str, Any], ...], tuple[str, ...]]:
     from agents_remember.cli.role_message_delivery import _Refused  # noqa: PLC0415
 
     remaining = [
@@ -151,15 +151,19 @@ def _extract_sealed_findings(
         *(mem_state.baselineFindings or ()),
         *(getattr(mem_state, "addedFindings", None) or ()),
     ]
-    by_id = {item.findingId: item.description for item in all_items}
+    by_id: dict[str, Any] = {}
+    for item in all_items:
+        if item.findingId not in by_id or getattr(item, "description", None):
+            by_id[item.findingId] = item
     all_sealed_ids = tuple(
         dict.fromkeys(
             str(item.findingId).strip() for item in all_items if str(item.findingId).strip()
         )
     )
-    sealed: list[dict[str, str]] = []
+    sealed: list[dict[str, Any]] = []
     for fid in remaining:
-        desc = by_id.get(fid, "").strip()
+        item = by_id.get(fid)
+        desc = (getattr(item, "description", "") or "").strip() if item is not None else ""
         if not desc:
             raise _Refused(
                 "scope-check-failed",
@@ -167,7 +171,13 @@ def _extract_sealed_findings(
                 "Ensure every remainingFindingId is sealed in baselineFindings.",
                 recipientAgentId=agent_id,
             )
-        sealed.append({"findingId": fid, "description": desc})
+        entry: dict[str, Any] = {"findingId": fid, "description": desc}
+        raw_dirs = getattr(item, "directives", None)
+        if raw_dirs is not None:
+            entry["directives"] = [
+                d.model_dump(mode="json") if hasattr(d, "model_dump") else dict(d) for d in raw_dirs
+            ]
+        sealed.append(entry)
     return tuple(remaining), tuple(sealed), all_sealed_ids
 
 

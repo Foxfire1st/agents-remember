@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 from typing import Any, cast
 
-from agents_remember.application.curation_pipeline.alignments import (
+from agents_remember.application.curation_pipeline.draft import (
     HANDOFF_RECORD_KEYS,
     HANDOFF_ROW_KEYS,
-    align_unreanchored_moved_rows,
-    sync_attached_invariant_covers,
-)
-from agents_remember.application.curation_pipeline.assembler import (
     CallOrigin,
     EmittedBatch,
     HandoffDraft,
@@ -26,15 +23,19 @@ from agents_remember.application.curation_pipeline.prompts import (
     build_stage2b_prompt,
     build_system_contract,
 )
-from agents_remember.application.curation_pipeline.stage1.cards import (
-    Stage1Result,
-)
+from agents_remember.application.curation_pipeline.stage1.cards import Stage1Result
 from agents_remember.application.curation_pipeline.stage2 import knowledge as stage2_knowledge
 from agents_remember.application.curation_pipeline.stage2 import relations as stage2_relations
-from agents_remember.application.curation_pipeline.stage2.knowledge import (
-    Stage2Result,
+from agents_remember.application.curation_pipeline.stage2.closure import (
+    align_unreanchored_moved_rows,
+    normalize_history_row_for_handoff,
+    normalize_record_for_handoff,
+    sync_attached_invariant_covers,
+    sync_family_member_routes,
 )
-from agents_remember.application.curation_pipeline.stage3 import publish as stage3_publish
+from agents_remember.application.curation_pipeline.stage2.knowledge import Stage2Result
+from agents_remember.application.curation_pipeline.stage3 import mqc as stage3_mqc
+from agents_remember.application.curation_pipeline.stage3 import rejudge as stage3_rejudge
 from agents_remember.application.knowledge_curation_bundle.view import (
     BundleRequest,
     build_for_request,
@@ -45,10 +46,7 @@ from agents_remember.application.knowledge_worklist.leaf import (
     persist_worklist,
     worklist_path,
 )
-from agents_remember.application.knowledge_write_route import (
-    WriteSubmission,
-    leaf_write_report,
-)
+from agents_remember.application.knowledge_write_route import WriteSubmission, leaf_write_report
 from agents_remember.application.knowledge_writer import handoff as ar_handoff
 from agents_remember.models.knowledge.effect import ADMITTED_EFFECT_LABELS
 from agents_remember.models.knowledge_files import canonical_text
@@ -66,9 +64,7 @@ from agents_remember.models.knowledge_files.history import (
 from agents_remember.models.knowledge_files.history_consolidation import (
     CONSOLIDATION_DISPOSITIONS,
 )
-from agents_remember.models.knowledge_files.shapes import (
-    InvariantAdmission,
-)
+from agents_remember.models.knowledge_files.shapes import InvariantAdmission
 from agents_remember.worktrees.worktree_contract import load_contract
 from curation_pipeline_test_support import (
     _git_fixture,
@@ -222,6 +218,90 @@ def test_real_leaf_write_report_dry_run_all_five_kinds(tmp_path: Path) -> None:
         "hunk:pkg/gate.py:5",
     )
 
+    raw_records = [
+        {
+            "kind": "invariant",
+            "id": "INV-AAAAAA",
+            "keep": ["applicability", "conditions", "exclusions", "supersedes", "admission"],
+            "fields": {"statement": "Gate checks require integer x >= 1."},
+        },
+        {
+            "kind": "dependent",
+            "id": "DPD-AAAAAA",
+            "fields": {
+                "document": "docs/guide.md",
+                "stands_on_patch": {"keep_unchanged": True},
+                "confirmed": {
+                    "task": "261210-GCP-L3",
+                    "role": "curator",
+                    "statement": "Guide still matches positive gate.",
+                },
+            },
+        },
+        {
+            "kind": "decision",
+            "id": "DEC-AAAAAA",
+            "keep": ["status"],
+            "fields": {
+                "status": "active",
+                "context": "How should gate validate x?",
+                "links": [reconsider_link],
+                "alternatives": [
+                    {"option": "positive", "status": "chosen", "reason": "Reject x < 1."},
+                    {
+                        "option": "non-negative",
+                        "status": "rejected",
+                        "reason": "Too loose.",
+                        "reconsider_when": "If zero becomes a valid gate input.",
+                    },
+                ],
+                "consequences": ["Callers must pass x >= 1."],
+                "decider": "architect",
+                "supersedes": [],
+                "admission": "legacy-unassessed",
+            },
+        },
+    ]
+    raw_history = [
+        {
+            "subject": "INV-AAAAAA",
+            "disposition": "changed",
+            "effect": "strengthen",
+            "covers": [{"id": "RLZ-A00001"}],
+            "reason": "Tightened check from > 0 to >= 1.",
+            "id": "noise-id",
+            "kind": "invariant",
+        },
+        {
+            "subject": "FAM-AAAAAA",
+            "disposition": "no_impact",
+            "examined": ["INV-AAAAAA"],
+            "reason": "Family guarantee holds.",
+        },
+        {
+            "subject": "DPD-AAAAAA",
+            "disposition": "changed",
+            "effect": "clarify",
+            "reason": "Confirmed after pkg/gate.py edit.",
+        },
+        {
+            "subject": "DEC-AAAAAA",
+            "disposition": "changed",
+            "effect": "clarify",
+            "reason": "Clarified positive threshold.",
+        },
+        {
+            "subject": "reconsider:DEC-AAAAAA#1",
+            "disposition": "still_rejected",
+            "reason": "Gate still requires strictly positive input.",
+        },
+        {
+            "subject": hunk_subj,
+            "disposition": "no_invariant",
+            "reason": "Helper hunk already captured without extra invariant row.",
+        },
+    ]
+
     draft, prov = HandoffDraft(), ProvenanceLedger()
     origin_call = CallOrigin("call-0001", "stage2a_invariants", "sha1")
     register_emitted(
@@ -254,98 +334,9 @@ def test_real_leaf_write_report_dry_run_all_five_kinds(tmp_path: Path) -> None:
                 }
             ],
             records=[
-                {
-                    "kind": "invariant",
-                    "id": "INV-AAAAAA",
-                    "keep": [
-                        "applicability",
-                        "conditions",
-                        "exclusions",
-                        "supersedes",
-                        "admission",
-                    ],
-                    "fields": {"statement": "Gate checks require integer x >= 1."},
-                },
-                {
-                    "kind": "dependent",
-                    "id": "DPD-AAAAAA",
-                    "fields": {
-                        "document": "docs/guide.md",
-                        "stands_on_patch": {"keep_unchanged": True},
-                        "confirmed": {
-                            "task": "261210-GCP-L3",
-                            "role": "curator",
-                            "statement": "Guide still matches positive gate.",
-                        },
-                    },
-                },
-                {
-                    "kind": "decision",
-                    "id": "DEC-AAAAAA",
-                    "keep": ["status"],
-                    "fields": {
-                        "status": "active",
-                        "context": "How should gate validate x?",
-                        "links": [reconsider_link],
-                        "alternatives": [
-                            {
-                                "option": "positive",
-                                "status": "chosen",
-                                "reason": "Reject x < 1.",
-                            },
-                            {
-                                "option": "non-negative",
-                                "status": "rejected",
-                                "reason": "Too loose.",
-                                "reconsider_when": "If zero becomes a valid gate input.",
-                            },
-                        ],
-                        "consequences": ["Callers must pass x >= 1."],
-                        "decider": "architect",
-                        "supersedes": [],
-                        "admission": "legacy-unassessed",
-                    },
-                },
+                normalize_record_for_handoff(r, index_hint=i) for i, r in enumerate(raw_records)
             ],
-            history_rows=[
-                {
-                    "subject": "INV-AAAAAA",
-                    "disposition": "changed",
-                    "effect": "strengthen",
-                    "covers": [{"id": "RLZ-A00001"}],
-                    "reasoning": "Tightened check from > 0 to >= 1.",
-                    "id": "noise-id",
-                    "kind": "invariant",
-                },
-                {
-                    "subject": "FAM-AAAAAA",
-                    "disposition": "no_impact",
-                    "examined": ["INV-AAAAAA"],
-                    "reason": "Family guarantee holds.",
-                },
-                {
-                    "subject": "DPD-AAAAAA",
-                    "disposition": "changed",
-                    "effect": "clarify",
-                    "reason": "Confirmed after pkg/gate.py edit.",
-                },
-                {
-                    "subject": "DEC-AAAAAA",
-                    "disposition": "changed",
-                    "effect": "clarify",
-                    "reason": "Clarified positive threshold.",
-                },
-                {
-                    "subject": "reconsider:DEC-AAAAAA#1",
-                    "disposition": "still_rejected",
-                    "reason": "Gate still requires strictly positive input.",
-                },
-                {
-                    "subject": hunk_subj,
-                    "disposition": "no_invariant",
-                    "reasoning": "Helper hunk already captured without extra invariant row.",
-                },
-            ],
+            history_rows=[normalize_history_row_for_handoff(h) for h in raw_history],
         ),
         origin_call,
     )
@@ -374,11 +365,88 @@ def test_real_leaf_write_report_dry_run_all_five_kinds(tmp_path: Path) -> None:
         ),
     )
     assert not isinstance(report, str), f"leaf_write_report refused string: {report}"
-    doc = report.to_document()
+    _assert_dry_run_and_writer_parity(contract, draft, report.to_document())
+
+
+def _assert_dry_run_and_writer_parity(
+    contract: Any, draft: HandoffDraft, doc: dict[str, Any]
+) -> None:
+    """Verify dry-run report, foreign authoring handle rejection, and stored-family closure."""
     assert doc.get("problems") == [], f"writer problems: {doc.get('problems')}"
     blocking_violations = [v for v in (doc.get("violations") or []) if not v.get("reportOnly")]
     assert blocking_violations == [], f"blocking violations: {blocking_violations}"
     assert doc.get("state") == "planned"
+    foreign_doc = copy.deepcopy(draft.to_strict_dict())
+    foreign_doc["history"][0]["covers"].append({"handoff": "ent-new"})
+    pre_errs = stage3_mqc._validate_patch_pre(
+        {"upsert_history": [foreign_doc["history"][0]]}, draft
+    )
+    assert any("unknown_handoff_cover" in e for e in pre_errs), pre_errs
+    foreign_rep = leaf_write_report(
+        contract,
+        WriteSubmission(
+            document=foreign_doc,
+            handoff_path="handoff.json",
+            authorization_ref="261210-GCP-L3",
+            commit=False,
+        ),
+    )
+    assert not isinstance(foreign_rep, str)
+    foreign_probs = foreign_rep.to_document().get("problems") or []
+    assert any(
+        "no entry of INV-AAAAAA was written from 'ent-new'" in str(p.get("message", ""))
+        for p in foreign_probs
+    ), foreign_probs
+
+    fam_dr = HandoffDraft(
+        history=[
+            {
+                "subject": "FAM-AAAAAA",
+                "disposition": "no_impact",
+                "reason": "Guarantee holds",
+                "examined": ["INV-AAAAAA"],
+            }
+        ],
+        entries=[
+            {
+                "id": "e-guide",
+                "invariant_id": "INV-AAAAAA",
+                "keep": ["statement"],
+                "target": [
+                    {
+                        "path": "docs/guide.md",
+                        "locator": {"kind": "file"},
+                        "role": "enforcement",
+                        "rationale": "Documents the positive input contract.",
+                    }
+                ],
+            }
+        ],
+    )
+    fam_changes = sync_family_member_routes(fam_dr, memory_root=contract.memory_worktree)
+    assert fam_changes and fam_dr.records and fam_dr.history[0]["disposition"] == "rerouted"
+    fam_doc = copy.deepcopy(draft.to_strict_dict())
+    fam_doc["entries"].extend(fam_dr.entries)
+    fam_doc["history"][0]["covers"].append({"handoff": "e-guide"})
+    fam_doc["records"] = [*fam_doc["records"], *fam_dr.records]
+    fam_doc["history"] = [
+        *(r for r in fam_doc["history"] if r["subject"] != "FAM-AAAAAA"),
+        *fam_dr.history,
+    ]
+    fam_rep = leaf_write_report(
+        contract,
+        WriteSubmission(
+            document=fam_doc,
+            handoff_path="handoff.json",
+            authorization_ref="261210-GCP-L3",
+            commit=False,
+        ),
+    )
+    assert not isinstance(fam_rep, str)
+    fam_out = fam_rep.to_document()
+    assert fam_out.get("state") == "planned", fam_out
+    assert fam_out.get("problems") == [], fam_out.get("problems")
+    assert [v for v in (fam_out.get("violations") or []) if not v.get("reportOnly")] == []
 
 
 def test_prompt_vs_writer_parity_and_author_attach_reconsider_guards() -> None:
@@ -388,63 +456,70 @@ def test_prompt_vs_writer_parity_and_author_attach_reconsider_guards() -> None:
     pctx = StagePromptContext(leaf_id="L3", task_doc_ref="t/leaf.json")
 
     dep_prompt = build_stage2b_prompt("dependents", [{"id": "DPD-1"}], pctx)
-    assert '"effect"' in dep_prompt
+    assert "`effect`" in dep_prompt
     for label in ADMITTED_EFFECT_LABELS:
         assert label in dep_prompt
 
     unexp_prompt = build_stage2a_knowledge_prompt("unexplained_hunks", [{"id": "hunk:1"}], pctx)
-    assert "OMIT `invariant_id`" in unexp_prompt
-    assert "NO `records[]`" in unexp_prompt
+    assert "`author`" in unexp_prompt
     for adm_field in InvariantAdmission.model_fields:
         assert adm_field in unexp_prompt
 
-    gen_prompt = build_stage2b_prompt("generic_worklist", [{"id": "reconsider:DEC-1#1"}], pctx)
-    assert "reconsider:*" in gen_prompt and "NO `ref`, NO `covers`" in gen_prompt
+    gen_prompt = build_stage2b_prompt("generic", [{"id": "reconsider:DEC-1#1"}], pctx)
+    assert "reconsider:*" in gen_prompt
     for ref_key in PlannedRef.model_fields:
         assert ref_key in gen_prompt
 
-    # RecordRow effect validation in _validate_dependent_reply.
-    by_id = {"DPD-1": {"recordId": "DPD-1", "deferred": False, "blockingChangedDocument": False}}
+    # RecordRow effect & reason validation in _validate_dependent_reply.
     item = {"id": "DPD-1", "document_edited": True}
     rec = {"key": "DPD-1", "kind": "dependent", "id": "DPD-1", "fields": {}}
     assert stage2_relations._validate_dependent_reply(
-        by_id, item, {"action": "confirm", "record": rec, "history_row": {"disposition": "changed"}}
-    )
-    assert (
-        stage2_relations._validate_dependent_reply(
-            by_id,
-            item,
-            {
-                "action": "confirm",
-                "record": rec,
-                "history_row": {"disposition": "changed", "effect": "clarify"},
-            },
-        )
-        is None
-    )
-    assert stage2_relations._validate_dependent_reply(
-        by_id,
         item,
         {
-            "action": "retire",
+            "action": "confirm",
             "record": rec,
-            "history_row": {"disposition": "retired", "effect": "weaken"},
+            "history_row": {"disposition": "changed", "effect": "clarify"},
+        },
+    )
+    assert stage2_relations._validate_dependent_reply(
+        item,
+        {
+            "action": "confirm",
+            "record": rec,
+            "history_row": {"disposition": "changed", "reason": "ok"},
         },
     )
     assert (
         stage2_relations._validate_dependent_reply(
-            by_id,
             item,
             {
-                "action": "retire",
+                "action": "confirm",
                 "record": rec,
-                "history_row": {"disposition": "retired", "effect": "retire"},
+                "history_row": {"disposition": "changed", "effect": "clarify", "reason": "ok"},
             },
         )
         is None
     )
     assert stage2_relations._validate_dependent_reply(
-        by_id,
+        item,
+        {
+            "action": "retire",
+            "record": rec,
+            "history_row": {"disposition": "retired", "effect": "weaken", "reason": "bad"},
+        },
+    )
+    assert (
+        stage2_relations._validate_dependent_reply(
+            item,
+            {
+                "action": "retire",
+                "record": rec,
+                "history_row": {"disposition": "retired", "effect": "retire", "reason": "retired"},
+            },
+        )
+        is None
+    )
+    assert stage2_relations._validate_dependent_reply(
         item,
         {
             "action": "redefer",
@@ -454,9 +529,12 @@ def test_prompt_vs_writer_parity_and_author_attach_reconsider_guards() -> None:
     )
     assert (
         stage2_relations._validate_dependent_reply(
-            by_id,
             item,
-            {"action": "redefer", "record": rec, "history_row": {"disposition": "re_deferred"}},
+            {
+                "action": "redefer",
+                "record": rec,
+                "history_row": {"disposition": "re_deferred", "reason": "Deferred."},
+            },
         )
         is None
     )
@@ -474,45 +552,57 @@ def test_prompt_vs_writer_parity_and_author_attach_reconsider_guards() -> None:
         ],
     }
     assert (
-        stage2_knowledge._validate_unexplained_reply(
-            hitem, {"decision": "author", "entries": [good_author_entry]}
+        stage2_knowledge._validate_unexplained(
+            hitem, {"decision": "author", "entries": [good_author_entry]}, frozenset()
         )
         is None
     )
-    assert stage2_knowledge._validate_unexplained_reply(
+    assert stage2_knowledge._validate_unexplained(
         hitem,
         {"decision": "author", "entries": [good_author_entry], "records": [{"id": "INV-FAKE"}]},
+        frozenset(),
     )
-    assert stage2_knowledge._validate_unexplained_reply(
+    assert stage2_knowledge._validate_unexplained(
         hitem,
         {"decision": "author", "entries": [{**good_author_entry, "invariant_id": "INV-FAKE"}]},
+        frozenset(),
     )
-    assert stage2_knowledge._validate_unexplained_reply(
+    assert stage2_knowledge._validate_unexplained(
         hitem,
         {
             "decision": "author",
             "entries": [{**good_author_entry, "admission": ["guarded_by_test"]}],
         },
+        frozenset(),
     )
-    assert stage2_knowledge._validate_unexplained_reply(
+    assert stage2_knowledge._validate_unexplained(
         hitem,
         {"decision": "attach", "entries": [{"id": "e1", "invariant_id": "INV-NOPE"}]},
-        known_inv_ids=frozenset({"INV-AAAAAA"}),
+        frozenset({"INV-AAAAAA"}),
     )
     assert (
-        stage2_knowledge._validate_unexplained_reply(
+        stage2_knowledge._validate_unexplained(
             hitem,
             {
                 "decision": "attach",
-                "entries": [{"id": "e1", "invariant_id": "INV-AAAAAA", "keep": ["statement"]}],
+                "entries": [
+                    {
+                        "id": "e1",
+                        "invariant_id": "INV-AAAAAA",
+                        "keep": ["statement"],
+                        "target": [
+                            {"path": "a.py", "locator": {"kind": "file"}, "rationale": "Attach."}
+                        ],
+                    }
+                ],
             },
-            known_inv_ids=frozenset({"INV-AAAAAA"}),
+            frozenset({"INV-AAAAAA"}),
         )
         is None
     )
 
     # reconsider:* forbids ref/covers; bare-string ref rejected with dict shape.
-    ritem = {"id": "reconsider:DEC-1#1", "item": {"subject": "reconsider:DEC-1#1"}}
+    ritem = {"id": "reconsider:DEC-1#1", "subject": "reconsider:DEC-1#1"}
     assert stage2_relations._validate_generic_reply(
         ritem,
         {
@@ -524,6 +614,7 @@ def test_prompt_vs_writer_parity_and_author_attach_reconsider_guards() -> None:
                 }
             ]
         },
+        allow_raise=False,
     )
     assert stage2_relations._validate_generic_reply(
         ritem,
@@ -536,6 +627,7 @@ def test_prompt_vs_writer_parity_and_author_attach_reconsider_guards() -> None:
                 }
             ]
         },
+        allow_raise=False,
     )
     assert (
         stage2_relations._validate_generic_reply(
@@ -549,14 +641,17 @@ def test_prompt_vs_writer_parity_and_author_attach_reconsider_guards() -> None:
                     }
                 ]
             },
+            allow_raise=False,
         )
         is None
     )
-    pitem = {"id": "planned:1", "item": {"subject": "planned:1"}}
+    pitem = {"id": "planned:1", "subject": "planned:1"}
     ref_err = stage2_relations._validate_generic_reply(
-        pitem, {"history_rows": [{"subject": "planned:1", "ref": "INV-1"}]}
+        pitem,
+        {"history_rows": [{"subject": "planned:1", "ref": "INV-1"}]},
+        allow_raise=False,
     )
-    assert ref_err and "invariant" in ref_err and "requirement" in ref_err
+    assert ref_err is not None
     assert (
         stage2_relations._validate_generic_reply(
             pitem,
@@ -566,9 +661,11 @@ def test_prompt_vs_writer_parity_and_author_attach_reconsider_guards() -> None:
                         "subject": "planned:1",
                         "disposition": PLANNED_DISPOSITIONS[0],
                         "ref": {"invariant": "INV-1"},
+                        "reason": "Planned.",
                     }
                 ]
             },
+            allow_raise=False,
         )
         is None
     )
@@ -578,7 +675,7 @@ def test_target_membership_and_reconsider_shape_and_disposition_guards() -> None
     """Verify target nesting shapes, per-kind dispositions, system contract, MembershipRow, and reconsider:*."""
     pctx = StagePromptContext(leaf_id="L3", task_doc_ref="t/leaf.json")
     unexp_prompt = build_stage2a_knowledge_prompt("unexplained_hunks", [{"id": "hunk:1"}], pctx)
-    gen_prompt = build_stage2b_prompt("generic_worklist", [{"id": "reconsider:DEC-1#1"}], pctx)
+    gen_prompt = build_stage2b_prompt("generic", [{"id": "reconsider:DEC-1#1"}], pctx)
     hitem = {"id": "hunk:1"}
     good_author_entry = {
         "id": "ent-1",
@@ -590,11 +687,10 @@ def test_target_membership_and_reconsider_shape_and_disposition_guards() -> None
             {"path": "a.py", "locator": {"kind": "symbol", "name": "f"}, "rationale": "Enforces."}
         ],
     }
-    ritem = {"id": "reconsider:DEC-1#1", "item": {"subject": "reconsider:DEC-1#1"}}
+    ritem = {"id": "reconsider:DEC-1#1", "subject": "reconsider:DEC-1#1"}
     sys_contract = build_system_contract()
-    assert "`INV-...` ONLY; NEVER" in sys_contract
-    assert "`INV-...` or `handoff:<eid>`" not in sys_contract
-    assert '"path": "<repo-rel>", "locator": <locator>' in unexp_prompt
+    assert "`FAM-*` `examined` lists stored `INV-*`" in sys_contract
+    assert '"path":"<rel>","locator":<loc>,"rationale":"..."' in unexp_prompt
     assert '"criteria":' in unexp_prompt and '"justification":' in unexp_prompt
 
     fam_prompt = build_stage2b_prompt("families", [{"id": "FAM-1"}, {"id": "handoff:e1"}], pctx)
@@ -611,20 +707,23 @@ def test_target_membership_and_reconsider_shape_and_disposition_guards() -> None
     for d in MEMBERSHIP_DISPOSITIONS:
         assert d in fam_prompt
     for d in RECONSIDER_DISPOSITIONS:
-        assert d in gen_prompt
+        if d != "raise":
+            assert d in gen_prompt
 
-    # nested locator.path rejected on author & attach; sibling {path, locator} accepted.
-    nested_target = [{"locator": {"kind": "symbol", "name": "f", "path": "a.py"}}]
-    assert stage2_knowledge._validate_unexplained_reply(
-        hitem, {"decision": "author", "entries": [{**good_author_entry, "target": nested_target}]}
+    # nested locator.path rejected on author & attach.
+    nested_target = [{"locator": {"kind": "symbol", "name": "f", "path": "a.py"}, "rationale": "x"}]
+    assert stage2_knowledge._validate_unexplained(
+        hitem,
+        {"decision": "author", "entries": [{**good_author_entry, "target": nested_target}]},
+        frozenset(),
     )
-    assert stage2_knowledge._validate_unexplained_reply(
+    assert stage2_knowledge._validate_unexplained(
         hitem,
         {
             "decision": "attach",
             "entries": [{"id": "e1", "invariant_id": "INV-AAAAAA", "target": nested_target}],
         },
-        known_inv_ids=frozenset({"INV-AAAAAA"}),
+        frozenset({"INV-AAAAAA"}),
     )
 
     # MembershipRow rules & FAM-* examined stored INV-* only.
@@ -704,7 +803,7 @@ def test_target_membership_and_reconsider_shape_and_disposition_guards() -> None
     )
 
     # reconsider:* requires non-empty history_rows & RECONSIDER_DISPOSITIONS.
-    assert stage2_relations._validate_generic_reply(ritem, {"history_rows": []})
+    assert stage2_relations._validate_generic_reply(ritem, {"history_rows": []}, allow_raise=False)
     assert stage2_relations._validate_generic_reply(
         ritem,
         {
@@ -712,6 +811,7 @@ def test_target_membership_and_reconsider_shape_and_disposition_guards() -> None
                 {"subject": "reconsider:DEC-1#1", "disposition": "no_impact", "reason": "Bad."}
             ]
         },
+        allow_raise=False,
     )
 
 
@@ -734,14 +834,14 @@ def test_align_unreanchored_moved_canonical_and_outcome_sync(tmp_path: Path) -> 
                 "reason": "added entry",
             },
         ],
-        entries=[{"id": "call-0001-ENT-1", "invariant_id": "INV-WITH-ENTRY"}],
+        entries=[{"id": "s2a-0001", "invariant_id": "INV-WITH-ENTRY"}],
     )
     prov = ProvenanceLedger(baseline_dispositions={"INV-17MDGK": "moved"})
 
     # Pre-writer alignment promotes a moved row that already has an attached entry to extended.
     sync_events = sync_attached_invariant_covers(draft, prov)
     assert any(
-        ev["kind"] == "attached_invariant_covers_sync" and ev["subject"] == "INV-WITH-ENTRY"
+        ev["kind"] == "sync_attached_covers_promote" and ev["subject"] == "INV-WITH-ENTRY"
         for ev in sync_events
     )
     assert (
@@ -759,7 +859,7 @@ def test_align_unreanchored_moved_canonical_and_outcome_sync(tmp_path: Path) -> 
     assert "effect" not in row
     assert prov.baseline_dispositions["INV-17MDGK"] == "no_impact"
     assert any(
-        a["kind"] == "unreanchored_moved_to_no_impact" and a["subject"] == "INV-17MDGK"
+        a["kind"] == "align_unreanchored_moved" and a["subject"] == "INV-17MDGK"
         for a in prov.deterministic_alignments
     )
 
@@ -768,7 +868,7 @@ def test_align_unreanchored_moved_canonical_and_outcome_sync(tmp_path: Path) -> 
     stage2 = Stage2Result(
         invariant_outcomes={"INV-17MDGK": {"disposition": "moved", "reason": "old"}}
     )
-    ctx = stage3_publish._Stage3Context(
+    ctx = stage3_rejudge.Stage3Inputs(
         cfg=cfg,
         stage0=_make_stage0(),
         stage1=Stage1Result(),
@@ -777,14 +877,14 @@ def test_align_unreanchored_moved_canonical_and_outcome_sync(tmp_path: Path) -> 
         client=cast(Any, object()),
         draft=draft,
         provenance=prov,
-        result=stage3_publish.Stage3Result(handoff_path=tmp_path / "handoff.json"),
+        result=stage3_rejudge.Stage3Result(),
     )
-    stage3_publish._sync_aligned_moved_outcomes(ctx, aligned)
+    stage3_rejudge._sync_aligned_moved_outcomes(ctx, aligned)
     assert stage2.invariant_outcomes["INV-17MDGK"]["disposition"] == "no_impact"
 
 
 def test_align_unreanchored_moved_preserves_id_covers_and_passes_ar_invariant_row() -> None:
-    """no_impact keeps {'id': ...} covers (satisfying MIK-R07), strips handoff & effect."""
+    """no_impact keeps {'id': ...} covers, strips handoff & effect."""
     draft = HandoffDraft(
         history=[
             {

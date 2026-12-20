@@ -12,29 +12,8 @@ from agents_remember.application.citation_fix_converted import converted_citatio
 from agents_remember.application.curation_pipeline import (
     ar_bridge,
 )
-from agents_remember.application.curation_pipeline.alignments import (
-    align_kb_revision_kept_rows,
-    align_unreanchored_moved_rows,
-    cleanup_superseded_same_file_hunks,
-    sanitize_dependent_record,
-    sanitize_keep_row,
-    sanitize_new_record_admission_criteria,
-    sync_attached_invariant_covers,
-    sync_family_member_routes,
-)
 from agents_remember.application.curation_pipeline.ar_bridge import (
     InProcessARBridge,
-    extract_structured_mqc_findings,
-)
-from agents_remember.application.curation_pipeline.assembler import (
-    CallOrigin,
-    EmittedBatch,
-    HandoffDraft,
-    ProvenanceLedger,
-    apply_repair_patch_guarded,
-    namespace_call_entries,
-    register_emitted,
-    write_strict_handoff,
 )
 from agents_remember.application.curation_pipeline.backends.openai_compat import (
     OpenAICompatBackend,
@@ -53,16 +32,19 @@ from agents_remember.application.curation_pipeline.batching import (
     pack_batches,
     validate_quote_grounding,
 )
-from agents_remember.application.curation_pipeline.card_editor import (
-    TargetedEditHunk,
-    apply_targeted_hunks,
-    check_overview_citations_at_end,
-    relocate_overview_r80_7_citations,
-)
 from agents_remember.application.curation_pipeline.config import (
     HarnessAbort,
     StopReason,
     merge_strip_roots,
+)
+from agents_remember.application.curation_pipeline.draft import (
+    CallOrigin,
+    EmittedBatch,
+    HandoffDraft,
+    ProvenanceLedger,
+    apply_repair_patch_guarded,
+    register_emitted,
+    write_strict_handoff,
 )
 from agents_remember.application.curation_pipeline.orchestrator import run_curation_pipeline
 from agents_remember.application.curation_pipeline.post_mqc_checkpoint import (
@@ -80,6 +62,7 @@ from agents_remember.application.curation_pipeline.prompts import (
     build_stage3_repair_prompt,
     build_system_contract,
     contract_sha256,
+    sanitize_prompt_value,
 )
 from agents_remember.application.curation_pipeline.stage0 import prep as stage0_prep
 from agents_remember.application.curation_pipeline.stage0.prep import (
@@ -91,10 +74,38 @@ from agents_remember.application.curation_pipeline.stage0.prep import (
     verify_registry_kinds,
 )
 from agents_remember.application.curation_pipeline.stage1 import cards as stage1_cards
-from agents_remember.application.curation_pipeline.stage1.card_repair import Stage1Result
+from agents_remember.application.curation_pipeline.stage1.cards import Stage1Result
+from agents_remember.application.curation_pipeline.stage1.renderer import (
+    check_overview_citations_at_end,
+    relocate_overview_r80_7_citations,
+)
 from agents_remember.application.curation_pipeline.stage2 import knowledge as stage2_knowledge
 from agents_remember.application.curation_pipeline.stage2 import relations as stage2_relations
-from agents_remember.application.curation_pipeline.stage2.knowledge import Stage2Result
+from agents_remember.application.curation_pipeline.stage2.candidate_briefs import (
+    MAX_CANDIDATE_BRIEF_CHARS,
+    build_invariant_candidate_briefs,
+)
+from agents_remember.application.curation_pipeline.stage2.closure import (
+    align_unreanchored_moved_rows,
+    cleanup_superseded_same_file_hunks,
+    sanitize_dependent_record,
+    sanitize_keep_row,
+    sync_attached_invariant_covers,
+    sync_family_member_routes,
+)
+from agents_remember.application.curation_pipeline.stage2.dtos import (
+    EvidenceRef,
+    LocalHandleAllocator,
+    ProposalRef,
+    StoredId,
+)
+from agents_remember.application.curation_pipeline.stage2.knowledge import (
+    Stage2Inputs,
+    Stage2Result,
+)
+from agents_remember.application.curation_pipeline.stage3.mqc import (
+    extract_structured_mqc_findings,
+)
 from agents_remember.application.knowledge_curation_bundle.view import (
     BundleRequest,
     build_for_request,
@@ -181,9 +192,9 @@ def _build_all_prompts_for_root(root: Path, ts: str, digest: str) -> tuple[str, 
         stage_label="MQC",
         round_num=1,
         payload={
-            "problems": [f"err at {root}/x.json ({digest})"],
+            "problems": [f"err at {root}/x.json"],
             "affected": {},
-            "context": {},
+            "context": {"digest": digest, "at": ts},
         },
         strip_roots=strip,
     )
@@ -207,15 +218,15 @@ def _kv_cache_prompt_cases() -> list[tuple[str, str, str, str]]:
     return [
         (
             "stage1_clean",
-            build_stage1_cards_prompt([{"card_rel": "onboarding/a.md", "body": "alpha"}]),
-            build_stage1_cards_prompt([{"card_rel": "onboarding/b.md", "body": "beta"}]),
-            "Expected card_rel IDs:",
+            build_stage1_cards_prompt([{"card": "onboarding/a.md", "body": "alpha"}]),
+            build_stage1_cards_prompt([{"card": "onboarding/b.md", "body": "beta"}]),
+            "Expected cards:",
         ),
         (
             "stage1_stale",
-            build_stage1_cards_prompt([{"card_rel": "onboarding/a.md", "stale_ref_nums": ["1"]}]),
-            build_stage1_cards_prompt([{"card_rel": "onboarding/b.md", "stale_ref_nums": ["2"]}]),
-            "Expected card_rel IDs:",
+            build_stage1_cards_prompt([{"card": "onboarding/a.md", "judgment_anchors": ["1"]}]),
+            build_stage1_cards_prompt([{"card": "onboarding/b.md", "judgment_anchors": ["2"]}]),
+            "Expected cards:",
         ),
         *[
             (
@@ -289,6 +300,18 @@ def test_prompt_determinism_across_two_temp_roots(tmp_path: Path) -> None:
     for prompt in prompts_a:
         assert str(root_a) not in prompt
         assert str(root_b) not in prompt
+    # Source evidence and diffs (including Stage 1 source_diffs) remain verbatim even when strip_roots matches.
+    preserved = sanitize_prompt_value(
+        {
+            "diffs": {"a.py": '+ROOT = "/tmp/work"'},
+            "source_diffs": {"a.py": '+ROOT = "/tmp/work"'},
+        },
+        strip_roots=("/tmp/work",),
+    )
+    assert preserved == {
+        "diffs": {"a.py": '+ROOT = "/tmp/work"'},
+        "source_diffs": {"a.py": '+ROOT = "/tmp/work"'},
+    }
     _assert_kv_cache_static_prefixes()
 
 
@@ -564,19 +587,61 @@ def _assert_provider_reasoning_telemetry_only(tmp_path: Path) -> None:
 
 
 def test_assembler_strict_handoff_namespacing_and_flip_ban(tmp_path: Path) -> None:
-    ns_e, ns_r, ns_h, id_map = namespace_call_entries(
+    # Typed identifier DTOs & LocalHandleAllocator collision-freedom / stability across retries.
+    assert StoredId(id="INV-123456").prefix == "INV"
+    assert ProposalRef(handle="s2a-0001").as_handoff_ref() == "handoff:s2a-0001"
+    assert EvidenceRef.parse("code:src/a.py").render() == "code:src/a.py"
+    alloc = LocalHandleAllocator(run_tag="s2a")
+    ns_e, ns_r, ns_h, id_map = alloc.bind_item_handles(
+        "inv:INV-1",
         entries=[{"id": "e1", "kind": "clause"}],
         records=[{"key": "r1", "kind": "family", "fields": {"members": ["handoff:e1"]}}],
         history_rows=[
             {"subject": "INV-1", "disposition": "extended", "covers": [{"handoff": "e1"}]}
         ],
-        call_id="call-0001",
-        existing_entry_ids={"e1"},
     )
-    assert id_map["e1"] == "call-0001-e1"
-    assert ns_e[0]["id"] == "call-0001-e1"
-    assert ns_r[0]["fields"]["members"] == ["handoff:call-0001-e1"]
-    assert ns_h[0]["covers"][0]["handoff"] == "call-0001-e1"
+    assert id_map["e1"] == "s2a-0001"
+    assert ns_e[0]["id"] == "s2a-0001"
+    assert ns_r[0]["fields"]["members"] == ["handoff:s2a-0001"]
+    assert ns_h[0]["covers"][0]["handoff"] == "s2a-0001"
+    # Same logical key stays stable across retry; distinct scope gets fresh handle without collision.
+    assert alloc.allocate("inv:INV-1::entry::e1").handle == "s2a-0001"
+    assert alloc.allocate("inv:INV-2::entry::e1").handle == "s2a-0003"
+    # Two independent stored records using identical local key 'fam' BOTH survive.
+    rec_draft = HandoffDraft()
+    for fam_id in ("FAM-111111", "FAM-222222"):
+        _, bound_r, _, _ = alloc.bind_item_handles(
+            fam_id, [], [{"key": "fam", "id": fam_id, "kind": "family"}], []
+        )
+        rec_draft.upsert_record(bound_r[0])
+    assert [r["id"] for r in rec_draft.records] == ["FAM-111111", "FAM-222222"]
+    # Duplicate raw entry ID in same call is rejected; invalid StoredId is rejected.
+    with pytest.raises(ValueError, match="duplicate raw entry id"):
+        alloc.bind_item_handles("dup", [{"id": "e1"}, {"id": "e1"}], [], [])
+    with pytest.raises(ValueError, match="invalid StoredId"):
+        alloc.bind_item_handles("bad-id", [], [{"id": "not-a-valid-id", "kind": "family"}], [])
+    # Restored Stage 3 allocator continues counter from draft + persisted state without restarting.
+    resumed = LocalHandleAllocator.from_draft(rec_draft, run_tag="s2a", state=alloc.to_state())
+    next_h = resumed.allocate("r2:new").handle
+    assert next_h not in {"s2a-0001", "s2a-0002", "s2a-0003", "s2a-0004"}
+    assert next_h == "s2a-0005"
+
+    # Bounded <=24k Tier-1/Tier-2 candidate brief cap on large catalog.
+    big_cat = [
+        {
+            "id": f"INV-{i:06d}",
+            "title": f"Rule {i}",
+            "statement": ("Detail sentence for catalog item " * 12) + str(i),
+            "paths": ["src/touched.py"] if i == 0 else [f"other/mod_{i}.py"],
+        }
+        for i in range(250)
+    ]
+    briefs = build_invariant_candidate_briefs(
+        big_cat, touched_files=["src/touched.py"], flagged_ids=["INV-000000"]
+    )
+    assert briefs[0]["id"] == "INV-000000" and briefs[0]["tier"] == 1
+    assert briefs[-1].get("_truncated") is True and briefs[-1]["omitted_count"] > 0
+    assert len(json.dumps(briefs, separators=(",", ":")).encode()) <= MAX_CANDIDATE_BRIEF_CHARS
 
     draft = HandoffDraft()
     prov = ProvenanceLedger()
@@ -587,10 +652,11 @@ def test_assembler_strict_handoff_namespacing_and_flip_ban(tmp_path: Path) -> No
             entries=[
                 {"id": "e2", "kind": "clause", "invariant_id": "INV-1", "source_call_id": "x"}
             ],
-            history_rows=[{"subject": "INV-1", "disposition": "changed", "because": "updated"}],
+            history_rows=[{"subject": "INV-1", "disposition": "changed", "because": ["DEC-1"]}],
         ),
         CallOrigin("call-0002", "stage2a_invariants", "sha"),
     )
+    prov.snapshot_baseline_dispositions(draft.to_strict_dict())
     # Round 1: direct flip blocked.
     r1 = apply_repair_patch_guarded(
         draft,
@@ -600,39 +666,42 @@ def test_assembler_strict_handoff_namespacing_and_flip_ban(tmp_path: Path) -> No
     )
     assert not r1.applied
     assert r1.unauthorized_flips == [("INV-1", "changed", "no_impact")]
-    assert r1.requested_rejudgments[0]["subject"] == "INV-1"
 
-    # Round 2 + 3: remove-then-reupsert flip blocked against baseline_dispositions.
+    # Round 2 + 3: removal and remove-then-reupsert flip are BOTH blocked against baseline_dispositions.
     r2 = apply_repair_patch_guarded(
         draft,
         {"remove_history_subjects": ["INV-1"]},
         prov,
         CallOrigin("call-0004", "stage3_writer_repair", "sha3"),
     )
-    assert r2.applied
+    assert not r2.applied
+    assert r2.unauthorized_flips == [("INV-1", "changed", "<removed>")]
     r3 = apply_repair_patch_guarded(
         draft,
-        {"upsert_history": [{"subject": "INV-1", "disposition": "moved"}]},
+        {
+            "remove_history_subjects": ["INV-1"],
+            "upsert_history": [{"subject": "INV-1", "disposition": "moved"}],
+        },
         prov,
         CallOrigin("call-0005", "stage3_writer_repair", "sha4"),
     )
     assert not r3.applied
     assert r3.unauthorized_flips == [("INV-1", "changed", "moved")]
 
-    # Strict 3-key handoff output strips metadata and normalizes `because` -> list.
-    draft.upsert_history({"subject": "INV-1", "disposition": "changed", "because": "updated"})
+    # Strict 3-key handoff output strips metadata.
+    draft.upsert_history({"subject": "INV-1", "disposition": "changed", "because": ["DEC-1"]})
     handoff_path = tmp_path / "handoff.json"
     handoff = write_strict_handoff(
         handoff_path, draft, prov, {"call-0002", "call-0003", "call-0004", "call-0005"}
     )
     assert set(handoff) == {"entries", "records", "history"}
     assert "source_call_id" not in handoff["entries"][0]
-    assert handoff["history"][0]["because"] == ["updated"]
+    assert handoff["history"][0]["because"] == ["DEC-1"]
     _assert_provider_reasoning_telemetry_only(tmp_path)
 
 
-def test_alignments_keep_covers_kb_revision_and_family_routes(tmp_path: Path) -> None:
-    # sanitize_keep_row respects `scope` dict keys as supplied.
+def test_alignments_keep_covers_and_family_routes(tmp_path: Path) -> None:
+    # sanitize_keep_row respects `fields` keys as supplied.
     base = {
         "title": "T",
         "statement": "S",
@@ -642,8 +711,9 @@ def test_alignments_keep_covers_kb_revision_and_family_routes(tmp_path: Path) ->
     }
     sanitized = sanitize_keep_row(
         {
-            "invariant_id": "INV-1",
-            "scope": {"conditions": ["c2"]},
+            "id": "INV-1",
+            "kind": "invariant",
+            "fields": {"conditions": ["c2"]},
             "keep": ["conditions", "exclusions"],
         },
         base,
@@ -652,10 +722,7 @@ def test_alignments_keep_covers_kb_revision_and_family_routes(tmp_path: Path) ->
     assert "conditions" not in sanitized["keep"]
     assert "exclusions" in sanitized["keep"]
 
-    # sync_attached_invariant_covers + align_kb_revision_kept_rows + sync_family_member_routes
     memory_root = tmp_path / "memory"
-    code_root = tmp_path / "code"
-    (code_root / "src" / "newpkg").mkdir(parents=True)
     fam_dir = memory_root / "knowledge" / "families"
     fam_dir.mkdir(parents=True)
     (fam_dir / "FAM-001.json").write_text(
@@ -677,15 +744,16 @@ def test_alignments_keep_covers_kb_revision_and_family_routes(tmp_path: Path) ->
                 "id": "ent-1",
                 "kind": "clause",
                 "invariant_id": "INV-1",
-                "statement": "restated",
+                "keep": ["statement"],
                 "target": [{"path": "src/newpkg/a.py"}],
-            },
+            }
+        ],
+        records=[
             {
-                "id": "ent-new",
-                "kind": "clause",
-                "target": [{"path": "src/newpkg/b.py"}],
-                "admission": {"criteria": ["spans_locations", "guarded_by_test"]},
-            },
+                "id": "FAM-001",
+                "kind": "family",
+                "fields": {"members": ["handoff:ent-1"]},
+            }
         ],
         history=[
             {"subject": "INV-1", "disposition": "moved", "reason": "shifted"},
@@ -697,21 +765,10 @@ def test_alignments_keep_covers_kb_revision_and_family_routes(tmp_path: Path) ->
     assert len(sync_attached_invariant_covers(draft, prov)) == 1
     assert {"handoff": "ent-1"} in draft.history[0]["covers"]
 
-    assert align_kb_revision_kept_rows(draft, [], prov, stored_base_by_id={"INV-1": base}) == [
-        "INV-1"
-    ]
-    assert "statement" not in draft.entries[0]
-    assert "statement" in draft.entries[0]["keep"]
-
-    events = sync_family_member_routes(
-        draft, memory_root=memory_root, code_root=code_root, provenance=prov
-    )
-    assert any(ev["kind"] == "family_member_routes_sync" for ev in events)
+    events = sync_family_member_routes(draft, memory_root=memory_root, provenance=prov)
+    assert any(ev["kind"] == "sync_family_routes" for ev in events)
     assert draft.history[1]["examined"] == ["INV-1"]
     assert draft.history[1]["disposition"] == "rerouted"
-
-    assert sanitize_new_record_admission_criteria(draft, provenance=prov) == 1
-    assert draft.entries[1]["admission"]["criteria"] == ["prevents_costly_mistake"]
 
     draft.upsert_history({"subject": "INV-UNMOVED", "disposition": "moved", "reason": "shifted"})
     assert align_unreanchored_moved_rows(
@@ -724,18 +781,22 @@ def test_alignments_keep_covers_kb_revision_and_family_routes(tmp_path: Path) ->
     )
 
     dep = sanitize_dependent_record(
-        {"fields": {"stands_on_patch": {"keep_unchanged": True, "add": []}}},
+        {"fields": {"confirmed": {}, "stands_on_patch": {"keep_unchanged": True, "add": []}}},
         "DPD-1",
         "docs/a.md",
         leaf_id="261210-GCP-L3",
-        unresolvable_links=["INV-OLD"],
+        unresolvable_links=[{"kind": "record", "id": "INV-OLD"}],
     )
     assert dep["fields"]["confirmed"]["task"] == "261210-GCP-L3"
     assert {"kind": "record", "id": "INV-OLD"} in dep["fields"]["stands_on_patch"]["remove"]
 
     dropped = cleanup_superseded_same_file_hunks(
         draft,
-        {"problems": [{"message": "hunk:src/newpkg/a.py:1 already covered by ent-1"}]},
+        {
+            "validationProblems": [
+                {"target_id": "hunk:src/newpkg/a.py:1", "message": "already covered"}
+            ]
+        },
         {"ent-1"},
         prov,
     )
@@ -925,8 +986,6 @@ def _assert_bridge_and_card_edge_helpers(tmp_path: Path) -> Path:
     )()
     assert ar_bridge.leaf_document_ref(cast(Any, fake_contract)) == "task/03_leaf.json"
 
-    missing = apply_targeted_hunks("alpha line\nbeta line\n", [TargetedEditHunk("alpha linx", "z")])
-    assert not missing.ok and "not found verbatim" in (missing.error or "")
     lifted, moved = relocate_overview_r80_7_citations(
         "# Overview\n\n## Tail\n\n- Citation [1]\n\nTrailing prose breaking citations.\n"
     )
@@ -939,25 +998,6 @@ def _assert_bridge_and_card_edge_helpers(tmp_path: Path) -> Path:
     assert stage1_cards._load_sidecar_refs(mem, "onboarding/src/a.py.md", ["1"]) == {
         "1": {"locator": "fn"}
     }
-    bad_val = stage1_cards.validate_card_decision(
-        "# Card\n", {"action": "update", "targeted_hunks": [{"find": ""}]}
-    )
-    assert not bad_val.ok
-    assert not stage1_cards.validate_card_decision(
-        "# Card\n", {"action": "update", "targeted_hunks": ["not-a-dict"]}
-    ).ok
-    assert not stage1_cards.validate_card_decision(
-        "# Card\n", {"action": "update", "targeted_hunks": []}
-    ).ok
-    ok_hunk = stage1_cards.validate_card_decision(
-        "# Card\n\nBody.\n",
-        {
-            "action": "update",
-            "targeted_hunks": [{"find": "Body.", "replace": "| [1] | fn | a.py |"}],
-        },
-        wrap_headerless_on_retry=True,
-    )
-    assert ok_hunk.ok and ok_hunk.changed
     return mem
 
 
@@ -966,12 +1006,12 @@ def _assert_stage0_stage2_and_alignment_edge_helpers(
 ) -> None:
     (tmp_path / "code").mkdir()
     (tmp_path / "code" / "new.py").write_text("a = 1\n", encoding="utf-8")
-    outputs = iter(["tracked.py\n", "new.py\n", "+diff line\n"])
+    outputs = iter([b"tracked.py\n", b"new.py\n", b"+diff line\n"])
     monkeypatch.setattr(
-        stage0_prep.subprocess,
-        "run",
+        stage0_prep._d,
+        "git_run",
         lambda *_a, **_kw: type(
-            "_P", (), {"returncode": 0, "stderr": "", "stdout": next(outputs)}
+            "_P", (), {"returncode": 0, "stderr": b"", "stdout": next(outputs)}
         )(),
     )
     changed, diffs = stage0_prep.capture_file_diffs(tmp_path / "code", "abc123")
@@ -994,20 +1034,24 @@ def _assert_stage0_stage2_and_alignment_edge_helpers(
     )
     assert reloc == ["onboarding/overview.md"]
 
-    merged_invs = stage2_knowledge._collect_invariant_items(
-        {
-            "linkedItems": [
-                {"invariantId": "INV-1", "worklistItemKind": "touched_invariant", "anchors": []}
-            ],
-            "obligations": {
-                "worklistItems": [
-                    {"kind": "stale_invariant", "subject": "INV-2"},
-                    {"kind": "touched_invariant", "subject": "INV-1"},
-                ]
-            },
-        }
+    cfg = _make_cfg(tmp_path / "s2collect")
+    s0 = Stage0State("L3", "leaf.json", "abc", {}, {}, {}, [], {})
+    bundle_mix = {
+        "linkedItems": [
+            {"invariantId": "INV-1", "worklistItemKind": "touched_invariant", "anchors": []}
+        ],
+        "obligations": {
+            "worklistItems": [
+                {"kind": "stale_invariant", "subject": "INV-2"},
+                {"kind": "touched_invariant", "subject": "INV-1"},
+            ]
+        },
+    }
+    s2_in = Stage2Inputs(
+        cfg, s0, bundle_mix, cast(Any, object()), HandoffDraft(), ProvenanceLedger()
     )
-    assert len(merged_invs) == 2
+    raw_by_id, _ = stage2_knowledge._collect_invariant_rows(s2_in, Stage2Result())
+    assert set(raw_by_id) == {"INV-1", "INV-2"}
 
     dep = sanitize_dependent_record(
         {"fields": {}},
@@ -1015,7 +1059,7 @@ def _assert_stage0_stage2_and_alignment_edge_helpers(
         "docs/b.md",
         leaf_id="L3",
         unresolvable_links=[
-            {"target": {"kind": "record", "id": "INV-9"}},
+            {"kind": "record", "id": "INV-9"},
             {"kind": "anchor", "anchor": {"path": "a.py"}},
             {"kind": "file", "path": "docs/old.md"},
         ],
@@ -1063,23 +1107,25 @@ def test_in_process_ar_bridge_write_and_coherence_routes(
     bridge_cfg = _make_cfg(tmp_path / "br")
     monkeypatch.setattr(ar_bridge, "load_config", lambda _p: object())
     monkeypatch.setattr(ar_bridge, "load_contract", lambda _p: fake_contract)
-    monkeypatch.setattr(ar_bridge, "is_converted", lambda _p: True)
+    monkeypatch.setattr(ar_bridge._kwr, "is_converted", lambda _p: True)
     real_bridge = InProcessARBridge(bridge_cfg)
     handoff_file = bridge_cfg.out_dir / "h.json"
     handoff_file.write_text(
         json.dumps({"entries": [], "records": [], "history": []}), encoding="utf-8"
     )
     monkeypatch.setattr(
-        ar_bridge,
+        ar_bridge._kwr,
         "leaf_write_report",
         lambda *_a, **_kw: type(
             "_R", (), {"state": "written", "to_document": lambda self: {"state": "written"}}
         )(),
     )
     assert real_bridge.write_handoff(handoff_file, commit=True)["ok"] is True
-    monkeypatch.setattr(ar_bridge, "leaf_write_report", lambda *_a, **_kw: "bad invocation")
+    monkeypatch.setattr(ar_bridge._kwr, "leaf_write_report", lambda *_a, **_kw: "bad invocation")
     assert real_bridge.write_handoff(handoff_file, commit=False)["ok"] is False
-    monkeypatch.setattr(ar_bridge, "curator_coherence_tool", lambda _rt, _req: {"ok": True})
+    monkeypatch.setattr(
+        ar_bridge._cc_tool, "curator_coherence_tool", lambda _rt, _req: {"ok": True}
+    )
     assert (
         real_bridge.curator_coherence(
             {"action": "prepare", "contract_path": str(bridge_cfg.contract_path)}
@@ -1099,7 +1145,7 @@ def test_in_process_ar_bridge_write_and_coherence_routes(
         seen_scopes.append(scope.documents)
         return {"ok": True, "authoring": {"refused": []}}
 
-    monkeypatch.setattr(ar_bridge, "citation_fix_tool", _fake_cf)
+    monkeypatch.setattr(ar_bridge._mt, "citation_fix_tool", _fake_cf)
     cf_reply = real_bridge.citation_fix(documents=["onboarding/pkg/gate.py.md"], dry_run=True)
     assert cf_reply["ok"] is True and seen_scopes == [("pkg/gate.py.md",)]
 
@@ -1141,14 +1187,22 @@ def test_real_ar_bundle_parity_and_dry_run_citation_fix(tmp_path: Path) -> None:
     )
 
     # Stage 2A: real linkedItems + anchors[].entryId collector matches summary.
-    inv_items = stage2_knowledge._collect_invariant_items(bundle)
+    cfg_r = _make_cfg(tmp_path / "real_s2")
+    s0_r = Stage0State("L3", "leaf.json", code_base, bundle, {}, file_diffs, changed_files, {})
+    s2_in = Stage2Inputs(
+        cfg_r, s0_r, bundle, cast(Any, object()), HandoffDraft(), ProvenanceLedger()
+    )
+    s2_res = Stage2Result()
+    raw_invs, owned_invs = stage2_knowledge._collect_invariant_rows(s2_in, s2_res)
     expected_invs = summary["touchedInvariants"] + summary["staleInvariants"]
-    assert len(inv_items) == expected_invs == 1
-    assert inv_items[0]["invariantId"] == "INV-AAAAAA"
-    assert stage2_knowledge._required_cover_ids(inv_items[0]) == ["RLZ-A00001"]
+    assert len(raw_invs) == expected_invs == 1
+    assert "INV-AAAAAA" in raw_invs
+    assert owned_invs["INV-AAAAAA"] == frozenset({"RLZ-A00001"})
 
     # Stage 2B: real familyCatalog collector matches summary.
-    reached = stage2_relations._reached_families(bundle)
+    wl_r = list(bundle["obligations"]["worklistItems"])
+    fam_items = stage2_relations._collect_family_items(s2_in, s2_res, wl_r)
+    reached = {it["id"] for it in fam_items if it["id"].startswith("FAM-")}
     assert len(reached) == summary["reachedFamilies"] == 1
     assert "FAM-AAAAAA" in reached
 

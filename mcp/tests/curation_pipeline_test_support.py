@@ -117,6 +117,9 @@ class _StubBridge:
     coherence_replies: list[dict[str, Any]] = field(default_factory=list)
     stats: BridgeStats = field(default_factory=BridgeStats)
     calls: list[tuple[str, Any]] = field(default_factory=list)
+    transaction: Any = None
+    runtime: Any = None
+    untruncated_anchors_by_sidecar: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
 
     @property
     def contract(self) -> Any:
@@ -165,6 +168,10 @@ class _StubBridge:
     def curator_coherence(self, payload: dict[str, Any]) -> dict[str, Any]:
         self.calls.append(("curator_coherence", payload))
         return self.coherence_replies.pop(0)
+
+    def untruncated_judgment_anchors(self, sidecar_path: str) -> list[dict[str, Any]]:
+        self.calls.append(("untruncated_judgment_anchors", sidecar_path))
+        return list(self.untruncated_anchors_by_sidecar.get(sidecar_path.lstrip("/"), ()))
 
 
 def _make_cfg(tmp_path: Path) -> PipelineConfig:

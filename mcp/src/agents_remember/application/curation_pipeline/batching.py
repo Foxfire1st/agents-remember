@@ -22,9 +22,9 @@ from agents_remember.application.curation_pipeline.backends.protocol import Cura
 from agents_remember.application.curation_pipeline.backends.token_gate import count_tokens
 from agents_remember.models.curation_pipeline import LLMCallRequest, stage_response_schema
 
-from .card_editor import HeadingSection
 from .config import HarnessAbort, PipelineEventSink, StopReason, emit_pipeline_event
 from .prompts import sanitize_prompt_text
+from .stage1.renderer import HeadingSection
 
 #: Per-item output-token estimates governing the 45% output-budget rail.
 OUTPUT_TOKENS_INVARIANT: Final[int] = 1_200
@@ -163,10 +163,10 @@ def pack_batches[T](
 
 
 def needs_heading_range_batching(anchor_count: int, max_output_tokens: int) -> bool:
-    """True when one card's dirty/stale anchors exceed 45% of ``max_output_tokens``."""
-    return anchor_count * OUTPUT_TOKENS_CARD_ANCHOR > int(
-        max_output_tokens * OUTPUT_BUDGET_FRACTION
-    )
+    """True when one card's dirty/stale anchors exceed the computed chunk or output cap."""
+    return anchor_count > max_stale_refs_per_chunk(
+        max_output_tokens
+    ) or anchor_count * OUTPUT_TOKENS_CARD_ANCHOR > int(max_output_tokens * OUTPUT_BUDGET_FRACTION)
 
 
 def pack_heading_ranges(
@@ -805,18 +805,19 @@ def _resolve_batch_reply(
     active_cfg: BatchExecutionConfig,
     reasks_used: dict[str, int],
 ) -> list[tuple[dict[str, Any], dict[str, Any], CallRecord]]:
-    by_id = _index_reply_items(call.parsed_json)
+    by_id, dups = _index_reply_items(call.parsed_json)
     resolved: list[tuple[dict[str, Any], dict[str, Any], CallRecord]] = []
     for item in batch:
         item_id = str(item["id"])
-        answer = by_id.get(item_id)
+        answer = None if item_id in dups else by_id.get(item_id)
+        dup_err = f"batch reply contained duplicate entries for item id {item_id!r}"
         if reasks_used.get(item_id, 0) >= _MAX_ITEM_REASKS:
             final_validator = (
                 active_cfg.accept_reask_validator
                 if active_cfg.accept_reask_validator is not None
                 else active_cfg.validate_item
             )
-            err = _check_item(item, answer, final_validator)
+            err = dup_err if item_id in dups else _check_item(item, answer, final_validator)
             if err is not None or answer is None:
                 raise HarnessAbort(
                     StopReason.LLM_SCHEMA_INVALID,
@@ -824,7 +825,7 @@ def _resolve_batch_reply(
                 )
             resolved.append((item, answer, call))
             continue
-        err = _check_item(item, answer, active_cfg.validate_item)
+        err = dup_err if item_id in dups else _check_item(item, answer, active_cfg.validate_item)
         if err is None and answer is not None:
             resolved.append((item, answer, call))
             continue
@@ -886,15 +887,19 @@ def execute_batched_items(
     return resolved
 
 
-def _index_reply_items(parsed: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+def _index_reply_items(parsed: Mapping[str, Any]) -> tuple[dict[str, dict[str, Any]], set[str]]:
     raw = parsed.get("items")
     if not isinstance(raw, list):
-        return {}
+        return {}, set()
     indexed: dict[str, dict[str, Any]] = {}
+    dups: set[str] = set()
     for entry in raw:
-        if isinstance(entry, dict) and str(entry.get("id") or "").strip():
-            indexed.setdefault(str(entry["id"]).strip(), entry)
-    return indexed
+        if isinstance(entry, dict) and (eid := str(entry.get("id") or "").strip()):
+            if eid in indexed:
+                dups.add(eid)
+            else:
+                indexed[eid] = entry
+    return indexed, dups
 
 
 def _check_item(
@@ -938,13 +943,18 @@ def _reask_single_item(
                 overflow_kind=None,
             ) from abort
         raise
-    answer = _index_reply_items(call.parsed_json).get(item_id)
+    by_id, dups = _index_reply_items(call.parsed_json)
+    answer = None if item_id in dups else by_id.get(item_id)
     reask_validator = (
         config.accept_reask_validator
         if config.accept_reask_validator is not None
         else config.validate_item
     )
-    err = _check_item(item, answer, reask_validator)
+    err = (
+        f"re-ask reply contained duplicate entries for item id {item_id!r}"
+        if item_id in dups
+        else _check_item(item, answer, reask_validator)
+    )
     if err is not None or answer is None:
         raise HarnessAbort(
             StopReason.LLM_SCHEMA_INVALID,

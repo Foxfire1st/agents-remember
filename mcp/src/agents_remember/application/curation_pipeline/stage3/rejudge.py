@@ -1,487 +1,404 @@
-"""Stage 3 context types, route-index refresh, and fresh invariant rejudgment."""
+"""Stage 3 shared context, packed batch helper, scoped rejudgment, and withdrawal (0 regexes)."""
 
 from __future__ import annotations
 
-import json
-from collections.abc import Mapping
+import copy
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
-from ..alignments import sanitize_record_for_store
+from agents_remember.application.curation_pipeline.backends.token_gate import count_tokens
+
+from .. import batching as _b
+from .. import config as _cfg
+from .. import draft as _d
 from ..ar_bridge import InProcessARBridge
-from ..assembler import (
-    CallOrigin,
-    DispositionFlipRecord,
-    EmittedBatch,
-    HandoffDraft,
-    ProvenanceLedger,
-    register_emitted,
-)
-from ..batching import BatchModelClient, validate_quote_grounding
-from ..config import HarnessAbort, PipelineConfig, StopReason, merge_strip_roots
-from ..prompts import StagePromptContext, build_stage2a_knowledge_prompt
+from ..prompts import StagePromptContext, build_stage2a_knowledge_prompt, compact_json
 from ..stage0.prep import Stage0State
 from ..stage1.cards import Stage1Result
-from ..stage2.knowledge import (
-    VALID_INVARIANT_DISPOSITIONS,
-    Stage2Result,
-    normalize_invariant_effect,
-    normalize_unchanged_entry_keep,
-    quote_corpus,
-    raw_entries,
-    validate_invariant_reply,
-    validate_stage2a_entries,
-)
+from ..stage2 import closure as _cl
+from ..stage2 import knowledge as _s2k
+from ..stage2.dtos import LocalHandleAllocator, owned_handoff_handles_for_subject
+
+_MAX_REJUDGMENTS: Final[int] = 8
 
 
 @dataclass
 class Stage3Result:
-    handoff_path: Path
-    write_report: dict[str, Any] = field(default_factory=dict)
+    dry_run: _d.Row = field(default_factory=dict)
+    commit: _d.Row = field(default_factory=dict)
+    mqc: _d.Row = field(default_factory=dict)
+    coherence_prepare: _d.Row = field(default_factory=dict)
+    coherence_publish: _d.Row = field(default_factory=dict)
+    coherence_validate: _d.Row = field(default_factory=dict)
     writer_repair_rounds: int = 0
-    mqc: dict[str, Any] = field(default_factory=dict)
     mqc_repair_rounds: int = 0
-    coherence_prepare: dict[str, Any] = field(default_factory=dict)
-    coherence_publish: dict[str, Any] = field(default_factory=dict)
-    coherence_validate: dict[str, Any] = field(default_factory=dict)
     coherence_candidates: int = 0
     coherence_judgments: int = 0
+    allocator_state: _d.Row = field(default_factory=dict)
 
 
-@dataclass(frozen=True, slots=True)
-class _Stage3Context:
-    cfg: PipelineConfig
+@dataclass
+class Stage3Inputs:
+    cfg: _cfg.PipelineConfig
     stage0: Stage0State
     stage1: Stage1Result
-    stage2: Stage2Result
+    stage2: _s2k.Stage2Result
     bridge: InProcessARBridge
-    client: BatchModelClient
-    draft: HandoffDraft
-    provenance: ProvenanceLedger
-    result: Stage3Result
+    client: _b.BatchModelClient
+    draft: _d.HandoffDraft
+    provenance: _d.ProvenanceLedger
+    result: Stage3Result = field(default_factory=Stage3Result)
     prior_logged_call_ids: frozenset[str] = frozenset()
+    allocator: LocalHandleAllocator | None = None
+
+    def __post_init__(self) -> None:
+        if self.allocator is None:
+            self.allocator = LocalHandleAllocator.from_draft(self.draft, run_tag="s3")
+
+    @property
+    def handle_allocator(self) -> LocalHandleAllocator:
+        if self.allocator is None:
+            self.allocator = LocalHandleAllocator.from_draft(self.draft, run_tag="s3")
+        return self.allocator
 
     @property
     def strip_roots(self) -> tuple[str, ...]:
-        return merge_strip_roots(self.client, self.cfg)
+        return _cfg.merge_strip_roots(self.client, self.cfg)
 
     @property
     def logged_ids(self) -> set[str]:
-        return set(self.prior_logged_call_ids) | {
-            c.call_id for c in self.client.calls if getattr(c, "ok", True)
-        }
+        return set(self.prior_logged_call_ids) | {c.call_id for c in self.client.calls if c.ok}
 
 
-@dataclass(frozen=True, slots=True)
-class Stage3Inputs:
-    cfg: PipelineConfig
-    stage0: Stage0State
-    stage1: Stage1Result
-    stage2: Stage2Result
-    bridge: InProcessARBridge
-    client: BatchModelClient
-    draft: HandoffDraft
-    provenance: ProvenanceLedger
-
-
-def _refresh_route_index(ctx: _Stage3Context) -> None:
-    try:
-        reply = ctx.bridge.route_index_refresh()
-    except Exception as error:
-        raise HarnessAbort(
-            StopReason.SCHEMA_OR_REGISTRY_DRIFT,
-            f"route_index_refresh failed: {error}",
-        ) from error
-    if isinstance(reply, Mapping) and (
-        reply.get("ok") is False or str(reply.get("status") or "").lower() == "refused"
-    ):
-        raise HarnessAbort(
-            StopReason.SCHEMA_OR_REGISTRY_DRIFT,
-            f"route_index_refresh refused: {reply}",
-        )
-
-
-def _problem_dedup_key(item: Any) -> str:
-    if isinstance(item, Mapping):
-        return json.dumps(dict(item), sort_keys=True, ensure_ascii=False, default=str)
-    return f"raw:{item!r}"
-
-
-def _problem_matches_validation(prob: Mapping[str, Any], vp: Mapping[str, Any]) -> bool:
-    msg = str(prob.get("message") or "").strip()
-    if not msg or msg != str(vp.get("message") or "").strip():
-        return False
-    where = str(prob.get("where") or "").strip()
-    vp_where = str(vp.get("where") or "").strip()
-    if vp_where and where and vp_where != where:
-        return False
-    sec, idx = str(vp.get("where_section") or ""), vp.get("where_index")
-    if (
-        sec in {"entries", "records", "history"}
-        and isinstance(idx, int)
-        and where.startswith(f"{sec}[")
-        and not where.startswith(f"{sec}[{idx}]")
-    ):
-        return False
-    tid = str(vp.get("target_id") or "").strip()
-    return not (tid and "(" in where and ")" in where and tid not in where)
-
-
-def _violation_matches_validation(viol: Mapping[str, Any], vp: Mapping[str, Any]) -> bool:
-    msg = str(viol.get("message") or "").strip()
-    if not msg or msg != str(vp.get("message") or "").strip():
-        return False
-    return (
-        str(viol.get("rule") or viol.get("code") or "") == str(vp.get("code") or "")
-        and str(viol.get("path") or viol.get("target_id") or "") == str(vp.get("target_id") or "")
-        and str(viol.get("field") or viol.get("where_field") or "")
-        == str(vp.get("where_field") or "")
+def run_packed_batches(
+    client: _b.BatchModelClient,
+    items: list[_d.Row],
+    cfg: tuple[str, int, str, str],
+    run_batch: Callable[[list[_d.Row], str], None],
+    after_batch: Callable[[], None] | None = None,
+) -> None:
+    shell, out_tok, phase, pfx = cfg
+    overhead = (
+        count_tokens(str(getattr(client, "system_prompt", "") or "")) + count_tokens(shell) + 256
     )
+    cap = max(1, client.max_items_per_batch)
+    spec = _b.DualBoundSpec(
+        client.prompt_budget, overhead, client.default_max_tokens, out_tok, cap, phase
+    )
+    tel = getattr(client, "telemetry", None) or _b.BatchRunTelemetry()
+    batches = _b.pack_batches(items, render_item=compact_json, spec=spec)
+    for idx, batch in enumerate(batches, 1):
+        lbl = f"{pfx}{idx}_of_{len(batches)}"
+        _b.run_halving_batches(batch, run_batch, telemetry=tel, label_prefix=lbl)
+        if after_batch is not None:
+            after_batch()
+
+
+def _refresh_route_index(ctx: Stage3Inputs) -> _d.Row:
+    sr = _cfg.StopReason.SCHEMA_OR_REGISTRY_DRIFT
+    try:
+        rep = ctx.bridge.route_index_refresh(dry_run=False)
+    except Exception as exc:
+        _cfg.abort(sr, f"route_index_refresh raised {exc}")
+    if not isinstance(rep, Mapping) or not rep.get("ok"):
+        _cfg.abort(sr, f"route_index_refresh refused: {rep}")
+    return dict(rep)
+
+
+def _parse_legacy_where(raw: str) -> tuple[str, str, str]:
+    sec, idx, tgt = "", "", ""
+    if "[" in raw and "]" in raw:
+        head, _, tail = raw.partition("[")
+        num, _, rest = tail.partition("]")
+        if head in ("entries", "records", "history") and num.isdigit():
+            sec, idx = head, num
+            if "(" in rest and ")" in rest:
+                tgt = rest.partition("(")[2].partition(")")[0].strip()
+    return sec, idx, tgt
+
+
+def _prob_dedup_keys(it: Any) -> list[tuple[str, str, str, str]]:
+    if not isinstance(it, Mapping):
+        return [("", "", "", str(it).strip())]
+    s, msg = _d.sval, _d.sval(it, "message")
+    sec, idx, tgt = (
+        s(it, "where_section"),
+        "" if it.get("where_index") is None else str(it.get("where_index")),
+        s(it, "target_id"),
+    )
+    if not sec and (w := s(it, "where")):
+        p_sec, p_idx, p_tgt = _parse_legacy_where(w)
+        sec, idx, tgt = p_sec or w, idx or p_idx, tgt or p_tgt
+    keys = [(sec, idx, tgt, msg)]
+    code = s(it, "code") or s(it, "rule")
+    path_t = tgt or s(it, "path")
+    if code and path_t:
+        keys.append(("rule", code, path_t, msg))
+    return keys
 
 
 def _extract_reply_problems(reply: Mapping[str, Any]) -> list[Any]:
-    """Collect typed ``validationProblems`` alongside ``problems`` and ``violations``."""
-    collected: list[Any] = []
-    seen: set[str] = set()
-    typed_vps: list[dict[str, Any]] = []
-    for raw in reply.get("validationProblems") or ():
-        item: Any = (
-            {k: v for k, v in raw.items() if v is not None} if isinstance(raw, Mapping) else raw
-        )
-        key = _problem_dedup_key(item)
-        if key not in seen:
-            seen.add(key)
-            collected.append(item)
-            if isinstance(item, dict):
-                typed_vps.append(item)
-    _append_unmatched_problems(reply.get("problems") or (), typed_vps, seen, collected)
-    for raw in reply.get("violations") or ():
-        if isinstance(raw, Mapping) and any(
-            _violation_matches_validation(raw, vp) for vp in typed_vps
-        ):
+    out: list[Any] = []
+    seen: set[tuple[str, str, str, str]] = set()
+    for vp in _d.as_maps(reply.get("validationProblems")):
+        ks = _prob_dedup_keys(vp)
+        if not any(k in seen for k in ks):
+            seen.update(ks)
+            out.append(vp)
+    for it in (*(reply.get("problems") or ()), *(reply.get("violations") or ())):
+        if it is None:
             continue
-        key = _problem_dedup_key(raw)
-        if key not in seen:
-            seen.add(key)
-            collected.append(dict(raw) if isinstance(raw, Mapping) else raw)
-    return collected
+        ks = _prob_dedup_keys(it)
+        if not any(k in seen for k in ks):
+            seen.update(ks)
+            out.append(it)
+    return out
 
 
-def _append_unmatched_problems(
-    raw_problems: Any,
-    typed_vps: list[dict[str, Any]],
-    seen: set[str],
-    collected: list[Any],
-) -> None:
-    matched_vp_ids: set[int] = set()
-    for raw in raw_problems:
-        key = _problem_dedup_key(raw)
-        if key in seen:
-            continue
-        if isinstance(raw, Mapping):
-            matched = next(
-                (
-                    i
-                    for i, vp in enumerate(typed_vps)
-                    if i not in matched_vp_ids and _problem_matches_validation(raw, vp)
-                ),
-                None,
-            )
-            if matched is not None:
-                matched_vp_ids.add(matched)
-                seen.add(key)
-                if raw.get("where") and "where" not in typed_vps[matched]:
-                    typed_vps[matched]["where"] = raw["where"]
-                continue
-        seen.add(key)
-        collected.append(dict(raw) if isinstance(raw, Mapping) else raw)
-
-
-def _sync_aligned_moved_outcomes(ctx: _Stage3Context, aligned: list[str]) -> None:
-    by_subj = {
-        str(r.get("subject") or "").strip(): r
-        for r in ctx.draft.history
-        if str(r.get("subject") or "").strip()
-    }
+def _sync_aligned_moved_outcomes(ctx: Stage3Inputs, aligned: Sequence[str]) -> None:
+    outs = ctx.stage2.invariant_outcomes
     for subj in aligned:
-        reason = str(by_subj.get(subj, {}).get("reason") or "Aligned moved -> no_impact.")
-        ctx.stage2.invariant_outcomes[subj] = {"disposition": "no_impact", "reason": reason}
+        if subj in outs:
+            outs[subj] = {**outs[subj], "disposition": "no_impact"}
 
 
-_MAX_REJUDGMENTS_PER_ROUND = 8
-
-
-def _known_rejudgment_subjects(ctx: _Stage3Context) -> set[str]:
-    known: set[str] = {
-        s
-        for s in (
-            *ctx.stage2.invariant_outcomes,
-            *ctx.stage2.stored_base_by_id,
-            *(str(r.get("subject") or "").strip() for r in ctx.draft.history),
-        )
-        if s.startswith("INV-")
-    }
-    raw_cat = ctx.stage1.post_stage1_bundle.get("invariantCatalog")
-    if isinstance(raw_cat, Mapping):
-        known.update(str(k).strip() for k in raw_cat if str(k).strip().startswith("INV-"))
-    return known
-
-
-def _execute_rejudgments(
-    ctx: _Stage3Context, requests: list[dict[str, str]], round_num: int
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Run bounded fresh single-invariant Stage-2A rejudgment for known repair-requested subjects."""
-    rejudged_rows: list[dict[str, Any]] = []
-    rejudged_records: list[dict[str, Any]] = []
-    rejudged_entries: list[dict[str, Any]] = []
-    known = _known_rejudgment_subjects(ctx)
-    seen: set[str] = set()
-    prompt_ctx = StagePromptContext(
-        leaf_id=ctx.stage0.leaf_id,
-        task_doc_ref=ctx.stage0.task_doc_rel_str,
-        strip_roots=ctx.strip_roots,
-        verified_tests=ctx.stage0.verified_test_nodeids,
-    )
-    for req in requests:
-        if len(seen) >= _MAX_REJUDGMENTS_PER_ROUND:
-            break
-        subj = str(req.get("subject") or "").strip()
-        if not subj.startswith("INV-") or subj in seen or (known and subj not in known):
-            continue
-        seen.add(subj)
-        res = _rejudge_one_invariant(
-            ctx, subj, str(req.get("trigger") or "repair"), round_num, prompt_ctx
-        )
-        if res is not None:
-            row, recs, ents = res
-            rejudged_rows.append(row)
-            rejudged_records.extend(recs)
-            rejudged_entries.extend(ents)
-    return rejudged_rows, rejudged_records, rejudged_entries
-
-
-def _resolve_rejudgment_disposition(
-    ctx: _Stage3Context, inv_id: str, ans: Mapping[str, Any], base: Mapping[str, Any]
-) -> tuple[str, str]:
-    old_disp = ctx.provenance.baseline_dispositions.get(inv_id) or str(
-        ctx.stage2.invariant_outcomes.get(inv_id, {}).get("disposition") or ""
-    )
-    fallback = old_disp if old_disp in VALID_INVARIANT_DISPOSITIONS else "no_impact"
-    raw_disp = str(ans.get("disposition") or fallback).strip().lower()
-    new_disp = raw_disp if raw_disp in VALID_INVARIANT_DISPOSITIONS else fallback
-    if new_disp in ("changed", "extended"):
-        rec_corpus = quote_corpus(base, base)
-        if not (
-            validate_quote_grounding(
-                str(ans.get("diff_quote") or ""), ctx.stage0.file_diffs, is_diff=True
-            )
-            and validate_quote_grounding(
-                str(ans.get("record_quote") or ans.get("invariant_quote") or ""),
-                rec_corpus,
-                is_diff=False,
-            )
-        ):
-            new_disp = "moved" if old_disp == "moved" else "no_impact"
-    return old_disp, new_disp
-
-
-def _attached_handoff_covers(draft: HandoffDraft, inv_id: str) -> list[dict[str, Any]]:
-    covers: list[dict[str, Any]] = []
-    for entry in draft.entries:
-        eid = str(entry.get("id") or "").strip()
-        if eid and str(entry.get("invariant_id") or "").strip() == inv_id:
-            covers.append({"handoff": eid})
-    return covers
-
-
-def _rejudgment_cover_sources(
-    ctx: _Stage3Context, inv_id: str, row_covers: Any, *, allow_handoff: bool
-) -> list[dict[str, Any]]:
-    existing_row = next(
-        (h for h in ctx.draft.history if str(h.get("subject") or "").strip() == inv_id), None
-    )
-    existing_covers = existing_row.get("covers") if isinstance(existing_row, Mapping) else None
-    raw: list[Any] = []
-    if isinstance(existing_covers, list):
-        raw.extend(existing_covers)
-    if isinstance(row_covers, list):
-        raw.extend(row_covers)
-    if allow_handoff:
-        raw.extend(_attached_handoff_covers(ctx.draft, inv_id))
-    return [c for c in raw if isinstance(c, dict)]
-
-
-def _rejudgment_covers(
-    ctx: _Stage3Context, inv_id: str, row_covers: Any, *, allow_handoff: bool = True
-) -> list[dict[str, Any]]:
-    """Preserve existing, model-supplied, and attached handoff covers on rejudged rows."""
-    merged: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for cov in _rejudgment_cover_sources(ctx, inv_id, row_covers, allow_handoff=allow_handoff):
-        ref = str(cov.get("handoff") or "").strip()
-        if not allow_handoff and ref:
-            ctx.provenance.deterministic_alignments.append(
-                {"kind": "strip_dangling_handoff_cover", "subject": inv_id, "handoff": ref}
-            )
-            continue
-        key = json.dumps(cov, sort_keys=True, ensure_ascii=False)
-        if key not in seen:
-            seen.add(key)
-            merged.append(dict(cov))
-    return merged
-
-
-def _prepare_rejudgment_records(
-    ctx: _Stage3Context,
-    new_disp: str,
-    ans: Mapping[str, Any],
-    base: dict[str, Any],
-) -> list[dict[str, Any]]:
-    if new_disp != "changed":
-        return []
-    return [
-        sanitize_record_for_store(
-            rec, ctx.cfg.memory_root, fallback_base=base, default_kind="invariant"
-        )
-        for rec in (ans.get("records") or ())
-        if isinstance(rec, dict)
-    ]
-
-
-def _prepare_rejudgment_entries(
-    ctx: _Stage3Context,
-    inv_id: str,
-    new_disp: str,
-    ans: Mapping[str, Any],
-) -> list[dict[str, Any]] | None:
-    if new_disp not in ("changed", "extended"):
-        return []
-    entries = raw_entries(ans.get("entries"))
-    for entry in entries:
-        entry.setdefault("invariant_id", inv_id)
-    if new_disp == "extended":
-        entries = [normalize_unchanged_entry_keep(e, inv_id, ctx.provenance) for e in entries]
-    if err := validate_stage2a_entries(entries, inv_id):
-        ctx.provenance.deterministic_alignments.append(
-            {"kind": "rejudgment_entry_validation_failed", "subject": inv_id, "error": err}
-        )
-        return None
-    return entries
-
-
-def _extract_rejudgment_answer(parsed: Mapping[str, Any], inv_id: str) -> dict[str, Any] | None:
-    items = parsed.get("items")
-    return next(
-        (x for x in (items or ()) if isinstance(x, dict) and str(x.get("id") or "") == inv_id),
-        None,
-    )
-
-
-def _call_validated_rejudgment(
-    ctx: _Stage3Context,
-    item: dict[str, Any],
-    evidence: tuple[str, dict[str, str], list[str]],
-    round_num: int,
+def commit_draft_with_align(
+    ctx: Stage3Inputs,
+    draft: _d.HandoffDraft,
+    hp: Any,
     *,
-    prompt_ctx: StagePromptContext,
-) -> tuple[Any, dict[str, Any]] | None:
-    inv_id = str(item["id"])
-    prompt = build_stage2a_knowledge_prompt("invariants", [item], prompt_ctx)
-    call = ctx.client.call_json(
-        phase="stage3_fresh_rejudgment",
-        slice_label=f"{inv_id}_r{round_num}",
-        user_prompt=prompt,
-        use_shared_prefix=False,
+    refresh_routes: bool = False,
+    allow_moved_align: bool = True,
+) -> tuple[bool, list[Any]]:
+    for att in (1, 2):
+        _d.write_strict_handoff(hp, draft, ctx.provenance, ctx.logged_ids)
+        rep = ctx.bridge.write_handoff(hp, commit=True)
+        ctx.result.commit = rep
+        if rep.get("ok") and rep.get("state") == "written":
+            if refresh_routes:
+                _refresh_route_index(ctx)
+            return True, []
+        probs = _extract_reply_problems(rep)
+        if att == 2 or not allow_moved_align:
+            return False, probs
+        if not (al := _cl.align_unreanchored_moved_rows(draft, probs, ctx.provenance)):
+            return False, probs
+        _sync_aligned_moved_outcomes(ctx, al)
+    return False, []
+
+
+def build_scoped_rejudgment_diffs(
+    inv_id: str,
+    stage0: Stage0State,
+    bundle: Mapping[str, Any],
+    stored_base: Mapping[str, Any] | None = None,
+    *,
+    linked_paths: Sequence[str] = (),
+) -> dict[str, str]:
+    rel = {p.strip().lstrip("/") for p in linked_paths if p and p.strip()}
+    for li in _d.as_maps(bundle.get("linkedItems")):
+        if _d.sval(li, "invariantId") == inv_id:
+            rel.update(p for e in _d.as_maps(li.get("anchors")) if (p := _d.sval(e, "path")))
+            rel.update(p for h in _d.as_maps(li.get("hunks")) if (p := _d.sval(h, "path")))
+    for wl in _d.as_maps(_d.as_map(bundle.get("obligations")).get("worklistItems")):
+        if _d.sval(wl, "subject") == inv_id:
+            facts = _d.as_map(wl.get("facts"))
+            ents = _d.as_maps(facts.get("entries") or facts.get("covers"))
+            rel.update(p for e in ents if (p := _d.sval(e, "path")))
+    base = _d.as_map(stored_base)
+    for k in ("realizedIn", "proofs"):
+        for it in base.get(k) or ():
+            if isinstance(it, str) and "::" in it:
+                rel.add(it.partition("::")[0].strip())
+            elif isinstance(it, Mapping) and (p := _d.sval(it, "path")):
+                rel.add(p)
+    scoped = {p: stage0.file_diffs[p] for p in sorted(rel) if p in stage0.file_diffs}
+    return scoped or dict(stage0.file_diffs)
+
+
+def apply_non_destructive_withdrawal(
+    draft: _d.HandoffDraft, subject: str, withdrawn_entry_id: str, prov: _d.ProvenanceLedger
+) -> bool:
+    if not (tgt := withdrawn_entry_id.strip()):
+        return False
+    for row in draft.history:
+        if _d.sval(row, "subject") != subject:
+            continue
+        chg, upd = False, []
+        for cov in row.get("covers") or ():
+            if cov == tgt or (isinstance(cov, Mapping) and _d.sval(cov, "id") == tgt):
+                upd.append({"id": tgt, "remove": True})
+                chg = True
+            elif isinstance(cov, Mapping) and _d.sval(cov, "handoff") == tgt:
+                draft.remove_entry(tgt)
+                chg = True
+            else:
+                upd.append(cov)
+        if chg:
+            row["covers"] = upd
+            al = {"kind": "non_destructive_withdrawal", "subject": subject, "entry": tgt}
+            prov.deterministic_alignments.append(al)
+            return True
+    return False
+
+
+def _cover_key(cov: Any) -> tuple[str, str]:
+    if isinstance(cov, str):
+        return ("id", cov.strip())
+    if isinstance(cov, Mapping):
+        if cid := _d.sval(cov, "id"):
+            return ("id", cid)
+        if hid := _d.sval(cov, "handoff"):
+            return ("handoff", hid)
+    return ("", "")
+
+
+def _merge_preserving_sibling_covers(
+    existing_covers: Sequence[Any], incoming_covers: Sequence[Any]
+) -> list[Any]:
+    out = [copy.deepcopy(c) for c in incoming_covers]
+    seen = {k for c in out if (k := _cover_key(c))[1]}
+    for cov in existing_covers:
+        if (k := _cover_key(cov))[1] and k not in seen:
+            out.append(copy.deepcopy(cov))
+            seen.add(k)
+    return out
+
+
+def _call_rejudge_validated(
+    ctx: Stage3Inputs,
+    inv_id: str,
+    item: _d.Row,
+    ev: tuple[str, Mapping[str, str], frozenset[str]],
+    rn: int,
+) -> tuple[_d.Row, _b.CallRecord]:
+    corpus, diffs, owned = ev
+    s0 = ctx.stage0
+    pctx = StagePromptContext(
+        s0.leaf_id,
+        s0.task_doc_rel_str,
+        ctx.strip_roots,
+        s0.verified_test_nodeids,
+        (),
+        ctx.cfg.allow_developer_raise,
     )
-    ans = _extract_rejudgment_answer(call.parsed_json, inv_id)
-    if ans is None:
-        return None
-    err = validate_invariant_reply(ans, evidence, check_quotes=True)
-    if err is None:
-        return call, ans
-    ctx.client.telemetry.item_reasks += 1
-    reask_prompt = (
-        f"{prompt}\n\nPREVIOUS REPLY FOR {inv_id} FAILED VALIDATION: {err}\n"
-        "Fix every reported issue and return the corrected JSON item."
+    err: str | None = None
+    for att in (1, 2):
+        pr = build_stage2a_knowledge_prompt("invariants", [item], pctx)
+        if err:
+            pr += f"\nPREVIOUS ERRORS:\n{err}\n"
+        ph = "stage3_rejudgment" if att == 1 else "stage3_rejudgment_reask"
+        call = ctx.client.call_json(
+            phase=ph, slice_label=f"r{rn}_{inv_id}_a{att}", user_prompt=pr, use_shared_prefix=False
+        )
+        raw = _d.as_maps(_d.as_map(call.parsed_json).get("items"))
+        matched = next((x for x in raw if _d.sval(x, "id") == inv_id), None)
+        if matched is None:
+            got = [_d.sval(x, "id") for x in raw]
+            err = f"[id_mismatch] expected item id {inv_id!r}, got {got}"
+            continue
+        ex_ho = owned_handoff_handles_for_subject(inv_id, ctx.draft.entries)
+        err = _s2k.validate_invariant_reply(
+            matched,
+            (corpus, diffs, []),
+            check_quotes=True,
+            owned_entry_ids=owned,
+            existing_handoff_handles=ex_ho,
+        )
+        if err is None:
+            return matched, call
+    _cfg.abort(_cfg.StopReason.REPAIR_EXHAUSTED, f"rejudgment {inv_id} failed after re-ask: {err}")
+
+
+def _merge_rejudge_covers(
+    ex: Mapping[str, Any], hrow: _d.Row, disp: str, wids: Sequence[str]
+) -> None:
+    if not (ex_cov := ex.get("covers")):
+        return
+    keep_ex = (
+        ex_cov
+        if disp not in ("moved", "no_impact") or wids
+        else [c for c in ex_cov if not (isinstance(c, Mapping) and "handoff" in c)]
     )
-    call2 = ctx.client.call_json(
-        phase="stage3_fresh_rejudgment_reask",
-        slice_label=f"{inv_id}_r{round_num}_reask",
-        user_prompt=reask_prompt,
-        use_shared_prefix=False,
-    )
-    ans2 = _extract_rejudgment_answer(call2.parsed_json, inv_id)
-    if ans2 is not None and validate_invariant_reply(ans2, evidence, check_quotes=False) is None:
-        return call2, ans2
-    return (call2, ans2) if ans2 is not None else (call, ans)
+    hrow["covers"] = _merge_preserving_sibling_covers(keep_ex, hrow.get("covers") or ())
 
 
 def _rejudge_one_invariant(
-    ctx: _Stage3Context,
-    inv_id: str,
-    trigger: str,
-    round_num: int,
-    prompt_ctx: StagePromptContext,
-) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]] | None:
-    base = ctx.stage2.stored_base_by_id.get(inv_id) or {"id": inv_id}
-    item = {"id": inv_id, "record": base, "trigger": trigger, "diffs": dict(ctx.stage0.file_diffs)}
-    evidence = (quote_corpus(base, base), dict(ctx.stage0.file_diffs), [])
-    got = _call_validated_rejudgment(ctx, item, evidence, round_num, prompt_ctx=prompt_ctx)
-    if got is None:
-        return None
-    call, ans = got
-    old_disp, new_disp = _resolve_rejudgment_disposition(ctx, inv_id, ans, base)
-    entries = _prepare_rejudgment_entries(ctx, inv_id, new_disp, ans)
-    if entries is None:
-        return None
-    raw_h = ans.get("history_row")
-    row: dict[str, Any] = {
-        **(dict(raw_h) if isinstance(raw_h, dict) else {}),
-        "subject": inv_id,
-        "disposition": new_disp,
-    }
-    if new_disp == "changed" and not row.get("effect") and ans.get("effect"):
-        row["effect"] = str(ans["effect"]).strip()
-    row.setdefault("reason", str(ans.get("reasoning") or f"Fresh rejudgment: {new_disp}."))
-    if new_disp in ("changed", "extended", "moved"):
-        carried = _rejudgment_covers(
-            ctx, inv_id, row.get("covers"), allow_handoff=new_disp in ("changed", "extended")
-        )
-        if carried:
-            row["covers"] = carried
-        else:
-            row.pop("covers", None)
-    elif new_disp == "no_impact":
-        row.pop("covers", None)
-    normalize_invariant_effect(row, new_disp)
-    recs = _prepare_rejudgment_records(ctx, new_disp, ans, base)
-    ns_entries, norm_recs, norm_hist, _ = register_emitted(
-        ctx.draft,
-        ctx.provenance,
-        EmittedBatch(
-            entries=entries,
-            records=recs,
-            history_rows=[row],
-            allow_disposition_change=True,
-        ),
-        CallOrigin(
-            call.call_id, "stage3_fresh_rejudgment", call.prompt_sha256, call.reasoning_text
-        ),
+    ctx: Stage3Inputs, inv_id: str, req_info: tuple[str, str], rn: int
+) -> tuple[list[_d.Row], list[_d.Row], list[_d.Row], _d.CallOrigin]:
+    trigger, reason = req_info
+    s0, prov = ctx.stage0, ctx.provenance
+    base = ctx.stage2.stored_base_by_id.get(inv_id) or {}
+    diffs = build_scoped_rejudgment_diffs(
+        inv_id,
+        s0,
+        ctx.stage1.post_stage1_bundle or s0.bundle,
+        base,
+        linked_paths=ctx.stage2.linked_paths_by_inv.get(inv_id, ()),
     )
-    if old_disp and old_disp != new_disp:
-        ctx.provenance.record_flip(
-            DispositionFlipRecord(
-                "stage3_fresh_rejudgment",
-                inv_id,
-                old_disp,
-                new_disp,
-                trigger,
-                call.call_id,
-                call.prompt_sha256,
-            )
+    ex = next((copy.deepcopy(h) for h in ctx.draft.history if _d.sval(h, "subject") == inv_id), {})
+    out_d = (ctx.stage2.invariant_outcomes.get(inv_id) or {}).get("disposition")
+    before = str(prov.baseline_dispositions.get(inv_id) or ex.get("disposition") or out_d or "")
+    owned = frozenset(
+        str(c["id"] if isinstance(c, Mapping) else c).strip()
+        for c in (ex.get("covers") or ())
+        if (isinstance(c, Mapping) and c.get("id")) or isinstance(c, str)
+    )
+    item: _d.Row = {"id": inv_id, "kind": "rejudgment", "trigger": trigger, "base": base}
+    item["existing_history_row"], item["diffs"] = ex, diffs
+    if reason:
+        item["repair_reason"] = reason
+    corpus = _s2k.quote_corpus(None, base)
+    ans, call = _call_rejudge_validated(ctx, inv_id, item, (corpus, diffs, owned), rn)
+    prep = _s2k.InvariantPrepContext(before or "moved", diffs, corpus, bool(owned), prov)
+    disp, ents, raw_r, hrow, _ = _s2k.prepare_invariant_payload(inv_id, ans, prep)
+    recs = [
+        _cl.sanitize_record_for_store(
+            r, ctx.cfg.memory_root, fallback_base=base, default_kind="invariant"
         )
-    ctx.provenance.baseline_dispositions[inv_id] = new_disp
-    final_row = norm_hist[0]
-    ctx.stage2.invariant_outcomes[inv_id] = {"disposition": new_disp, "reason": final_row["reason"]}
-    return final_row, norm_recs, ns_entries
+        for r in raw_r
+    ]
+    wids = [
+        w.strip() for w in (ans.get("withdraw_entry_ids") or ()) if isinstance(w, str) and w.strip()
+    ]
+    _merge_rejudge_covers(ex, hrow, disp, wids)
+    nh = [_cl.normalize_history_row_for_handoff(hrow)]
+    be, br, bh, _ = ctx.handle_allocator.bind_item_handles(
+        f"rejudge:r{rn}:{inv_id}", ents, recs, nh
+    )
+    orig = _d.CallOrigin(call.call_id, call.phase, call.prompt_sha256, call.reasoning_text)
+    em_e, em_r, em_h = _d.register_emitted(ctx.draft, prov, _d.EmittedBatch(be, br, bh, True), orig)
+    for wid in wids:
+        apply_non_destructive_withdrawal(ctx.draft, inv_id, wid, prov)
+    if before and disp != before:
+        rec = _d.DispositionFlipRecord(
+            call.phase, inv_id, before, disp, trigger, call.call_id, call.prompt_sha256
+        )
+        prov.record_flip(rec)
+    prov.baseline_dispositions[inv_id] = disp
+    ctx.stage2.invariant_outcomes[inv_id] = {"disposition": disp, "call_id": call.call_id}
+    return em_h, em_r, em_e, orig
+
+
+def _execute_rejudgments(
+    ctx: Stage3Inputs, requests: Sequence[Mapping[str, Any]], rn: int
+) -> tuple[list[_d.Row], list[_d.Row], list[_d.Row]]:
+    h_invs = {s for h in ctx.draft.history if (s := _d.sval(h, "subject")).startswith("INV-")}
+    known = set(ctx.stage2.invariant_outcomes) | set(ctx.stage2.stored_base_by_id) | h_invs
+    ordered: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    for req in requests:
+        subj = _d.sval(req, "subject")
+        if not subj.startswith("INV-") or subj in seen or (known and subj not in known):
+            continue
+        seen.add(subj)
+        ordered.append((subj, _d.sval(req, "trigger", "stage3_rejudgment"), _d.sval(req, "reason")))
+    rows, recs, ents = list[_d.Row](), list[_d.Row](), list[_d.Row]()
+    for start in range(0, len(ordered), _MAX_REJUDGMENTS):
+        for subj, trig, reason in ordered[start : start + _MAX_REJUDGMENTS]:
+            rh, rr, re_, _ = _rejudge_one_invariant(ctx, subj, (trig, reason), rn)
+            rows.extend(rh)
+            recs.extend(rr)
+            ents.extend(re_)
+    return rows, recs, ents

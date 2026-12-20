@@ -134,15 +134,29 @@ def _compose_failure_notice(
     recipient_receipt: dict[str, Any],
 ) -> tuple[str, str]:
     f = _extract_failure_notice_fields(receipt, intent)
-    guidance = (
-        "No candidate produced — stop waiting."
-        if f["role"] == "reviewer"
-        else (
-            "Recovery options: run role_start(role='curator', step_up='<reason>') to step up, "
-            f"or replace with replacesAgentId={f['agent_id']}. "
+    unstructured = (
+        f["stop_reason"] == "unstructured_review_directives"
+        or f["internal_reason"] == "unstructured_review_directives"
+    )
+    if f["role"] == "reviewer":
+        guidance = (
+            "No candidate produced — remaining findings lack typed RepairDirectives; "
+            "record typed RepairDirectives on each remaining finding or coordinate a "
+            "hosted Curator step_up via Manager."
+            if unstructured
+            else "No candidate produced — stop waiting."
+        )
+    else:
+        directive_opt = (
+            "have Reviewer record typed RepairDirectives on remaining findings, or "
+            if unstructured
+            else ""
+        )
+        guidance = (
+            f"Recovery options: {directive_opt}run role_start(role='curator', step_up='<reason>') "
+            f"to step up, or replace with replacesAgentId={f['agent_id']}. "
             "No automatic review or step_up was triggered."
         )
-    )
     full_body = (
         f"Guided-pipeline Curator failed on {f['leaf_id']} (round {f['repair_round']}):\n"
         f"- Curator agentId: {f['agent_id']}\n"

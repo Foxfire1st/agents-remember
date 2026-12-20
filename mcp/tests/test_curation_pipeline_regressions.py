@@ -7,22 +7,20 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from agents_remember.application.curation_pipeline import (
-    ar_bridge,
-    orchestrator,
+from agents_remember.application.curation_pipeline import draft as draft_mod
+from agents_remember.application.curation_pipeline import orchestrator
+from agents_remember.application.curation_pipeline.ar_bridge import InProcessARBridge
+from agents_remember.application.curation_pipeline.batching import (
+    BatchExecutionConfig,
+    BatchModelClient,
+    CallRecord,
+    execute_batched_items,
+    validate_quote_grounding,
 )
-from agents_remember.application.curation_pipeline.alignments import (
+from agents_remember.application.curation_pipeline.config import HarnessAbort, StopReason
+from agents_remember.application.curation_pipeline.draft import (
     HANDOFF_RECORD_KEYS,
     HANDOFF_ROW_KEYS,
-    normalize_history_row_for_handoff,
-    normalize_record_for_handoff,
-    sanitize_dependent_record,
-    strip_writer_owned_fields,
-)
-from agents_remember.application.curation_pipeline.ar_bridge import (
-    InProcessARBridge,
-)
-from agents_remember.application.curation_pipeline.assembler import (
     CallOrigin,
     EmittedBatch,
     HandoffDraft,
@@ -31,47 +29,33 @@ from agents_remember.application.curation_pipeline.assembler import (
     detect_unauthorized_disposition_flips,
     register_emitted,
 )
-from agents_remember.application.curation_pipeline.batching import (
-    BatchExecutionConfig,
-    BatchModelClient,
-    CallRecord,
-    execute_batched_items,
-    validate_quote_grounding,
-)
-from agents_remember.application.curation_pipeline.config import (
-    HarnessAbort,
-    StopReason,
-)
 from agents_remember.application.curation_pipeline.prompts import (
+    STANDS_ON_LINK_SHAPES_NOTE,
     StagePromptContext,
     build_stage2a_knowledge_prompt,
     build_stage2b_prompt,
 )
 from agents_remember.application.curation_pipeline.stage0 import prep as stage0_prep
-from agents_remember.application.curation_pipeline.stage1.cards import (
-    Stage1Result,
-)
+from agents_remember.application.curation_pipeline.stage1.cards import Stage1Result
+from agents_remember.application.curation_pipeline.stage2 import dtos as stage2_dtos
 from agents_remember.application.curation_pipeline.stage2 import knowledge as stage2_knowledge
 from agents_remember.application.curation_pipeline.stage2 import relations as stage2_relations
+from agents_remember.application.curation_pipeline.stage2.closure import (
+    normalize_history_row_for_handoff,
+    normalize_record_for_handoff,
+    sanitize_dependent_record,
+    strip_writer_owned_fields,
+)
 from agents_remember.application.curation_pipeline.stage2.knowledge import (
+    Stage2Inputs,
     Stage2Result,
+    exec_stage2_batch,
     normalize_invariant_effect,
 )
-from agents_remember.application.curation_pipeline.stage2.relations import Stage2BInputs
 from agents_remember.application.curation_pipeline.stage3 import coherence as stage3_coherence
-from agents_remember.application.curation_pipeline.stage3 import publish as stage3_publish
-from agents_remember.application.curation_pipeline.stage3.mqc import (
-    _commit_added_covers,
-    _run_prewrite_alignments,
-)
-from agents_remember.application.curation_pipeline.stage3.publish import (
-    Stage3Inputs,
-    run_stage3,
-)
-from agents_remember.application.curation_pipeline.stage3.rejudge import (
-    Stage3Result,
-    _Stage3Context,
-)
+from agents_remember.application.curation_pipeline.stage3 import mqc as stage3_mqc
+from agents_remember.application.curation_pipeline.stage3.publish import Stage3Inputs, run_stage3
+from agents_remember.application.curation_pipeline.stage3.rejudge import Stage3Result
 from agents_remember.application.knowledge_writer import handoff as ar_handoff
 from curation_pipeline_test_support import (
     _make_cfg,
@@ -81,19 +65,25 @@ from curation_pipeline_test_support import (
 )
 
 
+def _ok_call(call_id: str) -> Any:
+    return type(
+        "_C", (), {"call_id": call_id, "ok": True, "to_document": lambda self: {"callId": call_id}}
+    )()
+
+
 def test_core_pipeline_invariants_and_strict_contracts(tmp_path: Path) -> None:
-    # strip_writer_owned_fields strips canonical WRITER_OWNED_FIELDS from fields & top-level.
-    stripped = strip_writer_owned_fields(
-        {
-            "kind": "invariant",
-            "id": "INV-1",
-            "schema": "x",
-            "origin": {},
-            "revision": 3,
-            "writer": "w",
-            "fields": {"id": "bad", "revision": 9, "writer": "bad", "statement": "kept"},
-        }
-    )
+    # strip_writer_owned_fields strips canonical WRITER_OWNED_FIELDS from fields;
+    # normalize_record_for_handoff restricts top-level keys to HANDOFF_RECORD_KEYS.
+    raw = {
+        "kind": "invariant",
+        "id": "INV-1",
+        "schema": "x",
+        "origin": {},
+        "revision": 3,
+        "writer": "w",
+        "fields": {"id": "bad", "revision": 9, "writer": "bad", "statement": "kept"},
+    }
+    stripped = normalize_record_for_handoff(strip_writer_owned_fields(raw))
     assert stripped["id"] == "INV-1" and "revision" not in stripped and "origin" not in stripped
     assert stripped["fields"] == {"statement": "kept"}
 
@@ -107,7 +97,7 @@ def test_core_pipeline_invariants_and_strict_contracts(tmp_path: Path) -> None:
 
     # HandoffDraft.upsert_history blocks silent disposition flips.
     draft = HandoffDraft(history=[{"subject": "INV-1", "disposition": "moved"}])
-    with pytest.raises(HarnessAbort):
+    with pytest.raises(ValueError, match="unauthorized flip"):
         draft.upsert_history({"subject": "INV-1", "disposition": "changed"})
 
     # Quote grounding rejects diff headers and non-contiguous fragmented lines.
@@ -168,11 +158,8 @@ def test_core_pipeline_invariants_and_strict_contracts(tmp_path: Path) -> None:
     assert res[0][1]["id"] == "A" and backend.requests[0].shared_prefix == ""
 
 
-def test_batching_stage2_and_stage3_validation_invariants(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_batching_stage2_and_stage3_validation_invariants(tmp_path: Path) -> None:
     """Verify quote checking, rejudgment commit, subject locking, and effect re-ask invariants."""
-    # Quote grounding: per-file, consecutive lines, token floor, preserve code '--- '/'index '.
     per_file = {
         "a.py": "diff --git a/a.py b/a.py\nindex 1234567..89abcdef 100644\n--- a/a.py\n+++ b/a.py\n"
         "@@ -1,3 +1,3 @@\n+import os\n+--- section header\n+index = compute_val()\n",
@@ -198,11 +185,23 @@ def test_batching_stage2_and_stage3_validation_invariants(
                     {
                         "id": "INV-2",
                         "disposition": "changed",
-                        "effect": "strengthen",
                         "diff_quote": "return val >= 2",
                         "record_quote": 'Must hold "strict"\nbound',
                         "reasoning": "Tightened bound",
-                        "records": [{"key": "inv-2", "kind": "invariant", "id": "INV-2"}],
+                        "records": [
+                            {
+                                "key": "inv-2",
+                                "kind": "invariant",
+                                "id": "INV-2",
+                                "fields": {"statement": "Must hold strict bound >= 2."},
+                            }
+                        ],
+                        "history_row": {
+                            "subject": "INV-2",
+                            "disposition": "changed",
+                            "effect": "strengthen",
+                            "reason": "Tightened bound",
+                        },
                     }
                 ]
             },
@@ -220,7 +219,7 @@ def test_batching_stage2_and_stage3_validation_invariants(
         memory_root=cfg.memory_root,
         code_root=cfg.code_root,
         write_replies=[
-            {"ok": True, "state": "dry_run"},
+            {"ok": True, "state": "planned"},
             {"ok": True, "state": "written"},
             {"ok": True, "state": "written"},
         ],
@@ -249,11 +248,7 @@ def test_batching_stage2_and_stage3_validation_invariants(
         ),
         CallOrigin("call-0000", "stage2a_invariants", "sha"),
     )
-    client.calls.append(
-        type(
-            "_C", (), {"call_id": "call-0000", "to_document": lambda self: {"callId": "call-0000"}}
-        )()
-    )
+    client.calls.append(_ok_call("call-0000"))
     run_stage3(
         Stage3Inputs(
             cfg,
@@ -280,7 +275,7 @@ def test_batching_stage2_and_stage3_validation_invariants(
         for h in inc_commit["history"]
     )
 
-    # Within-pass same-subject strongest-verdict merge + union covers/quotes; cross-round aborts.
+    # Within-pass same-subject strongest-verdict merge + union covers/quotes; cross-round raises.
     m_draft = HandoffDraft()
     m_draft.upsert_history(
         {
@@ -306,7 +301,7 @@ def test_batching_stage2_and_stage3_validation_invariants(
     assert m_draft.history[0]["disposition"] == "changed"
     assert m_draft.history[0]["covers"] == [{"id": "RLZ-A"}, {"id": "RLZ-B"}]
     assert m_draft.history[0]["quotes"] == ["q1", "q2"]
-    with pytest.raises(HarnessAbort):
+    with pytest.raises(ValueError, match="unauthorized flip"):
         m_draft.upsert_history({"subject": "INV-3", "disposition": "moved"})
 
     # Family validator refuses blank subject, mismatched row disposition, and foreign subject.
@@ -323,39 +318,39 @@ def test_batching_stage2_and_stage3_validation_invariants(
         },
     )
 
-    # ar_bridge: passed gate or empty repairFindings yields [] open items.
+    # MQC: passed gate or empty repairFindings yields [] open items.
     passed_mqc = {
         "knowledgeGate": {"state": "pass", "openItemCount": 0},
         "knowledgeWorklist": {
             "items": [{"id": "w1", "kind": "touched_invariant", "subject": "INV-1"}]
         },
     }
-    assert ar_bridge.extract_open_worklist_items(passed_mqc) == []
+    assert stage3_mqc.extract_open_worklist_items(passed_mqc) == []
     empty_repair_mqc = {
         "repairFindings": [],
         "knowledgeWorklist": {
             "items": [{"id": "w1", "kind": "touched_invariant", "subject": "INV-1"}]
         },
     }
-    assert ar_bridge.extract_open_worklist_items(empty_repair_mqc) == []
+    assert stage3_mqc.extract_open_worklist_items(empty_repair_mqc) == []
 
     # Unified deferred/skip predicate and re-ask on missing changed effect.
-    by_id = {
-        "DPD-ED": {"recordId": "DPD-ED", "deferred": True, "blockingChangedDocument": False},
-        "DPD-BLK": {"recordId": "DPD-BLK", "deferred": True, "blockingChangedDocument": True},
-    }
     assert stage2_relations._validate_dependent_reply(
-        by_id,
-        {"id": "DPD-ED", "document_edited": True},
+        {"id": "DPD-ED", "deferred": True, "document_edited": True},
         {"action": "skip_deferred_unedited"},
     )
     assert stage2_relations._validate_dependent_reply(
-        by_id,
-        {"id": "DPD-BLK", "document_edited": False},
+        {"id": "DPD-BLK", "deferred": True, "document_edited": False},
         {"action": "confirm"},
     )
-    assert stage2_knowledge._validate_invariant_reply(
-        {"disposition": "changed", "diff_quote": "return x >= 1", "record_quote": "positive input"},
+    assert stage2_knowledge.validate_invariant_reply(
+        {
+            "id": "INV-1",
+            "disposition": "changed",
+            "diff_quote": "return x >= 1",
+            "record_quote": "positive input",
+            "history_row": {"subject": "INV-1", "disposition": "changed", "reason": "x"},
+        },
         ("Requires positive input", {"a.py": "+return x >= 1\n"}, []),
         check_quotes=True,
     )
@@ -365,7 +360,7 @@ def test_batching_stage2_and_stage3_validation_invariants(
 
 
 def test_handoff_record_row_key_and_target_list_guards() -> None:
-    """Verify 1-based _select_affected, key equality, noise-only strip & guards, and prompt shapes."""
+    """Verify 1-based _select_affected, key equality, strict key filtering, and prompt shapes."""
     draft = HandoffDraft(
         entries=[{"id": "e1"}, {"id": "e2", "invariant_id": "INV-X"}],
         records=[{"key": "r1", "id": "R-1"}, {"key": "r2", "id": "R-2"}],
@@ -374,22 +369,26 @@ def test_handoff_record_row_key_and_target_list_guards() -> None:
             {"subject": "FAM-1", "disposition": "no_impact"},
         ],
     )
-    affected = stage3_publish._select_affected(
+    affected = stage3_mqc._select_affected(
         draft,
         [
             {"where": "entries[2] (INV-X)", "message": "bad scope"},
             {"where": "records[2].keep", "message": "unsupported keep"},
             {"where": "history[1]", "message": "extra key"},
-            {"where": "other", "message": "mentions FAM-1"},
+            {"where": "other", "message": "mentions FAM-1 only in prose"},
         ],
     )
     assert [e["id"] for e in affected["entries"]] == ["e2"]
     assert [r["key"] for r in affected["records"]] == ["r2"]
-    assert [h["subject"] for h in affected["history"]] == ["INV-1", "FAM-1"]
+    assert [h["subject"] for h in affected["history"]] == ["INV-1"]
+    affected_typed = stage3_mqc._select_affected(
+        draft,
+        [{"where": "other", "target_id": "FAM-1", "message": "typed target"}],
+    )
+    assert [h["subject"] for h in affected_typed["history"]] == ["FAM-1"]
 
     assert HANDOFF_RECORD_KEYS == ar_handoff._RECORD_KEYS
     assert HANDOFF_ROW_KEYS == ar_handoff._ROW_KEYS
-    prov = ProvenanceLedger()
     dec = normalize_record_for_handoff(
         {
             "kind": "decision",
@@ -397,61 +396,44 @@ def test_handoff_record_row_key_and_target_list_guards() -> None:
             "keep": ["title"],
             "disposition": "changed",
             "notes": "n",
-        },
-        prov,
+        }
     )
     assert dec["key"] == "DEC-1"
-    assert "keep" not in dec and "notes" not in dec
-    assert dec["disposition"] == "changed"
-    assert any(
-        a["kind"] == "strip_unsupported_record_keep" and a["stripped_value"] == ["title"]
-        for a in prov.deterministic_alignments
-    )
+    assert set(dec) <= HANDOFF_RECORD_KEYS
+    assert "keep" not in dec and "notes" not in dec and "disposition" not in dec
 
     hrow = normalize_history_row_for_handoff(
         {
             "subject": "INV-1",
             "disposition": "changed",
-            "reasoning": "tightened check",
-            "effects": "strengthen",
+            "reason": "tightened check",
             "id": "bad-id",
             "kind": "invariant",
             "keep": ["title"],
             "invariant_id": "INV-1",
-        },
-        prov,
+        }
     )
     assert hrow["reason"] == "tightened check"
-    assert all(k not in hrow for k in ("id", "kind", "keep", "invariant_id", "reasoning"))
-    assert hrow["effects"] == "strengthen"
-    assert any(
-        a["kind"] == "strip_history_noise_key"
-        and a["stripped_key"] == "id"
-        and a["stripped_value"] == "bad-id"
-        for a in prov.deterministic_alignments
-    )
+    assert set(hrow) <= HANDOFF_ROW_KEYS
+    assert all(k not in hrow for k in ("id", "kind", "keep", "invariant_id"))
 
-    assert (
-        normalize_record_for_handoff({"kind": "decision", "slug": "gate"})["key"] == "decision:gate"
-    )
+    assert normalize_record_for_handoff({"kind": "decision", "slug": "gate"})["key"] == "gate"
     assert (
         normalize_record_for_handoff({"kind": "dependent", "fields": {"document": "docs/a.md"}})[
             "key"
         ]
-        == "dependent:docs-a-md"
+        == "dependent-docs-a-md"
     )
-    assert normalize_record_for_handoff({"kind": "term"}, index_hint=3)["key"] == "term:3"
+    assert normalize_record_for_handoff({"kind": "term"}, index_hint=3)["key"] == "term-3"
 
     pctx = StagePromptContext(leaf_id="L3", task_doc_ref="t/leaf.json")
     unexp_prompt = build_stage2a_knowledge_prompt("unexplained_hunks", [{"id": "hunk:a"}], pctx)
-    assert '"target": [{' in unexp_prompt and '"proofs": [{"test":' in unexp_prompt
+    assert '"target":[{' in unexp_prompt and '"proofs":[{"test":' in unexp_prompt
     dep_prompt = build_stage2b_prompt("dependents", [{"id": "DPD-1"}], pctx)
-    assert '"key": "<DPD-id>"' in dep_prompt
+    assert STANDS_ON_LINK_SHAPES_NOTE in dep_prompt
 
 
-def test_flip_ban_baseline_precedence_post_alignment_and_atomic_added_covers(
-    tmp_path: Path,
-) -> None:
+def test_flip_ban_baseline_precedence_and_post_alignment(tmp_path: Path) -> None:
     # 1. baseline_dispositions takes precedence over mutated before on subsequent rounds.
     flips = detect_unauthorized_disposition_flips(
         before={"history": [{"subject": "INV-1", "disposition": "extended"}]},
@@ -501,15 +483,8 @@ def test_flip_ban_baseline_precedence_post_alignment_and_atomic_added_covers(
     prov.snapshot_baseline_dispositions(draft.to_strict_dict())
     client = BatchModelClient(_ScriptedBackend(replies=[]), system_prompt="sys")
     client.calls.append(CallRecord("call-0001", "stage2a_invariants", "init", "sha0", {}))
-    bridge = _StubBridge(
-        memory_root=cfg.memory_root,
-        code_root=cfg.code_root,
-        write_replies=[
-            {"ok": False, "state": "refused", "problems": [{"message": "refused"}]},
-            {"ok": True, "state": "written"},
-        ],
-    )
-    ctx = _Stage3Context(
+    bridge = _StubBridge(memory_root=cfg.memory_root, code_root=cfg.code_root)
+    ctx = Stage3Inputs(
         cfg=cfg,
         stage0=_make_stage0(),
         stage1=Stage1Result(),
@@ -518,26 +493,12 @@ def test_flip_ban_baseline_precedence_post_alignment_and_atomic_added_covers(
         client=client,
         draft=draft,
         provenance=prov,
-        result=Stage3Result(handoff_path=cfg.out_dir / "handoff.json"),
+        result=Stage3Result(),
     )
-    assert _run_prewrite_alignments(ctx, draft, enforce_flip_ban=True) == []
+    assert stage3_mqc._run_prewrite_alignments(ctx, draft, enforce_flip_ban=True) == []
     by_subj = {h["subject"]: h for h in draft.history}
     assert by_subj["INV-1"]["disposition"] == "no_impact"
     assert by_subj["FAM-1"]["disposition"] == "no_impact"
-
-    # 3. _commit_added_covers leaves ctx.draft.history untouched on commit refusal, promotes on ok.
-    inv_row = by_subj["INV-1"]
-    orig_row = json.loads(json.dumps(inv_row))
-    assert _commit_added_covers(ctx, inv_row, "INV-1", ["ENT-NEW-1"]) is False
-    assert inv_row == orig_row
-    assert not prov.disposition_flips
-    assert _commit_added_covers(ctx, inv_row, "INV-1", ["ENT-NEW-1"]) is True
-    assert inv_row["disposition"] == "extended"
-    assert {"id": "ENT-NEW-1"} in inv_row["covers"]
-    assert any(
-        f["subject"] == "INV-1" and f["afterDisposition"] == "extended"
-        for f in prov.disposition_flips
-    )
 
 
 def test_stage2b_unassigned_invariant_partition_no_family_and_assigned(tmp_path: Path) -> None:
@@ -589,7 +550,7 @@ def test_stage2b_unassigned_invariant_partition_no_family_and_assigned(tmp_path:
                         },
                     },
                     {
-                        "id": "INV-UNAS01",
+                        "id": "membership:INV-UNAS01",
                         "disposition": "no_family",
                         "history_row": {
                             "subject": "membership:INV-UNAS01",
@@ -599,7 +560,7 @@ def test_stage2b_unassigned_invariant_partition_no_family_and_assigned(tmp_path:
                         },
                     },
                     {
-                        "id": "INV-UNAS02",
+                        "id": "membership:INV-UNAS02",
                         "disposition": "assigned",
                         "history_row": None,
                         "records": [
@@ -615,22 +576,20 @@ def test_stage2b_unassigned_invariant_partition_no_family_and_assigned(tmp_path:
             }
         ]
     )
-    draft = HandoffDraft()
-    prov = ProvenanceLedger()
+    draft, prov = HandoffDraft(), ProvenanceLedger()
+    pctx = StagePromptContext(leaf_id="L3", task_doc_ref="t/03.json")
     stage2_relations.run_stage2b(
-        Stage2BInputs(
-            cfg=cfg,
-            stage0=_make_stage0(),
-            bundle=bundle,
-            client=BatchModelClient(backend, system_prompt="sys"),
-            draft=draft,
-            provenance=prov,
-            invariant_outcomes={},
-            same_file_flagged=set(),
-            family_outcomes={},
-            dependent_outcomes={},
-            generic_outcomes={},
-        )
+        Stage2Inputs(
+            cfg,
+            _make_stage0(bundle=bundle),
+            bundle,
+            BatchModelClient(backend, system_prompt="sys"),
+            draft,
+            prov,
+        ),
+        Stage2Result(),
+        pctx,
+        exec_stage2_batch,
     )
     by_subj = {h["subject"]: h for h in draft.history}
     assert "membership:INV-UNAS01" in by_subj
@@ -645,59 +604,66 @@ def test_stage2b_unassigned_invariant_partition_no_family_and_assigned(tmp_path:
 def test_stage2_unexplained_no_invariant_file_subject_same_file_keep_nested_patch_and_reask_sanitize(
     tmp_path: Path,
 ) -> None:
-    # 1. no_invariant rejects stray entries/records, and _apply_unexplained_decision drops them.
-    err_e = stage2_knowledge._validate_unexplained_reply(
+    # 1. no_invariant rejects stray entries/records.
+    err_e = stage2_knowledge._validate_unexplained(
         {"id": "hunk:abc"},
         {"decision": "no_invariant", "entries": [{"id": "e1"}]},
+        frozenset(),
     )
-    assert err_e is not None and "NO entries[] or records[]" in err_e
-    err_r = stage2_knowledge._validate_unexplained_reply(
+    assert err_e is not None and "stray_payload_on_no_invariant" in err_e
+    err_r = stage2_knowledge._validate_unexplained(
         {"id": "hunk:abc"},
         {"decision": "no_invariant", "records": [{"key": "r1"}]},
+        frozenset(),
     )
-    assert err_r is not None and "NO entries[] or records[]" in err_r
+    assert err_r is not None and "stray_payload_on_no_invariant" in err_r
     # 2. file: subjects are validated identically to hunk: subjects.
-    err_file = stage2_knowledge._validate_unexplained_reply(
+    err_file = stage2_knowledge._validate_unexplained(
         {"id": "file:src/app.py"},
         {
             "decision": "author",
             "entries": [],
             "history_rows": [{"subject": "file:src/app.py", "disposition": "extended"}],
         },
+        frozenset(),
     )
-    assert err_file is not None and "disposition='no_invariant'" in err_file
+    assert err_file is not None and "invalid_author_shape" in err_file
 
     cfg = _make_cfg(tmp_path)
-    stage0 = _make_stage0()
-    stage0.file_diffs["src/app.py"] = "@@ -1,1 +1,2 @@\n+def guard_check(): return True\n"
-    draft = HandoffDraft()
-    prov = ProvenanceLedger()
+    stage0 = _make_stage0(
+        file_diffs={"src/app.py": "@@ -1,1 +1,2 @@\n+def guard_check(): return True\n"}
+    )
+    draft, prov = HandoffDraft(), ProvenanceLedger()
     s2res = Stage2Result(
         stored_base_by_id={
             "INV-1": {"id": "INV-1", "title": "Guard", "statement": "Guard check must hold."}
         }
     )
-    ctx = stage2_knowledge._Stage2AContext(
-        cfg=cfg,
-        stage0=stage0,
-        bundle={},
-        client=BatchModelClient(_ScriptedBackend(replies=[]), system_prompt="sys"),
-        draft=draft,
-        provenance=prov,
-        result=s2res,
+    pctx = StagePromptContext(leaf_id="L3", task_doc_ref="t/03.json")
+    alloc = stage2_dtos.LocalHandleAllocator(run_tag="s2a")
+    u_bundle = {
+        "obligations": {
+            "worklistItems": [
+                {
+                    "kind": "unexplained_file",
+                    "subject": "file:src/app.py",
+                    "facts": {"path": "src/app.py"},
+                }
+            ]
+        }
+    }
+    u_be = _ScriptedBackend(
+        replies=[
+            {"items": [{"id": "file:src/app.py", "decision": "no_invariant", "reason": "Routine."}]}
+        ]
     )
-    call = CallRecord("call-0001", "stage2a", "s", "sha", {})
-    stage2_knowledge._apply_unexplained_decision(
-        ctx,
-        {"id": "file:src/app.py"},
-        {
-            "decision": "no_invariant",
-            "entries": [{"id": "stray"}],
-            "records": [{"key": "stray-rec"}],
-            "reason": "Routine.",
-        },
-        call,
-        inv_cat={},
+    stage2_knowledge._run_unexplained(
+        Stage2Inputs(
+            cfg, stage0, u_bundle, BatchModelClient(u_be, system_prompt="sys"), draft, prov
+        ),
+        s2res,
+        pctx,
+        alloc,
     )
     assert draft.entries == [] and draft.records == []
     assert any(
@@ -705,26 +671,46 @@ def test_stage2_unexplained_no_invariant_file_subject_same_file_keep_nested_patc
         for h in draft.history
     )
 
-    # 3. Same-file extended entries receive _normalize_unchanged_entry_keep.
-    stage2_knowledge._apply_same_file_decision(
-        ctx,
-        {
-            "path": "src/app.py",
-            "invariant": {"id": "INV-1", "title": "Guard", "statement": "Guard check must hold."},
-        },
-        {
-            "verdict": "extended",
-            "diff_quote": "def guard_check(): return True",
-            "record_quote": "Guard check must hold.",
-            "entries": [
-                {
-                    "id": "sf-e1",
-                    "invariant_id": "INV-1",
-                    "target": [{"path": "src/app.py", "rationale": "Guards entry"}],
-                }
-            ],
-        },
-        call,
+    # 3. Same-file extended entries receive _norm_keep.
+    sf_be = _ScriptedBackend(
+        replies=[
+            {
+                "items": [
+                    {
+                        "id": "src/app.py::INV-1",
+                        "verdict": "extended",
+                        "diff_quote": "def guard_check(): return True",
+                        "record_quote": "Guard check must hold.",
+                        "entries": [
+                            {
+                                "id": "sf-e1",
+                                "invariant_id": "INV-1",
+                                "keep": ["statement"],
+                                "target": [
+                                    {
+                                        "path": "src/app.py",
+                                        "locator": {"kind": "file"},
+                                        "rationale": "Guards entry",
+                                    }
+                                ],
+                            }
+                        ],
+                        "history_row": {
+                            "subject": "INV-1",
+                            "disposition": "extended",
+                            "reason": "Guards entry",
+                        },
+                    }
+                ]
+            }
+        ]
+    )
+    stage2_knowledge._run_same_file(
+        Stage2Inputs(cfg, stage0, {}, BatchModelClient(sf_be, system_prompt="sys"), draft, prov),
+        s2res,
+        pctx,
+        alloc,
+        {"src/app.py": [{"id": "INV-1", "title": "Guard", "statement": "Guard check must hold."}]},
     )
     assert any(e.get("keep") == ["statement"] for e in draft.entries)
 
@@ -813,8 +799,6 @@ def test_stage2_unexplained_no_invariant_file_subject_same_file_keep_nested_patc
 def test_provenance_host_seat_telemetry_finally_isolation_and_resource_bounds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 1. HostSeat-style session_telemetry() wires cleanly into run_provenance.json,
-    #    and a failing profile_fingerprint() never prevents client.close() or provenance flush.
     class _TelemetryBackend(_ScriptedBackend):
         def __init__(self, *, fail_fp: bool = False) -> None:
             super().__init__(replies=[])
@@ -882,14 +866,14 @@ def test_provenance_host_seat_telemetry_finally_isolation_and_resource_bounds(
     (mem_git / ".git").mkdir()
 
     class _Proc:
-        def __init__(self, rc: int, out: str, err: str = "") -> None:
+        def __init__(self, rc: int, out: bytes, err: bytes = b"") -> None:
             self.returncode, self.stdout, self.stderr = rc, out, err
 
     monkeypatch.setattr(
-        stage3_coherence.subprocess,
-        "run",
+        draft_mod,
+        "git_run",
         lambda *a, **k: _Proc(
-            0, "R  onboarding/new.md\x00onboarding/old.md\x00 M knowledge/a.json\x00"
+            0, b"R  onboarding/new.md\x00onboarding/old.md\x00 M knowledge/a.json\x00"
         ),
     )
     assert stage3_coherence._changed_memory_files(mem_git) == [
@@ -897,9 +881,9 @@ def test_provenance_host_seat_telemetry_finally_isolation_and_resource_bounds(
         "onboarding/new.md",
     ]
     monkeypatch.setattr(
-        stage3_coherence.subprocess,
-        "run",
-        lambda *a, **k: _Proc(128, "", "fatal: corrupt index"),
+        draft_mod,
+        "git_run",
+        lambda *a, **k: _Proc(128, b"", b"fatal: corrupt index"),
     )
     with pytest.raises(HarnessAbort) as exc:
         stage3_coherence._changed_memory_files(mem_git)

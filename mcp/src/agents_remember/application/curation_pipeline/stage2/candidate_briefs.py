@@ -1,0 +1,119 @@
+"""Bounded <=24k Tier-1/Tier-2 candidate brief builder with static-first ordering (0 regexes)."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import PurePosixPath
+from typing import Any, Final
+
+from ..draft import Row, sval
+
+MAX_CANDIDATE_BRIEF_CHARS: Final[int] = 24_000
+_TIER2_CAP: Final[int] = 220
+
+
+def _route_prefixes(paths: Sequence[str]) -> set[str]:
+    prefixes: set[str] = set()
+    for raw in paths:
+        cur = PurePosixPath(raw.strip().lstrip("/")).parent
+        while str(cur) not in ("", "."):
+            prefixes.add(cur.as_posix())
+            cur = cur.parent
+    return prefixes
+
+
+def _trim(text: str) -> str:
+    c = " ".join(text.split())
+    return c if len(c) <= _TIER2_CAP else c[: _TIER2_CAP - 3].rstrip() + "..."
+
+
+def _build_tiered(
+    catalog: Sequence[Mapping[str, Any]],
+    classify: Callable[[str, Mapping[str, Any]], tuple[int, tuple[Any, ...], Row]],
+    max_chars: int,
+) -> list[Row]:
+    seen, rows = set[str](), []
+    for raw in catalog:
+        if not isinstance(raw, Mapping):
+            continue
+        rid = sval(raw, "id")
+        if (
+            not rid
+            or rid in seen
+            or sval(raw, "state").lower() == "retired"
+            or sval(raw, "status").lower() == "retired"
+        ):
+            continue
+        seen.add(rid)
+        tier, sort_key, brief = classify(rid, raw)
+        rows.append((tier, sort_key, {**brief, "tier": tier}))
+    rows.sort(key=lambda r: (r[0], r[1]))
+    ordered = [r[2] for r in rows]
+    budget, sel, omitted = max(512, max_chars), [], 0
+    reserve = len('{"_truncated":true,"omitted_count":99999},')
+    for idx, item in enumerate(ordered):
+        raw_j = json.dumps([*sel, item], sort_keys=True, separators=(",", ":"))
+        if len(raw_j.encode()) + (reserve if idx + 1 < len(ordered) else 0) <= budget:
+            sel.append(item)
+        else:
+            omitted = len(ordered) - len(sel)
+            break
+    if omitted > 0:
+        sel.append({"_truncated": True, "omitted_count": omitted})
+    return sel
+
+
+def build_invariant_candidate_briefs(
+    invariant_catalog: Sequence[Mapping[str, Any]],
+    stored_base_by_id: Mapping[str, Mapping[str, Any]] | None = None,
+    *,
+    touched_files: Sequence[str] = (),
+    flagged_ids: Sequence[str] = (),
+    max_chars: int = MAX_CANDIDATE_BRIEF_CHARS,
+) -> list[Row]:
+    bases = stored_base_by_id or {}
+    touched = {p.strip().lstrip("/") for p in touched_files if p.strip()}
+    t_routes, flagged = _route_prefixes(list(touched)), set(flagged_ids)
+
+    def _cls(iid: str, raw: Mapping[str, Any]) -> tuple[int, tuple[Any, ...], Row]:
+        base = bases.get(iid) or {}
+        title = sval(raw, "title") or sval(base, "title")
+        stmt = sval(raw, "statement") or sval(base, "statement")
+        paths = {
+            p.lstrip("/")
+            for x in (raw.get("paths") or raw.get("realizedPaths") or ())
+            if (p := str(x).strip())
+        }
+        ov = len(_route_prefixes(list(paths)) & t_routes)
+        t1 = iid in flagged or bool(paths & touched) or ov > 0
+        row: Row = {"id": iid, "title": title, "statement": stmt if t1 else _trim(stmt)}
+        return (1, (iid,), row) if t1 else (2, (-ov, iid), row)
+
+    return _build_tiered(invariant_catalog, _cls, max_chars)
+
+
+def build_family_candidate_briefs(
+    families: Sequence[Mapping[str, Any]],
+    *,
+    touched_routes: Sequence[str] = (),
+    active_inv_ids: Sequence[str] = (),
+    max_chars: int = MAX_CANDIDATE_BRIEF_CHARS,
+) -> list[Row]:
+    r_set = {r.strip().strip("/") for r in touched_routes if r.strip()}
+    inv_set = set(active_inv_ids)
+
+    def _cls(fid: str, raw: Mapping[str, Any]) -> tuple[int, tuple[Any, ...], Row]:
+        ms = [s for m in (raw.get("members") or ()) if (s := str(m).strip())]
+        rts = {s for r in (raw.get("routes") or ()) if (s := str(r).strip().strip("/"))}
+        t1 = bool(set(ms) & inv_set or rts & r_set)
+        guar = sval(raw, "guarantee")
+        row: Row = {
+            "id": fid,
+            "title": sval(raw, "title"),
+            "guarantee": guar if t1 else _trim(guar),
+            "members": ms,
+        }
+        return (1 if t1 else 2), (fid,), row
+
+    return _build_tiered(families, _cls, max_chars)
