@@ -281,6 +281,21 @@ class QualityProductionTests(unittest.TestCase):
             self.assertLessEqual(1500, 2 * measured)
         with self.subTest("guard"):
             assert_answer_survives_the_guard(_TOOL, dict(whole), answer)
+        with self.subTest("uniform_contracts"):
+            self.assertIn("writeManifest", whole)
+            self.assertNotIn("writeManifest", answer)
+            self.assertNotIn("validationProblems", answer)
+            problems = whole.get("validationProblems")
+            self.assertIsInstance(problems, list)
+            assert isinstance(problems, list) and problems
+            self.assertTrue(
+                any(problem["where_section"] == "card" for problem in problems),
+                problems[:5],
+            )
+            self.assertEqual(problems[0]["where_index"], 0)
+            self.assertTrue(problems[0]["code"])
+            self.assertTrue(problems[0]["message"])
+            self._assert_all_blocking_populations_project_validation_problems()
         with self.subTest("blocking"):
             self.assertFalse(answer["ok"])
             self.assertEqual(answer["status"], "failed")
@@ -305,6 +320,80 @@ class QualityProductionTests(unittest.TestCase):
                 any(entry["document"] for entry in entries),
                 "no blocking entry names its document",
             )
+
+    def _assert_all_blocking_populations_project_validation_problems(self) -> None:
+        from agents_remember.application.memory_quality.controller import (  # noqa: PLC0415
+            _answered_quality_response,
+        )
+
+        cases = [
+            (
+                "missing_only",
+                {
+                    "ok": False,
+                    "status": "failed",
+                    "curatorActionableCount": 1,
+                    "repairFindings": [],
+                    "missingOnboardingRows": [
+                        {
+                            "sourceFile": "mcp/src/app.py",
+                            "expectedOnboarding": "onboarding/mcp/src/app.py.md",
+                            "reason": "missing card",
+                        }
+                    ],
+                    "staleRouteIndexes": [],
+                },
+                ["missing-onboarding"],
+            ),
+            (
+                "stale_only",
+                {
+                    "ok": False,
+                    "status": "failed",
+                    "curatorActionableCount": 1,
+                    "repairFindings": [],
+                    "missingOnboardingRows": [],
+                    "staleRouteIndexes": ["mcp/src/overview.index.json"],
+                },
+                ["stale-route-index"],
+            ),
+            (
+                "mixed",
+                {
+                    "ok": False,
+                    "status": "failed",
+                    "curatorActionableCount": 3,
+                    "repairFindings": [
+                        {
+                            "check": "citation",
+                            "code": "broken-anchor",
+                            "document": "onboarding/mcp/src/a.py.md",
+                            "place": "ref [1]",
+                            "reason": "anchor missing",
+                        }
+                    ],
+                    "missingOnboardingRows": [
+                        {
+                            "sourceFile": "mcp/src/b.py",
+                            "expectedOnboarding": "onboarding/mcp/src/b.py.md",
+                            "reason": "missing card",
+                        }
+                    ],
+                    "staleRouteIndexes": ["mcp/src/overview.index.json"],
+                },
+                ["broken-anchor", "missing-onboarding", "stale-route-index"],
+            ),
+        ]
+        for name, raw_resp, expected_codes in cases:
+            with self.subTest(population=name):
+                wrapped = _answered_quality_response(dict(raw_resp))
+                vprobs = wrapped.get("validationProblems")
+                self.assertIsInstance(vprobs, list)
+                assert isinstance(vprobs, list)
+                self.assertEqual([p["code"] for p in vprobs], expected_codes)
+                self.assertEqual(len(vprobs), wrapped["blockingCount"])
+                self.assertTrue(all(p["where_section"] == "card" for p in vprobs))
+                self.assertNotIn("validationProblems", _quality_result_answer(dict(wrapped)))
 
     def test_clean_sync_takes_over_the_missing_parent(self) -> None:
         """A real sync on a clean parentless leaf answers the take-over."""

@@ -34,12 +34,25 @@ from agents_remember.application.file_briefs.render_index import (
     index_markdown,
     index_row,
 )
+from agents_remember.models.curation_pipeline.contracts import WriteManifest
 
 BRIEFS: Final = "briefs"
 TASK_FOLDER: Final = "_task"
 TREE_FILE: Final = "TREE"
 INDEX_FILE: Final = "INDEX.md"
 _LOCK_FILE: Final = ".lock"
+
+
+class PartialBriefWriteError(OSError):
+    def __init__(self, cause: OSError, written: tuple[str, ...], removed: tuple[str, ...]) -> None:
+        super().__init__(str(cause))
+        self.cause, self.written_paths, self.removed_paths = cause, written, removed
+
+
+def _raise_partial(error: OSError, written: Sequence[str], removed: Sequence[str]) -> None:
+    if written or removed:
+        raise PartialBriefWriteError(error, tuple(written), tuple(removed)) from error
+    raise error
 
 
 @dataclass(frozen=True)
@@ -51,6 +64,17 @@ class WriteReport:
     removed: int
     briefs: int
     seconds: float
+    written_paths: tuple[str, ...] = ()
+    removed_paths: tuple[str, ...] = ()
+    problem: str | None = None
+
+    @property
+    def write_manifest(self) -> WriteManifest:
+        return WriteManifest(written=self.written_paths, removed=self.removed_paths)
+
+
+def _write_report(w: tuple[str, ...], u: int, r: tuple[str, ...], n: int, t0: float) -> WriteReport:
+    return WriteReport(len(w), u, len(r), n, time.monotonic() - t0, w, r)
 
 
 def brief_location(memory_root: Path, source_path: str) -> Path:
@@ -105,8 +129,8 @@ class BriefFolder:
         wanted[TREE_FILE] = f"{source.memory_tree}\n"
         with self._locked():
             written, unchanged = self._write(wanted)
-            removed = self._remove_all_but(set(wanted))
-        return WriteReport(written, unchanged, removed, len(briefs), time.monotonic() - started)
+            removed = self._remove_all_but(set(wanted), written)
+        return _write_report(written, unchanged, removed, len(briefs), started)
 
     def write_some(self, source: BriefSource, paths: Iterable[str]) -> WriteReport:
         """Write the briefs of ``paths`` again (or remove them) and renew their folders' indexes."""
@@ -120,8 +144,14 @@ class BriefFolder:
         gone = [f"{path}.md" for path in asked if path not in briefs]
         with self._locked():
             written, unchanged = self._write(wanted)
-            removed = sum(_unlink(self.root / one) for one in gone)
-        return WriteReport(written, unchanged, removed, len(wanted), time.monotonic() - started)
+            removed: list[str] = []
+            try:
+                for one in gone:
+                    if _unlink(self.root / one) == 1:
+                        removed.append(f"{BRIEFS}/{one}")
+            except OSError as error:
+                _raise_partial(error, written, removed)
+        return _write_report(written, unchanged, tuple(removed), len(wanted), started)
 
     # -- internals -----------------------------------------------------------------------------
 
@@ -135,39 +165,45 @@ class BriefFolder:
             finally:
                 fcntl.flock(handle, fcntl.LOCK_UN)
 
-    def _write(self, wanted: Mapping[str, str]) -> tuple[int, int]:
-        written = unchanged = 0
-        for relative, text in wanted.items():
-            target = self.root / relative
-            data = text.encode("utf-8")
-            try:
-                if target.read_bytes() == data:
-                    unchanged += 1
-                    continue
-            except OSError:
-                pass
-            target.parent.mkdir(parents=True, exist_ok=True)
-            temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-            temporary.write_bytes(data)
-            os.replace(temporary, target)
-            written += 1
-        return written, unchanged
-
-    def _remove_all_but(self, kept: set[str]) -> int:
-        removed = 0
-        for path in sorted(self.root.rglob("*"), key=lambda one: len(one.parts), reverse=True):
-            relative = path.relative_to(self.root).as_posix()
-            if relative == TASK_FOLDER or relative.startswith(f"{TASK_FOLDER}/"):
-                continue
-            if relative == _LOCK_FILE:
-                continue
-            if path.is_dir():
+    def _write(self, wanted: Mapping[str, str]) -> tuple[tuple[str, ...], int]:
+        written: list[str] = []
+        unchanged = 0
+        try:
+            for relative, text in wanted.items():
+                target, data = self.root / relative, text.encode("utf-8")
                 with contextlib.suppress(OSError):
-                    path.rmdir()  # only an emptied folder goes
-                continue
-            if relative not in kept:
-                removed += _unlink(path)
-        return removed
+                    if target.read_bytes() == data:
+                        unchanged += 1
+                        continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+                try:
+                    tmp.write_bytes(data)
+                    os.replace(tmp, target)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        tmp.unlink(missing_ok=True)
+                    raise
+                written.append(f"{BRIEFS}/{relative}")
+        except OSError as error:
+            _raise_partial(error, written, ())
+        return tuple(written), unchanged
+
+    def _remove_all_but(self, kept: set[str], written: tuple[str, ...] = ()) -> tuple[str, ...]:
+        removed: list[str] = []
+        try:
+            for path in sorted(self.root.rglob("*"), key=lambda one: len(one.parts), reverse=True):
+                rel = path.relative_to(self.root).as_posix()
+                if rel in {TASK_FOLDER, _LOCK_FILE} or rel.startswith(f"{TASK_FOLDER}/"):
+                    continue
+                if path.is_dir():
+                    with contextlib.suppress(OSError):
+                        path.rmdir()  # only an emptied folder goes
+                elif rel not in kept and _unlink(path) == 1:
+                    removed.append(f"{BRIEFS}/{rel}")
+        except OSError as error:
+            _raise_partial(error, written, removed)
+        return tuple(removed)
 
     def _subfolders(self, folder: str) -> list[str]:
         directory = self.root / folder if folder else self.root
@@ -248,6 +284,7 @@ __all__ = [
     "TASK_FOLDER",
     "TREE_FILE",
     "BriefFolder",
+    "PartialBriefWriteError",
     "WriteReport",
     "brief_location",
     "last_full_tree",

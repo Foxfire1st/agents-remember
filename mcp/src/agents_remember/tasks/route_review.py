@@ -15,6 +15,7 @@ from pydantic import (
     model_validator,
 )
 
+from agents_remember.models.curation_pipeline.contracts import RepairDirective
 from agents_remember.models.knowledge.base import REFERENCE_MAX_LENGTH
 from agents_remember.models.knowledge_files.writer_stamp import WriterStamp
 from agents_remember.models.lifecycles.evidence_dependencies import (
@@ -84,6 +85,7 @@ class ReviewFinding(_RouteReviewDoc):
 
     findingId: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
     description: str = Field(min_length=1, max_length=8192)
+    directives: tuple[RepairDirective, ...] | None = None
 
     @field_validator("findingId", "description")
     @classmethod
@@ -92,6 +94,11 @@ class ReviewFinding(_RouteReviewDoc):
         if not cleaned:
             raise ValueError("review finding identity and description must not be blank")
         return cleaned
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_directives(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        dumped = handler(self)
+        return {k: v for k, v in dumped.items() if not (k == "directives" and v is None)}
 
 
 ReviewFindingRoute = Literal["curator", "advisory", "final-check"]
@@ -108,6 +115,7 @@ class AddedFinding(AddedFindingRef):
     """A sanctioned addition supplied with its new finding definition."""
 
     description: str = Field(min_length=1, max_length=8192)
+    directives: tuple[RepairDirective, ...] | None = None
 
     @field_validator("description")
     @classmethod
@@ -116,6 +124,11 @@ class AddedFinding(AddedFindingRef):
         if not cleaned:
             raise ValueError("added review finding description must not be blank")
         return cleaned
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_directives(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        dumped = handler(self)
+        return {k: v for k, v in dumped.items() if not (k == "directives" and v is None)}
 
 
 class ReviewApproval(_RouteReviewDoc):
@@ -156,6 +169,8 @@ class ReviewRound(_RouteReviewDoc):
     handedOverBy: dict[str, Any] | None = None
     # The verdict of a memory round, so a block that names no finding never reads as passed.
     verdict: RouteReviewVerdict | None = None
+    # Explicit producer-check confirmation persisted on code review rounds.
+    producerChecksConfirmed: bool | None = None
 
     @field_validator("recordedBy", "handedOverBy")
     @classmethod
@@ -168,7 +183,13 @@ class ReviewRound(_RouteReviewDoc):
     def _omit_absent_stamp_facts(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         # A round recorded before these facts keeps the shape it was answered and stored with.
         dumped = handler(self)
-        for name in ("memoryTree", "recordedBy", "handedOverBy", "verdict"):
+        for name in (
+            "memoryTree",
+            "recordedBy",
+            "handedOverBy",
+            "verdict",
+            "producerChecksConfirmed",
+        ):
             if dumped.get(name) is None:
                 dumped.pop(name, None)
         return dumped

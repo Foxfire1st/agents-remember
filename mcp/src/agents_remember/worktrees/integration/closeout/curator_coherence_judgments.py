@@ -59,7 +59,10 @@ def exact_curator_judgments(
 
 
 def retain_judgment_evidence(
-    contract: WorktreeContract, judgments: list[CuratorCoherenceRecordedJudgment]
+    contract: WorktreeContract,
+    judgments: list[CuratorCoherenceRecordedJudgment],
+    *,
+    written: list[str] | None = None,
 ) -> list[CuratorCoherenceRecordedJudgment]:
     """The publication owner retains admitted bytes without changing the authored citation."""
 
@@ -81,6 +84,8 @@ def retain_judgment_evidence(
                 )
         else:
             atomic_write_bytes(destination, payload)
+            if written is not None:
+                written.append(destination.as_posix())
         artifact = AssessmentEvidenceByte(
             path=destination.resolve().relative_to(contract.task_root.resolve()).as_posix(),
             sha256=digest,

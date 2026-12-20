@@ -117,6 +117,7 @@ class AssessmentEvidencePublication:
     directory: Path
     taskRelativeDirectory: str
     published: tuple[PublishedEvidenceByte, ...]
+    written_paths: tuple[Path, ...] = ()
 
     @property
     def bytes(self) -> tuple[AssessmentEvidenceByte, ...]:
@@ -155,6 +156,8 @@ def publish_assessment_evidence_bytes(
     contract: WorktreeContract,
     assessment_id: str,
     references: Sequence[AssessmentEvidenceReference],
+    *,
+    written_sink: list[str] | None = None,
 ) -> AssessmentEvidencePublication:
     """Publish each cited evidence byte to the 6.6 destination, then read every one back.
 
@@ -168,6 +171,7 @@ def publish_assessment_evidence_bytes(
     directory = evidence_directory_for(contract, assessment_id)
     task_relative_directory = _task_relative(contract, directory, assessment_id)
     published: list[PublishedEvidenceByte] = []
+    written: list[Path] = []
     for reference in references:
         source = resolve_curator_evidence_ref(contract, reference.spelling)
         payload = _read(source)
@@ -175,9 +179,17 @@ def publish_assessment_evidence_bytes(
         destination = directory / source.name
         relative = _task_relative(contract, destination, assessment_id)
         try:
-            atomic_write_bytes(destination, payload)
-        except OSError as error:
-            raise _blocked_write(assessment_id, destination, digest, error) from error
+            already_same = destination.is_file() and destination.read_bytes() == payload
+        except OSError:
+            already_same = False
+        if not already_same:
+            try:
+                atomic_write_bytes(destination, payload)
+            except OSError as error:
+                raise _blocked_write(assessment_id, destination, digest, error) from error
+            written.append(destination)
+            if written_sink is not None:
+                written_sink.append(destination.as_posix())
         published.append(
             PublishedEvidenceByte(
                 reference=reference,
@@ -189,6 +201,7 @@ def publish_assessment_evidence_bytes(
         directory=directory,
         taskRelativeDirectory=task_relative_directory,
         published=tuple(published),
+        written_paths=tuple(written),
     )
     read_back_published_bytes(contract, publication)
     return publication

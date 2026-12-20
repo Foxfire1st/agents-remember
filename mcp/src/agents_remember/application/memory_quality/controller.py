@@ -41,6 +41,7 @@ from agents_remember.application.memory_quality.knowledge_inputs import (
 from agents_remember.application.memory_quality.knowledge_inputs import (
     without_proof as _without_proof,
 )
+from agents_remember.application.memory_quality.manifest import attach_quality_contracts
 from agents_remember.application.memory_quality.run_answers import (
     _pair_refusal,
     _poll_scope_mismatch,
@@ -534,7 +535,7 @@ def _answered_quality_response(response: dict[str, object]) -> dict[str, object]
     for key, value in answer.items():
         if key not in ("ok", "repoId", "onboardingRoot", "routeIndexCacheBuild"):
             response[key] = value
-    return response
+    return attach_quality_contracts(response)
 
 
 @dataclass(frozen=True)

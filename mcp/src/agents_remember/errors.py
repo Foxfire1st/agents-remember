@@ -19,6 +19,14 @@ class AgentsRememberError(ValueError):
     """Base class for all Agents Remember domain errors."""
 
 
+class DirectiveValidationError(AgentsRememberError):
+    """A blocking memory finding lacks valid candidateTree-bound repair directives."""
+
+
+class CardAuthoringError(AgentsRememberError):
+    """Structured card citation authoring was refused on input or persistence validation."""
+
+
 class RecordedMemoryBaseError(AgentsRememberError):
     """The recorded memory base cannot serve the candidate being compared."""
 

@@ -90,6 +90,7 @@ class RouteIndexBuildResult:
     indexes: list[str]
     stale_indexes: list[str]
     built_indexes: list[str] = field(default_factory=list)
+    written_indexes: list[str] = field(default_factory=list)
     build_errors: list[dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -246,6 +247,7 @@ def _build_indexes(
     indexes: list[str] = []
     stale_indexes: list[str] = []
     built_indexes: list[str] = []
+    written_indexes: list[str] = []
     build_errors: list[dict[str, str]] = []
 
     for route in sorted(survey.route_overviews.keys(), key=_route_sort_key):
@@ -256,8 +258,11 @@ def _build_indexes(
         written += state in ("built", "stale")
         if state == "built":
             built_indexes.append(index_rel)
+            written_indexes.append(index_rel)
         elif state in ("stale", "failed"):
             stale_indexes.append(index_rel)
+            if state == "stale" and not dry_run:
+                written_indexes.append(index_rel)
         if error is not None:
             build_errors.append({"path": index_rel, "error": error})
 
@@ -268,6 +273,7 @@ def _build_indexes(
         indexes=indexes,
         stale_indexes=stale_indexes,
         built_indexes=built_indexes,
+        written_indexes=written_indexes,
         build_errors=build_errors,
     )
 

@@ -204,6 +204,8 @@ class RouteIndexMemoryScopeTests(unittest.TestCase):
                 )
             self.assertEqual(result["onboardingRoot"], leaf_onboarding.as_posix())
             self.assertTrue((leaf_onboarding / "overview.index.json").is_file())
+            self.assertEqual(result["writtenIndexes"], ["overview.index.json"])
+            self.assertEqual(result["writeManifest"]["written"], ["onboarding/overview.index.json"])
             self.assertFalse(
                 (contract.memory_repo_path / "onboarding" / "overview.index.json").exists()
             )

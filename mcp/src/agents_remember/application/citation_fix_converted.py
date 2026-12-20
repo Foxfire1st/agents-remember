@@ -16,6 +16,7 @@ from agents_remember.memory_quality import reference_state
 from agents_remember.memory_quality.converted_cards import card_sidecar_path
 from agents_remember.memory_quality.knowledge_validator.trees import is_excluded_from_knowledge
 from agents_remember.memory_quality.style.citations import extents, grammars
+from agents_remember.models.curation_pipeline.contracts import WriteManifest
 from agents_remember.models.knowledge_files.documents import ONBOARDING_ROOT
 
 __all__ = [
@@ -88,6 +89,7 @@ def converted_citation_fix(
             return _converted_single_citation_fix(memory_root, code_root, document, dry_run)
         merged_authoring: dict[str, Any] | None = None
         merged_fixed: dict[str, Any] | None = None
+        acc: dict[str, list[str]] = {"written": [], "removed": [], "external_written": []}
         for name in dict.fromkeys(documents):
             try:
                 authoring = card_authoring.author_card_references(
@@ -103,6 +105,7 @@ def converted_citation_fix(
                     "createdSidecars": [],
                     "unresolvedTargets": [],
                     "refused": [{"card": f"{ONBOARDING_ROOT}/{name}", "reason": str(error)}],
+                    "writeManifest": WriteManifest().to_dict(),
                 }
                 fixed: dict[str, Any] = {
                     "ok": False,
@@ -127,8 +130,11 @@ def converted_citation_fix(
                     only=sidecar,
                     exclude=refused_sidecars,
                 )
+            if isinstance(am := authoring.get("writeManifest"), dict):
+                for k, bucket in acc.items():
+                    bucket.extend(p for p in am.get(k, ()) if isinstance(p, str))
             merged_authoring = (
-                authoring
+                dict(authoring)
                 if merged_authoring is None
                 else _merge_authoring(merged_authoring, authoring)
             )
@@ -136,6 +142,11 @@ def converted_citation_fix(
                 fixed if merged_fixed is None else _merge_converted_fix(merged_fixed, fixed)
             )
         assert merged_authoring is not None and merged_fixed is not None
+        merged_authoring["writeManifest"] = WriteManifest(
+            written=tuple(dict.fromkeys(acc["written"])),
+            removed=tuple(dict.fromkeys(acc["removed"])),
+            external_written=tuple(dict.fromkeys(acc["external_written"])),
+        ).to_dict()
         return {
             **merged_fixed,
             "ok": merged_fixed["ok"] and not merged_authoring["refused"],

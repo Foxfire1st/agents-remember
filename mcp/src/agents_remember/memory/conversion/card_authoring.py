@@ -53,7 +53,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -61,15 +61,26 @@ from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from typing import Any, Final
 
-from agents_remember.kernel.onboarding_doc import unfenced_lines
-from agents_remember.memory.conversion.cards import CitationRow
+from agents_remember.errors import CardAuthoringError
+from agents_remember.kernel.atomic_write import atomic_write_bytes, atomic_write_text
+from agents_remember.kernel.onboarding_doc import fence_delimiter, unfenced_lines
+from agents_remember.memory.conversion.cards import EVIDENCE_HEADING, CitationRow
 from agents_remember.memory.conversion.citations import RowContext, TargetTally, row_reference
 from agents_remember.memory.conversion.code_objects import CodeObjects
 from agents_remember.memory_quality.converted_cards import card_sidecar_path, is_overview
-from agents_remember.memory_quality.knowledge_validator.markers import escape_markers, find_markers
+from agents_remember.memory_quality.knowledge_validator.markers import (
+    _MARKER,
+    Marker,
+    _escaped,
+    _paragraphs,
+    _prose_spans,
+    escape_markers,
+    find_markers,
+)
 from agents_remember.memory_quality.knowledge_validator.trees import is_excluded_from_knowledge
 from agents_remember.memory_quality.style.citations import cells, model
 from agents_remember.memory_quality.style.document_shape import tables
+from agents_remember.models.curation_pipeline.contracts import StructuredCitation, WriteManifest
 from agents_remember.models.knowledge_files.canonical import canonical_text, parse_json
 from agents_remember.models.knowledge_files.documents import (
     LAYOUT_MARKER_PATH,
@@ -84,9 +95,12 @@ from agents_remember.models.knowledge_files.sidecars import (
 from agents_remember.worktrees.modules.git import worktree_candidate_tree
 
 __all__ = [
+    "CardAuthoringError",
     "NoteRevision",
     "NoteRevisionRefused",
+    "StructuredCitation",
     "author_card_references",
+    "author_structured_references",
     "authoring_code_scope",
     "revise_reference_note",
 ]
@@ -148,7 +162,7 @@ class _Report:
     refused: list[dict[str, str]] = field(default_factory=list)
     tally: TargetTally = field(default_factory=TargetTally)
 
-    def document(self, dry_run: bool) -> dict[str, Any]:
+    def document(self, dry_run: bool, *, written_paths: tuple[str, ...] = ()) -> dict[str, Any]:
         return {
             "dryRun": dry_run,
             "authoredReferences": self.authored,
@@ -158,6 +172,9 @@ class _Report:
             "createdSidecars": self.created,
             "unresolvedTargets": self.tally.unresolved,
             "refused": self.refused,
+            "writeManifest": WriteManifest(
+                written=() if dry_run else tuple(dict.fromkeys(written_paths))
+            ).to_dict(),
         }
 
 
@@ -430,6 +447,7 @@ def author_card_references(
             continue
         if card.changed:
             authored.append(card)
+    written_paths: list[str] = []
     for card in authored:
         report.cards.append(card.path)
         report.authored += card.authored
@@ -441,7 +459,8 @@ def author_card_references(
         if not dry_run:
             (memory_root / card.path).write_text(card.text(), encoding="utf-8")
             (memory_root / sidecar).write_text(canonical_text(card.sidecar), encoding="utf-8")
-    return report.document(dry_run)
+            written_paths.extend((card.path, sidecar))
+    return report.document(dry_run, written_paths=tuple(written_paths))
 
 
 class NoteRevisionRefused(ValueError):
@@ -647,26 +666,208 @@ def revise_reference_note(revision: NoteRevision, *, dry_run: bool = False) -> d
             "note-not-written",
             f"revision of {path.name} reference [{key}] would not carry the note given",
         )
-    after = hashlib.sha256(written.encode("utf-8")).hexdigest()
-    if not dry_run:
-        path.write_text(written, encoding="utf-8")
-        after = _bytes_digest(path)
-        if _kept(parse_json(path.read_text(encoding="utf-8")), key) != kept:
-            raise NoteRevisionRefused(
-                "targets-changed-on-write",
-                f"revision of {path.name} reference [{key}] changed more than its note on disk; "
-                "restore the sidecar from Git and revise again",
-            )
+    written_bytes, changed, did_write, after = (
+        written.encode("utf-8"),
+        previous != note,
+        False,
+        digest,
+    )
+    if changed:
+        after = hashlib.sha256(written_bytes).hexdigest()
+        if not dry_run and written_bytes != path.read_bytes():
+            path.write_text(written, encoding="utf-8")
+            did_write, after = True, _bytes_digest(path)
+            if _kept(parse_json(path.read_text(encoding="utf-8")), key) != kept:
+                raise NoteRevisionRefused(
+                    "targets-changed-on-write",
+                    f"revision of {path.name} reference [{key}] changed more than its note on disk; "
+                    "restore the sidecar from Git and revise again",
+                )
+    sidecar_rel = card_sidecar_path(revision.card)
+    manifest = WriteManifest(written=(sidecar_rel,) if did_write else ())
     return {
         "schema": "ar-reference-note-revision/v1",
         "card": revision.card,
-        "sidecar": card_sidecar_path(revision.card),
+        "sidecar": sidecar_rel,
         "reference": key,
         "author": revision.author.strip(),
         "dryRun": dry_run,
-        "changed": previous != note,
+        "changed": changed,
         "targetCount": len(sidecar["references"][key].get("targets") or []),
         "referenceCount": len(sidecar["references"]),
         "digestBefore": digest,
         "digestAfter": after,
+        "writeManifest": manifest.to_dict(),
     }
+
+
+def _structured_card_path(memory_root: Path, card: str) -> tuple[str, Path]:
+    raw, onb = card.strip(), (memory_root / ONBOARDING_ROOT).resolve()
+    rel = raw if raw.startswith(f"{ONBOARDING_ROOT}/") else f"{ONBOARDING_ROOT}/{raw}"
+    tgt = memory_root / rel
+    bad = not raw or "\\" in raw or raw.startswith("/") or not rel.endswith(".md")
+    esc = bool({"", ".", ".."} & set(rel.split("/"))) or tgt.is_symlink()
+    if bad or esc or not tgt.resolve().is_relative_to(onb) or not tgt.is_file():
+        raise CardAuthoringError(f"{card!r} names no valid converted card under {onb}")
+    return rel, tgt
+
+
+def _scan_markers(text: str) -> list[Marker]:
+    out: list[Marker] = []
+    for para in _paragraphs(text):
+        joined, starts, off, cur = "\n".join(ln for _, ln in para), [], 0, 0
+        for num, ln in para:
+            starts.append((off, num))
+            off += len(ln) + 1
+        for start, end in _prose_spans(joined):
+            for m in _MARKER.finditer(joined, start, end):
+                if not _escaped(joined, m.start()):
+                    while cur + 1 < len(starts) and starts[cur + 1][0] <= m.start():
+                        cur += 1
+                    out.append(Marker(m.group(1), starts[cur][1]))
+    return out
+
+
+def _index_card_layout(
+    lines: list[str],
+) -> tuple[dict[str, tuple[int, bool, bool]], dict[int, list[int]]]:
+    heads = [(i, ln.strip()) for i, ln in unfenced_lines(lines) if ln.strip().startswith("#")]
+    anchors: dict[str, tuple[int, bool, bool]] = {}
+    for pos, (h_idx, h_text) in enumerate(heads):
+        if h_text in anchors:
+            continue
+        end = heads[pos + 1][0] if pos + 1 < len(heads) else len(lines)
+        last = next((i for i in range(end - 1, h_idx, -1) if lines[i].strip()), None)
+        anchors[h_text] = (
+            (last, fence_delimiter(lines[last]) is not None, end == last + 1 and end < len(lines))
+            if last is not None
+            else (h_idx if end == h_idx + 1 else h_idx + 1, end == h_idx + 1, end < len(lines))
+        )
+    hits: dict[int, list[int]] = {}
+    for m in _scan_markers("\n".join(lines)):
+        ln = lines[m.line - 1]
+        if m.valid and _LIST_ITEM.match(ln) and ln.rstrip().endswith(f"[{m.number}]"):
+            hits.setdefault(int(m.number), []).append(m.line - 1)
+    return anchors, hits
+
+
+class _StructuredAuthor:
+    def __init__(self, lines: list[str], sidecar: dict[str, Any], ctx: RowContext) -> None:
+        self.lines, self.sidecar, self.ctx = lines, sidecar, ctx
+        self.anchors, self.markers = _index_card_layout(lines)
+        self.next_num = max((int(k) for k in sidecar["references"]), default=0) + 1
+        self.tally, self.seen = TargetTally(), set[int]()
+        self.repl: dict[int, str] = {}
+        self.new_sec: dict[str, list[str]] = {}
+        self.app: dict[int, tuple[tuple[int, bool, bool], list[str]]] = {}
+
+    def _num(self, c: StructuredCitation) -> tuple[str, int, bool]:
+        refs, m = self.sidecar["references"], _NAMED.match(c.finding)
+        named = int(m["number"]) if m and m["number"] in refs else None
+        if (num := c.reference_number if c.reference_number is not None else named) is None:
+            out, self.next_num = self.next_num, self.next_num + 1
+            return c.finding, out, False
+        if str(num) not in refs or num in self.seen:
+            raise CardAuthoringError(f"invalid or duplicate re-authoring of [{num}]")
+        if m and int(m["number"]) != num and m["number"] in refs:
+            raise CardAuthoringError(f"finding names [{m['number']}] != [{num}]")
+        self.seen.add(num)
+        return (m["finding"].strip() if m and int(m["number"]) == num else c.finding), num, True
+
+    def add(self, c: StructuredCitation) -> None:
+        if _is_placeholder(c.anchor, c.source):
+            if c.reference_number is not None:
+                raise CardAuthoringError("placeholder citation cannot re-author a reference")
+            rendered, num, reauth = c.finding, 0, False
+        else:
+            finding, num, reauth = self._num(c)
+            row = CitationRow(
+                finding, c.anchor, c.source, cells.parse_row(0, c.anchor, c.source), c.section
+            )
+            self.sidecar["references"][str(num)] = row_reference(row, self.ctx, self.tally)
+            rendered = f"- {escape_markers(finding)} [{num}]" if finding else f"- [{num}]"
+        if reauth:
+            if len(hits := self.markers.get(num, [])) != 1:
+                raise CardAuthoringError(f"re-authoring [{num}] needs 1 line, got {len(hits)}")
+            self.repl[hits[0]] = rendered
+        elif (hd := c.section or EVIDENCE_HEADING) in self.anchors:
+            self.app.setdefault((anc := self.anchors[hd])[0], (anc, []))[1].append(rendered)
+        else:
+            self.new_sec.setdefault(hd, []).append(rendered)
+
+    def render(self) -> str:
+        out: list[str] = []
+        for idx, line in enumerate(self.lines):
+            out.append(self.repl.get(idx, line))
+            if idx in self.app:
+                (_, lead, trail), added = self.app[idx]
+                out.extend([*(("",) if lead else ()), *added, *(("",) if trail else ())])
+        for hd, added in self.new_sec.items():
+            out.extend([*(("",) if out and out[-1].strip() else ()), hd, "", *added])
+        return "\n".join(out) + "\n"
+
+
+def _write_card_pair_atomically(
+    root: Path, card_rel: str, text: str, sidecar: dict[str, Any]
+) -> WriteManifest:
+    sc_rel = card_sidecar_path(card_rel)
+    c_file, s_file = root / card_rel, root / sc_rel
+    s_text, old_c = canonical_text(sidecar), c_file.read_bytes()
+    old_s = s_file.read_bytes() if s_file.exists() else None
+    w_c, w_s = text.encode("utf-8") != old_c, old_s is None or s_text.encode("utf-8") != old_s
+    if not (w_c or w_s):
+        return WriteManifest()
+    written: list[str] = []
+    try:
+        for flag, path, rel, body in ((w_c, c_file, card_rel, text), (w_s, s_file, sc_rel, s_text)):
+            if flag:
+                atomic_write_text(path, body)
+                written.append(rel)
+    except BaseException:
+        try:
+            if old_s is None:
+                s_file.unlink(missing_ok=True)
+            elif not s_file.exists() or s_file.read_bytes() != old_s:
+                atomic_write_bytes(s_file, old_s)
+        finally:
+            if not c_file.exists() or c_file.read_bytes() != old_c:
+                atomic_write_bytes(c_file, old_c)
+        raise
+    return WriteManifest(written=tuple(written))
+
+
+def author_structured_references(
+    memory_root: Path,
+    code_root: Path,
+    card: str,
+    citations: Sequence[StructuredCitation],
+    *,
+    dry_run: bool = False,
+) -> WriteManifest:
+    if not (memory_root / LAYOUT_MARKER_PATH).is_file():
+        raise CardAuthoringError(f"{memory_root} is not converted")
+    card_rel, card_file = _structured_card_path(memory_root, card)
+    try:
+        existing = _existing_sidecar(memory_root, card_rel)
+    except _Refused as err:
+        raise CardAuthoringError(str(err)) from err
+    if not citations and existing is None:
+        return WriteManifest()
+    sidecar: dict[str, Any] = _new_sidecar(card_rel) if existing is None else existing
+    lines = card_file.read_text(encoding="utf-8").removesuffix("\n").split("\n")
+    ctx = _context(_Card(card_rel, list(lines), sidecar, existing is None), _active_code(code_root))
+    builder = _StructuredAuthor(lines, sidecar, ctx)
+    for c in citations:
+        builder.add(c)
+    final_text = builder.render()
+    cited = {m.number for m in _scan_markers(final_text)}
+    sidecar["references"] = {k: v for k, v in sidecar["references"].items() if k in cited}
+    try:
+        parse_document(sidecar)
+    except ValueError as err:
+        raise CardAuthoringError(f"authored sidecar invalid: {err}") from err
+    return (
+        WriteManifest()
+        if dry_run
+        else _write_card_pair_atomically(memory_root, card_rel, final_text, sidecar)
+    )

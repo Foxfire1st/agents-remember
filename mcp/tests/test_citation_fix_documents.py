@@ -158,7 +158,12 @@ class ConvertedListFixTests(unittest.TestCase):
         }
 
     def _fix(
-        self, memory: Path, code: CodeFixture, scope: CitationOperationScope
+        self,
+        memory: Path,
+        code: CodeFixture,
+        scope: CitationOperationScope,
+        *,
+        refresh_briefs: bool = True,
     ) -> dict[str, Any]:
         leaf = SimpleNamespace(
             repo_id="demo", onboarding_root=memory / "onboarding", code_root=code.root
@@ -171,6 +176,7 @@ class ConvertedListFixTests(unittest.TestCase):
                 repo_id="demo",
                 contract_path="contract.md",
                 operation_scope=scope,
+                refresh_briefs=refresh_briefs,
             )
 
     def _assert_brief_read_is_current(self, memory: Path, code: CodeFixture, source: str) -> None:
@@ -265,6 +271,88 @@ class ConvertedListFixTests(unittest.TestCase):
             self.assertEqual(result["authoring"]["authoredCards"], [card_path])
             self.assertEqual(result["rewrittenSidecars"], [])
             self.assertTrue((memory / "briefs" / f"{APP}.md").is_file())
+            self.assertIn(card_path, result["writeManifest"]["written"])
+            self.assertIn(f"briefs/{APP}.md", result["writeManifest"]["written"])
+
+        with (
+            self.subTest("refresh_briefs_false_skips_briefs"),
+            _frozen_git(),
+            tempfile.TemporaryDirectory() as raw,
+        ):
+            root = Path(raw)
+            code = code_repository(root / "code")
+            memory = root / "memory"
+            memory_repository(memory, code)
+            _convert(memory, code)
+            ignore_briefs(memory)
+            card_path = f"onboarding/{APP}.md"
+            card = memory / card_path
+            card.write_text(
+                card.read_text(encoding="utf-8")
+                + "\n| Finding | Anchor | Source |\n| --- | --- | --- |\n"
+                + f"| Alpha is linked. | `alpha` | {APP}:4-5 |\n",
+                encoding="utf-8",
+            )
+            result = self._fix(
+                memory,
+                code,
+                CitationOperationScope(document=f"{APP}.md"),
+                refresh_briefs=False,
+            )
+            self.assertTrue(result["ok"], result)
+            self.assertFalse((memory / "briefs").exists())
+            self.assertIn(card_path, result["writeManifest"]["written"])
+            self.assertFalse(
+                any(path.startswith("briefs/") for path in result["writeManifest"]["written"])
+            )
+        self._assert_partial_brief_write_failure()
+
+    def _assert_partial_brief_write_failure(self) -> None:
+        with (
+            self.subTest("partial_brief_write_failure_reports_written_briefs_and_problem"),
+            _frozen_git(),
+            tempfile.TemporaryDirectory() as raw,
+        ):
+            root = Path(raw)
+            code = code_repository(root / "code")
+            memory = root / "memory"
+            memory_repository(memory, code)
+            _convert(memory, code)
+            ignore_briefs(memory)
+            card_path = f"onboarding/{APP}.md"
+            card = memory / card_path
+            card.write_text(
+                card.read_text(encoding="utf-8")
+                + "\n| Finding | Anchor | Source |\n| --- | --- | --- |\n"
+                + f"| Alpha is linked. | `alpha` | {APP}:4-5 |\n",
+                encoding="utf-8",
+            )
+            real_replace = os.replace
+            brief_calls = 0
+
+            def fail_second_brief(src: Any, dst: Any) -> None:
+                nonlocal brief_calls
+                if "briefs" in Path(dst).parts:
+                    brief_calls += 1
+                    if brief_calls == 2:
+                        raise OSError("disk full")
+                real_replace(src, dst)
+
+            with mock.patch("os.replace", side_effect=fail_second_brief):
+                result = self._fix(memory, code, CitationOperationScope(document=f"{APP}.md"))
+            self.assertTrue(result["ok"], result)
+            self.assertIn("disk full", result.get("briefsProblem", ""))
+            disk_briefs = {
+                p.relative_to(memory).as_posix()
+                for p in (memory / "briefs").rglob("*")
+                if p.is_file() and p.name != ".lock"
+            }
+            self.assertTrue(disk_briefs)
+            self.assertFalse(any(p.endswith(".tmp") for p in disk_briefs))
+            manifest_briefs = {
+                p for p in result["writeManifest"]["written"] if p.startswith("briefs/")
+            }
+            self.assertEqual(manifest_briefs, disk_briefs)
 
     def test_a_leaf_fix_without_the_ignore_line_defers_briefs(self) -> None:
         with _frozen_git(), tempfile.TemporaryDirectory() as raw:
@@ -395,6 +483,95 @@ class ConvertedListFixTests(unittest.TestCase):
             self.assertIsNone(ca_mod._authoring_code_in_call.get())
             self.assertIsNone(rs_mod._working_files_in_call.get())
             self.assertIsNone(ext_mod._definitions_in_call.get())
+
+        with self.subTest(
+            "batch_manifest_accumulates_without_quadratic_merges_and_no_legacy_synth"
+        ):
+            from agents_remember.application import citation_fix_converted as cfc_mod  # noqa: PLC0415
+            from agents_remember.models.curation_pipeline.contracts import (  # noqa: PLC0415
+                WriteManifest,
+            )
+
+            # No legacy authoredCards/createdSidecars fallback when authoring has no writeManifest.
+            no_legacy = memory_tools._citation_fix_write_manifest(
+                {
+                    "authoring": {
+                        "authoredCards": ["onboarding/x.md"],
+                        "createdSidecars": ["onboarding/x.json"],
+                    },
+                    "rewrittenSidecars": [],
+                },
+                dry_run=False,
+            )
+            self.assertEqual(no_legacy, WriteManifest())
+
+            # Scaling: 5 vs 20 distinct documents plus repeated targets materialize WriteManifest once.
+            for distinct in (5, 20):
+                docs = (*(f"pkg/file_{i}.py.md" for i in range(distinct)), "pkg/file_0.py.md")
+
+                def fake_author(
+                    _m: Any, _c: Any, *, only: str | None = None, dry_run: bool = False
+                ) -> dict[str, Any]:
+                    assert only is not None
+                    card = f"onboarding/{only}"
+                    sidecar = card[:-3] + ".json"
+                    return {
+                        "dryRun": dry_run,
+                        "authoredReferences": 1,
+                        "reauthoredReferences": 0,
+                        "removedReferences": 0,
+                        "authoredCards": [card],
+                        "createdSidecars": [],
+                        "unresolvedTargets": [],
+                        "refused": [],
+                        "writeManifest": {
+                            "written": [card, sidecar],
+                            "removed": [],
+                            "external_written": [],
+                        },
+                    }
+
+                def fake_fix(_m: Any, _c: Any, **_kw: Any) -> dict[str, Any]:
+                    return {
+                        "ok": True,
+                        "status": "converted",
+                        "dryRun": False,
+                        "refreshedAnchors": 0,
+                        "rewrittenSidecars": [],
+                        "unreadableSidecars": [],
+                        "stale": [],
+                    }
+
+                with (
+                    mock.patch.object(
+                        cfc_mod.card_authoring, "author_card_references", side_effect=fake_author
+                    ),
+                    mock.patch.object(
+                        cfc_mod.reference_state, "fix_references", side_effect=fake_fix
+                    ),
+                    mock.patch.object(cfc_mod.card_authoring, "authoring_code_scope"),
+                    mock.patch.object(cfc_mod.reference_state, "working_files_scope"),
+                    mock.patch.object(cfc_mod.extents, "definition_scope"),
+                    mock.patch.object(cfc_mod.grammars, "repository_language_set_scope"),
+                    mock.patch.object(cfc_mod.grammars, "language_set_scope"),
+                    mock.patch.object(
+                        WriteManifest, "merge", wraps=WriteManifest.merge
+                    ) as merge_spy,
+                    mock.patch.object(
+                        WriteManifest, "model_validate", wraps=WriteManifest.model_validate
+                    ) as val_spy,
+                ):
+                    out = cfc_mod.converted_citation_fix(
+                        Path("/memory"), Path("/code"), documents=docs, dry_run=False
+                    )
+                self.assertEqual(merge_spy.call_count, 0)
+                self.assertEqual(val_spy.call_count, 0)
+                expected_written = []
+                for idx in range(distinct):
+                    expected_written.extend(
+                        [f"onboarding/pkg/file_{idx}.py.md", f"onboarding/pkg/file_{idx}.py.json"]
+                    )
+                self.assertEqual(out["authoring"]["writeManifest"]["written"], expected_written)
 
 
 class CitationFixCommandTests(unittest.TestCase):

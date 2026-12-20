@@ -233,6 +233,10 @@ class LeafQuestions:
     def destination(self) -> str:
         return str(getattr(self._resolved(), "destination", self.contract.task_root))
 
+    @property
+    def written_paths(self) -> tuple[str, ...]:
+        return tuple(getattr(self._resolved(), "written_paths", ()))
+
     def _resolved(self) -> OpenQuestions:
         if self._port is None:
             self._port = self._open()
@@ -367,6 +371,8 @@ def leaf_write_report(
     submission: WriteSubmission,
     config: McpRuntimeConfig | None = None,
     command: CommandRoute | None = None,
+    *,
+    refresh_briefs: bool = True,
 ) -> WriteReport | str:
     """One leaf write's report, or why the invocation itself is refused (MIK-R73 rule 1).
 
@@ -392,7 +398,7 @@ def leaf_write_report(
         return resolved
     before = (
         index_before_write(contract.memory_worktree, contract.coordination_root)
-        if submission.commit
+        if submission.commit and refresh_briefs
         else None
     )
     preparsed = (
@@ -421,7 +427,7 @@ def leaf_write_report(
         ),
         code=resolved.code,
     )
-    return _with_briefs(contract, report, before)
+    return _with_briefs(contract, report, before) if refresh_briefs else report
 
 
 def _with_briefs(
@@ -444,12 +450,15 @@ def _with_briefs(
     )
     if writing is None:
         return report
-    note = (
-        writing
-        if isinstance(writing, str)
-        else f"briefs written again for the changed files: {writing.briefs}"
+    if isinstance(writing, str):
+        return replace(report, notes=(*report.notes, writing))
+    note = writing.problem or f"briefs written again for the changed files: {writing.briefs}"
+    return replace(
+        report,
+        briefs_written=writing.written_paths,
+        briefs_removed=writing.removed_paths,
+        notes=(*report.notes, note),
     )
-    return replace(report, notes=(*report.notes, note))
 
 
 def _crossing_contract_refusal(contract: WorktreeContract | str, crossing: str) -> str | None:

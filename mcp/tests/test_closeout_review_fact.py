@@ -27,6 +27,7 @@ from agents_remember.application.agent_binding import AgentBinding
 from agents_remember.application.knowledge_gate.direct import _closing_of
 from agents_remember.application.task_docs.review_round_stamp import memory_round_stamp
 from agents_remember.application.task_docs.task_doc_route_review import (
+    TaskDocError,
     _record_task_review_bound,
     _RouteReviewBinding,
 )
@@ -814,16 +815,28 @@ def test_an_open_memory_amendment_withholds_the_prior_stamped_pass(world: _World
     amendment_verdict = world.folder / "notes" / "reports" / "amendment.md"
     amendment_verdict.parent.mkdir(parents=True, exist_ok=True)
     amendment_verdict.write_text("# Amendment verdict\n", encoding="utf-8")
+    amendment_payload: dict[str, Any] = {
+        "reviewKind": "memory",
+        "verdict": "block",
+        "verdictRef": "notes/reports/amendment.md",
+        "addedFindings": [
+            {
+                "findingId": "M2",
+                "description": "Open evidence finding",
+                "route": "curator",
+                "directives": [{"action": "refresh_route_index", "target": "*"}],
+            }
+        ],
+    }
+    with pytest.raises(TaskDocError, match="review-directives-invalid"):
+        _record_task_review_bound(
+            passed,
+            amendment_payload,
+            binding=_RouteReviewBinding(world.contract, world.folder, leaf),
+        )
     amended = _record_task_review_bound(
         passed,
-        {
-            "reviewKind": "memory",
-            "verdict": "block",
-            "verdictRef": "notes/reports/amendment.md",
-            "addedFindings": [
-                {"findingId": "M2", "description": "Open evidence finding", "route": "curator"}
-            ],
-        },
+        {**amendment_payload, "candidateTree": world.tree()},
         binding=_RouteReviewBinding(world.contract, world.folder, leaf),
     )
     lane = amended.memoryReviewState

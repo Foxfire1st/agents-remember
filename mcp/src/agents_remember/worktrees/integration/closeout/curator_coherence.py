@@ -229,21 +229,11 @@ def current_curator_coherence_predecessor(contract: WorktreeContract) -> str:
         ) from exc
 
 
-def load_curator_coherence_authority(
-    contract: WorktreeContract,
-) -> ValidatedCuratorCoherence:
-    """Validate authority, immutable generation, and generated projection bytes."""
+def _validate_authority_against_generation(
+    contract: WorktreeContract, authority: CuratorCoherenceAuthority
+) -> ValidatedCuratorCoherenceGeneration:
 
     paths = curator_coherence_paths(contract)
-    try:
-        authority_bytes = paths.canonical.read_bytes()
-        authority = CuratorCoherenceAuthority.model_validate_json(authority_bytes)
-    except (OSError, ValidationError) as exc:
-        raise CuratorCoherenceError(
-            "curator-coherence-authority-missing",
-            f"the stable structured authority is absent or unreadable: {paths.canonical}",
-            next_action="publish",
-        ) from exc
     _require_authority_identity(contract, authority)
     record_path = paths.generation_record(authority.currentRecordDigest)
     report_path = paths.generation_report(authority.currentRecordDigest)
@@ -267,6 +257,25 @@ def load_curator_coherence_authority(
             "the live authority names a different generated projection digest",
             next_action="publish",
         )
+    return generation
+
+
+def load_curator_coherence_authority(
+    contract: WorktreeContract,
+) -> ValidatedCuratorCoherence:
+    """Validate authority, immutable generation, and generated projection bytes."""
+
+    paths = curator_coherence_paths(contract)
+    try:
+        authority_bytes = paths.canonical.read_bytes()
+        authority = CuratorCoherenceAuthority.model_validate_json(authority_bytes)
+    except (OSError, ValidationError) as exc:
+        raise CuratorCoherenceError(
+            "curator-coherence-authority-missing",
+            f"the stable structured authority is absent or unreadable: {paths.canonical}",
+            next_action="publish",
+        ) from exc
+    generation = _validate_authority_against_generation(contract, authority)
     return ValidatedCuratorCoherence(
         authority=authority,
         record=generation.record,
@@ -287,14 +296,11 @@ def load_curator_coherence_generation(
     )
 
 
-def require_current_curator_coherence(
+def _require_record_current(
     contract: WorktreeContract,
-) -> ValidatedCuratorCoherence:
-    """The single validator used by public validation, preflight, and admission."""
-
-    observation = observe_curator_coherence_source(contract)
-    validated = load_curator_coherence_authority(contract)
-    record = validated.record
+    record: CuratorCoherenceRecord,
+    observation: CuratorCoherenceObservation,
+) -> None:
     try:
         require_current_task_intent(
             record.taskIntent,
@@ -346,6 +352,25 @@ def require_current_curator_coherence(
             next_action="publish",
         )
     _require_knowledge_gate(contract, observation)
+
+
+def validate_candidate_curator_coherence(
+    contract: WorktreeContract,
+    authority: CuratorCoherenceAuthority,
+    *,
+    observation: CuratorCoherenceObservation | None = None,
+) -> ValidatedCuratorCoherenceGeneration:
+    gen = _validate_authority_against_generation(contract, authority)
+    _require_record_current(
+        contract, gen.record, observation or observe_curator_coherence_source(contract)
+    )
+    return gen
+
+
+def require_current_curator_coherence(contract: WorktreeContract) -> ValidatedCuratorCoherence:
+    obs = observe_curator_coherence_source(contract)
+    validated = load_curator_coherence_authority(contract)
+    _require_record_current(contract, validated.record, obs)
     return validated
 
 
@@ -672,4 +697,5 @@ __all__ = [
     "observe_curator_coherence_source",
     "require_current_curator_coherence",
     "resolve_curator_evidence_ref",
+    "validate_candidate_curator_coherence",
 ]

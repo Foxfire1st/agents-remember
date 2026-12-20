@@ -12,7 +12,7 @@ can be reached (no MCP authority settings): every question is refused with that 
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -38,11 +38,16 @@ class TaskDocOpenQuestions:
     contract_path: Path
     task_root: Path
     leaf: str
+    _written: list[str] = field(default_factory=list, repr=False, compare=False)
 
     @property
     def destination(self) -> str:
         found = strict_leaf_doc(self.task_root, self.leaf)
         return str(found[0]) if found is not None else str(self.task_root)
+
+    @property
+    def written_paths(self) -> tuple[str, ...]:
+        return tuple(self._written)
 
     def check(self, key: str, question: str) -> str | None:
         return self._edit({"key": key, "text": question}, dry_run=True)
@@ -88,6 +93,12 @@ class TaskDocOpenQuestions:
             return f"task_doc refused the openQuestions edit: {error}"
         if result.get("ok") is not True:
             return f"task_doc refused the openQuestions edit: {result.get('code', 'refused')}: {result.get('error') or result.get('detail')}"
+        if not dry_run:
+            self._written[:] = [
+                p
+                for key in ("docPath", "renderedPath")
+                if isinstance(p := result.get(key), str) and p
+            ]
         return None
 
 

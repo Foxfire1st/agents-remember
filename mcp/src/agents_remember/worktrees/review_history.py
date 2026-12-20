@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
@@ -20,6 +21,10 @@ from agents_remember.tasks import (
     TaskDocument,
 )
 from agents_remember.tasks.route_review import AddedFindingRef, ReviewRound, RouteReviewVerdict
+from agents_remember.worktrees.review.directives import (
+    DirectiveValidationError,
+    validate_memory_block_directives,
+)
 
 _CANDIDATE_TREE_PATTERN = re.compile(r"^[0-9a-f]{40,64}$")
 
@@ -116,13 +121,14 @@ def begin_task_review(
     )
 
 
-def record_task_review(
+def record_task_review(  # noqa: PLR0913 -- independent review authority inputs
     document: TaskDocument,
     payload: dict[str, Any],
     *,
     settings_limit: int | None = None,
     actual_candidate: str | None = None,
     stamps: RoundStamps | None = None,
+    memory_root: Path | None = None,
 ) -> TaskDocument:
     """Record one review result while preserving the sealed first-review definitions.
 
@@ -157,39 +163,51 @@ def record_task_review(
     candidate = _parse_candidate_tree(payload)
     _validate_publication_fields(payload)
     amended = "addedFindings" in payload
-    if amended:
-        updated = _record_added_findings(state, payload)
-    elif state.round == 1 and not state.baselineFindings and state.pending:
-        updated = _record_baseline(state, payload)
-    elif state.pending:
-        updated = _record_successor(state, payload)
-    else:
-        # MIK-R116 rule 5 (L116-F01): a check of a repair to the Worker's
-        # record alone, with the candidate unchanged, is no round. The same
-        # Reviewer records the repaired record on the round it last recorded;
-        # begin_review is not called and the count stays. The remaining findings
-        # can only shrink, as in every later result. The guard proves the
-        # actual byte-identical candidate through the recorded authority
-        # binding: a replayed or forged tree string, an absent prior identity,
-        # or an unresolvable current identity refuses with begin_review named,
-        # before anything is written.
-        _require_actual_unchanged(state, actual_candidate)
-        _require_unchanged_candidate(state, candidate)
-        updated = _record_successor(state, payload)
+    updated = _apply_review_transition(
+        state, payload, amended=amended, candidate=candidate, actual=actual_candidate
+    )
+    new_findings = updated.baselineFindings[len(state.baselineFindings) :]
+    if lane == "memoryReviewState" and payload.get("verdict") == "block" and new_findings:
+        try:
+            validate_memory_block_directives(
+                new_findings, candidate_tree=candidate, memory_root=memory_root
+            )
+        except DirectiveValidationError as exc:
+            raise ReviewHistoryError("review-directives-invalid", str(exc)) from exc
     if candidate is not None:
         updated = updated.model_copy(update={"candidateTree": candidate})
     if actual_candidate is not None:
         updated = updated.model_copy(update={"candidateIdentity": actual_candidate})
     if not amended:
-        memory = lane == "memoryReviewState"
+        mem = lane == "memoryReviewState"
+        pcc = payload.get("producerChecksConfirmed") if not mem else None
         facts = _RoundFacts(
-            memory_tree=candidate if memory else None,
+            memory_tree=candidate if mem else None,
             recorded_by=_document(stamps.recorded_by if stamps else None),
-            handed_over_by=_document(stamps.handed_over_by if stamps and memory else None),
-            verdict=payload.get("verdict") if memory else None,
+            handed_over_by=_document(stamps.handed_over_by if stamps and mem else None),
+            verdict=payload.get("verdict") if mem else None,
+            producer_checks_confirmed=pcc,
         )
         updated = _with_recorded_round(state, updated, payload, facts)
     return document.model_copy(update={lane: updated})
+
+
+def _apply_review_transition(
+    state: ReviewState,
+    payload: dict[str, Any],
+    *,
+    amended: bool,
+    candidate: str | None,
+    actual: str | None,
+) -> ReviewState:
+    if amended:
+        return _record_added_findings(state, payload)
+    if state.round == 1 and not state.baselineFindings and state.pending:
+        return _record_baseline(state, payload)
+    if not state.pending:
+        _require_actual_unchanged(state, actual)
+        _require_unchanged_candidate(state, candidate)
+    return _record_successor(state, payload)
 
 
 def _require_readable_review(document: TaskDocument) -> None:
@@ -246,6 +264,7 @@ class _RoundFacts:
     recorded_by: dict[str, Any] | None
     handed_over_by: dict[str, Any] | None
     verdict: RouteReviewVerdict | None
+    producer_checks_confirmed: bool | None = None
 
 
 def _with_recorded_round(
@@ -266,6 +285,7 @@ def _with_recorded_round(
                 ("verdictRef", payload.get("verdictRef")),
                 ("recordedBy", facts.recorded_by),
                 ("verdict", facts.verdict),
+                ("producerChecksConfirmed", facts.producer_checks_confirmed),
             )
             if value is not None
         }
@@ -289,6 +309,7 @@ def _with_recorded_round(
         recordedBy=facts.recorded_by,
         handedOverBy=facts.handed_over_by,
         verdict=facts.verdict,
+        producerChecksConfirmed=facts.producer_checks_confirmed,
     )
     return updated.model_copy(update={"recordedRounds": [*state.recordedRounds, row]})
 
@@ -385,8 +406,10 @@ def _validate_publication_fields(payload: dict[str, Any]) -> None:
         "verdictRef",
         "candidateTree",
         "reviewKind",
+        "producerChecksConfirmed",
     }
-    if payload.get("reviewKind", "code") not in {"code", "memory"}:
+    kind = payload.get("reviewKind", "code")
+    if kind not in {"code", "memory"}:
         raise ReviewHistoryError("review-kind-invalid", "reviewKind must be code or memory")
     unknown = set(payload).difference(allowed)
     if unknown:
@@ -399,6 +422,15 @@ def _validate_publication_fields(payload: dict[str, Any]) -> None:
         raise ReviewHistoryError(
             "review-publication-invalid",
             "record_review requires verdict pass, pass-with-notes, or block",
+        )
+    confirmed = payload.get("producerChecksConfirmed")
+    if confirmed is not None and not isinstance(confirmed, bool):
+        raise ReviewHistoryError(
+            "review-publication-invalid", "producerChecksConfirmed must be bool"
+        )
+    if kind == "memory" and confirmed is not None:
+        raise ReviewHistoryError(
+            "review-publication-invalid", "producerChecksConfirmed is code-only"
         )
 
 
@@ -540,7 +572,10 @@ def _record_added_findings(state: ReviewState, payload: dict[str, Any]) -> Revie
             "an added finding needs its own identifier; this one is already sealed",
         )
     sealed = [
-        ReviewFinding(findingId=item.findingId, description=item.description) for item in added
+        ReviewFinding(
+            findingId=item.findingId, description=item.description, directives=item.directives
+        )
+        for item in added
     ]
     references = [AddedFindingRef(findingId=item.findingId, route=item.route) for item in added]
     return state.model_copy(

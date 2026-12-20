@@ -14,12 +14,30 @@ from agents_remember.errors import CuratorCoherenceError
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig, RepositoryScope
 from agents_remember.memory_quality.curator_checklist import write_curator_checklist
 from agents_remember.memory_quality.quality_identity import measured_report_sha256
-from agents_remember.models.lifecycles.curator_coherence import CuratorSourceCandidate
+from agents_remember.models.curation_pipeline.contracts import (
+    CoherencePublicationOutcome,
+    WriteManifest,
+)
+from agents_remember.models.declared_caller import DeclaredCaller
+from agents_remember.models.lifecycles.curator_coherence import (
+    CuratorCoherenceRequest,
+    CuratorSourceCandidate,
+)
 from agents_remember.models.memory import MemoryQualitySyncRequest
 from agents_remember.models.task_document_ref import TaskDocumentRef
+from agents_remember.worktrees.integration.closeout import (
+    curator_assessment_evidence as cae_mod,
+)
 from agents_remember.worktrees.integration.closeout import curator_coherence as coherence
+from agents_remember.worktrees.integration.closeout import (
+    curator_coherence_publication as ccp_mod,
+)
 from agents_remember.worktrees.integration.closeout.curator_coherence_binding import (
     curator_coherence_dependencies,
+)
+from agents_remember.worktrees.integration.closeout.curator_coherence_publication import (
+    curator_coherence_action,
+    publish_curator_coherence,
 )
 from agents_remember.worktrees.integration.closeout.curator_coherence_render import (
     render_curator_coherence,
@@ -377,3 +395,194 @@ def test_stored_attestation_retains_full_byte_integrity(
     with pytest.raises(CuratorCoherenceError) as error:
         coherence.load_curator_coherence_generation(contract, validated.record_digest)
     assert error.value.status == "curator-coherence-attestation-unreadable"
+
+
+def test_validate_before_swap_preserves_live_pointer_on_failure(
+    enclosure: tuple[WorktreeContract, TaskDocumentRef],
+) -> None:
+    """Failed candidate validation leaves an existing pointer byte-identical and an absent one absent."""
+
+    contract, sprint = enclosure
+    paths = coherence.curator_coherence_paths(contract)
+    existing_bytes = paths.canonical.read_bytes()
+
+    def _build_publish_request(attempt: str) -> CuratorCoherenceRequest:
+        prepared = curator_coherence_action(
+            contract,
+            CuratorCoherenceRequest(
+                action="prepare",
+                contract_path=contract.contract_path.as_posix(),
+            ),
+        )
+        return CuratorCoherenceRequest(
+            action="publish",
+            contract_path=contract.contract_path.as_posix(),
+            expected_prepared_binding_digest=str(prepared["preparedBindingDigest"]),
+            semantic_requirement_revision="REV-R107",
+            delivery_attempt=attempt,
+            judgments=[],
+            review_assessments=[],
+            caller=DeclaredCaller(role="architect", task_document_ref=sprint),
+        )
+
+    gate_failure = CuratorCoherenceError(
+        "curator-coherence-knowledge-gate-refused",
+        "simulated gate failure before swap",
+        next_action="memory_quality_check",
+    )
+
+    # 1. Existing live pointer remains byte-identical when validation fails before swap.
+    req_existing = _build_publish_request("A091")
+    with patch.object(coherence, "_require_knowledge_gate", side_effect=gate_failure):
+        failed = publish_curator_coherence(contract, req_existing)
+        assert failed.outcome is CoherencePublicationOutcome.VALIDATION_FAILED
+        assert paths.canonical.read_bytes() == existing_bytes
+        assert paths.canonical.as_posix() not in failed.manifest.external_written
+        assert len(failed.problems) == 1
+        assert failed.problems[0].code == "curator-coherence-knowledge-gate-refused"
+        assert failed.error is not None
+        with pytest.raises(CuratorCoherenceError) as raised:
+            curator_coherence_action(contract, req_existing)
+        assert raised.value.status == "curator-coherence-knowledge-gate-refused"
+        assert paths.canonical.read_bytes() == existing_bytes
+
+    # 2. Absent live pointer stays absent when validation fails before swap.
+    paths.canonical.unlink()
+    req_absent = _build_publish_request("A092")
+    with patch.object(coherence, "_require_knowledge_gate", side_effect=gate_failure):
+        absent_failed = publish_curator_coherence(contract, req_absent)
+        assert absent_failed.outcome is CoherencePublicationOutcome.VALIDATION_FAILED
+        assert not paths.canonical.exists()
+        assert paths.canonical.as_posix() not in absent_failed.manifest.external_written
+
+    # 3. Passing publish swaps the live pointer WITHOUT calling load_curator_coherence_authority
+    #    after swap (absent and existing pointers), so post-swap read errors cannot trigger
+    #    VALIDATION_FAILED after modifying the live pointer. Patch ccp_mod directly (the bound
+    #    import site inside curator_coherence_publication) and gate boom on paths.canonical swap.
+    post_swap_boom = CuratorCoherenceError(
+        "simulated-post-swap-read-failure",
+        "must not re-read live pointer after swap",
+        next_action="publish",
+    )
+    published = _publish_asserting_no_post_swap_read(contract, req_absent, paths, post_swap_boom)
+    assert paths.canonical.exists()
+    assert paths.canonical.as_posix() in published.manifest.external_written
+    assert published.payload["state"] == "published"
+
+    replayed = publish_curator_coherence(contract, req_absent)
+    assert replayed.outcome is CoherencePublicationOutcome.ALREADY_CURRENT
+    assert replayed.manifest == WriteManifest()
+    assert replayed.payload["state"] == "already-current"
+
+    _assert_coherence_manifest_accuracy_and_replay(contract, sprint, paths, post_swap_boom)
+
+
+def _publish_asserting_no_post_swap_read(
+    contract: WorktreeContract,
+    request: CuratorCoherenceRequest,
+    paths: coherence.CuratorCoherencePaths,
+    post_swap_boom: CuratorCoherenceError,
+) -> ccp_mod.CoherencePublicationResult:
+    real_load = ccp_mod.load_curator_coherence_authority
+    real_write = ccp_mod.atomic_write_text
+    swapped = False
+
+    def _guarded_load(c: WorktreeContract) -> coherence.ValidatedCuratorCoherenceGeneration:
+        if swapped:
+            raise post_swap_boom
+        return real_load(c)
+
+    def _track_swap(path: Path, text: str) -> None:
+        nonlocal swapped
+        real_write(path, text)
+        if path == paths.canonical:
+            swapped = True
+
+    with (
+        patch.object(ccp_mod, "atomic_write_text", side_effect=_track_swap),
+        patch.object(
+            ccp_mod, "load_curator_coherence_authority", side_effect=_guarded_load
+        ) as pub_load_spy,
+        patch.object(coherence, "load_curator_coherence_authority", side_effect=_guarded_load),
+    ):
+        published = publish_curator_coherence(contract, request)
+        assert published.outcome is CoherencePublicationOutcome.PUBLISHED
+        assert swapped is True
+        if request.delivery_attempt == "A092":
+            assert pub_load_spy.call_count == 0
+        with pytest.raises(CuratorCoherenceError) as post_swap_err:
+            ccp_mod.load_curator_coherence_authority(contract)
+        assert post_swap_err.value is post_swap_boom
+    return published
+
+
+def _assert_coherence_manifest_accuracy_and_replay(
+    contract: WorktreeContract,
+    sprint: TaskDocumentRef,
+    paths: coherence.CuratorCoherencePaths,
+    post_swap_boom: CuratorCoherenceError,
+) -> None:
+    prepared = curator_coherence_action(
+        contract,
+        CuratorCoherenceRequest(action="prepare", contract_path=contract.contract_path.as_posix()),
+    )
+    req_full = CuratorCoherenceRequest(
+        action="publish",
+        contract_path=contract.contract_path.as_posix(),
+        expected_prepared_binding_digest=str(prepared["preparedBindingDigest"]),
+        semantic_requirement_revision="REV-R107-FULL",
+        delivery_attempt="A093",
+        judgments=[],
+        review_assessments=[_revision()],
+        freeze_snapshot=True,
+        caller=DeclaredCaller(role="architect", task_document_ref=sprint),
+    )
+    before_files = {p.as_posix() for p in contract.task_root.rglob("*") if p.is_file()}
+    pub_full = _publish_asserting_no_post_swap_read(contract, req_full, paths, post_swap_boom)
+    assert pub_full.outcome is CoherencePublicationOutcome.PUBLISHED
+    after_files = {p.as_posix() for p in contract.task_root.rglob("*") if p.is_file()}
+    created_files = after_files - before_files
+    assert set(pub_full.manifest.external_written) == (created_files | {paths.canonical.as_posix()})
+    assert any("evidence" in p for p in pub_full.manifest.external_written)
+    assert str(pub_full.payload["snapshotPath"]) in pub_full.manifest.external_written
+
+    with (
+        patch.object(cae_mod, "atomic_write_bytes", wraps=cae_mod.atomic_write_bytes) as ev_w,
+        patch.object(ccp_mod, "atomic_write_text", wraps=ccp_mod.atomic_write_text) as txt_w,
+    ):
+        replay_full = publish_curator_coherence(contract, req_full)
+    assert replay_full.outcome is CoherencePublicationOutcome.ALREADY_CURRENT
+    assert replay_full.manifest == WriteManifest()
+    assert ev_w.call_count == 0 and txt_w.call_count == 0
+
+    cur_validated = coherence.load_curator_coherence_authority(contract)
+    cur_rec_path = paths.generation_record(cur_validated.record_digest)
+    cur_rep_path = paths.generation_report(cur_validated.record_digest)
+    snap_path, snap_is_new = ccp_mod._publish_snapshot(
+        contract, cur_validated.record, cur_validated.record_digest, cur_rec_path, cur_rep_path
+    )
+    assert snap_path.as_posix() == str(pub_full.payload["snapshotPath"])
+    assert snap_is_new is False
+
+    prepared2 = curator_coherence_action(
+        contract,
+        CuratorCoherenceRequest(action="prepare", contract_path=contract.contract_path.as_posix()),
+    )
+    req_gen_fail = CuratorCoherenceRequest(
+        action="publish",
+        contract_path=contract.contract_path.as_posix(),
+        expected_prepared_binding_digest=str(prepared2["preparedBindingDigest"]),
+        semantic_requirement_revision="REV-R107-FAIL",
+        delivery_attempt="A094",
+        judgments=[],
+        review_assessments=[],
+        caller=DeclaredCaller(role="architect", task_document_ref=sprint),
+    )
+    with patch.object(
+        ccp_mod,
+        "_publish_generation",
+        side_effect=CuratorCoherenceError("simulated-gen-fail", "disk full"),
+    ):
+        gen_failed = publish_curator_coherence(contract, req_gen_fail)
+    assert gen_failed.outcome is CoherencePublicationOutcome.VALIDATION_FAILED
+    assert not any("generations" in p for p in gen_failed.manifest.external_written)

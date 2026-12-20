@@ -1,18 +1,46 @@
 """Task-document tools plus the two task-state transitions: finalize and reopen."""
 
 from importlib import import_module
-from typing import Any
+from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
 from agents_remember.application.worktree_tool_requests import (
     FinalizeTaskDocs,
 )
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.curation_pipeline.contracts import RepairDirective
 from agents_remember.models.lifecycles.curator_coherence import CuratorCoherenceRequest
 from agents_remember.models.queue.closeout_queue import CloseoutQueueRequest
 
 from .lazy import tools
+
+
+class TaskDocReviewFindingInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    findingId: str = Field(min_length=1)
+    description: str = Field(min_length=1)
+    directives: tuple[RepairDirective, ...] | None = None
+
+
+class TaskDocAddedFindingInput(TaskDocReviewFindingInput):
+    route: Literal["curator", "advisory", "final-check"]
+
+
+class TaskDocReviewInput(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    reviewKind: Literal["code", "memory"] | None = None
+    verdict: Literal["pass", "pass-with-notes", "block"] | None = None
+    candidateTree: str | None = None
+    verdictRef: str | None = None
+    findings: list[TaskDocReviewFindingInput] | None = None
+    addedFindings: list[TaskDocAddedFindingInput] | None = None
+    remainingFindingIds: list[str] | None = None
+    producerChecksConfirmed: StrictBool | None = None
+    approval: dict[str, Any] | None = None
+    additionalRounds: StrictInt | None = None
+    routes: list[dict[str, Any]] | None = None
 
 
 def _register_closeout_queue_tools(server: MCPServer[Any], config: McpRuntimeConfig) -> None:
@@ -58,7 +86,7 @@ def _register_task_finalizer_tools(server: MCPServer[Any], config: McpRuntimeCon
         )
 
 
-_TASK_DOC_TOOL_DESCRIPTION = """Write task docs (read .md as file). Kind: subTask or master. Ops: create, replace, set_status, set_field, set_step, add_step, remove_step, skip_step, set_subtask, remove_subtask, set_section, append_decision, put_open_question, begin_review, record_review, record_route_review, author_execution_graph, attach_master, detach_master, retire_master, archive_sprint, linkage_report. Packet writes add alignmentSweep. Docs: docs/reference/mcp-tools.md."""
+_TASK_DOC_TOOL_DESCRIPTION = """Write task docs (read .md as file). Kind: subTask or master. Ops: create, replace, set_status, set_field, set_step, add_step, remove_step, skip_step, set_subtask, remove_subtask, set_section, append_decision, put_open_question, begin_review, record_review, record_route_review, author_execution_graph, attach_master, detach_master, retire_master, archive_sprint, linkage_report. Packet writes add alignmentSweep. Memory block findings require directives. Docs: docs/reference/mcp-tools.md."""
 
 
 def _register_task_document_tools(server: MCPServer[Any], config: McpRuntimeConfig) -> None:
@@ -75,12 +103,15 @@ def _register_task_document_tools(server: MCPServer[Any], config: McpRuntimeConf
         decision: dict[str, Any] | None = None,
         subtask: dict[str, Any] | None = None,
         section: dict[str, Any] | None = None,
-        review: dict[str, Any] | None = None,
+        review: TaskDocReviewInput | None = None,
         dry_run: bool = False,
         branch_addressed: bool = False,
         fields_file: str | None = None,
         section_body_file: str | None = None,
     ) -> dict[str, Any]:
+        review_dict = (
+            review.model_dump(mode="json", exclude_unset=True) if review is not None else None
+        )
         return tools.task_doc_payload(
             config,
             import_module("agents_remember.application.task_docs.task_doc_tools").TaskDocTarget(
@@ -96,7 +127,7 @@ def _register_task_document_tools(server: MCPServer[Any], config: McpRuntimeConf
                 decision=decision,
                 subtask=subtask,
                 section=section,
-                review=review,
+                review=review_dict,
                 fields_file=fields_file,
                 section_body_file=section_body_file,
             ),

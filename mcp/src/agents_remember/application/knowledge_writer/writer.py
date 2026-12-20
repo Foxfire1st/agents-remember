@@ -249,9 +249,11 @@ def write_knowledge(request: WriteRequest, *, code: CodeSnapshot | None = None) 
     appended, refused = _append_raised(request, authoring.raised)
     if appended:
         destination = getattr(request.questions, "destination", "the leaf's task document")
+        ext_written = _published_question_paths(request.questions, destination)
         report = replace(
             report,
             questions_published=appended,
+            external_written=tuple(dict.fromkeys((*report.external_written, *ext_written))),
             notes=(
                 *report.notes,
                 f"raise questions published to {destination}: {', '.join(appended)}",
@@ -448,6 +450,13 @@ def _onboarding_counted(worklist: Mapping[str, Any] | None) -> dict[str, bool]:
         if isinstance(subject, str) and isinstance(counted, bool):
             found[subject] = counted
     return found
+
+
+def _published_question_paths(questions: Any, destination: object) -> tuple[str, ...]:
+    paths = tuple(getattr(questions, "written_paths", ()))
+    if paths:
+        return paths
+    return (str(destination),) if hasattr(questions, "destination") else ()
 
 
 def _append_raised(

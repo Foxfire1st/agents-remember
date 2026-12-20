@@ -7,6 +7,15 @@ shared validation helpers from the settings kernel.
 """
 
 from agents_remember.models.curation_pipeline.calls import LLMCallRequest, LLMCallResult
+from agents_remember.models.curation_pipeline.contracts import (
+    CoherencePublicationOutcome,
+    RepairAction,
+    RepairDirective,
+    StructuredCitation,
+    ValidationProblem,
+    ValidationSection,
+    WriteManifest,
+)
 from agents_remember.models.curation_pipeline.kinds import BackendKind, StopReason
 from agents_remember.models.curation_pipeline.profiles import (
     DEFAULT_HARNESS_OVERHEAD_TOKENS,
@@ -33,6 +42,7 @@ __all__ = [
     "DEFAULT_MAX_TOKENS",
     "DEFAULT_TIMEOUT_SECONDS",
     "BackendKind",
+    "CoherencePublicationOutcome",
     "CuratorPipelineProfile",
     "CuratorPipelineSettings",
     "DeterministicAlignmentRecord",
@@ -43,5 +53,11 @@ __all__ = [
     "OpenAICompatProfileConfig",
     "PipelineRunSummary",
     "QuoteDowngradeRecord",
+    "RepairAction",
+    "RepairDirective",
     "StopReason",
+    "StructuredCitation",
+    "ValidationProblem",
+    "ValidationSection",
+    "WriteManifest",
 ]

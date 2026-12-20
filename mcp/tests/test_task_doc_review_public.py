@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1035,3 +1036,291 @@ def test_failed_identity_reads_refuse_around_a_real_mutation(tmp_path: Path, mon
             "record_review",
             review={"verdict": "pass", "remainingFindingIds": [], "candidateTree": claimed},
         )
+    _assert_public_mcp_review_schema_and_admission(tmp_path / "public-review-schema")
+
+
+def _setup_public_review_memory_config(root: Path) -> tuple[McpRuntimeConfig, str]:
+    root.mkdir(parents=True, exist_ok=True)
+    config = _config(root)
+    mem = root / "mem-repo"
+    (mem / "onboarding" / "pkg").mkdir(parents=True)
+    (mem / "onboarding" / "pkg" / "app.py.md").write_text("# App\n", encoding="utf-8")
+    (mem / "onboarding" / "pkg" / "app.py.json").write_text(
+        json.dumps(
+            {
+                "schema": "ar-onboarding-file/v1",
+                "path": "pkg/app.py",
+                "references": {"1": {"note": "one", "targets": []}},
+                "realizes": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    for args in (
+        ["init", "-q"],
+        ["config", "user.email", "test@example.invalid"],
+        ["config", "user.name", "Test"],
+        ["add", "-A"],
+        ["commit", "-q", "-m", "fixture"],
+    ):
+        subprocess.run(["git", "-C", str(mem), *args], check=True)
+    mem_tree = subprocess.run(
+        ["git", "-C", str(mem), "rev-parse", "HEAD^{tree}"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    config = replace(
+        config,
+        repositories={
+            "agents-remember": replace(config.repositories["agents-remember"], memory_root=mem)
+        },
+    )
+    _create(config)
+    verdict_dir = config.coordination_root / "tasks/agents-remember/review-api/notes/reports"
+    verdict_dir.mkdir(parents=True, exist_ok=True)
+    (verdict_dir / "mem-r1.md").write_text("# Memory R1\n", encoding="utf-8")
+    (verdict_dir / "mem-amend.md").write_text("# Memory amend\n", encoding="utf-8")
+    _call(config, "begin_review", review={"reviewKind": "code"})
+    _call(config, "begin_review", review={"reviewKind": "memory"})
+    return config, mem_tree
+
+
+def _assert_public_mcp_review_schema_and_admission(root: Path) -> None:
+    """Verify list_tools schema and real MCP call_tool admission/rejection for review contracts."""
+    config, mem_tree = _setup_public_review_memory_config(root)
+
+    server = MCPServer("Public review contract")
+    register_task_tools(server, config)
+    target = _target()
+    base_args = {"repo_id": target.repo_id, "task_name": target.task_name, "slug": target.slug}
+
+    async def exercise() -> tuple[dict[str, Any], list[CallToolResult]]:
+        async with Client(server, mode="legacy") as client:
+            listed = await client.list_tools()
+            task_tool = next(t for t in listed.tools if t.name == "task_doc")
+            schema = task_tool.input_schema
+            calls = [
+                # 1. Code pass with producerChecksConfirmed
+                await client.call_tool(
+                    "task_doc",
+                    {
+                        **base_args,
+                        "operation": "record_review",
+                        "review": {
+                            "reviewKind": "code",
+                            "verdict": "pass",
+                            "producerChecksConfirmed": True,
+                        },
+                    },
+                ),
+                # 2. Invalid memory block: missing directives
+                await client.call_tool(
+                    "task_doc",
+                    {
+                        **base_args,
+                        "operation": "record_review",
+                        "review": {
+                            "reviewKind": "memory",
+                            "verdict": "block",
+                            "candidateTree": mem_tree,
+                            "verdictRef": "notes/reports/mem-r1.md",
+                            "findings": [{"findingId": "M1", "description": "Missing directives"}],
+                        },
+                    },
+                ),
+                # 3. Invalid memory block: non-int refNumbers coerced string rejected at schema
+                await client.call_tool(
+                    "task_doc",
+                    {
+                        **base_args,
+                        "operation": "record_review",
+                        "review": {
+                            "reviewKind": "memory",
+                            "verdict": "block",
+                            "candidateTree": mem_tree,
+                            "verdictRef": "notes/reports/mem-r1.md",
+                            "findings": [
+                                {
+                                    "findingId": "M1",
+                                    "description": "Bad refNumbers type",
+                                    "directives": [
+                                        {
+                                            "action": "revise_note",
+                                            "target": "onboarding/pkg/app.py.md",
+                                            "refNumbers": ["1"],
+                                        }
+                                    ],
+                                }
+                            ],
+                        },
+                    },
+                ),
+                # 4. Valid memory block with typed directive + candidateTree
+                await client.call_tool(
+                    "task_doc",
+                    {
+                        **base_args,
+                        "operation": "record_review",
+                        "review": {
+                            "reviewKind": "memory",
+                            "verdict": "block",
+                            "candidateTree": mem_tree,
+                            "verdictRef": "notes/reports/mem-r1.md",
+                            "findings": [
+                                {
+                                    "findingId": "M1",
+                                    "description": "Revise reference 1 note",
+                                    "directives": [
+                                        {
+                                            "action": "revise_note",
+                                            "target": "onboarding/pkg/app.py.md",
+                                            "refNumbers": [1],
+                                            "reason": "Clarify refusal code.",
+                                        }
+                                    ],
+                                }
+                            ],
+                        },
+                    },
+                ),
+                # 5. Invalid memory amendment: omitted candidateTree refused
+                await client.call_tool(
+                    "task_doc",
+                    {
+                        **base_args,
+                        "operation": "record_review",
+                        "review": {
+                            "reviewKind": "memory",
+                            "verdict": "block",
+                            "verdictRef": "notes/reports/mem-amend.md",
+                            "addedFindings": [
+                                {
+                                    "findingId": "M2",
+                                    "description": "Amendment missing tree",
+                                    "route": "curator",
+                                    "directives": [
+                                        {"action": "refresh_route_index", "target": "*"}
+                                    ],
+                                }
+                            ],
+                        },
+                    },
+                ),
+                # 6. Valid memory amendment with explicit candidateTree + directives
+                await client.call_tool(
+                    "task_doc",
+                    {
+                        **base_args,
+                        "operation": "record_review",
+                        "review": {
+                            "reviewKind": "memory",
+                            "verdict": "block",
+                            "candidateTree": mem_tree,
+                            "verdictRef": "notes/reports/mem-amend.md",
+                            "addedFindings": [
+                                {
+                                    "findingId": "M2",
+                                    "description": "Amendment with explicit tree",
+                                    "route": "curator",
+                                    "directives": [
+                                        {"action": "refresh_route_index", "target": "*"}
+                                    ],
+                                }
+                            ],
+                        },
+                    },
+                ),
+                # 7. Strict scalar admission: reject bool/int coercion on producerChecksConfirmed
+                #    and additionalRounds at the public MCP boundary.
+                *[
+                    await client.call_tool(
+                        "task_doc",
+                        {
+                            **base_args,
+                            "operation": "record_review",
+                            "review": {
+                                "reviewKind": "code",
+                                "verdict": "pass",
+                                "producerChecksConfirmed": bad_bool,
+                            },
+                        },
+                    )
+                    for bad_bool in ("yes", 1)
+                ],
+                *[
+                    await client.call_tool(
+                        "task_doc",
+                        {
+                            **base_args,
+                            "operation": "begin_review",
+                            "review": {
+                                "reviewKind": "code",
+                                "additionalRounds": bad_int,
+                                "approval": {"by": "architect", "text": "Extra round"},
+                            },
+                        },
+                    )
+                    for bad_int in (True, "1")
+                ],
+            ]
+            return schema, calls
+
+    schema, results = anyio.run(exercise)
+    defs = schema.get("$defs") or {}
+    assert "TaskDocReviewInput" in defs
+    review_props = defs["TaskDocReviewInput"]["properties"]
+    for key in (
+        "findings",
+        "addedFindings",
+        "producerChecksConfirmed",
+        "candidateTree",
+        "verdictRef",
+    ):
+        assert key in review_props, f"missing {key} in TaskDocReviewInput schema"
+    assert "directives" in defs["TaskDocReviewFindingInput"]["properties"]
+    assert "directives" in defs["TaskDocAddedFindingInput"]["properties"]
+    dir_props = defs["RepairDirective"]["properties"]
+    assert {"action", "target", "refNumbers", "reason"} <= set(dir_props)
+    assert set(dir_props["action"]["enum"]) == {
+        "edit_card",
+        "delete_card",
+        "revise_note",
+        "update_record",
+        "rejudge_invariant",
+        "update_history",
+        "refresh_route_index",
+    }
+
+    (
+        code_ok,
+        miss_dir,
+        bad_type,
+        mem_ok,
+        amend_no_tree,
+        amend_ok,
+        bad_bool_str,
+        bad_bool_int,
+        bad_int_bool,
+        bad_int_str,
+    ) = results
+    assert not code_ok.is_error and code_ok.structured_content is not None
+    assert code_ok.structured_content["ok"] is True
+    assert miss_dir.structured_content is not None
+    assert miss_dir.structured_content["ok"] is False
+    assert miss_dir.structured_content["status"] == "review-directives-invalid"
+    assert bad_type.is_error
+    assert not mem_ok.is_error and mem_ok.structured_content is not None
+    assert mem_ok.structured_content["ok"] is True
+    assert amend_no_tree.structured_content is not None
+    assert amend_no_tree.structured_content["ok"] is False
+    assert amend_no_tree.structured_content["status"] == "review-directives-invalid"
+    assert not amend_ok.is_error and amend_ok.structured_content is not None
+    assert amend_ok.structured_content["ok"] is True
+    for strict_err in (bad_bool_str, bad_bool_int, bad_int_bool, bad_int_str):
+        assert strict_err.is_error, f"expected strict MCP rejection, got {strict_err}"
+    persisted = _leaf_doc(config)
+    assert persisted.reviewState is not None
+    assert persisted.reviewState.recordedRounds[-1].producerChecksConfirmed is True
+    assert persisted.memoryReviewState is not None
+    assert persisted.memoryReviewState.remainingFindingIds == ["M1", "M2"]
