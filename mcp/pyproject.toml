@@ -4,10 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agents-remember-mcp"
-version = "3.6.0"
+version = "3.6.1"
 description = "Model Context Protocol server for Agents Remember."
 readme = "README.md"
-license = "MIT"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.14,<3.15"
 # The supported minor line and platforms live here so consumers do not need to clone the
 # repository to discover them. Pyrefly targets Python 3.14. GitHub workflows and Dagger
