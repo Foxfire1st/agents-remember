@@ -19,6 +19,7 @@ import importlib.util
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -83,9 +84,28 @@ def _added(tree: Any, baseline: set[Found], path: str, line: str) -> tuple[set[F
     return _found(mutated) - baseline, number
 
 
+def _assert_project_license_sync() -> None:
+    """Root LICENSE and bundled mcp/LICENSE stay byte-identical and match PEP 639 metadata."""
+    root_license = (REPOSITORY_ROOT / "LICENSE").read_bytes()
+    mcp_license = (REPOSITORY_ROOT / "mcp/LICENSE").read_bytes()
+    assert root_license == mcp_license, "LICENSE and mcp/LICENSE must be byte-identical"
+    assert b"SPDX-License-Identifier: LicenseRef-MITNC-1.0" in root_license
+    assert b"Copyright (c) 2026 Readone Mohamed" in root_license
+    project = tomllib.loads((REPOSITORY_ROOT / "mcp/pyproject.toml").read_text(encoding="utf-8"))[
+        "project"
+    ]
+    assert project["license"] == "LicenseRef-MITNC-1.0"
+    assert project["license-files"] == ["LICENSE"]
+    assert not any(
+        classifier.startswith("License :: OSI Approved")
+        for classifier in project.get("classifiers", ())
+    )
+
+
 def test_the_checkout_has_no_finding(tree: Any) -> None:
     assert len(tree.texts) > 40, "the check read too few documents to mean anything"
     assert [finding.render() for finding in CHECK.check(tree)] == []
+    _assert_project_license_sync()
 
 
 def test_a_broken_relative_link_is_named(tree: Any, baseline: set[Found]) -> None:
