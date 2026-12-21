@@ -116,6 +116,11 @@ def claim_batch(ref: HeldSeatRef) -> tuple[list[dict[str, Any]], str] | None:
 
 def flush_pending_lines(ref: HeldSeatRef) -> bool:
     """Publish staged receipt lines before removing them from the store."""
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
+        PipelineSeatStore,
+        SeatIdentityGuard,
+        is_guided_pipeline_receipt,
+    )
     from agents_remember.cli.role_launch_receipts import _write_receipt  # noqa: PLC0415
 
     path = _batch_store(ref)
@@ -125,8 +130,29 @@ def flush_pending_lines(ref: HeldSeatRef) -> bool:
             staged = [row for row in store.get("pendingLines", ()) if isinstance(row, dict)]
             if not staged:
                 return True
-            _merge_pending_lines(transaction.receipt, staged)
-            _write_receipt(ref.receipt_path, transaction.receipt)
+            if is_guided_pipeline_receipt(transaction.receipt):
+                guard = SeatIdentityGuard.from_receipt(
+                    transaction.receipt,
+                    allow_closing=True,
+                    allow_retired=True,
+                    allow_retire_intent=True,
+                )
+
+                def _merge(live: dict[str, Any]) -> dict[str, Any]:
+                    _merge_pending_lines(live, staged)
+                    return live
+
+                tx = PipelineSeatStore.transition(
+                    ref.receipt_path, guard, _merge, touch_updated_at=False
+                )
+                if not tx.committed:
+                    return False
+                if tx.receipt is not None:
+                    transaction.receipt.clear()
+                    transaction.receipt.update(tx.receipt)
+            else:
+                _merge_pending_lines(transaction.receipt, staged)
+                _write_receipt(ref.receipt_path, transaction.receipt)
             store["pendingLines"] = []
             _write_store_file(path, store)
     except HeldSeatClosed:
@@ -235,6 +261,11 @@ def _clear_unresolved_open_fence(
     clear_pending_archive: bool = False,
 ) -> bool:
     """Clear the unresolved-open fence only if retry ID and claim still match under the receipt lock."""
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
+        PipelineSeatStore,
+        SeatIdentityGuard,
+        is_guided_pipeline_receipt,
+    )
     from agents_remember.cli.role_launch_receipts import _write_receipt  # noqa: PLC0415
 
     with open_held_store(ref) as transaction:
@@ -257,12 +288,35 @@ def _clear_unresolved_open_fence(
         )
         if current_claim != expected_claim:
             return False
-        current.pop("heldOpenPending", None)
-        current.pop(PENDING_RETRY_AGENT_ID, None)
-        current.pop(PENDING_RETRY, None)
-        if clear_pending_archive:
-            current.pop("pendingArchiveAgentId", None)
-        _write_receipt(ref.receipt_path, current)
+        if is_guided_pipeline_receipt(current):
+            guard = SeatIdentityGuard.from_receipt(
+                current,
+                expected_statuses=("held",),
+                allow_closing=True,
+                allow_retired=True,
+                allow_retire_intent=True,
+            )
+
+            def _clear_fence(live: dict[str, Any]) -> dict[str, Any]:
+                live.pop("heldOpenPending", None)
+                live.pop(PENDING_RETRY_AGENT_ID, None)
+                live.pop(PENDING_RETRY, None)
+                if clear_pending_archive:
+                    live.pop("pendingArchiveAgentId", None)
+                return live
+
+            tx = PipelineSeatStore.transition(
+                ref.receipt_path, guard, _clear_fence, touch_updated_at=False
+            )
+            if not tx.committed:
+                return False
+        else:
+            current.pop("heldOpenPending", None)
+            current.pop(PENDING_RETRY_AGENT_ID, None)
+            current.pop(PENDING_RETRY, None)
+            if clear_pending_archive:
+                current.pop("pendingArchiveAgentId", None)
+            _write_receipt(ref.receipt_path, current)
         if store is not None and store_path is not None and store.get("deliveryClaim") is not None:
             store.pop("deliveryClaim", None)
             store.pop("deliveryClaimAt", None)
@@ -536,7 +590,9 @@ def reconcile_unresolved_held_open(
     config: McpRuntimeConfig, ref: HeldSeatRef, receipt: Mapping[str, Any]
 ) -> dict[str, Any] | None:
     """Reconcile an entered held-seat open (``heldOpenPending`` / ``pendingRetryAgentId``) before reopening."""
-    from agents_remember.cli.role_pipeline_seat import is_guided_pipeline_receipt  # noqa: PLC0415
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
+        is_guided_pipeline_receipt,
+    )
 
     if is_guided_pipeline_receipt(receipt):
         return None
@@ -599,7 +655,27 @@ def _keep_pending_retry_unknown(path: Path, current: dict[str, Any], detail: str
     from fastapi.responses import JSONResponse  # noqa: PLC0415
 
     from agents_remember.cli import role_launch_receipts as receipts  # noqa: PLC0415
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
+        PipelineSeatStore,
+        SeatIdentityGuard,
+        is_guided_pipeline_receipt,
+    )
 
+    if is_guided_pipeline_receipt(current):
+        guard = SeatIdentityGuard.from_receipt(
+            current,
+            allow_closing=True,
+            allow_retired=True,
+            allow_retire_intent=True,
+        )
+
+        def _keep_detail(live: dict[str, Any]) -> dict[str, Any]:
+            live.update(detail=detail, updatedAt=receipts._now_iso())
+            return live
+
+        tx = PipelineSeatStore.transition(path, guard, _keep_detail, touch_updated_at=False)
+        payload = receipts._public_execution(tx.receipt if tx.receipt is not None else current)
+        return JSONResponse(payload, status_code=202)
     with exclusive_file_lock(path, "role execution receipt"):
         fresh = receipts._same_request_receipt(path, current)
         fresh.update(status="unknown", detail=detail, updatedAt=receipts._now_iso())
@@ -661,7 +737,9 @@ def _publish_reconciled_ordinary_retry(
 def _pending_ordinary_retry_target(
     current: dict[str, Any], launch_call: dict[str, Any]
 ) -> tuple[str, dict[str, Any] | None] | None:
-    from agents_remember.cli.role_pipeline_seat import is_guided_pipeline_receipt  # noqa: PLC0415
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
+        is_guided_pipeline_receipt,
+    )
 
     if is_guided_pipeline_receipt(current) or current.get("status") not in {"starting", "unknown"}:
         return None

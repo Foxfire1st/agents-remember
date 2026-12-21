@@ -17,45 +17,78 @@ from agents_remember.application.agent_binding import (
     AgentBinding,
     read_agent_binding,
 )
+from agents_remember.application.curation_pipeline.lease import acquire_curation_writer_lease
 from agents_remember.application.curation_pipeline.orchestrator import CurationRunResult
 from agents_remember.application.role_launch_context import resolve_role_launch_context
 from agents_remember.canvas.explainer_binding import EXPLAINER_BINDING_ENV
-from agents_remember.cli.curate_execution import (
+from agents_remember.cli.paseo_launch import build_launch_call
+from agents_remember.cli.paseo_role_recipients import is_minted_agent_id
+from agents_remember.cli.pipeline import curate_outcome as pipeline_outcome
+from agents_remember.cli.pipeline import recovery_index as pipeline_recovery
+from agents_remember.cli.pipeline import worker_lifecycle as pipeline_lifecycle
+from agents_remember.cli.pipeline.curate_execution import (
     _verify_profile_identity,
     execute_pipeline_receipt,
 )
-from agents_remember.cli.paseo_launch import build_launch_call
-from agents_remember.cli.paseo_role_recipients import is_minted_agent_id
-from agents_remember.cli.role_activity import publish_receipt_role_agent
-from agents_remember.cli.role_launch_receipts import (
-    RECEIPT_SCHEMA,
-    _receipt_path,
-    _write_receipt,
-)
-from agents_remember.cli.role_pipeline_dispatch import (
+from agents_remember.cli.pipeline.delivery_ledger import attach_candidate_handoff_intent
+from agents_remember.cli.pipeline.dispatch import (
     PipelineStartContext,
-    reconcile_pipeline_leaf_occupancy,
     start_pipeline_curator_execution,
 )
-from agents_remember.cli.role_pipeline_intake import (
-    INTAKE_STANDALONE_DASHBOARD,
-    _spawn_opened_pipeline,
+from agents_remember.cli.pipeline.intake import INTAKE_STANDALONE_DASHBOARD
+from agents_remember.cli.pipeline.observer_journal import (
+    ObserverBindingSpec,
+    pipeline_journal_path,
+    write_observer_binding,
 )
-from agents_remember.cli.role_pipeline_seat import (
-    CURATOR_PIPELINE_HARNESS,
-    GUIDED_PIPELINE_EXECUTION_KIND,
+from agents_remember.cli.pipeline.process_control import (
     RELEASE_BYTE,
-    apply_observed_pipeline_choices,
-    pipeline_profile_observed_effort,
+    PipelineSpawnOptions,
+    _running_transition_reducer,
     pipeline_receipt_agent_binding,
     pipeline_receipt_environment,
     read_process_identity,
     spawn_pipeline_execution,
+    spawn_pipeline_worker,
 )
-from agents_remember.cli.role_retire import _retire_pipeline_seat
-from agents_remember.kernel._agentic_settings_core import CuratorProfileSettings
-from agents_remember.models.host.port import SeatChoices, SeatLaunch, WorkspacePlacement
+from agents_remember.cli.pipeline.seat_store import (
+    GUIDED_PIPELINE_EXECUTION_KIND,
+    InnerSeatLedger,
+    ObserverState,
+    PipelineReceiptError,
+    PipelineSeatStore,
+    SeatIdentityGuard,
+    apply_observed_pipeline_choices,
+    pipeline_profile_observed_effort,
+)
+from agents_remember.cli.pipeline.worker_lifecycle import (
+    PipelineTeardownOptions,
+    reconcile_pipeline_leaf_occupancy,
+    settle_pipeline_inner_seats,
+    teardown_pipeline_seat,
+)
+from agents_remember.cli.role_activity import publish_receipt_role_agent
+from agents_remember.cli.role_launch_archive import (
+    LeafAgentArchive,
+    _is_uncreated_deferred_held,
+)
+from agents_remember.cli.role_launch_liveness import _Replacement
+from agents_remember.cli.role_launch_receipts import RECEIPT_SCHEMA, _archive_receipt, _receipt_path
+from agents_remember.cli.role_retire import _retire_pipeline_seat, retire_native_seat
+from agents_remember.cli.role_retirement_receipt import Retirement
+from agents_remember.kernel._agentic_settings_core import (
+    CURATOR_PIPELINE_HARNESS,
+    CuratorProfileSettings,
+)
+from agents_remember.models.host.port import (
+    AgentReading,
+    SeatArchiveReply,
+    SeatChoices,
+    SeatLaunch,
+    WorkspacePlacement,
+)
 from agents_remember.models.role_launcher import RoleDispatchRequest, RoleSelection
+from agents_remember.models.structural.agent import RetireChildRequest
 from agents_remember.models.task_document_ref import TaskDocumentRef
 from agents_remember.serving.paseo.paseo_plugin_files import read_role_agents
 from agents_remember.serving.paseo.paseo_settings import PaseoRuntimeSettings
@@ -166,7 +199,10 @@ def _check_4a_spawn_and_runner_isolation(case: unittest.TestCase) -> None:
         try:
             with (
                 patch.dict(os.environ, dirty_env, clear=False),
-                patch("agents_remember.cli.role_pipeline_seat.subprocess.Popen", _CapturingPopen),
+                patch(
+                    "agents_remember.cli.pipeline.process_control.subprocess.Popen",
+                    _CapturingPopen,
+                ),
             ):
                 spawn_pipeline_execution(rec_p, publish_identity=lambda _ident: None)
                 case.assertEqual(os.environ["AR_ROLE"], "reviewer")
@@ -226,8 +262,11 @@ def _assert_runner_save_restore_and_auth(case: unittest.TestCase, ctx: Any) -> N
 
     with (
         patch.dict(os.environ, ctx.dirty_env, clear=False),
-        patch("agents_remember.cli.curate_execution.load_config", return_value=ctx.config),
-        patch("agents_remember.cli.curate_execution.run_curation_pipeline", side_effect=_spy_run),
+        patch("agents_remember.cli.pipeline.curate_execution.load_config", return_value=ctx.config),
+        patch(
+            "agents_remember.cli.pipeline.curate_execution.run_curation_pipeline",
+            side_effect=_spy_run,
+        ),
     ):
         case.assertEqual(execute_pipeline_receipt(ctx.rec_p), 1)
         case.assertEqual(os.environ["AR_ROLE"], "reviewer")
@@ -262,7 +301,7 @@ def _assert_runner_save_restore_and_auth(case: unittest.TestCase, ctx: Any) -> N
         bad_p = ctx.rec_p.with_name(f"bad-{bad_label}.json")
         bad_p.write_text(json.dumps({**ctx.receipt, **bad_patch}), encoding="utf-8")
         with patch(
-            "agents_remember.cli.curate_execution.run_curation_pipeline",
+            "agents_remember.cli.pipeline.curate_execution.run_curation_pipeline",
             side_effect=AssertionError(f"must not run for {bad_label}"),
         ):
             case.assertEqual(execute_pipeline_receipt(bad_p, daemonized=is_daemon), 1, bad_label)
@@ -358,12 +397,7 @@ def _assert_4c_retire_replace_and_spawn_fail(case: unittest.TestCase, ctx: Any) 
         ctx.config,
         ctx.rec_p,
         pred_rec,
-        SimpleNamespace(
-            started_by=None,
-            replaces_agent_id=pred_id,
-            interrupt_turn=False,
-            request_id=str(uuid.uuid4()),
-        ),
+        _Replacement(None, pred_id, False, str(uuid.uuid4())),
     )
     case.assertNotIn(pred_id, read_role_agents(ctx.paseo_home))
     case.assertIn(sibling_id, read_role_agents(ctx.paseo_home))
@@ -376,11 +410,11 @@ def _assert_4c_retire_replace_and_spawn_fail(case: unittest.TestCase, ctx: Any) 
     with (
         patch.dict(os.environ, ctx.env),
         patch(
-            "agents_remember.cli.role_pipeline_dispatch._resolve_workspace",
+            "agents_remember.cli.pipeline.dispatch._resolve_workspace",
             return_value=_workspace_stub(ctx.contract),
         ),
         patch(
-            "agents_remember.cli.role_pipeline_dispatch.spawn_pipeline_execution",
+            "agents_remember.cli.pipeline.process_control.spawn_pipeline_execution",
             side_effect=RuntimeError("boom"),
         ),
         case.assertRaises(HTTPException),
@@ -429,7 +463,7 @@ def _check_4c_publish_retire_and_replace(case: unittest.TestCase) -> None:
         with (
             patch.dict(os.environ, env),
             patch(
-                "agents_remember.cli.role_pipeline_dispatch._resolve_workspace",
+                "agents_remember.cli.pipeline.dispatch._resolve_workspace",
                 return_value=_workspace_stub(contract),
             ),
         ):
@@ -447,11 +481,14 @@ def _check_4c_publish_retire_and_replace(case: unittest.TestCase) -> None:
             publish_identity(ident)
             return ident
 
-        batch_stub = SimpleNamespace(config=config, path=rec_p, receipt=held_rec, agent_id=held_id)
         with patch(
-            "agents_remember.cli.role_pipeline_intake.spawn_pipeline_execution", _fake_open_spawn
+            "agents_remember.cli.pipeline.process_control.spawn_pipeline_execution",
+            _fake_open_spawn,
         ):
-            case.assertIsNone(_spawn_opened_pipeline(batch_stub, _write_receipt, lambda _r: False))
+            spawn_res = spawn_pipeline_worker(
+                config, rec_p, held_rec, PipelineSpawnOptions(mode="opened_held")
+            )
+            case.assertTrue(spawn_res.ok)
         opened = json.loads(rec_p.read_text(encoding="utf-8"))
         case.assertEqual(opened["choices"]["agent"]["observedValue"], CURATOR_PIPELINE_HARNESS)
         case.assertEqual(opened["choices"]["model"]["observedValue"], "qwen")
@@ -472,8 +509,574 @@ def _check_4c_publish_retire_and_replace(case: unittest.TestCase) -> None:
         )
 
 
+def _make_canonical_pipe_receipt(
+    contract: Any, sel: dict[str, Any], **overrides: Any
+) -> dict[str, Any]:
+    aid, rid = str(uuid.uuid4()), str(uuid.uuid4())
+    base: dict[str, Any] = {
+        "schema": RECEIPT_SCHEMA,
+        "requestId": rid,
+        "agentId": aid,
+        "role": "curator",
+        "status": "completed",
+        "executionKind": GUIDED_PIPELINE_EXECUTION_KIND,
+        "heldStoreGeneration": 0,
+        "repairRound": 1,
+        "selection": sel,
+        "innerSeatIds": [],
+        "uncertainInnerSeatIds": [],
+        "hostAgentExists": False,
+        "workspace": {
+            "path": contract.worktree_group.as_posix(),
+            "contractPath": contract.contract_path.as_posix(),
+            "lifecycleId": contract.lifecycle_id,
+            "memoryRoot": contract.memory_worktree.as_posix() if contract.memory_worktree else "",
+        },
+        "report": {
+            "path": (contract.worktree_group / "curator-report.md").as_posix(),
+            "canonicalPath": (contract.worktree_group / "curator-report.md").as_posix(),
+        },
+        "execution": {"kind": GUIDED_PIPELINE_EXECUTION_KIND, "agentId": aid},
+    }
+    base.update(overrides)
+    return base
+
+
+def _check_4d_teardown_identity_and_refusal(case: unittest.TestCase) -> None:
+    with (
+        case.subTest("4D_concurrent_retry_protects_successor_and_inner_seats"),
+        tempfile.TemporaryDirectory() as tmp,
+    ):
+        root = Path(tmp)
+        config, contract, _task_dir, _env = _setup_temp_env(root)
+        sel = {
+            "role": "curator",
+            "masterDocumentRef": {"repository": "demo-repo", "path": "261210_demo/task.json"},
+            "taskDocumentRef": {"repository": "demo-repo", "path": "261210_demo/01_leaf.json"},
+        }
+        rec_p = _receipt_path(config, RoleSelection.model_validate(sel))
+        rec_p.parent.mkdir(parents=True, exist_ok=True)
+        occ_a = _make_canonical_pipe_receipt(contract, sel)
+        ObserverState("attached", "prior").apply_to_receipt(occ_a)
+        PipelineSeatStore.create_new(rec_p, occ_a)
+        occ_b = _make_canonical_pipe_receipt(
+            contract, sel, status="held", heldSeat=True, hostAgentExists=False, execution={}
+        )
+        occ_b["innerSeatIds"] = ["b-inner-1"]
+        opts = PipelineTeardownOptions(
+            reason="retire", intent=Retirement("manager", str(uuid.uuid4()), "retire", "done")
+        )
+
+        def _concurrent_retry(*_args: Any) -> Any:
+            with patch(
+                "agents_remember.cli.pipeline.worker_lifecycle.settle_outer_observer_seat",
+                return_value=SimpleNamespace(settled=True, status="archived"),
+            ):
+                retry_res = teardown_pipeline_seat(config, rec_p, occ_a, opts)
+                case.assertEqual(retry_res.status, "retired")
+                assert retry_res.receipt is not None
+                _archive_receipt(rec_p, retry_res.receipt)
+                case.assertTrue(PipelineSeatStore.create_new(rec_p, occ_b))
+            return SimpleNamespace(settled=True, status="archived")
+
+        with (
+            patch(
+                "agents_remember.cli.pipeline.worker_lifecycle.settle_outer_observer_seat",
+                side_effect=_concurrent_retry,
+            ),
+            patch(
+                "agents_remember.cli.pipeline.worker_lifecycle.unpublish_receipt_role_agent"
+            ) as unpub,
+        ):
+            orig = teardown_pipeline_seat(config, rec_p, occ_a, opts)
+        case.assertEqual((orig.ok, orig.status), (False, "receipt-changed"))
+        live_b = PipelineSeatStore.read_locked(rec_p)
+        assert live_b is not None
+        case.assertEqual(live_b["agentId"], occ_b["agentId"])
+        case.assertIsNone(live_b.get("retiredBy"))
+        case.assertNotIn(occ_b["agentId"], [call.args[1] for call in unpub.call_args_list])
+
+        # Inner-seat walk bound to A must never archive B's inner seats.
+        called: list[str] = []
+        spy_host = SimpleNamespace(
+            archive_seat=lambda _c, sid: (
+                called.append(sid) or SeatArchiveReply(sid, True, True, False, None, "archived")
+            )
+        )
+        inner_res = settle_pipeline_inner_seats(
+            config, rec_p, host=cast(Any, spy_host), expected_receipt=occ_a
+        )
+        case.assertEqual((inner_res.host_calls, called), (0, []))
+
+
+def _check_4d_side_effect_free_refusal(case: unittest.TestCase) -> None:
+    with (
+        case.subTest("4D_side_effect_free_refusal_preserves_concurrent_terminal_commit"),
+        tempfile.TemporaryDirectory() as tmp,
+    ):
+        root = Path(tmp)
+        config, contract, _task_dir, _env = _setup_temp_env(root)
+        sel = {
+            "role": "curator",
+            "masterDocumentRef": {"repository": "demo-repo", "path": "261210_demo/task.json"},
+            "taskDocumentRef": {"repository": "demo-repo", "path": "261210_demo/01_leaf.json"},
+        }
+        for reason in ("retire", "replace"):
+            rec_p = root / f"live-{reason}.json"
+            running = _make_canonical_pipe_receipt(
+                contract,
+                sel,
+                status="running",
+                pipelineProcess={"pid": 123, "startTicks": 456, "bootId": "abc"},
+            )
+            PipelineSeatStore.create_new(rec_p, running)
+            commits: list[bool] = []
+
+            def _liveness(
+                _rec: Any,
+                *,
+                path: Path = rec_p,
+                snap: dict[str, Any] = running,
+                log: list[bool] = commits,
+            ) -> str:
+                committed = pipeline_outcome._commit_terminal_receipt(
+                    path,
+                    snap,
+                    {"status": "completed", "stopReason": "done", "detail": "done"},
+                    root / "report.md",
+                )
+                log.append(committed is not None)
+                return "alive"
+
+            with patch(
+                "agents_remember.cli.pipeline.worker_lifecycle.pipeline_process_liveness",
+                side_effect=_liveness,
+            ):
+                res = teardown_pipeline_seat(
+                    config,
+                    rec_p,
+                    running,
+                    PipelineTeardownOptions(
+                        reason=reason,  # type: ignore[arg-type]
+                        interrupt_turn=False,
+                        intent=Retirement("manager", str(uuid.uuid4()), reason, "done"),
+                    ),
+                )
+            case.assertEqual(commits, [True])
+            case.assertEqual(
+                (res.ok, res.status, res.held_cleared), (False, "agent-in-turn", False)
+            )
+            saved = PipelineSeatStore.read_locked(rec_p)
+            assert saved is not None
+            case.assertEqual(saved["status"], "completed")
+            case.assertNotIn("retireIntent", saved)
+
+
+def _check_4e_archive_owner_reconcile_and_debt(case: unittest.TestCase) -> None:
+    with (
+        case.subTest("4E_owner_reconcile_closing_retry_and_conflict_debt"),
+        tempfile.TemporaryDirectory() as tmp,
+    ):
+        root = Path(tmp)
+        config, contract, _task_dir, _env = _setup_temp_env(root)
+        paseo_home = root / "paseo-home"
+        write_runtime_block(
+            config.config_path,
+            PaseoRuntimeSettings(
+                install_prefix=root / "prefix",
+                home=paseo_home,
+                listen="127.0.0.1:6820",
+                providers={},
+                embed=(),
+            ),
+        )
+        sel = {
+            "role": "curator",
+            "masterDocumentRef": {"repository": "demo-repo", "path": "261210_demo/task.json"},
+            "taskDocumentRef": {"repository": "demo-repo", "path": "261210_demo/01_leaf.json"},
+        }
+        rec_p = _receipt_path(config, RoleSelection.model_validate(sel))
+        rec_p.parent.mkdir(parents=True, exist_ok=True)
+        mgr_id = str(uuid.uuid4())
+        mgr_env = AgentBinding(
+            agent_id=mgr_id,
+            role="manager",
+            request_id=str(uuid.uuid4()),
+            report_path=(root / "mgr.md").as_posix(),
+            master_ref=TaskDocumentRef(repository="demo-repo", path="261210_demo/task.json"),
+        ).environment()
+        down_host = SimpleNamespace(
+            archive_seat=lambda _c, sid: SeatArchiveReply(sid, True, False, False, "down", "down"),
+            probe_seat=lambda _c, _sid, _t: AgentReading(
+                reachable=True, found=True, archived=False
+            ),
+        )
+        up_host = SimpleNamespace(
+            archive_seat=lambda _c, sid: SeatArchiveReply(sid, True, True, False, None, "ok"),
+            probe_seat=lambda _c, _sid, _t: AgentReading(reachable=True, found=True, archived=True),
+        )
+        _assert_closing_owner_retry_and_archive_reconcile(
+            case,
+            SimpleNamespace(
+                config=config,
+                contract=contract,
+                paseo_home=paseo_home,
+                sel=sel,
+                rec_p=rec_p,
+                mgr_id=mgr_id,
+                mgr_env=mgr_env,
+                down_host=down_host,
+                up_host=up_host,
+            ),
+        )
+
+
+def _assert_closing_owner_retry_and_archive_reconcile(case: unittest.TestCase, ctx: Any) -> None:
+    rec = _make_canonical_pipe_receipt(ctx.contract, ctx.sel, innerSeatIds=["inner-owed"])
+    PipelineSeatStore.create_new(ctx.rec_p, rec)
+    publish_receipt_role_agent(ctx.config, rec)
+    pipeline_recovery.register_pipeline_recovery_path(ctx.config.coordination_root, ctx.rec_p, rec)
+    ret_req = RetireChildRequest(role="curator", agent_id=rec["agentId"], reason="owner cleanup")
+    with patch(
+        "agents_remember.cli.pipeline.worker_lifecycle.host_port", return_value=ctx.down_host
+    ):
+        first = retire_native_seat(ctx.config, ret_req, environment=ctx.mgr_env)
+    case.assertEqual((first["ok"], first["status"]), (False, "host-unreachable"))
+    PipelineSeatStore.transition(
+        ctx.rec_p,
+        SeatIdentityGuard.from_receipt(rec, allow_retire_intent=True),
+        lambda cur: {
+            **cur,
+            "leafArchive": {"closing": True, "taskDocumentRef": ctx.sel["taskDocumentRef"]},
+        },
+        archive_update=True,
+    )
+    with patch("agents_remember.cli.pipeline.worker_lifecycle.host_port", return_value=ctx.up_host):
+        retried = retire_native_seat(ctx.config, ret_req, environment=ctx.mgr_env)
+    case.assertEqual((retried["ok"], retried["status"]), (True, "retired"))
+    case.assertNotIn(rec["agentId"], read_role_agents(ctx.paseo_home))
+
+    rec2 = _make_canonical_pipe_receipt(ctx.contract, ctx.sel, innerSeatIds=["inner-2"])
+    attach_candidate_handoff_intent(
+        rec2, code_tree="a" * 40, memory_tree="b" * 40, report_path="r.md"
+    )
+    ctx.rec_p.unlink()
+    PipelineSeatStore.create_new(ctx.rec_p, rec2)
+    publish_receipt_role_agent(ctx.config, rec2)
+    case.assertTrue(
+        pipeline_recovery.register_pipeline_recovery_path(
+            ctx.config.coordination_root, ctx.rec_p, rec2
+        )
+    )
+    ret_req2 = RetireChildRequest(role="curator", agent_id=rec2["agentId"], reason="owner kept")
+    with patch(
+        "agents_remember.cli.pipeline.worker_lifecycle.host_port", return_value=ctx.down_host
+    ):
+        case.assertFalse(retire_native_seat(ctx.config, ret_req2, environment=ctx.mgr_env)["ok"])
+    with (
+        patch("agents_remember.cli.pipeline.worker_lifecycle.host_port", return_value=ctx.up_host),
+        patch("agents_remember.cli.role_launch_archive.host_port", return_value=ctx.up_host),
+    ):
+        arch_rep = LeafAgentArchive(ctx.config).archive(ctx.contract, dry_run=False)
+        replay_rep = LeafAgentArchive(ctx.config).archive(ctx.contract, dry_run=False)
+    case.assertEqual((arch_rep["owed"], len(arch_rep["gone"])), ([], 1))
+    case.assertEqual((replay_rep["owed"], len(replay_rep["gone"])), ([], 1))
+    saved2 = PipelineSeatStore.read_locked(ctx.rec_p)
+    assert saved2 is not None
+    case.assertEqual(
+        (saved2["retiredBy"]["callerAgentId"], saved2["retiredBy"]["reason"]),
+        (ctx.mgr_id, "owner kept"),
+    )
+    case.assertNotIn(rec2["agentId"], read_role_agents(ctx.paseo_home))
+    idx_path = pipeline_recovery.recovery_index_path(ctx.config.coordination_root)
+    case.assertNotIn(str(ctx.rec_p.resolve()), pipeline_recovery._read_recovery_index(idx_path))
+
+    rec3 = _make_canonical_pipe_receipt(ctx.contract, ctx.sel)
+    attach_candidate_handoff_intent(
+        rec3, code_tree="a" * 40, memory_tree="b" * 40, report_path="r.md"
+    )
+    rec3["retireIntent"] = {"caller": "malformed-owner"}
+    ctx.rec_p.unlink()
+    PipelineSeatStore.create_new(ctx.rec_p, rec3)
+    publish_receipt_role_agent(ctx.config, rec3)
+    case.assertTrue(
+        pipeline_recovery.register_pipeline_recovery_path(
+            ctx.config.coordination_root, ctx.rec_p, rec3
+        )
+    )
+    with patch("agents_remember.cli.role_launch_archive.host_port", return_value=ctx.up_host):
+        owed_rep = LeafAgentArchive(ctx.config).archive(ctx.contract, dry_run=False)
+    case.assertEqual((len(owed_rep["owed"]), owed_rep["gone"], owed_rep["archived"]), (1, [], []))
+    case.assertIn(rec3["agentId"], read_role_agents(ctx.paseo_home))
+    case.assertIn(str(ctx.rec_p.resolve()), pipeline_recovery._read_recovery_index(idx_path))
+
+
+def _check_4f_uncertain_held_ledger_and_lease_order(case: unittest.TestCase) -> None:
+    with (
+        case.subTest("4F_uncertain_held_typed_store_with_settled_and_lease_before_binding_close"),
+        tempfile.TemporaryDirectory() as tmp,
+    ):
+        root = Path(tmp)
+        config, contract, _task_dir, _env = _setup_temp_env(root)
+        sel = {
+            "role": "curator",
+            "masterDocumentRef": {"repository": "demo-repo", "path": "261210_demo/task.json"},
+            "taskDocumentRef": {"repository": "demo-repo", "path": "261210_demo/01_leaf.json"},
+        }
+        rec_p = _receipt_path(config, RoleSelection.model_validate(sel))
+        rec_p.parent.mkdir(parents=True, exist_ok=True)
+        uncertain_held = _make_canonical_pipe_receipt(contract, sel, status="held", heldSeat=True)
+        ObserverState("create_uncertain", "att-1").apply_to_receipt(uncertain_held)
+        case.assertFalse(_is_uncreated_deferred_held(uncertain_held, uncertain_held["agentId"]))
+        PipelineSeatStore.create_new(rec_p, uncertain_held)
+        absent_host = SimpleNamespace(
+            archive_seat=lambda _c, sid: SeatArchiveReply(sid, False, False, False, None, "gone"),
+            probe_seat=lambda _c, _sid, _t: AgentReading(
+                reachable=True, found=False, archived=False
+            ),
+        )
+        with patch(
+            "agents_remember.cli.pipeline.observer_settlement.host_port", return_value=absent_host
+        ):
+            owed = LeafAgentArchive(config).archive(contract, dry_run=False)
+        case.assertEqual((len(owed["owed"]), owed["gone"]), (1, []))
+
+        rec_t = _make_canonical_pipe_receipt(
+            contract, sel, innerSeatIds=["s1", "s2"], uncertainInnerSeatIds=["s2"]
+        )
+        t_path = root / "typed.json"
+        PipelineSeatStore.create_new(t_path, rec_t)
+        before_bytes = t_path.read_bytes()
+        with case.assertRaises(PipelineReceiptError):
+            PipelineSeatStore.transition(t_path, None, lambda cur: {**cur, "status": "bogus-phase"})
+        with case.assertRaises(PipelineReceiptError):
+            PipelineSeatStore.transition(
+                t_path,
+                None,
+                lambda cur: {**cur, "hostAgentExists": True, "hostAgentUncertain": True},
+            )
+        case.assertEqual(t_path.read_bytes(), before_bytes)
+        with_settled_calls: list[tuple[set[str], tuple[str, ...]]] = []
+        orig_with_settled = InnerSeatLedger.with_settled
+
+        def _spy_settled(
+            self_ledger: InnerSeatLedger, archived_ids: Any, remaining_uncertain: Any = ()
+        ) -> InnerSeatLedger:
+            with_settled_calls.append((set(archived_ids), tuple(remaining_uncertain)))
+            return orig_with_settled(self_ledger, archived_ids, remaining_uncertain)
+
+        mixed_host = SimpleNamespace(
+            archive_seat=lambda _c, sid: SeatArchiveReply(
+                sid, sid == "s1", sid == "s1", False, None, "ok" if sid == "s1" else "missing"
+            )
+        )
+        with patch.object(InnerSeatLedger, "with_settled", _spy_settled):
+            in_res = settle_pipeline_inner_seats(
+                config, t_path, host=cast(Any, mixed_host), expected_receipt=rec_t
+            )
+        case.assertEqual((in_res.archived, len(in_res.owed)), (("s1",), 1))
+        case.assertEqual(with_settled_calls, [({"s1"}, ("s2",))])
+
+        _assert_replace_lease_before_binding_close(case, config, contract, root, sel)
+
+
+def _assert_replace_lease_before_binding_close(
+    case: unittest.TestCase, config: Any, contract: Any, root: Path, sel: dict[str, Any]
+) -> None:
+    state_home = root / "xdg-state"
+    with patch.dict(os.environ, {"XDG_STATE_HOME": state_home.as_posix()}):
+        lease_rec = _make_canonical_pipe_receipt(contract, sel)
+        jpath = pipeline_journal_path(lease_rec["agentId"], lease_rec["requestId"])
+        bpath = write_observer_binding(
+            ObserverBindingSpec(
+                lease_rec["agentId"],
+                lease_rec["requestId"],
+                jpath,
+                root / "lease.json",
+                "261210-DM-L1",
+                "LocalQwen",
+            )
+        )
+        ObserverState("attached", "att-l", str(jpath), str(bpath)).apply_to_receipt(lease_rec)
+        l_path = root / "lease.json"
+        PipelineSeatStore.create_new(l_path, lease_rec)
+        assert contract.memory_worktree is not None
+        held_lease = acquire_curation_writer_lease(
+            config.coordination_root, contract.memory_worktree
+        )
+        assert held_lease is not None
+        try:
+            with patch(
+                "agents_remember.cli.pipeline.worker_lifecycle.settle_outer_observer_seat",
+                side_effect=AssertionError("observer must not settle while lease is held"),
+            ):
+                l_res = teardown_pipeline_seat(
+                    config,
+                    l_path,
+                    lease_rec,
+                    PipelineTeardownOptions(
+                        reason="replace",
+                        intent=Retirement("manager", str(uuid.uuid4()), "replace", "replace"),
+                    ),
+                )
+        finally:
+            held_lease.close()
+        case.assertEqual((l_res.ok, l_res.status), (False, "lease-held"))
+        case.assertFalse(json.loads(bpath.read_text(encoding="utf-8"))["closed"])
+
+
+def _check_4g_repair_round_advance_before_hold(case: unittest.TestCase) -> None:
+    sel = {
+        "role": "curator",
+        "masterDocumentRef": {"repository": "demo-repo", "path": "261210_demo/task.json"},
+        "taskDocumentRef": {"repository": "demo-repo", "path": "261210_demo/01_leaf.json"},
+    }
+    orig_preflight = pipeline_lifecycle._preflight_retire_or_replace
+    with (
+        case.subTest("4G_repair_round_advance_before_hold_stays_runnable"),
+        tempfile.TemporaryDirectory() as tmp,
+    ):
+        root = Path(tmp)
+        config, contract, _task_dir, _env = _setup_temp_env(root)
+        rec_p = root / "repair-race.json"
+        r1 = _make_canonical_pipe_receipt(contract, sel, status="completed", repairRound=1)
+        PipelineSeatStore.create_new(rec_p, r1)
+
+        def _advance_round(ctx: Any, live: dict[str, Any]) -> None:
+            orig_preflight(ctx, live)
+            tx = PipelineSeatStore.transition(
+                rec_p,
+                SeatIdentityGuard.from_receipt(r1, expected_statuses=("completed",)),
+                lambda cur: {**cur, "status": "starting", "repairRound": 2},
+            )
+            case.assertTrue(tx.committed)
+
+        opts = PipelineTeardownOptions(
+            reason="retire",
+            interrupt_turn=False,
+            intent=Retirement("manager", str(uuid.uuid4()), "cleanup", "done"),
+        )
+        with (
+            patch.object(
+                pipeline_lifecycle, "_preflight_retire_or_replace", side_effect=_advance_round
+            ),
+            patch.object(pipeline_lifecycle, "unpublish_receipt_role_agent"),
+        ):
+            res = teardown_pipeline_seat(config, rec_p, r1, opts)
+        after = PipelineSeatStore.read_locked(rec_p)
+        assert after is not None
+        case.assertEqual((res.ok, res.status), (False, "receipt-changed"))
+        case.assertEqual(
+            (after["status"], after["repairRound"], "retireIntent" in after), ("starting", 2, False)
+        )
+        pid_reducer = _running_transition_reducer(
+            after,
+            {"pid": 321, "startTicks": 654, "bootId": "boot-r2"},
+            PipelineSpawnOptions(mode="repair"),
+        )
+        pid_tx = PipelineSeatStore.transition(rec_p, None, pid_reducer)
+        case.assertTrue(pid_tx.committed)
+        assert pid_tx.receipt is not None
+        case.assertEqual((pid_tx.receipt["status"], pid_tx.receipt["repairRound"]), ("running", 2))
+
+
+def _check_4g_held_open_before_hold(case: unittest.TestCase) -> None:
+    sel = {
+        "role": "curator",
+        "masterDocumentRef": {"repository": "demo-repo", "path": "261210_demo/task.json"},
+        "taskDocumentRef": {"repository": "demo-repo", "path": "261210_demo/01_leaf.json"},
+    }
+    orig_preflight = pipeline_lifecycle._preflight_retire_or_replace
+    with (
+        case.subTest("4G_held_open_before_hold_refuses_without_transient_intent"),
+        tempfile.TemporaryDirectory() as tmp,
+    ):
+        root = Path(tmp)
+        config, contract, _task_dir, _env = _setup_temp_env(root)
+        for reason in ("retire", "replace"):
+            rec_p = root / f"open-{reason}.json"
+            held = _make_canonical_pipe_receipt(
+                contract, sel, status="held", heldSeat=True, hostAgentExists=False, execution={}
+            )
+            PipelineSeatStore.create_new(rec_p, held)
+            intent_seen: list[bool] = []
+            commits: list[bool] = []
+
+            def _open_between(
+                ctx: Any, live: dict[str, Any], *, path: Path = rec_p, snap: dict[str, Any] = held
+            ) -> None:
+                orig_preflight(ctx, live)
+                started = PipelineSeatStore.transition(
+                    path,
+                    SeatIdentityGuard.from_receipt(snap, expected_statuses=("held",)),
+                    lambda cur: {**cur, "status": "starting", "repairRound": 1},
+                )
+                case.assertTrue(started.committed and started.receipt is not None)
+                assert started.receipt is not None
+                reducer = _running_transition_reducer(
+                    started.receipt,
+                    {"pid": 123, "startTicks": 456, "bootId": "boot-open"},
+                    PipelineSpawnOptions(mode="opened_held"),
+                )
+                case.assertTrue(PipelineSeatStore.transition(path, None, reducer).committed)
+
+            def _liveness(
+                live: dict[str, Any],
+                *,
+                path: Path = rec_p,
+                seen: list[bool] = intent_seen,
+                log: list[bool] = commits,
+            ) -> str:
+                if live.get("status") != "running":
+                    return "dead"
+                seen.append(bool(live.get("retireIntent")))
+                done = pipeline_outcome._commit_terminal_receipt(
+                    path,
+                    live,
+                    {"status": "completed", "stopReason": "done", "detail": "done"},
+                    root / "report.md",
+                )
+                log.append(done is not None)
+                return "alive"
+
+            opts = PipelineTeardownOptions(
+                reason=reason,  # type: ignore[arg-type]
+                interrupt_turn=False,
+                intent=Retirement("manager", str(uuid.uuid4()), reason, "done"),
+            )
+            with (
+                patch.object(
+                    pipeline_lifecycle, "_preflight_retire_or_replace", side_effect=_open_between
+                ),
+                patch.object(
+                    pipeline_lifecycle, "pipeline_process_liveness", side_effect=_liveness
+                ),
+                patch.object(pipeline_lifecycle, "unpublish_receipt_role_agent"),
+            ):
+                res = teardown_pipeline_seat(config, rec_p, held, opts)
+            after = PipelineSeatStore.read_locked(rec_p)
+            assert after is not None and res.receipt is not None
+            case.assertEqual((intent_seen, commits), ([False], [True]), reason)
+            case.assertEqual(
+                (res.ok, res.status, res.held_cleared, res.receipt["status"]),
+                (False, "agent-in-turn", False, "completed"),
+                reason,
+            )
+            case.assertEqual(
+                (after["status"], after["repairRound"], "retireIntent" in after),
+                ("completed", 1, False),
+                reason,
+            )
+
+
 def run_pipeline_identity_regressions(case: unittest.TestCase) -> None:
-    """Execute 4A/4B/4C detached pipeline identity, choice, and registry regressions."""
+    """Execute 4A-4G detached pipeline identity, choice, and lifecycle regressions."""
     _check_4a_spawn_and_runner_isolation(case)
     _check_4b_observed_choices_and_drift(case)
     _check_4c_publish_retire_and_replace(case)
+    _check_4d_teardown_identity_and_refusal(case)
+    _check_4d_side_effect_free_refusal(case)
+    _check_4e_archive_owner_reconcile_and_debt(case)
+    _check_4f_uncertain_held_ledger_and_lease_order(case)
+    _check_4g_repair_round_advance_before_hold(case)
+    _check_4g_held_open_before_hold(case)

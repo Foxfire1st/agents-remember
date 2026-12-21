@@ -59,7 +59,7 @@ def started_answer(config: McpRuntimeConfig, request: RoleDispatchRequest) -> di
         raise _launch_refused(str(error.detail)) from error
     if receipt is None or receipt.get("requestId") != str(request.request_id):
         raise _launch_refused("The start was answered but its receipt cannot be read back.")
-    from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
         is_guided_pipeline_receipt,
     )
 

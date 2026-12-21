@@ -167,7 +167,7 @@ class ReviewRound(_RouteReviewDoc):
     memoryTree: str | None = Field(default=None, pattern=r"^[0-9a-f]{40,64}$")
     recordedBy: dict[str, Any] | None = None
     handedOverBy: dict[str, Any] | None = None
-    # The verdict of a memory round, so a block that names no finding never reads as passed.
+    # Persisted on both code and memory review rounds so a block naming no finding never reads as passed.
     verdict: RouteReviewVerdict | None = None
     # Explicit producer-check confirmation persisted on code review rounds.
     producerChecksConfirmed: bool | None = None

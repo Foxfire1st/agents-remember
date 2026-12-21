@@ -53,16 +53,25 @@ from agents_remember.cli.paseo_launch import (
     StartingAgent,
     curator_observer_role_start_refusal,
 )
-from agents_remember.cli.role_message_delivery import _Refused
-from agents_remember.cli.role_pipeline_chat import (
+from agents_remember.cli.pipeline.intake import (
+    PipelineIntakeError,
+    _rollback_starting_to_held,
+    handle_pipeline_role_message,
+    validate_canonical_code_pass_state,
+    verify_code_pass_evidence,
+)
+from agents_remember.cli.pipeline.observer_journal import (
     PipelineJournalWriter,
     pipeline_journal_path,
     sanitize_journal_event,
 )
-from agents_remember.cli.role_pipeline_intake import (
-    handle_pipeline_role_message,
-    verdict_file_declares_pass,
+from agents_remember.cli.pipeline.repair import UNSTRUCTURED_REVIEW_DIRECTIVES
+from agents_remember.cli.pipeline.seat_store import (
+    GUIDED_PIPELINE_EXECUTION_KIND,
+    ObserverState,
+    PipelineSeatStore,
 )
+from agents_remember.cli.role_message_delivery import _Refused
 from agents_remember.cli.role_registry_recovery import is_live_detached_pipeline_receipt
 from agents_remember.kernel.agentic_settings import CuratorProfileSettings
 from agents_remember.kernel.primitives import paseo_host_contract
@@ -80,8 +89,9 @@ from agents_remember.worktrees.integration.closeout.curator_coherence_paths impo
 from agents_remember.worktrees.integration.lifecycle.lifecycle_operation_location import (
     publish_new_lifecycle_operation_location,
 )
-from agents_remember.worktrees.review_history import begin_task_review
+from agents_remember.worktrees.review_history import begin_task_review, record_task_review
 from agents_remember.worktrees.services import reset_worktree_services
+from agents_remember.worktrees.worktree_contract import load_contract
 from curation_pipeline_repair_fixtures import (
     ScriptedBackend,
     build_full_repair_backend,
@@ -99,25 +109,21 @@ from curation_pipeline_repair_fixtures import (
 _CKPT_MOD = "agents_remember.application.curation_pipeline.post_mqc_checkpoint"
 _WT_MOD = "agents_remember.application.curation_pipeline.worktree_tx"
 _CITE_OK = {"ok": True, "refused": [], "unresolvedTargets": [], "unreadableSidecars": []}
-_MQC_OK = {
-    "ok": True,
-    "blockingCount": 0,
-    "qualityChecklistStatus": "ready-for-closeout",
-    "knowledgeGateSummary": {"state": "pass", "openItemCount": 0, "violationCount": 0},
-}
+_MQC_OK = dict(
+    ok=True,
+    blockingCount=0,
+    qualityChecklistStatus="ready-for-closeout",
+    knowledgeGateSummary={"state": "pass", "openItemCount": 0, "violationCount": 0},
+)
 _KIC_OK = {"ok": True, "state": "reported", "refusalCount": 0, "reportCount": 0, "violations": []}
-_R2_APP_CARD = {
-    "card": "onboarding/src/app.py.md",
-    "action": "update",
-    "summary": "Update Role for return 2 and extra (r2).",
-    "section_edits": [
-        {
-            "heading": "## Role",
-            "operation": "replace",
-            "body": "Runs app returning 2 and extra (r2).",
-        }
+_R2_APP_CARD = dict(
+    card="onboarding/src/app.py.md",
+    action="update",
+    summary="Update Role for return 2 and extra (r2).",
+    section_edits=[
+        dict(heading="## Role", operation="replace", body="Runs app returning 2 and extra (r2).")
     ],
-}
+)
 
 
 def _assert_verdict_binding_and_kic_regressions(tc: unittest.TestCase) -> None:
@@ -499,13 +505,185 @@ def _assert_batch_abort_branches(tc: unittest.TestCase) -> None:
         tc.assertEqual(ctx.exception.stop_reason, expected_reason)
 
 
+def _assert_canonical_code_pass_intake(tc: unittest.TestCase, root: Path) -> None:
+    from agents_remember.application.task_docs.task_doc_route_review import (  # noqa: PLC0415
+        candidate_identity_for_review,
+    )
+    from agents_remember.models.task_intent import TaskIntentIdentity  # noqa: PLC0415
+    from agents_remember.tasks.route_review import (  # noqa: PLC0415
+        ReviewFinding,
+        ReviewRound,
+        ReviewState,
+        RouteReviewRecord,
+        RouteReviewUnit,
+    )
+
+    with patch.dict(os.environ, {"XDG_CONFIG_HOME": (root / "code-pass-xdg").as_posix()}):
+        config, task_ref, contract, task_dir = build_leaf_world(root / "code-pass-world")
+    code_id = candidate_identity_for_review(config, contract, "demo-repo", {"reviewKind": "code"})
+    assert code_id is not None
+    code_tree = capture_live_tree(contract.code_worktree)
+    verdict_rel = "role-reports/reviewer/code-r1.md"
+    verdict_file = contract.worktree_group / verdict_rel
+    verdict_file.parent.mkdir(parents=True, exist_ok=True)
+    # Deliberately contradictory Markdown text proves intake never scrapes Markdown.
+    verdict_file.write_text("# Code Review\n\nVerdict: BLOCK\n", encoding="utf-8")
+
+    def _load_base_doc() -> TaskDocument:
+        return TaskDocument.model_validate(
+            json.loads((task_dir / "01_leaf.json").read_text(encoding="utf-8"))
+        ).model_copy(update={"reviewState": None, "routeReview": None})
+
+    def _write_code_state(
+        verdict: Any, pcc: Any, *, route_verdict: Any = None, open_ids: list[str] | None = None
+    ) -> None:
+        doc = _load_base_doc()
+        rr = (
+            RouteReviewRecord(
+                candidateTree=code_tree,
+                verdict=route_verdict,
+                verdictRef=verdict_rel,
+                reviewedAt="2026-12-16T00:00:00Z",
+                routes=[RouteReviewUnit(route="main", verdict=route_verdict, evidenceRef="e.md")],
+                taskIntent=TaskIntentIdentity(digest="0" * 64),
+            )
+            if route_verdict is not None
+            else None
+        )
+        findings = [ReviewFinding(findingId=fid, description="open") for fid in (open_ids or ())]
+        rnd = ReviewRound(
+            round=1,
+            kind="code",
+            findingsRemain=bool(open_ids),
+            verdictRef=verdict_rel,
+            verdict=verdict,
+            producerChecksConfirmed=pcc,
+        )
+        state = ReviewState(
+            round=1,
+            pending=False,
+            candidateIdentity=code_id,
+            baselineFindings=findings,
+            remainingFindingIds=list(open_ids or ()),
+            recordedRounds=[rnd],
+        )
+        write_task_doc(task_dir, doc.model_copy(update={"reviewState": state, "routeReview": rr}))
+
+    for ok_verdict in ("pass", "pass-with-notes"):
+        _write_code_state(ok_verdict, True, route_verdict="pass")
+        ev = verify_code_pass_evidence(config, task_ref, contract)
+        tc.assertEqual((ev.round_number, ev.producer_list_checked), (1, True))
+
+    for bad_verdict, bad_pcc, bad_route, open_ids in (
+        (None, True, None, None),
+        ("block", True, None, None),
+        ("pass", False, None, None),
+        ("pass", None, None, None),
+        ("pass", True, "block", None),
+        ("pass", True, None, ["CF-1"]),
+    ):
+        _write_code_state(bad_verdict, bad_pcc, route_verdict=bad_route, open_ids=open_ids)
+        with tc.assertRaises(PipelineIntakeError):
+            verify_code_pass_evidence(config, task_ref, contract)
+    _assert_routed_code_pass_and_corrections(
+        tc, root, (config, task_ref, contract, task_dir), (code_id, code_tree, verdict_rel)
+    )
+
+
+def _assert_routed_code_pass_and_corrections(
+    tc: unittest.TestCase,
+    root: Path,
+    world: tuple[McpRuntimeConfig, Any, Any, Path],
+    identity: tuple[str, str, str],
+) -> None:
+    from agents_remember.application.task_docs.task_doc_route_review import (  # noqa: PLC0415
+        apply_review_operation,
+    )
+
+    config, task_ref, contract, task_dir = world
+    code_id, code_tree, verdict_rel = identity
+    base_doc = TaskDocument.model_validate(
+        json.loads((task_dir / "01_leaf.json").read_text(encoding="utf-8"))
+    ).model_copy(update={"reviewState": None, "routeReview": None})
+
+    def _rec_code(doc: TaskDocument, **extra: Any) -> TaskDocument:
+        return record_task_review(
+            doc,
+            {"candidateTree": code_tree, "verdictRef": verdict_rel, **extra},
+            actual_candidate=code_id,
+        )
+
+    passed = _rec_code(
+        begin_task_review(base_doc), verdict="pass", producerChecksConfirmed=True, findings=[]
+    )
+    withdrawn = _rec_code(
+        passed, verdict="pass", producerChecksConfirmed=False, remainingFindingIds=[]
+    )
+    write_task_doc(task_dir, withdrawn)
+    for fn in (
+        lambda: verify_code_pass_evidence(config, task_ref, contract),
+        lambda: validate_canonical_code_pass_state(withdrawn.reviewState),
+    ):
+        with tc.assertRaises(PipelineIntakeError):
+            fn()
+    blocked = _rec_code(
+        begin_task_review(base_doc),
+        verdict="block",
+        findings=[{"findingId": "CF-1", "description": "err"}],
+    )
+    corrected = _rec_code(
+        blocked, verdict="pass", producerChecksConfirmed=True, remainingFindingIds=[]
+    )
+    assert (
+        corrected.reviewState is not None
+        and corrected.reviewState.recordedRounds[-1].findingsRemain
+    )
+    write_task_doc(task_dir, corrected)
+    tc.assertEqual(verify_code_pass_evidence(config, task_ref, contract).round_number, 1)
+
+    routed_rel = "notes/reports/code-route-r1.md"
+    (task_dir / routed_rel).parent.mkdir(parents=True, exist_ok=True)
+    (task_dir / routed_rel).write_text("# Routed Code Review\n\nPASS.\n", encoding="utf-8")
+    route_base = TaskDocument.model_validate(
+        {
+            **base_doc.model_dump(mode="json", by_alias=True),
+            "steps": [{"id": "S1", "title": "Leaf"}],
+        }
+    )
+    write_task_doc(task_dir, route_base)
+    op_kw: dict[str, Any] = dict(
+        config=config,
+        contract=contract,
+        repo_id="demo-repo",
+        task_root=task_dir,
+        json_path=task_dir / "01_leaf.json",
+    )
+    rpay: dict[str, Any] = dict(
+        verdict="pass",
+        verdictRef=routed_rel,
+        producerChecksConfirmed=True,
+        routes=[{"route": "main", "verdict": "pass", "evidenceRef": routed_rel}],
+    )
+    with patch.dict(os.environ, {"XDG_CONFIG_HOME": (root / "code-pass-xdg").as_posix()}):
+        begun = apply_review_operation("begin_review", route_base, {}, **op_kw)
+        routed_ok = apply_review_operation("record_route_review", begun, rpay, **op_kw)
+        routed_no = apply_review_operation(
+            "record_route_review", begun, {**rpay, "producerChecksConfirmed": False}, **op_kw
+        )
+    assert routed_ok.routeReview is not None and routed_ok.reviewState is not None
+    tc.assertNotIn("producerChecksConfirmed", routed_ok.routeReview.model_dump(mode="json"))
+    tc.assertTrue(routed_ok.reviewState.recordedRounds[-1].producerChecksConfirmed)
+    write_task_doc(task_dir, routed_ok)
+    tc.assertEqual(verify_code_pass_evidence(config, task_ref, contract).verdict_ref, routed_rel)
+    write_task_doc(task_dir, routed_no)
+    with tc.assertRaises(PipelineIntakeError):
+        verify_code_pass_evidence(config, task_ref, contract)
+
+
 def _assert_cumulative_block_to_pass(tc: unittest.TestCase, world: tuple[Any, ...]) -> None:
-    root, config, task_dir, cur_path, cur_receipt, mem_tree, verdict_file, report_path = world
-    rev_sender, clash_file = StartingAgent("rev-1", "reviewer", "261210-DM-L1"), root / "clash.md"
-    clash_file.write_text("# Memory Review — Round 1\n\n**Verdict:** BLOCK\n**Verdict:** PASS\n")
-    tc.assertFalse(verdict_file_declares_pass(clash_file))
+    _root, config, task_dir, cur_path, cur_receipt, mem_tree, verdict_file, report_path = world
+    rev_sender = StartingAgent("rev-1", "reviewer", "261210-DM-L1")
     verdict_file.write_text(verdict_file.read_text("utf-8") + "\n## Round 2\n\n**Verdict:** PASS\n")
-    tc.assertTrue(verdict_file_declares_pass(verdict_file))
     pass_rec = {**cur_receipt, "repairRound": 2, "status": "completed"}
     cur_path.write_text(json.dumps(pass_rec), "utf-8")
     write_mem_state(
@@ -515,9 +693,89 @@ def _assert_cumulative_block_to_pass(tc: unittest.TestCase, world: tuple[Any, ..
     pass_reply = handle_pipeline_role_message(config, call, rev_sender, cur_path, pass_rec)
     tc.assertEqual(RoleMessageResponse.model_validate(pass_reply).taken, "acknowledged-pass")
     tc.assertIn("## Memory Review PASS Acknowledged", report_path.read_text("utf-8"))
+
+    # Real same-round memory correction (historical findingsRemain=True -> current PASS) is allowed,
+    # while zero-finding BLOCK, absent verdict, and open remainingFindingIds stay refused.
+    mem_root = load_contract(
+        Path(cur_receipt["pipelineLaunchSpec"]["contractPath"])
+    ).memory_worktree
+    mem_doc = TaskDocument.model_validate(
+        json.loads((task_dir / "01_leaf.json").read_text(encoding="utf-8"))
+    ).model_copy(update={"memoryReviewState": None})
+    mem_base: dict[str, Any] = dict(
+        reviewKind="memory",
+        candidateTree=mem_tree,
+        verdictRef="role-reports/reviewer/mem-r1-block.md",
+    )
+    mf1_dir = dict(action="edit_card", target="onboarding/src/app.py.md", reason="Fix card.")
+    mem_blocked = record_task_review(
+        begin_task_review(mem_doc, {"reviewKind": "memory"}),
+        {
+            **mem_base,
+            "verdict": "block",
+            "findings": [{"findingId": "MF-1", "description": "fix", "directives": [mf1_dir]}],
+        },
+        actual_candidate=mem_tree,
+        memory_root=mem_root,
+    )
+    mem_corrected = record_task_review(
+        mem_blocked,
+        {**mem_base, "verdict": "pass", "remainingFindingIds": []},
+        actual_candidate=mem_tree,
+    )
+    assert mem_corrected.memoryReviewState is not None
+    tc.assertTrue(mem_corrected.memoryReviewState.recordedRounds[-1].findingsRemain)
+    write_task_doc(task_dir, mem_corrected)
+    corr_rec = {**cur_receipt, "repairRound": 1, "status": "completed"}
+    corr_rec.pop("passAcknowledged", None)
+    cur_path.write_text(json.dumps(corr_rec), "utf-8")
+    corr_reply = handle_pipeline_role_message(config, call, rev_sender, cur_path, corr_rec)
+    tc.assertEqual(RoleMessageResponse.model_validate(corr_reply).taken, "acknowledged-pass")
+    mstate = mem_corrected.memoryReviewState
+    no_v = mstate.model_copy(
+        update={"recordedRounds": [mstate.recordedRounds[0].model_copy(update={"verdict": None})]}
+    )
+    for bad_mem in (
+        make_review_state(mem_tree, rounds=1, actionable=False, final_verdict="block"),
+        no_v,
+        mstate.model_copy(update={"remainingFindingIds": ["MF-1"]}),
+    ):
+        write_mem_state(task_dir, bad_mem)
+        cur_path.write_text(json.dumps(corr_rec), "utf-8")
+        with tc.assertRaises(_Refused):
+            handle_pipeline_role_message(config, call, rev_sender, cur_path, corr_rec)
+
     verdict_file.write_text(
         "# Memory Review — Round 1\n\n**Verdict:** BLOCK\n- MF-1: fix onboarding/src/app.py.md\n"
     )
+
+
+def _assert_unstructured_directives_fail_closed_before_spawn(
+    tc: unittest.TestCase, world: tuple[Any, ...]
+) -> None:
+    config, task_dir, cur_path, cur_receipt, mem_tree, call, rev_sender = world
+    for bad_directives in (None, ()):
+        base_state = make_review_state(mem_tree, actionable=True)
+        unstructured = base_state.model_copy(
+            update={
+                "baselineFindings": [
+                    base_state.baselineFindings[0].model_copy(update={"directives": bad_directives})
+                ]
+            }
+        )
+        write_mem_state(task_dir, unstructured)
+        cur_path.write_text(json.dumps(cur_receipt), encoding="utf-8")
+        with (
+            patch(
+                "agents_remember.cli.pipeline.process_control.spawn_pipeline_execution"
+            ) as spawn_mock,
+            tc.assertRaises(_Refused) as err,
+        ):
+            handle_pipeline_role_message(config, call, rev_sender, cur_path, cur_receipt)
+        tc.assertIn(UNSTRUCTURED_REVIEW_DIRECTIVES, err.exception.detail)
+        RoleMessageResponse.model_validate(err.exception.payload())
+        spawn_mock.assert_not_called()
+        tc.assertEqual(json.loads(cur_path.read_text(encoding="utf-8"))["status"], "completed")
 
 
 def _assert_budget_and_extra_round(
@@ -526,7 +784,7 @@ def _assert_budget_and_extra_round(
     config, task_dir, cur_path, cur_receipt, mem_tree = world
     rev_sender = StartingAgent("rev-1", "reviewer", "261210-DM-L1")
     call = RoleMessageCall(text="Memory review BLOCK MF-1", agent_id="cur-1")
-    spawn_target = "agents_remember.cli.role_pipeline_repair.spawn_pipeline_execution"
+    spawn_target = "agents_remember.cli.pipeline.process_control.spawn_pipeline_execution"
 
     def _spawn(pid: int, ticks: int) -> Any:
         return lambda _rp, *, publish_identity, **_kw: publish_identity(
@@ -551,14 +809,12 @@ def _assert_budget_and_extra_round(
     with tc.assertRaises(_Refused) as err:
         handle_pipeline_role_message(config, call, rev_sender, cur_path, replaced)
     tc.assertIn("review-budget-exhausted", err.exception.detail)
-    doc = TaskDocument.model_validate(
-        json.loads((task_dir / "01_leaf.json").read_text(encoding="utf-8"))
+    doc = TaskDocument.model_validate(json.loads((task_dir / "01_leaf.json").read_text("utf-8")))
+    approval = dict(
+        reviewKind="memory",
+        approval={"by": "architect", "text": "Grant one extra memory repair round."},
+        additionalRounds=1,
     )
-    approval = {
-        "reviewKind": "memory",
-        "approval": {"by": "architect", "text": "Grant one extra memory repair round."},
-        "additionalRounds": 1,
-    }
     write_task_doc(task_dir, begin_task_review(doc, approval, limit=3))
     with patch(spawn_target, side_effect=_spawn(44, 2)):
         tc.assertTrue(
@@ -673,8 +929,18 @@ class CurationPipelineReviewRepairTests(unittest.TestCase):
                     (config, task_dir, cur_path, cur_receipt, mem_tree, call, rev_sender)
                 )
 
+            with self.subTest("canonical code PASS intake fails closed without Markdown parsing"):
+                _assert_canonical_code_pass_intake(self, root)
+
             with self.subTest(
-                "cumulative single-file BLOCK -> appended Round 2 PASS succeeds; same-round clash fails"
+                "unstructured blocking memory findings fail closed before spawning repair"
+            ):
+                _assert_unstructured_directives_fail_closed_before_spawn(
+                    self, (config, task_dir, cur_path, cur_receipt, mem_tree, call, rev_sender)
+                )
+
+            with self.subTest(
+                "canonical memory Round 2 PASS acknowledges cleanly without Markdown parsing"
             ):
                 _assert_cumulative_block_to_pass(
                     self,
@@ -727,7 +993,7 @@ class CurationPipelineReviewRepairTests(unittest.TestCase):
             return identity
 
         with patch(
-            "agents_remember.cli.role_pipeline_repair.spawn_pipeline_execution",
+            "agents_remember.cli.pipeline.process_control.spawn_pipeline_execution",
             side_effect=_fake_spawn,
         ):
             reply = handle_pipeline_role_message(config, call, rev_sender, cur_path, cur_receipt)
@@ -787,6 +1053,42 @@ class CurationPipelineReviewRepairTests(unittest.TestCase):
                 if line.strip().endswith("}")
             ]
             self.assertEqual([r["seq"] for r in rows], [1, 2])
+            rb_path, bpath = (
+                root / "held-uncertain-rollback.json",
+                (state_home / "binding.json").as_posix(),
+            )
+            rb_rec: dict[str, Any] = dict(
+                schema="ar-role-execution/v1",
+                requestId="req-rb-1",
+                role="curator",
+                agentId="11111111-1111-4111-8111-111111111111",
+                executionKind=GUIDED_PIPELINE_EXECUTION_KIND,
+                status="starting",
+                heldStoreGeneration=0,
+            )
+            ObserverState("create_uncertain", "att-rb-1", jpath.as_posix(), bpath).apply_to_receipt(
+                rb_rec
+            )
+            PipelineSeatStore.create_new(rb_path, rb_rec)
+            rb_cfg = McpRuntimeConfig(root / "cfg.json", root, root, root / "logs")
+            with patch("agents_remember.cli.pipeline.intake.publish_receipt_role_agent"):
+                _rollback_starting_to_held(SimpleNamespace(path=rb_path, config=rb_cfg), rb_rec)  # type: ignore[arg-type]
+            reverted = PipelineSeatStore.read_locked(rb_path)
+            assert reverted is not None
+            self.assertEqual(
+                (
+                    reverted["status"],
+                    reverted["hostAgentUncertain"],
+                    reverted["hostAgentExists"],
+                    ObserverState.from_receipt(reverted),
+                ),
+                (
+                    "held",
+                    True,
+                    False,
+                    ObserverState("create_uncertain", "att-rb-1", jpath.as_posix(), bpath),
+                ),
+            )
 
         base_rec = {
             "executionKind": "guided-curation-pipeline",

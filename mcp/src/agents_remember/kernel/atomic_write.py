@@ -22,6 +22,7 @@ import threading
 from contextlib import nullcontext, suppress
 from glob import escape
 from pathlib import Path
+from typing import BinaryIO
 from uuid import uuid4
 
 from agents_remember.errors import AtomicReplaceError
@@ -109,11 +110,36 @@ def _fsync_directory(directory: Path) -> None:
         os.close(handle)
 
 
-def atomic_write_bytes(path: Path, payload: bytes, *, note_own: bool = False) -> None:
+def _open_temp_file(tmp: Path, *, mode: int | None) -> BinaryIO:
+    """Open ``tmp`` exclusively; enforce exact ``mode`` on POSIX regardless of umask."""
+    if mode is None:
+        return tmp.open("wb")
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(tmp, flags, mode)
+    try:
+        if sys.platform != "win32" and hasattr(os, "fchmod"):
+            os.fchmod(fd, mode)
+        return os.fdopen(fd, "wb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def atomic_write_bytes(
+    path: Path, payload: bytes, *, note_own: bool = False, mode: int | None = None
+) -> None:
     """Publish ``payload`` at ``path``: readers see the old file or the new one, never both.
 
     Creates ``path``'s parent, writes and fsyncs a private temp, replaces the
-    destination, then fsyncs the directory. The temp is removed on any failure --
+    destination, then fsyncs the directory. When ``mode`` is given, the temp is created
+    with ``os.O_EXCL`` and ``mode`` and tightened with ``os.fchmod`` on POSIX so permissions
+    are exact regardless of process umask. The temp is removed on any failure --
     ``BaseException``, so a ``KeyboardInterrupt`` or a cancellation between the write and
     the replace does not leave an orphan either. A process that is killed leaves one; the next
     publish of ``path`` removes it (:func:`_remove_abandoned_temps`).
@@ -133,7 +159,7 @@ def atomic_write_bytes(path: Path, payload: bytes, *, note_own: bool = False) ->
         with _temps_in_flight_guard:
             _temps_in_flight.add(tmp.name)
         try:
-            with tmp.open("wb") as handle:
+            with _open_temp_file(tmp, mode=mode) as handle:
                 handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -157,10 +183,15 @@ def atomic_write_bytes(path: Path, payload: bytes, *, note_own: bool = False) ->
 
 
 def atomic_write_text(
-    path: Path, text: str, *, encoding: str = "utf-8", note_own: bool = False
+    path: Path,
+    text: str,
+    *,
+    encoding: str = "utf-8",
+    note_own: bool = False,
+    mode: int | None = None,
 ) -> None:
     """:func:`atomic_write_bytes` for text. The encoding is explicit, never the locale's."""
-    atomic_write_bytes(path, text.encode(encoding), note_own=note_own)
+    atomic_write_bytes(path, text.encode(encoding), note_own=note_own, mode=mode)
 
 
 def atomic_replace(source: Path, destination: Path) -> None:

@@ -29,16 +29,27 @@ from agents_remember.application.curation_pipeline.orchestrator import (
     _finalize_run,
 )
 from agents_remember.application.role_launch_context import resolve_role_launch_context
-from agents_remember.cli.curate_execution import (
-    _commit_and_deliver,
-    _CommitTarget,
-    execute_pipeline_receipt,
-)
 from agents_remember.cli.paseo_role_caller import StartingAgent
 from agents_remember.cli.paseo_role_tools import (
     _answer_finished_hold,
     _maybe_handle_pipeline_message,
 )
+from agents_remember.cli.pipeline.curate_execution import execute_pipeline_receipt
+from agents_remember.cli.pipeline.curate_outcome import _commit_and_deliver, _CommitTarget
+from agents_remember.cli.pipeline.dispatch import (
+    PipelineStartContext,
+    start_pipeline_curator_execution,
+)
+from agents_remember.cli.pipeline.intake import (
+    INTAKE_REVIEWER_CHECKED,
+    PipelineIntakeError,
+    handle_pipeline_role_message,
+    open_held_pipeline_seat,
+    preflight_held_pipeline_intake,
+    verify_code_pass_evidence,
+)
+from agents_remember.cli.pipeline.process_control import read_process_identity
+from agents_remember.cli.pipeline.seat_store import GUIDED_PIPELINE_EXECUTION_KIND
 from agents_remember.cli.role_held_messages import _DrainBatch
 from agents_remember.cli.role_held_store import held_seat_ref
 from agents_remember.cli.role_launch_archive import LeafAgentArchive
@@ -53,26 +64,10 @@ from agents_remember.cli.role_launch_routes import (
     _role_launch_result_endpoint,
 )
 from agents_remember.cli.role_message_delivery import _Recipient, _Refused
-from agents_remember.cli.role_pipeline_dispatch import (
-    PipelineStartContext,
-    start_pipeline_curator_execution,
-)
-from agents_remember.cli.role_pipeline_intake import (
-    INTAKE_REVIEWER_CHECKED,
-    _verdict_or_enclosure_confirms_producer_list,
-    handle_pipeline_role_message,
-    open_held_pipeline_seat,
-    preflight_held_pipeline_intake,
-    verdict_file_declares_pass,
-)
-from agents_remember.cli.role_pipeline_seat import (
-    CURATOR_PIPELINE_HARNESS,
-    GUIDED_PIPELINE_EXECUTION_KIND,
-    read_process_identity,
-)
 from agents_remember.cli.role_retire import _retire_pipeline_seat
 from agents_remember.cli.role_start_answer import started_answer
 from agents_remember.errors import HostCallFailure
+from agents_remember.kernel._agentic_settings_core import CURATOR_PIPELINE_HARNESS
 from agents_remember.models.curation_pipeline.profiles import HostSeatProfileConfig
 from agents_remember.models.role_agents import RoleMessageCall, RoleMessageResponse
 from agents_remember.models.role_launcher import (
@@ -81,6 +76,10 @@ from agents_remember.models.role_launcher import (
     RoleResultRequest,
     RoleSelection,
 )
+from agents_remember.models.task_document_ref import TaskDocumentRef
+from agents_remember.tasks.document_refs import TaskDocumentTopology
+from agents_remember.tasks.route_review import ReviewRound, ReviewState
+from agents_remember.tasks.store import write_task_doc
 from curator_pipeline_identity_support import run_pipeline_identity_regressions
 from curator_pipeline_routing_support import _setup_temp_env
 from fastapi import HTTPException
@@ -126,8 +125,7 @@ def _check_role_message_models_and_freeze_anchors(case: unittest.TestCase) -> No
         rec_path.parent.mkdir(parents=True, exist_ok=True)
         mem_verdict = contract.worktree_group / "role-reports" / "reviewer" / "mem-r1.md"
         mem_verdict.parent.mkdir(parents=True, exist_ok=True)
-        mem_verdict.write_text("**Verdict:** PASS\n", encoding="utf-8")
-        case.assertTrue(verdict_file_declares_pass(mem_verdict))
+        mem_verdict.write_text("# Memory review verdict\n", encoding="utf-8")
         live_rec = {
             **held_rec,
             "status": "completed",
@@ -142,7 +140,7 @@ def _check_role_message_models_and_freeze_anchors(case: unittest.TestCase) -> No
             attach=[mem_verdict.as_posix()],
         )
         with patch(
-            "agents_remember.cli.role_pipeline_intake._verify_memory_pass_round",
+            "agents_remember.cli.pipeline.memory_pass.verify_memory_pass_round",
             return_value=(
                 live_rec["agentId"],
                 "rev-1",
@@ -155,36 +153,71 @@ def _check_role_message_models_and_freeze_anchors(case: unittest.TestCase) -> No
         case.assertTrue(parsed_ack.ok)
         case.assertEqual(parsed_ack.taken, "acknowledged-pass")
 
-        # Cross-round candidate-v1:<old> handoff must NOT satisfy candidate-v1:<new>.
-        plain_v = root / "round2-pass.md"
-        plain_v.write_text("**Verdict:** PASS\n", encoding="utf-8")
-        old_note = contract.worktree_group / "role-reports" / "worker" / "r1-handoff.md"
-        old_note.parent.mkdir(parents=True, exist_ok=True)
-        old_note.write_text(
-            f"candidate-v1:{'1' * 64}\nhandoff-check: PASS\n",
-            encoding="utf-8",
-        )
-        case.assertFalse(
-            _verdict_or_enclosure_confirms_producer_list(
-                plain_v,
-                contract,
-                candidate_identity=f"candidate-v1:{'2' * 64}",
-                candidate_tree="b" * 40,
+        # Canonical code-PASS intake enforces live candidateIdentity & producerChecksConfirmed.
+        code_verdict = contract.worktree_group / "role-reports" / "reviewer" / "code-r2.md"
+        code_verdict.write_text("arbitrary non-markdown content\n", encoding="utf-8")
+        leaf_ref = TaskDocumentRef.model_validate(sel["taskDocumentRef"])
+        resolved_leaf = TaskDocumentTopology(config.coordination_root).resolve(leaf_ref)
+        live_cand = f"candidate-v1:{'2' * 64}"
+        old_cand = f"candidate-v1:{'1' * 64}"
+        for bad_cand, bad_confirmed in ((old_cand, True), (live_cand, False)):
+            bad_doc = resolved_leaf.document.model_copy(
+                update={
+                    "reviewState": ReviewState(
+                        round=2,
+                        pending=False,
+                        candidateIdentity=bad_cand,
+                        remainingFindingIds=[],
+                        recordedRounds=[
+                            ReviewRound(
+                                round=2,
+                                kind="code",
+                                verdict="pass",
+                                findingsRemain=False,
+                                producerChecksConfirmed=bad_confirmed,
+                                verdictRef="role-reports/reviewer/code-r2.md",
+                            )
+                        ],
+                    )
+                }
             )
+            write_task_doc(resolved_leaf.path.parent, bad_doc)
+            with (
+                patch(
+                    "agents_remember.cli.pipeline.intake.candidate_identity_for_review",
+                    return_value=live_cand,
+                ),
+                case.assertRaises(PipelineIntakeError),
+            ):
+                verify_code_pass_evidence(config, leaf_ref, contract)
+        good_doc = resolved_leaf.document.model_copy(
+            update={
+                "reviewState": ReviewState(
+                    round=2,
+                    pending=False,
+                    candidateIdentity=live_cand,
+                    remainingFindingIds=[],
+                    recordedRounds=[
+                        ReviewRound(
+                            round=2,
+                            kind="code",
+                            verdict="pass",
+                            findingsRemain=False,
+                            producerChecksConfirmed=True,
+                            verdictRef="role-reports/reviewer/code-r2.md",
+                        )
+                    ],
+                )
+            }
         )
-        new_note = contract.worktree_group / "role-reports" / "worker" / "r2-handoff.md"
-        new_note.write_text(
-            f"candidate-v1:{'2' * 64}\nhandoff-check: PASS\n",
-            encoding="utf-8",
-        )
-        case.assertTrue(
-            _verdict_or_enclosure_confirms_producer_list(
-                plain_v,
-                contract,
-                candidate_identity=f"candidate-v1:{'2' * 64}",
-                candidate_tree="b" * 40,
-            )
-        )
+        write_task_doc(resolved_leaf.path.parent, good_doc)
+        with patch(
+            "agents_remember.cli.pipeline.intake.candidate_identity_for_review",
+            return_value=live_cand,
+        ):
+            ev = verify_code_pass_evidence(config, leaf_ref, contract)
+        case.assertEqual(ev.candidate_identity, live_cand)
+        case.assertTrue(ev.producer_list_checked)
 
 
 def _check_real_sigterm_commit_and_delivery_survival(case: unittest.TestCase) -> None:
@@ -242,7 +275,7 @@ def _check_real_sigterm_commit_and_delivery_survival(case: unittest.TestCase) ->
         with (
             sigterm_guard(),
             patch(
-                "agents_remember.cli.curate_execution.deliver_candidate_to_reviewer",
+                "agents_remember.cli.pipeline.curate_outcome.deliver_candidate_to_reviewer",
                 side_effect=TerminationRequested("late sigterm during delivery"),
             ),
         ):
@@ -375,7 +408,7 @@ def _check_cross_mode_replace_and_archive_liveness(case: unittest.TestCase) -> N
         with patch.dict(os.environ, env):
             with (
                 patch(
-                    "agents_remember.cli.role_pipeline_dispatch._resolve_workspace",
+                    "agents_remember.cli.pipeline.dispatch._resolve_workspace",
                     return_value={
                         "contractPath": contract.contract_path.as_posix(),
                         "codeRoot": contract.code_worktree.as_posix(),
@@ -383,7 +416,7 @@ def _check_cross_mode_replace_and_archive_liveness(case: unittest.TestCase) -> N
                     },
                 ),
                 patch(
-                    "agents_remember.cli.role_pipeline_dispatch.load_contract",
+                    "agents_remember.cli.pipeline.dispatch.load_contract",
                     return_value=SimpleNamespace(
                         memory_worktree=None, code_worktree=contract.code_worktree
                     ),
@@ -427,8 +460,12 @@ def _check_cross_mode_replace_and_archive_liveness(case: unittest.TestCase) -> N
             }
             with (
                 patch(
-                    "agents_remember.cli.role_pipeline_dispatch._resolve_workspace",
+                    "agents_remember.cli.pipeline.dispatch._resolve_workspace",
                     return_value=ws_dict,
+                ),
+                patch(
+                    "agents_remember.cli.pipeline.dispatch.host_port",
+                    return_value=fake_unconfirmed,
                 ),
                 patch("agents_remember.models.host.port.host_port", return_value=fake_unconfirmed),
                 patch(
@@ -457,8 +494,12 @@ def _check_cross_mode_replace_and_archive_liveness(case: unittest.TestCase) -> N
             rec_path.write_text(json.dumps(paseo_incumbent), encoding="utf-8")
             with (
                 patch(
-                    "agents_remember.cli.role_pipeline_dispatch._resolve_workspace",
+                    "agents_remember.cli.pipeline.dispatch._resolve_workspace",
                     return_value=ws_dict,
+                ),
+                patch(
+                    "agents_remember.cli.pipeline.dispatch.host_port",
+                    return_value=fake_confirmed,
                 ),
                 patch("agents_remember.models.host.port.host_port", return_value=fake_confirmed),
                 patch(
@@ -577,6 +618,7 @@ def _assert_retired_replay_and_retire_race(
     )
     case.assertFalse(race_ans["ok"])
     case.assertEqual(race_ans["status"], "agent-in-turn")
+    case.assertNotIn("retireIntent", json.loads(rec_path.read_text(encoding="utf-8")))
 
 
 def _check_held_open_retired_replay_and_races(case: unittest.TestCase) -> None:
@@ -654,14 +696,18 @@ def _check_held_open_retired_replay_and_races(case: unittest.TestCase) -> None:
         # Spawn failure leaves held message intact and _answer_finished_hold raises _Refused.
         with (
             patch(
-                "agents_remember.cli.role_pipeline_intake._verify_held_pipeline_batch",
+                "agents_remember.cli.pipeline.intake._verify_held_pipeline_batch",
                 return_value=(
-                    SimpleNamespace(to_dict=lambda: {"mode": INTAKE_REVIEWER_CHECKED}),
+                    SimpleNamespace(
+                        round_number=1,
+                        reviewer_agent_id="rev-1",
+                        to_dict=lambda: {"mode": INTAKE_REVIEWER_CHECKED},
+                    ),
                     None,
                 ),
             ),
             patch(
-                "agents_remember.cli.role_pipeline_intake.spawn_pipeline_execution",
+                "agents_remember.cli.pipeline.process_control.spawn_pipeline_execution",
                 side_effect=RuntimeError("spawn boom"),
             ),
         ):
@@ -681,7 +727,7 @@ def _check_held_open_retired_replay_and_races(case: unittest.TestCase) -> None:
         live_proc = read_process_identity(os.getpid())
         assert live_proc is not None
 
-        def _ok_spawn(_p: Path, *, publish_identity: Any) -> dict[str, Any]:
+        def _ok_spawn(_p: Path, *, publish_identity: Any, **_kw: Any) -> dict[str, Any]:
             publish_identity(live_proc)
             return live_proc
 
@@ -701,14 +747,18 @@ def _check_held_open_retired_replay_and_races(case: unittest.TestCase) -> None:
         )
         with (
             patch(
-                "agents_remember.cli.role_pipeline_intake._verify_held_pipeline_batch",
+                "agents_remember.cli.pipeline.intake._verify_held_pipeline_batch",
                 return_value=(
-                    SimpleNamespace(to_dict=lambda: {"mode": INTAKE_REVIEWER_CHECKED}),
+                    SimpleNamespace(
+                        round_number=1,
+                        reviewer_agent_id="rev-1",
+                        to_dict=lambda: {"mode": INTAKE_REVIEWER_CHECKED},
+                    ),
                     None,
                 ),
             ),
             patch(
-                "agents_remember.cli.role_pipeline_intake.spawn_pipeline_execution",
+                "agents_remember.cli.pipeline.process_control.spawn_pipeline_execution",
                 side_effect=_ok_spawn,
             ),
         ):
@@ -840,13 +890,16 @@ def _check_provenance_owed_retry_and_lease_order(case: unittest.TestCase) -> Non
         )
         with (
             patch.dict(os.environ, env),
-            patch("agents_remember.cli.curate_execution.load_config", return_value=config),
             patch(
-                "agents_remember.cli.curate_execution.acquire_curation_writer_lease",
+                "agents_remember.cli.pipeline.curate_execution.load_config",
+                return_value=config,
+            ),
+            patch(
+                "agents_remember.cli.pipeline.curate_execution.acquire_curation_writer_lease",
                 return_value=None,
             ),
             patch(
-                "agents_remember.cli.curate_execution._record_baseline_memory_tree",
+                "agents_remember.cli.pipeline.curate_execution._record_baseline_memory_tree",
                 side_effect=AssertionError("must not record baseline before lease"),
             ),
         ):

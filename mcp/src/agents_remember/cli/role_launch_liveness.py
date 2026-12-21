@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 
 from agents_remember.application.seat_retirement_scope import retirement_scope_refusal
 from agents_remember.cli.paseo_launch import StartingAgent
+from agents_remember.cli.pipeline.seat_store import is_guided_pipeline_receipt
 from agents_remember.cli.role_activity import resume_role_agent
 from agents_remember.cli.role_held_store import (
     HostClosure,
@@ -36,7 +37,6 @@ from agents_remember.cli.role_launch_receipts import (
     _write_receipt,
     is_deferred_held_receipt,
 )
-from agents_remember.cli.role_pipeline_seat import is_guided_pipeline_receipt
 from agents_remember.cli.role_retirement_receipt import (
     Retirement,
     RetirementUpdate,
@@ -193,11 +193,11 @@ def _reconcile_leaf_occupancy(
 ) -> JSONResponse | None:
     """One seat holds one agent (MIK-R100 rule 9): the occupied-seat contract."""
 
-    from agents_remember.cli.role_pipeline_dispatch import (  # noqa: PLC0415
-        reconcile_pipeline_leaf_occupancy,
-    )
-    from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
         is_guided_pipeline_receipt,
+    )
+    from agents_remember.cli.pipeline.worker_lifecycle import (  # noqa: PLC0415
+        reconcile_pipeline_leaf_occupancy,
     )
 
     if is_guided_pipeline_receipt(current):
@@ -517,7 +517,7 @@ def _refresh_execution(
 
 
 def read_execution_agent(config: McpRuntimeConfig, receipt: dict[str, Any]) -> AgentReading | None:
-    from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
         is_guided_pipeline_receipt,
     )
 
@@ -530,8 +530,10 @@ def read_execution_agent(config: McpRuntimeConfig, receipt: dict[str, Any]) -> A
 def apply_execution_reading(
     path: Path, receipt: dict[str, Any], reading: AgentReading | None
 ) -> dict[str, Any]:
-    from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
         is_guided_pipeline_receipt,
+    )
+    from agents_remember.cli.pipeline.worker_lifecycle import (  # noqa: PLC0415
         reconcile_running_pipeline_receipt,
     )
 

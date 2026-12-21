@@ -25,6 +25,7 @@ from agents_remember.application.curation_pipeline.backends.preflight import (
     run_profile_preflight,
 )
 from agents_remember.application.curation_pipeline.lease import (
+    RETIRE_SIGTERM_GRACE_SECONDS,
     TerminationRequested,
     acquire_curation_writer_lease,
     curation_lease_path,
@@ -37,41 +38,50 @@ from agents_remember.application.task_docs.task_doc_route_review import (
 )
 from agents_remember.cli.curate import add_arguments as add_curate_arguments
 from agents_remember.cli.curate import run as run_curate_command
-from agents_remember.cli.curate_execution import execute_pipeline_receipt
 from agents_remember.cli.paseo_catalog import (
     LauncherCatalog,
     LaunchSelectionRefused,
     resolve_agent_selection,
 )
-from agents_remember.cli.role_deferred_held import apply_leaf_holder
-from agents_remember.cli.role_launch_archive import LeafAgentArchive
-from agents_remember.cli.role_launch_receipts import _public_execution, _receipt_path
-from agents_remember.cli.role_message_delivery import _Refused
-from agents_remember.cli.role_pipeline_dispatch import (
-    enrich_curator_launcher_options,
-    reconcile_pipeline_leaf_occupancy,
-    resolve_pipeline_choice,
-)
-from agents_remember.cli.role_pipeline_intake import (
+from agents_remember.cli.pipeline.curate_execution import execute_pipeline_receipt
+from agents_remember.cli.pipeline.delivery_handoff import deliver_candidate_to_reviewer
+from agents_remember.cli.pipeline.intake import (
     INTAKE_STANDALONE_DASHBOARD,
     IntakeCheckContext,
     PipelineIntakeError,
-    deliver_candidate_to_reviewer,
     handle_pipeline_role_message,
     preflight_held_pipeline_intake,
     verify_code_pass_evidence,
 )
-from agents_remember.cli.role_pipeline_seat import (
-    GUIDED_PIPELINE_EXECUTION_KIND,
+from agents_remember.cli.pipeline.options import (
     build_curator_pipeline_agent_option,
-    check_process_liveness,
+    enrich_curator_launcher_options,
     pipeline_model_options_payload,
+    resolve_effective_curator_decision,
+    resolve_pipeline_choice,
+)
+from agents_remember.cli.pipeline.process_control import (
+    check_process_liveness,
     read_process_identity,
-    reconcile_running_pipeline_receipt,
-    record_pipeline_inner_seat_event,
-    settle_pipeline_inner_seats,
     stop_pipeline_process,
 )
+from agents_remember.cli.pipeline.seat_store import (
+    GUIDED_PIPELINE_EXECUTION_KIND,
+    record_pipeline_inner_seat_event,
+)
+from agents_remember.cli.pipeline.worker_lifecycle import (
+    PipelineTeardownOptions,
+    reconcile_pipeline_leaf_occupancy,
+    reconcile_running_pipeline_receipt,
+    settle_pipeline_inner_seats,
+    teardown_pipeline_seat,
+)
+from agents_remember.cli.role_deferred_held import apply_leaf_holder
+from agents_remember.cli.role_launch_archive import LeafAgentArchive
+from agents_remember.cli.role_launch_liveness import _Replacement
+from agents_remember.cli.role_launch_receipts import _public_execution, _receipt_path
+from agents_remember.cli.role_message_delivery import _Refused
+from agents_remember.cli.role_retirement_receipt import Retirement
 from agents_remember.cli.role_start_answer import started_answer
 from agents_remember.errors import CurationBackendError
 from agents_remember.kernel.agentic_settings import (
@@ -126,6 +136,7 @@ def _sample_pipeline_settings_dict() -> dict[str, Any]:
                 "curator": {
                     "harness": CURATOR_PIPELINE_HARNESS,
                     "model": "LocalQwen",
+                    "stepUp": {"harness": "claude", "model": "claude-opus-4-6"},
                 }
             },
             "curatorPipeline": {
@@ -167,10 +178,8 @@ def _write_user_settings(root: Path, payload: dict[str, Any]) -> tuple[Path, dic
 
 
 def _make_runtime_config(root: Path, repo_root: Path) -> McpRuntimeConfig:
-    coord = root / "coordination"
+    coord, mem_main, cfg_path = root / "coordination", root / "memory-main", root / "ar-config.json"
     coord.mkdir(parents=True, exist_ok=True)
-    mem_main = root / "memory-main"
-    cfg_path = root / "ar-config.json"
     cfg_path.write_text(
         json.dumps(
             {
@@ -194,11 +203,7 @@ def _make_runtime_config(root: Path, repo_root: Path) -> McpRuntimeConfig:
         coordination_root=coord,
         transcript_root=root / "transcripts",
         repositories={
-            "demo-repo": RepositoryScope(
-                repo_id="demo-repo",
-                path=repo_root,
-                memory_root=mem_main,
-            )
+            "demo-repo": RepositoryScope(repo_id="demo-repo", path=repo_root, memory_root=mem_main)
         },
     )
 
@@ -220,32 +225,36 @@ def _tree_sha(root: Path) -> str:
 def _make_leaf_fixture(
     root: Path,
 ) -> tuple[McpRuntimeConfig, TaskDocumentRef, WorktreeContract, Path]:
-    repo_root = root / "demo-repo"
-    mem_repo_root = root / "memory-main"
+    repo_root, mem_repo_root = root / "demo-repo", root / "memory-main"
     _init_git_repo(repo_root)
     _init_git_repo(mem_repo_root, "INDEX.md", "# Index\n")
     config = _make_runtime_config(root, repo_root)
     task_dir = config.coordination_root / "tasks" / "demo-repo" / "261210_demo"
     task_dir.mkdir(parents=True, exist_ok=True)
-    master = TaskDocument(
-        id="261210-DM",
-        kind="master",
-        repo="demo-repo",
-        slug="master",
-        title="Demo Master",
-        createdAt="2026-12-12T00:00:00Z",
+    ts = "2026-12-12T00:00:00Z"
+    write_task_doc(
+        task_dir,
+        TaskDocument(
+            id="261210-DM",
+            kind="master",
+            repo="demo-repo",
+            slug="master",
+            title="Demo Master",
+            createdAt=ts,
+        ),
     )
-    leaf = TaskDocument(
-        id="261210-DM-L1",
-        kind="subTask",
-        repo="demo-repo",
-        slug="01_leaf",
-        title="Demo Leaf",
-        master="261210-DM",
-        createdAt="2026-12-12T00:00:00Z",
+    write_task_doc(
+        task_dir,
+        TaskDocument(
+            id="261210-DM-L1",
+            kind="subTask",
+            repo="demo-repo",
+            slug="01_leaf",
+            title="Demo Leaf",
+            master="261210-DM",
+            createdAt=ts,
+        ),
     )
-    write_task_doc(task_dir, master)
-    write_task_doc(task_dir, leaf)
     contract = default_contract(
         ContractTask(
             coordination_root=config.coordination_root,
@@ -273,8 +282,12 @@ def _make_leaf_fixture(
     _init_git_repo(contract.memory_worktree, "INDEX.md", "# Index\n")
     contract.contract_path.parent.mkdir(parents=True, exist_ok=True)
     write_contract(contract.contract_path, contract)
-    ref = TaskDocumentRef(repository="demo-repo", path="261210_demo/01_leaf.json")
-    return config, ref, contract, task_dir
+    return (
+        config,
+        TaskDocumentRef(repository="demo-repo", path="261210_demo/01_leaf.json"),
+        contract,
+        task_dir,
+    )
 
 
 class CuratorPipelineRoutingTests(unittest.TestCase):
@@ -304,12 +317,11 @@ class CuratorPipelineRoutingTests(unittest.TestCase):
                 self.assertEqual(loaded.roles["curator"].harness, CURATOR_PIPELINE_HARNESS)
                 self.assertEqual(loaded.roles["curator"].model, "LocalQwen")
                 self.assertEqual(
-                    loaded.roles["curator"].origins["harness"].source,
-                    user_file.as_posix(),
+                    loaded.roles["curator"].origins["harness"].source, user_file.as_posix()
                 )
 
             with self.subTest("curator-pipeline refused on non-curator, stepUp, harnesses, repo"):
-                bad_payloads = [
+                for payload in (
                     {"orchestration": {"roles": {"worker": {"harness": CURATOR_PIPELINE_HARNESS}}}},
                     {
                         "orchestration": {
@@ -317,12 +329,10 @@ class CuratorPipelineRoutingTests(unittest.TestCase):
                         }
                     },
                     {"orchestration": {"harnesses": {CURATOR_PIPELINE_HARNESS: {}}}},
-                ]
-                for payload in bad_payloads:
+                ):
                     _user_file, env = _write_user_settings(root, payload)
                     with patch.dict(os.environ, env), self.assertRaises(AgenticSettingsError):
                         load_agentic_settings(coord)
-
                 _user_file, env = _write_user_settings(root, {"orchestration": {}})
                 repo_file.write_text(
                     json.dumps(
@@ -367,73 +377,68 @@ class CuratorPipelineRoutingTests(unittest.TestCase):
                     self.assertEqual(opts["featureValues"], {})
 
                     # Switching to explicit Claude must NOT inherit LocalQwen as Claude model.
-                    fake_catalog = LauncherCatalog(
-                        agents=(
-                            {
-                                "id": "claude",
-                                "label": "Claude",
-                                "models": [
-                                    {
-                                        "id": "claude-sonnet-4-6",
-                                        "label": "Sonnet",
-                                        "isDefault": True,
-                                    }
-                                ],
-                                "modes": [],
-                            },
-                        ),
-                        origin="paseo",
-                        asked=True,
-                        discovery={"source": "fresh"},
-                    )
-                    fake_host = type(
-                        "H",
-                        (),
-                        {
-                            "catalog_scope": lambda *_a, **_kw: "test-scope",
-                            "model_options": lambda *_a, **_kw: None,
-                        },
-                    )()
-                    with (
-                        patch(
-                            "agents_remember.cli.paseo_catalog.host_port", return_value=fake_host
-                        ),
-                        patch(
-                            "agents_remember.cli.paseo_catalog.selected_model_features",
-                            return_value=None,
-                        ),
-                    ):
-                        resolved_agent, resolved_opts = resolve_agent_selection(
-                            config,
-                            {
-                                "role": "curator",
-                                "agent": CURATOR_PIPELINE_HARNESS,
-                                "model": "LocalQwen",
-                                "effort": None,
-                                "serviceTier": None,
-                                "mode": None,
-                                "featureValues": {},
-                                "choices": {},
-                            },
-                            ("claude",),
-                            RoleAgentOverride(agentId="claude"),
-                            catalog=fake_catalog,
-                        )
-                    self.assertEqual(resolved_agent, "claude")
-                    self.assertNotEqual(resolved_opts.get("model"), "LocalQwen")
+                    self._assert_override_isolation_and_step_up(config)
 
-                    # Non-Claude host_seat profile refused naming pinned Paseo version.
-                    with self.assertRaises(LaunchSelectionRefused) as ctx:
-                        resolve_agent_selection(
-                            config,
-                            {"role": "curator", "agent": CURATOR_PIPELINE_HARNESS},
-                            ("claude",),
-                            RoleAgentOverride(
-                                agentId=CURATOR_PIPELINE_HARNESS, modelId="CloudCodex"
-                            ),
-                            catalog=fake_catalog,
-                        )
-                    self.assertIn(pinned_paseo_version(), str(ctx.exception))
+    def _assert_override_isolation_and_step_up(self, config: McpRuntimeConfig) -> None:
+        fake_catalog = LauncherCatalog(
+            agents=(
+                {
+                    "id": "claude",
+                    "label": "Claude",
+                    "models": [{"id": "claude-sonnet-4-6", "label": "Sonnet", "isDefault": True}],
+                    "modes": [],
+                },
+            ),
+            origin="paseo",
+            asked=True,
+            discovery={"source": "fresh"},
+        )
+        fake_host = type(
+            "H",
+            (),
+            {
+                "catalog_scope": lambda *_a, **_kw: "test-scope",
+                "model_options": lambda *_a, **_kw: None,
+            },
+        )()
+        defaults = {
+            "role": "curator",
+            "agent": CURATOR_PIPELINE_HARNESS,
+            "model": "LocalQwen",
+            "effort": None,
+            "serviceTier": None,
+            "mode": None,
+            "featureValues": {},
+            "choices": {},
+        }
+        with (
+            patch("agents_remember.cli.paseo_catalog.host_port", return_value=fake_host),
+            patch("agents_remember.cli.paseo_catalog.selected_model_features", return_value=None),
+        ):
+            resolved_agent, resolved_opts = resolve_agent_selection(
+                config,
+                defaults,
+                ("claude",),
+                RoleAgentOverride(agentId="claude"),
+                catalog=fake_catalog,
+            )
+        self.assertEqual(resolved_agent, "claude")
+        self.assertNotEqual(resolved_opts.get("model"), "LocalQwen")
+        with self.assertRaises(LaunchSelectionRefused) as ctx:
+            resolve_agent_selection(
+                config,
+                {"role": "curator", "agent": CURATOR_PIPELINE_HARNESS},
+                ("claude",),
+                RoleAgentOverride(agentId=CURATOR_PIPELINE_HARNESS, modelId="CloudCodex"),
+                catalog=fake_catalog,
+            )
+        self.assertIn(pinned_paseo_version(), str(ctx.exception))
+        step_ctx = type("Ctx", (), {"role": "curator", "effective_task": None})()
+        self.assertFalse(
+            resolve_effective_curator_decision(
+                config, step_ctx, step_up="manual escalation"
+            ).targets_pipeline
+        )
 
     def test_curate_check_and_unified_writer_lease(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -515,14 +520,34 @@ class CuratorPipelineRoutingTests(unittest.TestCase):
             self.assertIsNotNone(me)
             self.assertEqual(check_process_liveness(me), "alive")
             with patch(
-                "agents_remember.cli.role_pipeline_seat.read_process_stat",
+                "agents_remember.cli.pipeline.process_control.read_process_stat",
                 return_value="unreadable",
             ):
                 self.assertEqual(check_process_liveness(me), "unknown")
             with patch(
-                "agents_remember.cli.role_pipeline_seat.read_boot_id", return_value="other-boot"
+                "agents_remember.cli.pipeline.process_control.read_boot_id",
+                return_value="other-boot",
             ):
                 self.assertEqual(check_process_liveness(me), "dead")
+
+        with self.subTest("stop_pipeline_process honors 35s SIGTERM grace before SIGKILL"):
+            self.assertEqual(RETIRE_SIGTERM_GRACE_SECONDS, 35.0)
+            sigs, t_now = [], [0.0]
+            with (
+                patch(
+                    "agents_remember.cli.pipeline.process_control.signal_verified_process",
+                    side_effect=lambda _id, s: sigs.append(s) or "signaled",
+                ),
+                patch(
+                    "agents_remember.cli.pipeline.process_control.check_process_liveness",
+                    side_effect=lambda _id: "dead" if signal.SIGKILL in sigs else "alive",
+                ),
+            ):
+                res_stop = stop_pipeline_process(
+                    me, sleep=lambda dt: t_now.__setitem__(0, t_now[0] + dt), clock=lambda: t_now[0]
+                )
+            self.assertEqual((res_stop, sigs), ("exited", [signal.SIGTERM, signal.SIGKILL]))
+            self.assertGreaterEqual(t_now[0], RETIRE_SIGTERM_GRACE_SECONDS)
 
         with self.subTest("SIGTERM deferred inside commit window and delivered on exit"):
             completed_commit = False
@@ -542,8 +567,7 @@ class CuratorPipelineRoutingTests(unittest.TestCase):
             receipt_path = Path(tmp) / "receipt.json"
             initial = {"status": "starting", "agentId": "a-1"}
             receipt_path.write_text(json.dumps(initial), encoding="utf-8")
-            id_r, id_w = os.pipe()
-            go_r, go_w = os.pipe()
+            (id_r, id_w), (go_r, go_w) = os.pipe(), os.pipe()
             proc = subprocess.Popen(
                 [
                     sys.executable,
@@ -565,13 +589,10 @@ class CuratorPipelineRoutingTests(unittest.TestCase):
             os.close(go_r)
             raw = os.read(id_r, 4096)
             os.close(id_r)
-            # Close go_w WITHOUT writing RELEASE_BYTE (simulates parent death before commit).
             os.close(go_w)
             proc.wait(timeout=60.0)
-            identity = json.loads(raw.decode("utf-8"))
             self.assertEqual(
-                stop_pipeline_process(identity, grace_seconds=2.0),
-                "exited",
+                stop_pipeline_process(json.loads(raw.decode("utf-8")), grace_seconds=2.0), "exited"
             )
             self.assertEqual(json.loads(receipt_path.read_text(encoding="utf-8")), initial)
 
@@ -600,6 +621,8 @@ class CuratorPipelineRoutingTests(unittest.TestCase):
                         "round": 1,
                         "kind": "code",
                         "findingsRemain": False,
+                        "verdict": "pass",
+                        "producerChecksConfirmed": True,
                         "verdictRef": verdict_rel,
                     }
                 ],
@@ -634,11 +657,20 @@ class CuratorPipelineRoutingTests(unittest.TestCase):
                 self.assertEqual(evidence.candidate_identity, code_id)
                 self.assertTrue(evidence.producer_list_checked)
 
-            with self.subTest("BLOCK verdict with zero remaining IDs is rejected"):
-                verdict_file.write_text("# Code Review\n\nVerdict: BLOCK\n", encoding="utf-8")
-                with self.assertRaises(PipelineIntakeError):
-                    verify_code_pass_evidence(config, ref, contract)
-                verdict_file.write_text("# Code Review\n\nVerdict: PASS\n", encoding="utf-8")
+            with self.subTest("canonical BLOCK, None verdict, or unconfirmed producer rejected"):
+                for patch_round in (
+                    {"verdict": "block", "producerChecksConfirmed": True},
+                    {"verdict": None, "producerChecksConfirmed": True},
+                    {"verdict": "pass", "producerChecksConfirmed": False},
+                ):
+                    raw_doc["reviewState"]["recordedRounds"][0].update(patch_round)
+                    write_task_doc(task_dir, TaskDocument.model_validate(raw_doc))
+                    with self.assertRaises(PipelineIntakeError):
+                        verify_code_pass_evidence(config, ref, contract)
+                raw_doc["reviewState"]["recordedRounds"][0].update(
+                    {"verdict": "pass", "producerChecksConfirmed": True}
+                )
+                write_task_doc(task_dir, TaskDocument.model_validate(raw_doc))
 
             with self.subTest("premature Manager wake to held seat refused before filing"):
                 selection = {
@@ -658,7 +690,7 @@ class CuratorPipelineRoutingTests(unittest.TestCase):
                 }
                 mgr_sender = type("S", (), {"agent_id": "mgr-1", "role": "manager"})()
                 with patch(
-                    "agents_remember.cli.role_pipeline_intake.live_leaf_seat_receipt",
+                    "agents_remember.cli.pipeline.intake.live_leaf_seat_receipt",
                     return_value=(task_dir / "rev.json", reviewer_receipt),
                 ):
                     refused = preflight_held_pipeline_intake(
@@ -700,10 +732,7 @@ class CuratorPipelineRoutingTests(unittest.TestCase):
         backend = HostSeatBackend(
             config=config,
             profile=HostSeatProfileConfig(
-                harness="claude",
-                model="claude-sonnet-4-6",
-                max_context=200000,
-                max_tokens=8192,
+                harness="claude", model="claude-sonnet-4-6", max_context=200000, max_tokens=8192
             ),
             options=HostSeatOptions(
                 host=cast(Any, _TimeoutHost()),
@@ -729,68 +758,53 @@ class CuratorPipelineRoutingTests(unittest.TestCase):
         self, config: McpRuntimeConfig, receipt_dir: Path, receipt: dict[str, Any]
     ) -> None:
         cloud_path = receipt_dir / "curator-cloud.json"
-        cloud_receipt = {
-            **receipt,
-            "agentId": "cur-cloud-1",
-            "innerSeatIds": [],
-            "uncertainInnerSeatIds": [],
-        }
-        cloud_path.write_text(json.dumps(cloud_receipt), encoding="utf-8")
+        cloud_path.write_text(
+            json.dumps(
+                {
+                    **receipt,
+                    "agentId": "cur-cloud-1",
+                    "innerSeatIds": [],
+                    "uncertainInnerSeatIds": [],
+                }
+            ),
+            encoding="utf-8",
+        )
         record_pipeline_inner_seat_event(cloud_path, "minted", "inner-1")
         record_pipeline_inner_seat_event(cloud_path, "lost", "inner-1")
 
-        class _NotFoundHost:
-            def archive_seat(self, _cfg: Any, agent_id: str) -> SeatArchiveReply:
-                return SeatArchiveReply(
-                    agent_id=agent_id,
-                    archived=False,
-                    found=False,
-                    already_archived=False,
-                    reason=None,
-                    text="not found",
-                )
+        def _host(archived: bool, found: bool) -> Any:
+            return type(
+                "H",
+                (),
+                {
+                    "archive_seat": lambda _s, _c, aid: SeatArchiveReply(
+                        agent_id=aid,
+                        archived=archived,
+                        found=found,
+                        already_archived=False,
+                        reason=None,
+                        text="r",
+                    )
+                },
+            )()
 
-        res = settle_pipeline_inner_seats(config, cloud_path, host=_NotFoundHost())
-        self.assertEqual(len(res.owed), 1)
-        self.assertEqual(res.owed[0]["agentId"], "inner-1")
-
-        class _ArchivedHost:
-            def archive_seat(self, _cfg: Any, agent_id: str) -> SeatArchiveReply:
-                return SeatArchiveReply(
-                    agent_id=agent_id,
-                    archived=True,
-                    found=True,
-                    already_archived=False,
-                    reason=None,
-                    text="archived",
-                )
-
-        res2 = settle_pipeline_inner_seats(config, cloud_path, host=_ArchivedHost())
-        self.assertEqual(res2.owed, ())
-        self.assertEqual(res2.archived, ("inner-1",))
+        res = settle_pipeline_inner_seats(config, cloud_path, host=_host(False, False))
+        self.assertEqual((len(res.owed), res.owed[0]["agentId"]), (1, "inner-1"))
+        res2 = settle_pipeline_inner_seats(config, cloud_path, host=_host(True, True))
+        self.assertEqual((res2.owed, res2.archived), ((), ("inner-1",)))
 
     def test_terminal_occupancy_replay_and_cloud_debt_archival(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             config, ref, contract, _task_dir = _make_leaf_fixture(root)
-            req = RoleDispatchRequest.model_validate(
-                {
-                    "role": "curator",
-                    "requestId": str(uuid.uuid4()),
-                    "masterDocumentRef": {
-                        "repository": "demo-repo",
-                        "path": "261210_demo/task.json",
-                    },
-                    "taskDocumentRef": ref.model_dump(mode="json"),
-                }
-            )
-            receipt_path = _receipt_path(config, req)
-            receipt_path.parent.mkdir(parents=True, exist_ok=True)
             selection = {
                 "role": "curator",
                 "masterDocumentRef": {"repository": "demo-repo", "path": "261210_demo/task.json"},
                 "taskDocumentRef": ref.model_dump(mode="json"),
             }
+            req = RoleDispatchRequest.model_validate({**selection, "requestId": str(uuid.uuid4())})
+            receipt_path = _receipt_path(config, req)
+            receipt_path.parent.mkdir(parents=True, exist_ok=True)
             curator_agent_id = str(uuid.uuid4())
             receipt: dict[str, Any] = {
                 "schema": "ar-role-execution/v1",
@@ -828,35 +842,63 @@ class CuratorPipelineRoutingTests(unittest.TestCase):
                 ans = started_answer(config, req)
                 self.assertEqual(ans["status"], "completed")
 
-                replacement = type(
-                    "R",
-                    (),
-                    {"replaces_agent_id": None, "interrupt_turn": False, "started_by": None},
-                )()
                 with self.assertRaises(HTTPException) as exc:
-                    reconcile_pipeline_leaf_occupancy(config, receipt_path, receipt, replacement)
+                    reconcile_pipeline_leaf_occupancy(
+                        config, receipt_path, receipt, _Replacement(None, None, False, None)
+                    )
                 self.assertEqual(exc.exception.status_code, 409)
                 self.assertIn(curator_agent_id, exc.exception.detail)
 
+            with self.subTest("pending-conflict halts teardown with zero stop or archive calls"):
+                conflict_p = root / "curator-conflict.json"
+                conflict_rec = {
+                    **receipt,
+                    "retireIntent": {
+                        "caller": "manager agent other-mgr",
+                        "callerAgentId": "other-mgr",
+                        "reason": "prior retire",
+                        "at": "2026-12-20T00:00:00Z",
+                    },
+                }
+                conflict_p.write_text(json.dumps(conflict_rec), encoding="utf-8")
+                with (
+                    patch(
+                        "agents_remember.cli.pipeline.worker_lifecycle.stop_pipeline_process",
+                        side_effect=AssertionError("must not signal"),
+                    ),
+                    patch(
+                        "agents_remember.cli.pipeline.worker_lifecycle.settle_pipeline_inner_seats",
+                        side_effect=AssertionError("must not archive"),
+                    ),
+                ):
+                    opts = PipelineTeardownOptions(
+                        reason="retire",
+                        interrupt_turn=True,
+                        intent=Retirement("manager agent mgr-2", "mgr-2", "second", "second"),
+                    )
+                    res_c = teardown_pipeline_seat(config, conflict_p, conflict_rec, opts)
+                self.assertEqual((res_c.ok, res_c.status), (False, "pending-conflict"))
+
             with self.subTest("host-free archival for local pipeline makes zero host calls"):
-
-                class _ForbiddenHost:
-                    def read_seat(self, *_args: Any, **_kwargs: Any) -> Any:
-                        raise AssertionError("read_seat must not be called for local pipeline")
-
-                    def archive_seat(self, *_args: Any, **_kwargs: Any) -> Any:
-                        raise AssertionError("archive_seat must not be called for local pipeline")
-
+                forbidden_host = type(
+                    "F",
+                    (),
+                    {
+                        "read_seat": lambda *_a, **_kw: (_ for _ in ()).throw(
+                            AssertionError("read_seat must not be called for local pipeline")
+                        ),
+                        "archive_seat": lambda *_a, **_kw: (_ for _ in ()).throw(
+                            AssertionError("archive_seat must not be called for local pipeline")
+                        ),
+                    },
+                )()
                 with patch(
-                    "agents_remember.cli.role_launch_archive.host_port",
-                    return_value=_ForbiddenHost(),
+                    "agents_remember.cli.role_launch_archive.host_port", return_value=forbidden_host
                 ):
                     preview = LeafAgentArchive(config).archive(contract, dry_run=True)
-                    self.assertEqual(preview["owed"], [])
-                    self.assertEqual(preview["leftAlone"], [])
+                    self.assertEqual((preview["owed"], preview["leftAlone"]), ([], []))
                     settled = LeafAgentArchive(config).archive(contract, dry_run=False)
-                self.assertEqual(settled["leftAlone"], [])
-                self.assertEqual(settled["owed"], [])
+                self.assertEqual((settled["leftAlone"], settled["owed"]), ([], []))
                 self.assertEqual(
                     len(settled["archived"])
                     + len(settled["alreadyArchived"])
@@ -925,7 +967,7 @@ class CuratorPipelineRoutingTests(unittest.TestCase):
             with self.subTest("direct delivery to live Reviewer and pendingDelivery fallback"):
                 with (
                     patch(
-                        "agents_remember.cli.role_pipeline_intake.live_leaf_seat_receipt",
+                        "agents_remember.cli.pipeline.delivery_handoff.live_leaf_seat_receipt",
                         return_value=(task_dir / "rev.json", reviewer_receipt),
                     ),
                     patch(
@@ -945,11 +987,11 @@ class CuratorPipelineRoutingTests(unittest.TestCase):
 
                 with (
                     patch(
-                        "agents_remember.cli.role_pipeline_intake.live_leaf_seat_receipt",
+                        "agents_remember.cli.pipeline.delivery_handoff.live_leaf_seat_receipt",
                         return_value=None,
                     ),
                     patch(
-                        "agents_remember.cli.role_pipeline_intake.resolve_live_manager_id",
+                        "agents_remember.cli.pipeline.delivery_handoff.resolve_live_manager_id",
                         return_value="mgr-live-2",
                     ),
                 ):
@@ -987,7 +1029,7 @@ class CuratorPipelineRoutingTests(unittest.TestCase):
                 write_task_doc(task_dir, TaskDocument.model_validate(raw_doc))
 
                 with patch(
-                    "agents_remember.cli.role_pipeline_intake.live_leaf_seat_receipt",
+                    "agents_remember.cli.pipeline.memory_pass.live_leaf_seat_receipt",
                     return_value=(task_dir / "rev.json", reviewer_receipt),
                 ):
                     ok_ans = handle_pipeline_role_message(
@@ -1051,16 +1093,10 @@ class CuratorPipelineRoutingTests(unittest.TestCase):
             ):
                 req_id = str(uuid.uuid4())
                 report_path = (
-                    task_dir
-                    / "notes"
-                    / "reports"
-                    / "role-launch"
-                    / f"261210-DM-L1-curator-{req_id}.md"
+                    task_dir / f"notes/reports/role-launch/261210-DM-L1-curator-{req_id}.md"
                 )
-                scratch_root = contract.worktree_group / "scratch" / "curator-pipeline" / req_id
-                receipt_path = (
-                    task_dir / "notes" / "reports" / "role-executions" / "curator-exec.json"
-                )
+                scratch_root = contract.worktree_group / "scratch/curator-pipeline" / req_id
+                receipt_path = task_dir / "notes/reports/role-executions/curator-exec.json"
                 receipt_path.parent.mkdir(parents=True, exist_ok=True)
                 receipt = {
                     "schema": "ar-role-execution/v1",
@@ -1099,7 +1135,6 @@ class CuratorPipelineRoutingTests(unittest.TestCase):
                     },
                 }
                 receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
-
                 fake_result = CurationRunResult(
                     ok=True,
                     state="completed",
@@ -1114,15 +1149,15 @@ class CuratorPipelineRoutingTests(unittest.TestCase):
                 with (
                     patch.dict(os.environ, env),
                     patch(
-                        "agents_remember.cli.curate_execution.load_config",
+                        "agents_remember.cli.pipeline.curate_execution.load_config",
                         return_value=config,
                     ),
                     patch(
-                        "agents_remember.cli.curate_execution.run_curation_pipeline",
+                        "agents_remember.cli.pipeline.curate_execution.run_curation_pipeline",
                         return_value=fake_result,
                     ),
                     patch(
-                        "agents_remember.cli.curate_execution.deliver_candidate_to_reviewer",
+                        "agents_remember.cli.pipeline.curate_execution.deliver_candidate_to_reviewer",
                         return_value={
                             "handoffDelivered": True,
                             "deliveryState": "delivered",

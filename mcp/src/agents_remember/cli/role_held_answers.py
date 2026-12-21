@@ -131,7 +131,9 @@ def _unapplied_delivery_answer(
 def _refuse_pipeline_open_failed(
     send: _MessageSend, drain: dict[str, Any], ref: HeldSeatRef, live_id: str
 ) -> None:
-    from agents_remember.cli.role_pipeline_seat import is_guided_pipeline_receipt  # noqa: PLC0415
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
+        is_guided_pipeline_receipt,
+    )
 
     receipt = getattr(send.recipient, "receipt", None)
     if not isinstance(receipt, dict):

@@ -297,9 +297,13 @@ def _check_drain_readiness(batch: _DrainBatch) -> None:
     _pause_unfinished_start(batch, batch.receipt)
     if is_deferred_held_receipt(batch.receipt):
         return
-    from agents_remember.cli.role_pipeline_seat import is_guided_pipeline_receipt  # noqa: PLC0415
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
+        is_guided_pipeline_receipt,
+    )
 
     if is_guided_pipeline_receipt(batch.receipt):
+        if batch.receipt.get("status") == "held":
+            return
         _stage_batch_ends(batch, batch.messages, _END_NOT_DELIVERED)
         ended = _remove_ids(batch.ref, {row["id"] for row in batch.messages}, batch.claim)
         forget_held_receipt(batch.config, batch.path)
@@ -1079,13 +1083,62 @@ def apply_drain_to_receipt(
         return False
 
 
+def _apply_guided_drain_result(
+    path: Path,
+    current: dict[str, Any],
+    result: dict[str, Any],
+    rows: list[dict[str, Any]],
+    endpoints: tuple[str, str] | None,
+) -> bool:
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
+        PipelineSeatStore,
+        SeatIdentityGuard,
+    )
+
+    guard = SeatIdentityGuard.from_receipt(
+        current,
+        allow_closing=True,
+        allow_retired=True,
+        allow_retire_intent=True,
+        require_guided_pipeline=True,
+    )
+
+    def _reduce(live: dict[str, Any]) -> dict[str, Any]:
+        if rows:
+            record_lines(live, rows, str(result.get("how")))
+        if result.get("outcome") == "seat-lost":
+            live.update(
+                status="rejected",
+                detail=str(
+                    result.get("detail") or "The held seat can never take its first message."
+                ),
+                updatedAt=_now_iso(),
+            )
+        apply_held_open_confirmation(live, result)
+        recount_waiting_for(live)
+        return live
+
+    try:
+        tx = PipelineSeatStore.transition(path, guard, _reduce, touch_updated_at=False)
+    except (OSError, HTTPException, ValueError) as error:
+        logger.warning("Could not write held-message receipt %s: %s.", path, error)
+        return False
+    if not tx.committed:
+        return False
+    if rows and endpoints is not None:
+        _clear_pending_lines(endpoints[0], endpoints[1], [str(row.get("id")) for row in rows])
+    return True
+
+
 def _apply_drain_result(path: Path, current: dict[str, Any], result: dict[str, Any]) -> bool:
-    from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
         is_guided_pipeline_receipt,
     )
 
     rows, endpoints = _stage_and_record_ends(current, result)
-    if result.get("outcome") == "opened" and not is_guided_pipeline_receipt(current):
+    if is_guided_pipeline_receipt(current):
+        return _apply_guided_drain_result(path, current, result, rows, endpoints)
+    if result.get("outcome") == "opened":
         current.update(
             status="running",
             detail="The held seat opened with its handover and its waiting messages in one turn.",

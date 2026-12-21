@@ -38,11 +38,9 @@ from agents_remember.application.curation_pipeline.stage1.cards import Stage1Res
 from agents_remember.application.curation_pipeline.stage2.knowledge import Stage2Result
 from agents_remember.application.file_briefs.folder import WriteReport as BriefWriteReport
 from agents_remember.application.memory_quality import controller as mq_controller
+from agents_remember.cli.pipeline.process_control import pipeline_scratch_dir
+from agents_remember.cli.pipeline.seat_store import GUIDED_PIPELINE_EXECUTION_KIND
 from agents_remember.cli.role_launch_receipts import _receipt_path
-from agents_remember.cli.role_pipeline_seat import (
-    GUIDED_PIPELINE_EXECUTION_KIND,
-    pipeline_scratch_dir,
-)
 from agents_remember.kernel.agentic_settings import (
     CuratorProfileSettings,
     user_agentic_settings_path,

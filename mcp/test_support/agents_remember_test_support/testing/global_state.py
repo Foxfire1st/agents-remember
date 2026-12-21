@@ -270,6 +270,11 @@ PROCESS_MUTABLE_STATES = (
         _clear_cache,
     ),
     _row(
+        "cli.pipeline.delivery_intents",
+        "_IN_FLIGHT_INTENTS",
+        "Forget in-flight pipeline delivery intent slots between test modules.",
+    ),
+    _row(
         "cli.role_held_messages",
         "_sweep_walks",
         "Close suspended sweep walks before forgetting them between test modules.",

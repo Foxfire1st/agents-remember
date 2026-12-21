@@ -353,6 +353,7 @@ def test_a_memory_round_stores_the_passed_tree_and_its_recorder() -> None:
         "kind": "code",
         "findingsRemain": False,
         "verdictRef": None,
+        "verdict": "pass",
     }
 
 

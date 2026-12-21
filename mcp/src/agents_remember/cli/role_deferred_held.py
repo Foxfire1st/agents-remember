@@ -28,6 +28,11 @@ from agents_remember.models.role_launch import LaunchOutcome
 def is_deferred_held_receipt(receipt: Mapping[str, Any]) -> bool:
     """Whether ``receipt`` records a held seat whose host agent is deferred until open."""
 
+    if (
+        receipt.get("hostAgentUncertain") is True
+        or receipt.get("observerState") == "create_uncertain"
+    ):
+        return False
     agent_id = receipt.get("agentId")
     return (
         receipt.get("status") == "held"
@@ -90,7 +95,7 @@ def apply_leaf_holder(
 ) -> None:
     """Name the leaf seat's holder while it holds the seat, including deferred held and pipeline seats."""
 
-    from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
         is_guided_pipeline_receipt,
     )
 

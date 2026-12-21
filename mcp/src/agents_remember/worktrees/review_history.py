@@ -185,7 +185,7 @@ def record_task_review(  # noqa: PLR0913 -- independent review authority inputs
             memory_tree=candidate if mem else None,
             recorded_by=_document(stamps.recorded_by if stamps else None),
             handed_over_by=_document(stamps.handed_over_by if stamps and mem else None),
-            verdict=payload.get("verdict") if mem else None,
+            verdict=payload.get("verdict"),
             producer_checks_confirmed=pcc,
         )
         updated = _with_recorded_round(state, updated, payload, facts)

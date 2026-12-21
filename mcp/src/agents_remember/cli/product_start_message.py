@@ -26,6 +26,7 @@ from fastapi import HTTPException
 
 from agents_remember.application.file_briefs import moments
 from agents_remember.application.file_briefs.moments import Moment, StartRequest
+from agents_remember.cli.pipeline.seat_store import is_guided_pipeline_receipt
 from agents_remember.cli.product_messages import (
     ProductMessage,
     file_product_message,
@@ -36,7 +37,6 @@ from agents_remember.cli.product_messages import (
 from agents_remember.cli.role_launch_receipts import _read_receipt, _receipt_path, _write_receipt
 from agents_remember.cli.role_launch_workspace import _leaf_contract_path
 from agents_remember.cli.role_message_delivery import _Refused
-from agents_remember.cli.role_pipeline_seat import is_guided_pipeline_receipt
 from agents_remember.cli.role_start_answer import _started_agent_id
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.models.role_launcher import RoleDispatchRequest, RoleSelection

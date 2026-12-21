@@ -51,8 +51,8 @@ from agents_remember.application.curation_pipeline.stage3 import publish as s3_p
 from agents_remember.application.curation_pipeline.stage3.mqc import (
     extract_structured_mqc_findings,
 )
-from agents_remember.cli import role_pipeline_notifications as rp_notifs
-from agents_remember.cli.curate_execution import execute_pipeline_receipt
+from agents_remember.cli.pipeline.curate_execution import execute_pipeline_receipt
+from agents_remember.cli.pipeline.delivery_handoff import compose_failure_notice
 from agents_remember.errors import CuratorCoherenceError
 from agents_remember.kernel import route_index as kernel_route_index
 from agents_remember.kernel.file_lock import try_file_lease
@@ -73,7 +73,7 @@ _MQC_OK: dict[str, Any] = {"ok": True, "blockingCount": 0, "knowledgeGateSummary
 _MQC_OK["qualityChecklistStatus"] = "ready-for-closeout"
 _WT = "agents_remember.application.curation_pipeline.worktree_tx"
 _REJ = "agents_remember.application.curation_pipeline.stage3.rejudge"
-_CE = "agents_remember.cli.curate_execution"
+_CE = "agents_remember.cli.pipeline.curate_execution"
 _ORCH = "agents_remember.application.curation_pipeline.orchestrator"
 _APP_MD, _APP_SC = "onboarding/src/app.py.md", "onboarding/src/app.py.json"
 _OTH_MD, _LEAF = "onboarding/src/other.py.md", "261210-DM-L1"
@@ -1866,9 +1866,7 @@ def _assert_hardening_authority_and_notices(
                 "repairRound": 2,
                 "detail": "missing directives",
             }
-            _, body = rp_notifs._compose_failure_notice(
-                c, rec_stub, intent_u, {"agent": "antigravity"}
-            )
+            _, body = compose_failure_notice(c, rec_stub, intent_u, {"agent": "antigravity"})
             tc.assertIn("RepairDirectives", body, role_name)
             tc.assertIn("step_up", body, role_name)
 

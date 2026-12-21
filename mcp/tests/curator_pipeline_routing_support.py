@@ -20,43 +20,53 @@ from agents_remember.application.curation_pipeline.backends.preflight import (
 from agents_remember.application.curation_pipeline.lease import acquire_curation_writer_lease
 from agents_remember.application.curation_pipeline.orchestrator import CurationRunResult
 from agents_remember.application.role_launch_context import resolve_role_launch_context
-from agents_remember.cli.curate_execution import (
+from agents_remember.cli.paseo_launch import StartingAgent
+from agents_remember.cli.pipeline.curate_execution import (
     _daemonize_and_await_release,
     execute_pipeline_receipt,
 )
-from agents_remember.cli.curate_execution import main as curate_exec_main
-from agents_remember.cli.role_launch_liveness import _Replacement
-from agents_remember.cli.role_launch_receipts import RECEIPT_SCHEMA, _receipt_path
-from agents_remember.cli.role_message_delivery import _Refused
-from agents_remember.cli.role_pipeline_dispatch import (
+from agents_remember.cli.pipeline.curate_execution import main as curate_exec_main
+from agents_remember.cli.pipeline.delivery_handoff import resolve_live_manager_id
+from agents_remember.cli.pipeline.dispatch import (
     PipelineStartContext,
-    _apply_curator_defaults_override,
-    _ensure_pipeline_stopped_for_replacement,
     _validate_pipeline_profile_for_start,
-    reconcile_pipeline_leaf_occupancy,
-    request_targets_pipeline,
     start_pipeline_curator_execution,
 )
-from agents_remember.cli.role_pipeline_intake import (
+from agents_remember.cli.pipeline.intake import (
     INTAKE_REVIEWER_CHECKED,
     INTAKE_STANDALONE_DASHBOARD,
     PipelineIntakeError,
     _validate_review_state_pass,
     _verify_held_pipeline_batch,
-    _verify_memory_pass_round,
     determine_direct_start_intake,
     live_leaf_seat_receipt,
     open_held_pipeline_seat,
-    resolve_live_manager_id,
 )
-from agents_remember.cli.role_pipeline_seat import (
-    GUIDED_PIPELINE_EXECUTION_KIND,
+from agents_remember.cli.pipeline.memory_pass import verify_memory_pass_round
+from agents_remember.cli.pipeline.options import (
+    EffectiveCuratorDecision,
+    _apply_curator_defaults_override,
+    _paseo_down_options_fallback,
+    build_curator_pipeline_agent_option,
+    request_targets_pipeline,
+)
+from agents_remember.cli.pipeline.process_control import (
     RELEASE_BYTE,
+    PipelineSpawnResult,
     _read_pipe_line,
     read_process_identity,
-    record_pipeline_inner_seat_event,
     spawn_pipeline_execution,
 )
+from agents_remember.cli.pipeline.seat_store import (
+    GUIDED_PIPELINE_EXECUTION_KIND,
+    PipelineExecutionError,
+    record_pipeline_inner_seat_event,
+)
+from agents_remember.cli.pipeline.worker_lifecycle import reconcile_pipeline_leaf_occupancy
+from agents_remember.cli.role_held_messages import _DrainBatch
+from agents_remember.cli.role_launch_liveness import _Replacement
+from agents_remember.cli.role_launch_receipts import RECEIPT_SCHEMA, _receipt_path
+from agents_remember.cli.role_message_delivery import _Refused
 from agents_remember.errors import HostCallFailure
 from agents_remember.kernel.agentic_settings import (
     CURATOR_PIPELINE_HARNESS,
@@ -71,6 +81,7 @@ from agents_remember.models.role_launcher import (
     RoleSelection,
 )
 from agents_remember.tasks.document import SubTaskRef, TaskDocument
+from agents_remember.tasks.route_review import ReviewFinding, ReviewRound, ReviewState
 from agents_remember.tasks.store import write_task_doc
 from agents_remember.worktrees.worktree_contract import (
     ContractTask,
@@ -352,7 +363,7 @@ def _check_pipe_and_spawn(case: unittest.TestCase) -> None:
         published: list[dict[str, Any]] = []
         try:
             with patch(
-                "agents_remember.cli.role_pipeline_seat.subprocess.Popen",
+                "agents_remember.cli.pipeline.process_control.subprocess.Popen",
                 _make_fake_popen((json.dumps(self_id) + "\n").encode()),
             ):
                 ident = spawn_pipeline_execution(receipt_p, publish_identity=published.append)
@@ -362,19 +373,19 @@ def _check_pipe_and_spawn(case: unittest.TestCase) -> None:
 
             with (
                 patch(
-                    "agents_remember.cli.role_pipeline_seat.subprocess.Popen",
+                    "agents_remember.cli.pipeline.process_control.subprocess.Popen",
                     _make_fake_popen(b""),
                 ),
-                case.assertRaises(RuntimeError),
+                case.assertRaises(PipelineExecutionError),
             ):
                 spawn_pipeline_execution(receipt_p, publish_identity=lambda _d: None)
 
             with (
                 patch(
-                    "agents_remember.cli.role_pipeline_seat.subprocess.Popen",
+                    "agents_remember.cli.pipeline.process_control.subprocess.Popen",
                     _make_fake_popen(b'{"pid": -1}\n'),
                 ),
-                case.assertRaises(RuntimeError),
+                case.assertRaises(PipelineExecutionError),
             ):
                 spawn_pipeline_execution(receipt_p, publish_identity=lambda _d: None)
         finally:
@@ -386,7 +397,18 @@ def _check_daemonize_and_main(case: unittest.TestCase) -> None:
     with case.subTest("inner_seat_event_branches"), tempfile.TemporaryDirectory() as tmp:
         rp = Path(tmp) / "r.json"
         rp.write_text(
-            json.dumps({"innerSeatIds": [], "uncertainInnerSeatIds": []}), encoding="utf-8"
+            json.dumps(
+                {
+                    "schema": RECEIPT_SCHEMA,
+                    "requestId": str(uuid.uuid4()),
+                    "agentId": str(uuid.uuid4()),
+                    "status": "running",
+                    "executionKind": GUIDED_PIPELINE_EXECUTION_KIND,
+                    "innerSeatIds": [],
+                    "uncertainInnerSeatIds": [],
+                }
+            ),
+            encoding="utf-8",
         )
         record_pipeline_inner_seat_event(rp, "minted", "s1")
         record_pipeline_inner_seat_event(rp, "created", "s1")
@@ -404,9 +426,9 @@ def _check_daemonize_and_main(case: unittest.TestCase) -> None:
         os.write(go_w, RELEASE_BYTE)
         os.close(go_w)
         with (
-            patch("agents_remember.cli.curate_execution.os.fork", side_effect=[0, 0]),
-            patch("agents_remember.cli.curate_execution.os.setsid"),
-            patch("agents_remember.cli.curate_execution._redirect_stdio"),
+            patch("agents_remember.cli.pipeline.curate_execution.os.fork", side_effect=[0, 0]),
+            patch("agents_remember.cli.pipeline.curate_execution.os.setsid"),
+            patch("agents_remember.cli.pipeline.curate_execution._redirect_stdio"),
         ):
             released = _daemonize_and_await_release(id_w, go_r)
         case.assertTrue(released)
@@ -416,9 +438,12 @@ def _check_daemonize_and_main(case: unittest.TestCase) -> None:
         go_r2, go_w2 = os.pipe()
         os.close(go_w2)
         with (
-            patch("agents_remember.cli.curate_execution.os.fork", side_effect=[0, 0]),
-            patch("agents_remember.cli.curate_execution.os.setsid"),
-            patch("agents_remember.cli.curate_execution.os._exit", side_effect=SystemExit(0)),
+            patch("agents_remember.cli.pipeline.curate_execution.os.fork", side_effect=[0, 0]),
+            patch("agents_remember.cli.pipeline.curate_execution.os.setsid"),
+            patch(
+                "agents_remember.cli.pipeline.curate_execution.os._exit",
+                side_effect=SystemExit(0),
+            ),
             case.assertRaises(SystemExit),
         ):
             _daemonize_and_await_release(id_w2, go_r2)
@@ -428,10 +453,11 @@ def _check_daemonize_and_main(case: unittest.TestCase) -> None:
         rp.write_text("{}", encoding="utf-8")
         with (
             patch(
-                "agents_remember.cli.curate_execution.execute_pipeline_receipt", return_value=0
+                "agents_remember.cli.pipeline.curate_execution.execute_pipeline_receipt",
+                return_value=0,
             ) as exec_mock,
             patch(
-                "agents_remember.cli.curate_execution._daemonize_and_await_release",
+                "agents_remember.cli.pipeline.curate_execution._daemonize_and_await_release",
                 return_value=True,
             ),
         ):
@@ -501,7 +527,10 @@ def run_execute_failure_branches(case: unittest.TestCase) -> None:
             try:
                 with (
                     patch.dict(os.environ, env),
-                    patch("agents_remember.cli.curate_execution.load_config", return_value=config),
+                    patch(
+                        "agents_remember.cli.pipeline.curate_execution.load_config",
+                        return_value=config,
+                    ),
                 ):
                     code = execute_pipeline_receipt(receipt_path)
                 case.assertEqual(code, 1)
@@ -514,9 +543,12 @@ def run_execute_failure_branches(case: unittest.TestCase) -> None:
             receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
             with (
                 patch.dict(os.environ, env),
-                patch("agents_remember.cli.curate_execution.load_config", return_value=config),
                 patch(
-                    "agents_remember.cli.curate_execution.run_curation_pipeline",
+                    "agents_remember.cli.pipeline.curate_execution.load_config",
+                    return_value=config,
+                ),
+                patch(
+                    "agents_remember.cli.pipeline.curate_execution.run_curation_pipeline",
                     side_effect=RuntimeError("boom"),
                 ),
             ):
@@ -541,9 +573,12 @@ def run_execute_failure_branches(case: unittest.TestCase) -> None:
             )
             with (
                 patch.dict(os.environ, env),
-                patch("agents_remember.cli.curate_execution.load_config", return_value=config),
                 patch(
-                    "agents_remember.cli.curate_execution.run_curation_pipeline",
+                    "agents_remember.cli.pipeline.curate_execution.load_config",
+                    return_value=config,
+                ),
+                patch(
+                    "agents_remember.cli.pipeline.curate_execution.run_curation_pipeline",
                     return_value=failed_res,
                 ),
             ):
@@ -579,7 +614,11 @@ def run_dispatch_and_intake_branches(case: unittest.TestCase) -> None:  # noqa: 
                 _apply_curator_defaults_override(
                     config,
                     settings,
-                    SimpleNamespace(harness="claude", model="x"),
+                    EffectiveCuratorDecision(
+                        selected_defaults={"agent": "claude", "model": "x"},
+                        effective_agent="claude",
+                        targets_pipeline=False,
+                    ),
                     rd_pass,
                     "/u.json",
                 )
@@ -588,7 +627,11 @@ def run_dispatch_and_intake_branches(case: unittest.TestCase) -> None:  # noqa: 
                 _apply_curator_defaults_override(
                     config,
                     settings,
-                    SimpleNamespace(harness=CURATOR_PIPELINE_HARNESS, model="LocalQwen"),
+                    EffectiveCuratorDecision(
+                        selected_defaults={"agent": CURATOR_PIPELINE_HARNESS, "model": "LocalQwen"},
+                        effective_agent=CURATOR_PIPELINE_HARNESS,
+                        targets_pipeline=True,
+                    ),
                     rd_ok,
                     "/u.json",
                 )
@@ -598,7 +641,11 @@ def run_dispatch_and_intake_branches(case: unittest.TestCase) -> None:  # noqa: 
                 _apply_curator_defaults_override(
                     config,
                     settings,
-                    SimpleNamespace(harness=CURATOR_PIPELINE_HARNESS, model="NoSuch"),
+                    EffectiveCuratorDecision(
+                        selected_defaults={"agent": CURATOR_PIPELINE_HARNESS, "model": "NoSuch"},
+                        effective_agent=CURATOR_PIPELINE_HARNESS,
+                        targets_pipeline=True,
+                    ),
                     rd_missing,
                     "/u.json",
                 )
@@ -607,11 +654,33 @@ def run_dispatch_and_intake_branches(case: unittest.TestCase) -> None:  # noqa: 
                 _apply_curator_defaults_override(
                     config,
                     settings,
-                    SimpleNamespace(harness=CURATOR_PIPELINE_HARNESS, model="CloudCodex"),
+                    EffectiveCuratorDecision(
+                        selected_defaults={
+                            "agent": CURATOR_PIPELINE_HARNESS,
+                            "model": "CloudCodex",
+                        },
+                        effective_agent=CURATOR_PIPELINE_HARNESS,
+                        targets_pipeline=True,
+                    ),
                     rd_codex,
                     "/u.json",
                 )
                 case.assertFalse(rd_codex["available"])
+                pipe_opt = build_curator_pipeline_agent_option(settings, paseo_available=False)
+                outage = _paseo_down_options_fallback(
+                    settings,
+                    EffectiveCuratorDecision(
+                        selected_defaults={"agent": "claude", "model": "claude-sonnet-4-5"},
+                        effective_agent="claude",
+                        targets_pipeline=False,
+                    ),
+                    pipe_opt,
+                    "/u.json",
+                    "down",
+                )
+                assert outage is not None
+                case.assertEqual(outage["roleDefaults"]["agent"], "claude")
+                case.assertFalse(outage["roleDefaults"]["available"])
 
             with case.subTest("validate_pipeline_profile_for_start_branches"):
                 pname, _ = _validate_pipeline_profile_for_start(
@@ -640,7 +709,7 @@ def run_dispatch_and_intake_branches(case: unittest.TestCase) -> None:  # noqa: 
             with case.subTest("start_pipeline_curator_execution_held_and_direct"):
                 held_path = task_dir / "notes" / "reports" / "role-executions" / "curator-held.json"
                 with patch(
-                    "agents_remember.cli.role_pipeline_dispatch._resolve_workspace",
+                    "agents_remember.cli.pipeline.dispatch._resolve_workspace",
                     return_value={
                         "path": contract.worktree_group.as_posix(),
                         "contractPath": contract.contract_path.as_posix(),
@@ -665,12 +734,14 @@ def run_dispatch_and_intake_branches(case: unittest.TestCase) -> None:  # noqa: 
                     live_proc_id = read_process_identity(os.getpid())
                     assert live_proc_id is not None
 
-                    def _stub_spawn(_p: Path, *, publish_identity: Any) -> dict[str, Any]:
+                    def _stub_spawn(
+                        _p: Path, *, publish_identity: Any, **_kw: Any
+                    ) -> dict[str, Any]:
                         publish_identity(live_proc_id)
                         return live_proc_id
 
                     with patch(
-                        "agents_remember.cli.role_pipeline_dispatch.spawn_pipeline_execution",
+                        "agents_remember.cli.pipeline.process_control.spawn_pipeline_execution",
                         side_effect=_stub_spawn,
                     ):
                         dir_resp = start_pipeline_curator_execution(
@@ -687,30 +758,47 @@ def run_dispatch_and_intake_branches(case: unittest.TestCase) -> None:  # noqa: 
             with case.subTest("replacement_and_occupancy_branches"):
                 self_id = read_process_identity(os.getpid())
                 assert self_id is not None
+                live_occ_path = (
+                    task_dir / "notes" / "reports" / "role-executions" / "curator-live-occ.json"
+                )
+                live_occ_rec: dict[str, Any] = {
+                    "schema": RECEIPT_SCHEMA,
+                    "requestId": str(uuid.uuid4()),
+                    "role": "curator",
+                    "agentId": "a1",
+                    "status": "running",
+                    "executionKind": GUIDED_PIPELINE_EXECUTION_KIND,
+                    "pipelineProcess": self_id,
+                    "innerSeatIds": [],
+                }
+                live_occ_path.write_text(json.dumps(live_occ_rec), encoding="utf-8")
                 with case.assertRaises(HTTPException):
-                    _ensure_pipeline_stopped_for_replacement(
-                        {"pipelineProcess": self_id}, "a1", "running", False
+                    reconcile_pipeline_leaf_occupancy(
+                        config, live_occ_path, live_occ_rec, _Replacement(None, "a1", False, "r1")
                     )
+                case.assertNotIn("retireIntent", json.loads(live_occ_path.read_text("utf-8")))
                 with (
                     patch(
-                        "agents_remember.cli.role_pipeline_dispatch.stop_pipeline_process",
-                        return_value="still_running",
-                    ),
-                    case.assertRaises(HTTPException),
-                ):
-                    _ensure_pipeline_stopped_for_replacement(
-                        {"pipelineProcess": self_id}, "a1", "running", True
-                    )
-                with (
-                    patch(
-                        "agents_remember.cli.role_pipeline_dispatch.pipeline_process_liveness",
+                        "agents_remember.cli.pipeline.worker_lifecycle.stop_pipeline_process",
                         return_value="unknown",
                     ),
                     case.assertRaises(HTTPException),
                 ):
-                    _ensure_pipeline_stopped_for_replacement(
-                        {"pipelineProcess": self_id}, "a1", "running", True
+                    reconcile_pipeline_leaf_occupancy(
+                        config, live_occ_path, live_occ_rec, _Replacement(None, "a1", True, "r1")
                     )
+                case.assertNotIn("retireIntent", json.loads(live_occ_path.read_text("utf-8")))
+                with (
+                    patch(
+                        "agents_remember.cli.pipeline.worker_lifecycle.pipeline_process_liveness",
+                        return_value="unknown",
+                    ),
+                    case.assertRaises(HTTPException),
+                ):
+                    reconcile_pipeline_leaf_occupancy(
+                        config, live_occ_path, live_occ_rec, _Replacement(None, "a1", True, "r1")
+                    )
+                case.assertNotIn("retireIntent", json.loads(live_occ_path.read_text("utf-8")))
 
                 occ_path = task_dir / "notes" / "reports" / "role-executions" / "curator-occ.json"
                 occ_rec: dict[str, Any] = {
@@ -744,8 +832,10 @@ def run_dispatch_and_intake_branches(case: unittest.TestCase) -> None:  # noqa: 
                 occ_path.write_text(json.dumps(occ_rec), encoding="utf-8")
                 with (
                     patch(
-                        "agents_remember.cli.role_pipeline_dispatch.settle_pipeline_inner_seats",
-                        return_value=SimpleNamespace(owed=({"agentId": "inner-1"},)),
+                        "agents_remember.cli.pipeline.worker_lifecycle.settle_pipeline_inner_seats",
+                        return_value=SimpleNamespace(
+                            owed=({"agentId": "inner-1", "reason": "host down"},)
+                        ),
                     ),
                     case.assertRaises(HTTPException),
                 ):
@@ -755,7 +845,7 @@ def run_dispatch_and_intake_branches(case: unittest.TestCase) -> None:  # noqa: 
                 occ_rec2 = {**occ_rec, "requestId": str(uuid.uuid4())}
                 occ_path.write_text(json.dumps(occ_rec2), encoding="utf-8")
                 with patch(
-                    "agents_remember.cli.role_pipeline_dispatch.settle_pipeline_inner_seats",
+                    "agents_remember.cli.pipeline.worker_lifecycle.settle_pipeline_inner_seats",
                     return_value=SimpleNamespace(owed=()),
                 ):
                     reconcile_pipeline_leaf_occupancy(
@@ -822,7 +912,7 @@ def run_dispatch_and_intake_branches(case: unittest.TestCase) -> None:  # noqa: 
                     determine_direct_start_intake(config, context, contract, started_by=None)
                 # Direct start with mocked verified PASS -> reviewer-checked!
                 with patch(
-                    "agents_remember.cli.role_pipeline_intake.verify_code_pass_evidence",
+                    "agents_remember.cli.pipeline.intake.verify_code_pass_evidence",
                     return_value=SimpleNamespace(to_dict=lambda: {"mode": INTAKE_REVIEWER_CHECKED}),
                 ):
                     mode, _ = determine_direct_start_intake(
@@ -830,38 +920,132 @@ def run_dispatch_and_intake_branches(case: unittest.TestCase) -> None:  # noqa: 
                     )
                     case.assertEqual(mode, INTAKE_REVIEWER_CHECKED)
 
-                # _validate_review_state_pass negative branches
+                # _validate_review_state_pass negative & same-round correction branches
+                corrected_state = ReviewState(
+                    round=1,
+                    pending=False,
+                    candidateIdentity="candidate-v1:" + "a" * 64,
+                    recordedRounds=[
+                        ReviewRound(
+                            round=1,
+                            kind="code",
+                            verdict="pass",
+                            findingsRemain=True,
+                            producerChecksConfirmed=True,
+                            verdictRef="v.md",
+                        )
+                    ],
+                    remainingFindingIds=[],
+                )
+                case.assertEqual(
+                    _validate_review_state_pass(corrected_state),
+                    (1, "v.md", "candidate-v1:" + "a" * 64),
+                )
                 for bad_state in (
                     None,
-                    SimpleNamespace(
-                        round=1, pending=True, recordedRounds=[1], remainingFindingIds=[]
-                    ),
-                    SimpleNamespace(
-                        round=1, pending=False, recordedRounds=[1], remainingFindingIds=["F1"]
-                    ),
-                    SimpleNamespace(
+                    ReviewState(
                         round=1,
-                        pending=False,
-                        recordedRounds=[SimpleNamespace(round=1, kind="code", findingsRemain=True)],
-                        remainingFindingIds=[],
-                    ),
-                    SimpleNamespace(
-                        round=1,
-                        pending=False,
+                        pending=True,
                         recordedRounds=[
-                            SimpleNamespace(
-                                round=1, kind="code", findingsRemain=False, verdictRef=""
+                            ReviewRound(
+                                round=1,
+                                kind="code",
+                                verdict="pass",
+                                findingsRemain=False,
+                                producerChecksConfirmed=True,
+                                verdictRef="v.md",
                             )
                         ],
                         remainingFindingIds=[],
                     ),
-                    SimpleNamespace(
+                    ReviewState(
+                        round=1,
+                        pending=False,
+                        baselineFindings=[ReviewFinding(findingId="F1", description="open")],
+                        recordedRounds=[
+                            ReviewRound(
+                                round=1,
+                                kind="code",
+                                verdict="pass",
+                                findingsRemain=False,
+                                producerChecksConfirmed=True,
+                                verdictRef="v.md",
+                            )
+                        ],
+                        remainingFindingIds=["F1"],
+                    ),
+                    ReviewState(
+                        round=1,
+                        pending=False,
+                        recordedRounds=[
+                            ReviewRound(
+                                round=1,
+                                kind="code",
+                                verdict=None,
+                                findingsRemain=False,
+                                producerChecksConfirmed=True,
+                                verdictRef="v.md",
+                            )
+                        ],
+                        remainingFindingIds=[],
+                    ),
+                    ReviewState(
+                        round=1,
+                        pending=False,
+                        recordedRounds=[
+                            ReviewRound(
+                                round=1,
+                                kind="code",
+                                verdict="block",
+                                findingsRemain=False,
+                                producerChecksConfirmed=True,
+                                verdictRef="v.md",
+                            )
+                        ],
+                        remainingFindingIds=[],
+                    ),
+                    ReviewState(
+                        round=1,
+                        pending=False,
+                        recordedRounds=[
+                            ReviewRound(
+                                round=1,
+                                kind="code",
+                                verdict="pass",
+                                findingsRemain=False,
+                                producerChecksConfirmed=False,
+                                verdictRef="v.md",
+                            )
+                        ],
+                        remainingFindingIds=[],
+                    ),
+                    ReviewState(
+                        round=1,
+                        pending=False,
+                        recordedRounds=[
+                            ReviewRound(
+                                round=1,
+                                kind="code",
+                                verdict="pass",
+                                findingsRemain=False,
+                                producerChecksConfirmed=True,
+                                verdictRef="",
+                            )
+                        ],
+                        remainingFindingIds=[],
+                    ),
+                    ReviewState(
                         round=1,
                         pending=False,
                         candidateIdentity="",
                         recordedRounds=[
-                            SimpleNamespace(
-                                round=1, kind="code", findingsRemain=False, verdictRef="v.md"
+                            ReviewRound(
+                                round=1,
+                                kind="code",
+                                verdict="pass",
+                                findingsRemain=False,
+                                producerChecksConfirmed=True,
+                                verdictRef="v.md",
                             )
                         ],
                         remainingFindingIds=[],
@@ -871,16 +1055,26 @@ def run_dispatch_and_intake_branches(case: unittest.TestCase) -> None:  # noqa: 
                         _validate_review_state_pass(bad_state)
 
                 # _verify_held_pipeline_batch & open_held_pipeline_seat error branches
-                bad_batch = SimpleNamespace(config=config, receipt={}, path=exec_dir / "x.json")
+                bad_batch = _DrainBatch(
+                    config,
+                    exec_dir / "x.json",
+                    {},
+                    contract.worktree_group.as_posix(),
+                    "c0",
+                    [],
+                    "c",
+                )
                 ev, err = _verify_held_pipeline_batch(bad_batch, [])
                 case.assertIsNone(ev)
                 case.assertEqual(err["outcome"], "cannot-open")  # type: ignore[index]
-                bad_batch2 = SimpleNamespace(
-                    config=config,
-                    receipt={
-                        "pipelineLaunchSpec": {"contractPath": contract.contract_path.as_posix()}
-                    },
-                    path=exec_dir / "x.json",
+                bad_batch2 = _DrainBatch(
+                    config,
+                    exec_dir / "x.json",
+                    {"pipelineLaunchSpec": {"contractPath": contract.contract_path.as_posix()}},
+                    contract.worktree_group.as_posix(),
+                    "c0",
+                    [],
+                    "c",
                 )
                 ev2, err2 = _verify_held_pipeline_batch(bad_batch2, [])
                 case.assertIsNone(ev2)
@@ -897,6 +1091,7 @@ def run_dispatch_and_intake_branches(case: unittest.TestCase) -> None:  # noqa: 
                     "executionKind": GUIDED_PIPELINE_EXECUTION_KIND,
                     "pipelineProfile": "LocalQwen",
                     "selection": sel_dict,
+                    "workspace": {"path": contract.worktree_group.as_posix()},
                     "pipelineLaunchSpec": {"contractPath": contract.contract_path.as_posix()},
                 }
                 open_p.write_text(json.dumps(open_rec), encoding="utf-8")
@@ -911,13 +1106,14 @@ def run_dispatch_and_intake_branches(case: unittest.TestCase) -> None:  # noqa: 
                     def __exit__(self, *_a: Any) -> None:
                         return None
 
-                open_batch = SimpleNamespace(
-                    config=config,
-                    receipt=open_rec,
-                    path=open_p,
-                    ref="ref-1",
-                    claim="claim-1",
-                    agent_id="c-held-1",
+                open_batch = _DrainBatch(
+                    config,
+                    open_p,
+                    open_rec,
+                    contract.worktree_group.as_posix(),
+                    "c-held-1",
+                    [{"id": "m1"}],
+                    "claim-1",
                 )
                 with (
                     patch(
@@ -932,7 +1128,7 @@ def run_dispatch_and_intake_branches(case: unittest.TestCase) -> None:  # noqa: 
                     patch("agents_remember.cli.role_held_store._release_claim"),
                     patch("agents_remember.cli.role_held_store._remove_ids", return_value=["m1"]),
                     patch(
-                        "agents_remember.cli.role_pipeline_intake._verify_held_pipeline_batch",
+                        "agents_remember.cli.pipeline.intake._verify_held_pipeline_batch",
                         return_value=(None, {"outcome": "cannot-open", "detail": "refused"}),
                     ),
                 ):
@@ -949,31 +1145,49 @@ def run_dispatch_and_intake_branches(case: unittest.TestCase) -> None:  # noqa: 
                     ),
                     patch("agents_remember.cli.role_held_store._remove_ids", return_value=["m1"]),
                     patch(
-                        "agents_remember.cli.role_pipeline_intake._verify_held_pipeline_batch",
-                        return_value=(SimpleNamespace(to_dict=lambda: {"ok": True}), None),
+                        "agents_remember.cli.pipeline.intake._verify_held_pipeline_batch",
+                        return_value=(
+                            SimpleNamespace(
+                                round_number=1,
+                                reviewer_agent_id=rev_id,
+                                to_dict=lambda: {"ok": True},
+                            ),
+                            None,
+                        ),
                     ),
                     patch(
-                        "agents_remember.cli.role_pipeline_intake._spawn_opened_pipeline",
-                        return_value=None,
+                        "agents_remember.cli.pipeline.intake.spawn_pipeline_worker",
+                        return_value=PipelineSpawnResult(
+                            ok=True,
+                            process_identity={"pid": 1},
+                            receipt={
+                                **open_rec,
+                                "status": "running",
+                                "execution": {
+                                    "kind": GUIDED_PIPELINE_EXECUTION_KIND,
+                                    "agentId": "c-held-1",
+                                },
+                            },
+                        ),
                     ),
                 ):
                     opened = open_held_pipeline_seat(open_batch)
                     case.assertEqual(opened["outcome"], "opened")
                     case.assertNotIn("skipWaitForTurn", opened)
 
-                # _verify_memory_pass_round negative branches
+                # verify_memory_pass_round negative branches
                 for bad_rec in (
                     {"status": "running", "agentId": "c1"},
                     {"status": "completed", "agentId": "c1", "selection": {}},
                     {"status": "completed", "agentId": "c1", "selection": sel_dict},
                 ):
                     with case.assertRaises(_Refused):
-                        _verify_memory_pass_round(
-                            config, SimpleNamespace(agent_id="other"), bad_rec
+                        verify_memory_pass_round(
+                            config, StartingAgent("other", "reviewer", "261210-DM-L1"), bad_rec
                         )
                 with case.assertRaises(_Refused):
-                    _verify_memory_pass_round(
+                    verify_memory_pass_round(
                         config,
-                        SimpleNamespace(agent_id=rev_id),
+                        StartingAgent(rev_id, "reviewer", "261210-DM-L1"),
                         {"status": "completed", "agentId": "c1", "selection": sel_dict},
                     )

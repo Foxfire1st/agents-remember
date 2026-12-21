@@ -452,6 +452,7 @@ def _state_payload(payload: dict[str, Any], review: RouteReviewRecord) -> dict[s
             "remainingFindingIds",
             "addedFindings",
             "reviewKind",
+            "producerChecksConfirmed",
         )
         if key in payload
     }
@@ -462,11 +463,14 @@ def _state_payload(payload: dict[str, Any], review: RouteReviewRecord) -> dict[s
 def _route_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Keep fixed-list state fields out of the existing route-review schema."""
 
-    return {
-        key: value
-        for key, value in payload.items()
-        if key not in {"findings", "remainingFindingIds", "addedFindings", "reviewKind"}
+    excluded = {
+        "findings",
+        "remainingFindingIds",
+        "addedFindings",
+        "reviewKind",
+        "producerChecksConfirmed",
     }
+    return {key: value for key, value in payload.items() if key not in excluded}
 
 
 def _require_reopened_route_verdict(payload: dict[str, Any]) -> None:

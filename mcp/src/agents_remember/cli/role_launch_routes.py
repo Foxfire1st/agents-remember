@@ -227,7 +227,7 @@ def _load_options_catalog(
         response = _launcher_catalog(config, context, request)
     except HostCallFailure as error:
         if role == "curator":
-            from agents_remember.cli.role_pipeline_dispatch import (  # noqa: PLC0415
+            from agents_remember.cli.pipeline.options import (  # noqa: PLC0415
                 enrich_curator_launcher_options,
             )
 
@@ -242,7 +242,7 @@ def _load_options_catalog(
     if role == "bootstrap" and _bootstrap_catalog_needs_host(response):
         response = _cold_bootstrap_catalog(config, context, request)
     if role == "curator":
-        from agents_remember.cli.role_pipeline_dispatch import (  # noqa: PLC0415
+        from agents_remember.cli.pipeline.options import (  # noqa: PLC0415
             enrich_curator_launcher_options,
         )
 
@@ -263,7 +263,7 @@ def _role_launch_options_endpoint(
         context = resolve_role_launch_context(config, request)
         if request.agent_id is not None and request.model_id is not None:
             if request.agent_id == "curator-pipeline":
-                from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+                from agents_remember.cli.pipeline.options import (  # noqa: PLC0415
                     pipeline_model_options_payload,
                 )
 
@@ -406,7 +406,7 @@ def _role_launch_dispatch_endpoint(
 def _is_pipeline_result_request(config: McpRuntimeConfig, request: RoleResultRequest) -> bool:
     if request.role != "curator":
         return False
-    from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
         is_guided_pipeline_receipt,
     )
 
@@ -515,7 +515,7 @@ def _reserve_message_binding_projection(
         and current is not None
         and current.get("requestId") != str(request.request_id)
     ):
-        from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+        from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
             is_guided_pipeline_receipt,
         )
 
@@ -784,7 +784,7 @@ def _revive_execution(config: McpRuntimeConfig, request: RoleDispatchRequest) ->
         raise HTTPException(
             status_code=404, detail="No matching AR role execution is recorded to revive."
         )
-    from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
         is_guided_pipeline_receipt,
     )
 
