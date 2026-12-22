@@ -16,6 +16,10 @@ from agents_remember.models.knowledge_files.assumptions import (
     ProducerAssumptionAccount,
     ProducerAssumptionEntry,
 )
+from agents_remember.models.knowledge_files.formal import (
+    FormalReplayAttestation,
+    FormalReplayRun,
+)
 from agents_remember.models.lifecycles.evidence_dependencies import (
     EvidenceDependencies,
     EvidenceDependency,
@@ -287,6 +291,22 @@ TASK_DOCUMENT_FIELD_EFFECTS: dict[type[BaseModel], dict[str, FieldEffects]] = {
         "verdict": EVIDENCE,
         "producerChecksConfirmed": EVIDENCE,
         "assumptions": EVIDENCE,
+        "formalReplay": EVIDENCE,
+    },
+    FormalReplayAttestation: {
+        "confirmed": EVIDENCE,
+        "runs": EVIDENCE,
+    },
+    FormalReplayRun: {
+        "packageId": EVIDENCE,
+        "packageRevision": EVIDENCE,
+        "sourceClosureSha256": EVIDENCE,
+        "emittedBendttSha256": EVIDENCE,
+        "resolutionId": EVIDENCE,
+        "outcome": EVIDENCE,
+        "negativeControlPassed": EVIDENCE,
+        "correspondenceReviewed": EVIDENCE,
+        "evidenceRef": EVIDENCE,
     },
     ProducerAssumptionAccount: {
         "entries": EVIDENCE,

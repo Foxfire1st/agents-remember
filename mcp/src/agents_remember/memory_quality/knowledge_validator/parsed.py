@@ -42,6 +42,7 @@ from agents_remember.models.knowledge_files.documents import (
     route_sidecar_path,
     split_record_filename,
 )
+from agents_remember.models.knowledge_files.formal import FORMAL_SOURCES_PREFIX
 from agents_remember.models.knowledge_files.history import HistoryFile
 from agents_remember.models.knowledge_files.ids import RecordKind
 from agents_remember.models.knowledge_files.records import RELATIONS_BY_KIND, KnowledgeRecord
@@ -57,6 +58,7 @@ ProblemCategory = Literal[
 
 HISTORY_DIRECTORY: Final = f"{KNOWLEDGE_ROOT}/history/"
 CENSUS_DIRECTORY: Final = f"{KNOWLEDGE_ROOT}/census/"
+FORMAL_SOURCES_DIRECTORY: Final = FORMAL_SOURCES_PREFIX
 _KIND_BY_DIRECTORY: Final[Mapping[str, RecordKind]] = {
     directory: kind for kind, directory in RECORD_DIRECTORIES.items()
 }
@@ -192,7 +194,7 @@ class _Parser:
             self.converted_reviews(path, data)
         elif path.startswith(HISTORY_DIRECTORY):
             self.history(path, data)
-        elif path.startswith(CENSUS_DIRECTORY):
+        elif path.startswith((CENSUS_DIRECTORY, FORMAL_SOURCES_DIRECTORY)):
             return
         elif path.startswith(f"{KNOWLEDGE_ROOT}/"):
             self.record(path, data)

@@ -49,6 +49,17 @@ from agents_remember.models.knowledge_files.documents import (
     record_path,
     route_sidecar_path,
 )
+from agents_remember.models.knowledge_files.formal import (
+    FORMAL_SOURCES_PREFIX,
+    CheckedDeclaration,
+    FormalException,
+    FormalReplayAttestation,
+    FormalReplayRun,
+    FormalRunEvidence,
+    FormalSourceFile,
+    GuaranteeRef,
+    is_formal_source_path,
+)
 from agents_remember.models.knowledge_files.history import (
     HISTORY_ROW_KINDS,
     FamilyRow,
@@ -67,7 +78,9 @@ from agents_remember.models.knowledge_files.ids import (
 from agents_remember.models.knowledge_files.records import (
     RECORD_MODELS,
     RELATIONS_BY_KIND,
+    FormalClaimRecord,
     KnowledgeRecord,
+    ProofPackageRecord,
 )
 from agents_remember.models.knowledge_files.shapes import Anchor, Link, Origin, Reference
 from agents_remember.models.knowledge_files.sidecars import (
@@ -80,6 +93,7 @@ from agents_remember.models.knowledge_files.sidecars import (
 
 __all__ = [
     "ENTRY_PREFIXES",
+    "FORMAL_SOURCES_PREFIX",
     "FORMATTER_COMMAND",
     "HISTORY_ROW_KINDS",
     "LAYOUT_MARKER_PATH",
@@ -90,8 +104,16 @@ __all__ = [
     "SCHEMA_MODELS",
     "Anchor",
     "CanonicalFormatError",
+    "CheckedDeclaration",
     "FamilyRow",
     "FileSidecar",
+    "FormalClaimRecord",
+    "FormalException",
+    "FormalReplayAttestation",
+    "FormalReplayRun",
+    "FormalRunEvidence",
+    "FormalSourceFile",
+    "GuaranteeRef",
     "HistoryFile",
     "HistoryRow",
     "InvariantRow",
@@ -101,6 +123,7 @@ __all__ = [
     "Link",
     "Origin",
     "ProofEntry",
+    "ProofPackageRecord",
     "RealizationEntry",
     "Reference",
     "RouteSidecar",
@@ -113,6 +136,7 @@ __all__ = [
     "frozen_history_violation",
     "history_path",
     "is_canonical",
+    "is_formal_source_path",
     "mint_id",
     "parse_document",
     "parse_document_text",

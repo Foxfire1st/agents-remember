@@ -44,6 +44,7 @@ from agents_remember.kernel.git_command import (
 )
 from agents_remember.memory_quality.knowledge_validator.trees import is_excluded_from_knowledge
 from agents_remember.models.knowledge_files.documents import KNOWLEDGE_ROOT, ONBOARDING_ROOT
+from agents_remember.models.knowledge_files.formal import FORMAL_SOURCES_PREFIX
 
 SourceKind = Literal["directory", "git"]
 
@@ -88,7 +89,7 @@ def is_indexed_path(path: str) -> bool:
     if not path.endswith(".json") or is_excluded_from_knowledge(path):
         return False
     if path.startswith(f"{KNOWLEDGE_ROOT}/"):
-        return not path.startswith(_CENSUS_PREFIX)
+        return not path.startswith((_CENSUS_PREFIX, FORMAL_SOURCES_PREFIX))
     return path.startswith(f"{ONBOARDING_ROOT}/")
 
 

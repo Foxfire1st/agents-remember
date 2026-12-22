@@ -39,7 +39,9 @@ RECORD_MODEL_REVISION: Final = 2
 # (whose seals the store's revision readers refuse) is rebuilt rather than reused.
 # v8: ``ix_fts`` virtual table (FTS5, porter unicode61) indexes live records' title, statement,
 # conditions and applicability deterministically for keyword search.
-INDEX_FORMAT: Final = "ar-knowledge-index/v8"
+# v9: adds strict ``ix_formal_package``, ``ix_formal_claim``, and ``ix_formal_edge`` tables plus
+# reverse edge index ``ix_formal_edge_target``, and indexes live formal claims/packages in ``ix_fts``.
+INDEX_FORMAT: Final = "ar-knowledge-index/v9"
 
 INDEX_DDL: Final[tuple[str, ...]] = (
     """
@@ -129,6 +131,51 @@ CREATE TABLE ix_revision (
   PRIMARY KEY (record, revision)
 ) STRICT
 """,
+    """
+CREATE TABLE ix_formal_package (
+  id TEXT PRIMARY KEY NOT NULL,
+  path TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  title TEXT NOT NULL,
+  engine TEXT NOT NULL,
+  toolchain_resolution_id TEXT NOT NULL,
+  entrypoint TEXT NOT NULL,
+  latest_outcome TEXT,
+  latest_resolution_id TEXT,
+  latest_source_closure_sha256 TEXT,
+  latest_emitted_bendtt_sha256 TEXT,
+  latest_kernel_binary_sha256 TEXT,
+  latest_negative_control_passed INTEGER,
+  latest_executed_at TEXT,
+  document TEXT NOT NULL
+) STRICT
+""",
+    """
+CREATE TABLE ix_formal_claim (
+  id TEXT PRIMARY KEY NOT NULL,
+  path TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  title TEXT NOT NULL,
+  package_id TEXT NOT NULL,
+  declaration_name TEXT NOT NULL,
+  declaration_digest TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  target_revision INTEGER NOT NULL,
+  has_exception INTEGER NOT NULL,
+  document TEXT NOT NULL
+) STRICT
+""",
+    """
+CREATE TABLE ix_formal_edge (
+  claim_id TEXT NOT NULL,
+  relation TEXT NOT NULL,
+  target_kind TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  PRIMARY KEY (claim_id, relation, target_kind, target_id)
+) STRICT
+""",
     "CREATE INDEX ix_entry_path ON ix_entry (path)",
     "CREATE INDEX ix_entry_invariant ON ix_entry (invariant)",
     "CREATE INDEX ix_member_invariant ON ix_member (invariant)",
@@ -137,6 +184,7 @@ CREATE TABLE ix_revision (
     "CREATE INDEX ix_link_source ON ix_link (source)",
     "CREATE INDEX ix_history_subject ON ix_history_row (subject)",
     "CREATE INDEX ix_history_owner ON ix_history_row (owner)",
+    "CREATE INDEX ix_formal_edge_target ON ix_formal_edge (target_kind, target_id)",
     """
 CREATE VIRTUAL TABLE ix_fts USING fts5(
   record_id UNINDEXED,

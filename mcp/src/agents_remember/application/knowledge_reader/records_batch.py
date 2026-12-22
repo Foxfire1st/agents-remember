@@ -9,7 +9,7 @@ names the stale anchor paths and states inline (bounded list + total stale count
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Final
 
 from agents_remember.application.file_briefs.titles import rule_title
@@ -170,14 +170,9 @@ def _kind_fields(index: KnowledgeIndex, record: Record) -> dict[str, Any]:
         if knowledge.routes:
             fields["routes"] = list(knowledge.routes)
         return fields
-    if record.kind == "weakness":
-        return _weakness_fields(doc)
-    if record.kind == "dependent":
-        return _dependent_fields(doc)
-    if record.kind == "decision":
-        return _decision_fields(doc)
-    if record.kind == "assumption":
-        return _assumption_fields(doc)
+    extractor = _DOC_FIELD_EXTRACTORS.get(record.kind)
+    if extractor is not None:
+        return extractor(doc)
     return {
         key: doc[key]
         for key in ("statement", "applicability", "conditions", "exclusions")
@@ -230,6 +225,45 @@ def _assumption_fields(doc: Mapping[str, Any]) -> dict[str, Any]:
         if doc.get(key):
             fields[key] = list(doc[key])
     return fields
+
+
+def _proof_package_fields(doc: Mapping[str, Any]) -> dict[str, Any]:
+    fields: dict[str, Any] = {
+        "engine": doc.get("engine"),
+        "toolchainResolutionId": doc.get("toolchainResolutionId"),
+        "entrypoint": doc.get("entrypoint"),
+        "sourceFiles": list(doc.get("sourceFiles") or ()),
+    }
+    for key in ("latestRun", "status"):
+        if doc.get(key) is not None:
+            fields[key] = doc[key]
+    return fields
+
+
+def _formal_claim_fields(doc: Mapping[str, Any]) -> dict[str, Any]:
+    fields: dict[str, Any] = {
+        "packageId": doc.get("packageId"),
+        "declarationName": doc.get("declarationName"),
+        "declarationDigest": doc.get("declarationDigest"),
+        "covers": dict(doc["covers"]) if isinstance(doc.get("covers"), Mapping) else {},
+    }
+    for key in ("assumptions", "codeScope", "dependsOnClaims"):
+        if doc.get(key):
+            fields[key] = list(doc[key])
+    for key in ("exception", "status"):
+        if doc.get(key) is not None:
+            fields[key] = doc[key]
+    return fields
+
+
+_DOC_FIELD_EXTRACTORS: Final[Mapping[str, Callable[[Mapping[str, Any]], dict[str, Any]]]] = {
+    "weakness": _weakness_fields,
+    "dependent": _dependent_fields,
+    "decision": _decision_fields,
+    "assumption": _assumption_fields,
+    "proof_package": _proof_package_fields,
+    "formal_claim": _formal_claim_fields,
+}
 
 
 def _format_invariant(

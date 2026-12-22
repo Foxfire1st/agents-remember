@@ -46,6 +46,7 @@ import apsw
 from agents_remember.memory.knowledge.connection import create_or_validate_schema
 from agents_remember.memory.knowledge.read_anchor_memo import BoundedMemo
 from agents_remember.memory.knowledge_index import projection
+from agents_remember.memory.knowledge_index.formal import write_formal_rows
 from agents_remember.memory.knowledge_index.fts import populate_fts
 from agents_remember.memory.knowledge_index.parse_cache import ParseCache
 from agents_remember.memory.knowledge_index.record_standing import RecordStanding, StandingDeriver
@@ -72,6 +73,7 @@ from agents_remember.models.knowledge_files.documents import (
     route_sidecar_path,
     split_record_filename,
 )
+from agents_remember.models.knowledge_files.formal import FORMAL_SOURCES_PREFIX
 from agents_remember.models.knowledge_files.history import (
     HistoryFile,
     InvariantRow,
@@ -227,7 +229,7 @@ def parse_tree(snapshot: MemoryTreeSnapshot, parse_cache: ParseCache | None = No
 
     parsed = ParsedTree()
     for path in sorted(snapshot.files):
-        if path.endswith(".md"):
+        if path.endswith(".md") or path.startswith(FORMAL_SOURCES_PREFIX):
             continue
         data = snapshot.files[path]
         blob = snapshot.blob_id(path) if parse_cache is not None else None
@@ -263,6 +265,7 @@ def build_index(
         for statement in INDEX_DDL:
             connection.execute(statement)
         _write_rows(connection, parsed, standings)
+        write_formal_rows(connection, parsed)
         _write_revisions(connection, parsed, states)
         populate_fts(connection, parsed)
         projection.project(connection, parsed, standings)

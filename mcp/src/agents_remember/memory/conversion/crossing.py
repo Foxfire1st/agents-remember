@@ -49,6 +49,7 @@ from agents_remember.memory_quality.knowledge_validator.markers import (
     remap_markers,
 )
 from agents_remember.models.knowledge_files.canonical import canonical_text, parse_json
+from agents_remember.models.knowledge_files.formal import is_formal_source_path
 
 _MECHANICAL_ANCHOR: Final = frozenset({"blob", "content"})
 _ENTRY_LISTS: Final = ("realizes", "proves")
@@ -649,7 +650,7 @@ def _align_cards(
     adjusted_ours = dict(ours)
     skipped_markdown: set[str] = set()
     for path in sorted(set(base) | set(ours) | set(theirs)):
-        if not path.endswith(".json"):
+        if is_formal_source_path(path) or not path.endswith(".json"):
             continue
         markdown = f"{path[: -len('.json')]}.md"
         if not any(markdown in tree for tree in (base, ours, theirs)):
@@ -1029,6 +1030,23 @@ def _merge_text_file(
         result.conflicts.append(Conflict(path, "(lines)", "lines changed on both sides"))
 
 
+def _merge_opaque_file(
+    path: str,
+    versions: tuple[bytes | None, bytes | None, bytes | None],
+    result: MergeResult,
+) -> None:
+    """An opaque formal source both sides changed: keep deterministic raw bytes and conflict."""
+
+    _before, mine, incoming = versions
+    if mine is None or incoming is None:
+        result.files[path] = mine if incoming is None else incoming
+        reason = "opaque formal source deleted on one side and changed on the other"
+    else:
+        result.files[path] = mine
+        reason = "opaque formal source changed on both sides"
+    result.conflicts.append(Conflict(path, "(file)", reason))
+
+
 def merge_trees(
     base: Mapping[str, bytes],
     ours: Mapping[str, bytes],
@@ -1052,7 +1070,9 @@ def merge_trees(
             result.taken["incoming"] += 1
             continue
         result.taken["merged"] += 1
-        if path.endswith(".json") and all(one is None or _is_json(one) for one in versions):
+        if is_formal_source_path(path):
+            _merge_opaque_file(path, versions, result)
+        elif path.endswith(".json") and all(one is None or _is_json(one) for one in versions):
             _merge_json_file(path, versions, result)
         else:
             _merge_text_file(path, versions, result, repository, path not in skipped)

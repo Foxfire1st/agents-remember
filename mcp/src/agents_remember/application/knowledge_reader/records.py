@@ -71,6 +71,8 @@ _TITLE_FIELDS: Final[Mapping[str, tuple[str, ...]]] = {
     "diagnostic": ("condition",),
     "term": ("term",),
     "dependent": ("document",),
+    "proof_package": ("title",),
+    "formal_claim": ("title",),
 }
 _RECORD_TARGET_KINDS: Final = frozenset({"invariant", "family", "decision", "incident", "record"})
 

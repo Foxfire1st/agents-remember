@@ -30,6 +30,8 @@ ALLOWED_SEARCH_KINDS: Final[frozenset[str]] = frozenset(
         "scenario",
         "diagnostic",
         "term",
+        "proof_package",
+        "formal_claim",
     }
 )
 _TOKEN_RE: Final = re.compile(r"[A-Za-z0-9_]+")
@@ -195,7 +197,10 @@ def _phrase_matches(
 
 
 def _excluded_from_live_fts(kind: str, document: Mapping[str, Any]) -> bool:
-    if kind in {"invariant", "assumption"} and document.get("status") == "retired":
+    if (
+        kind in {"invariant", "assumption", "formal_claim", "proof_package"}
+        and document.get("status") == "retired"
+    ):
         return True
     return kind == "weakness" and document.get("state") == "closed"
 
@@ -272,6 +277,32 @@ def _assumption_fields(document: Mapping[str, Any]) -> tuple[str, str, str, str]
     return ("", proposition, conditions, applicability)
 
 
+def _proof_package_fields(document: Mapping[str, Any]) -> tuple[str, str, str, str]:
+    return (
+        _text(document.get("title")),
+        _text(document.get("entrypoint")),
+        _text(document.get("toolchainResolutionId")),
+        _text(document.get("engine")),
+    )
+
+
+def _formal_claim_fields(document: Mapping[str, Any]) -> tuple[str, str, str, str]:
+    covers = document.get("covers")
+    covers_map = covers if isinstance(covers, Mapping) else {}
+    clause_summary = _text(covers_map.get("clauseSummary"))
+    uncovered = _join_strings(covers_map.get("uncoveredClauses"))
+    applicability = " ".join(
+        part
+        for part in (
+            _text(document.get("declarationName")),
+            _text(covers_map.get("targetId")),
+            _join_strings(document.get("codeScope")),
+        )
+        if part
+    )
+    return (_text(document.get("title")), clause_summary, uncovered, applicability)
+
+
 _KIND_EXTRACTORS: Final[Mapping[str, Callable[[Mapping[str, Any]], tuple[str, str, str, str]]]] = {
     "invariant": _invariant_fields,
     "family": _family_fields,
@@ -279,6 +310,8 @@ _KIND_EXTRACTORS: Final[Mapping[str, Callable[[Mapping[str, Any]], tuple[str, st
     "dependent": _dependent_fields,
     "decision": _decision_fields,
     "assumption": _assumption_fields,
+    "proof_package": _proof_package_fields,
+    "formal_claim": _formal_claim_fields,
 }
 
 

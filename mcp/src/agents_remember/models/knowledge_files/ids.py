@@ -26,7 +26,9 @@ import hashlib
 import json
 import secrets
 from collections.abc import Mapping
-from typing import Final, Literal
+from typing import Annotated, Final, Literal
+
+from pydantic import Field
 
 CROCKFORD_ALPHABET: Final = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 MINTED_BODY_LENGTH: Final = 6
@@ -45,6 +47,8 @@ RecordKind = Literal[
     "term",
     "weakness",
     "dependent",
+    "proof_package",
+    "formal_claim",
 ]
 EntryKind = Literal["realization", "proof"]
 RowKind = Literal["history_row"]
@@ -64,6 +68,8 @@ RECORD_PREFIXES: Final[Mapping[RecordKind, str]] = {
     "term": "TRM",
     "weakness": "WKN",
     "dependent": "DPD",
+    "proof_package": "PPK",
+    "formal_claim": "FCL",
 }
 ENTRY_PREFIXES: Final[Mapping[EntryKind, str]] = {"realization": "RLZ", "proof": "PRF"}
 # A history row's ID (MIK-R07 rule 1): minted by the writer like every other ID, never derived.
@@ -85,6 +91,10 @@ PROOF_ID_PATTERN: Final = id_pattern(ENTRY_PREFIXES["proof"])
 ENTRY_ID_PATTERN: Final = id_pattern(*ENTRY_PREFIXES.values())
 ROW_ID_PATTERN: Final = id_pattern(ROW_PREFIXES["history_row"])
 DEFERRAL_ID_PATTERN: Final = id_pattern(DEFERRAL_PREFIXES["deferral"])
+
+AssumptionId = Annotated[str, Field(pattern=id_pattern(RECORD_PREFIXES["assumption"]))]
+ProofPackageId = Annotated[str, Field(pattern=id_pattern(RECORD_PREFIXES["proof_package"]))]
+FormalClaimId = Annotated[str, Field(pattern=id_pattern(RECORD_PREFIXES["formal_claim"]))]
 
 
 _ALL_PREFIXES: Final[Mapping[str, str]] = {

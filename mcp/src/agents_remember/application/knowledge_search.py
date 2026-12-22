@@ -236,6 +236,31 @@ def _family_paths(index: KnowledgeIndex, record_id: str) -> tuple[str, ...]:
     return tuple(sorted(paths))
 
 
+def _assumption_paths(document: Mapping[str, Any]) -> tuple[str, ...]:
+    paths: set[str] = set()
+    for link in document.get("links") or ():
+        if not isinstance(link, Mapping):
+            continue
+        target = link.get("target")
+        if isinstance(target, str) and target.startswith("route:"):
+            paths.add(normalize_repo_path(target.removeprefix("route:")))
+        elif isinstance(target, Mapping) and isinstance(target.get("path"), str):
+            paths.add(normalize_repo_path(target["path"]))
+    return tuple(sorted(paths))
+
+
+def _formal_claim_paths(document: Mapping[str, Any]) -> tuple[str, ...]:
+    return tuple(
+        sorted(
+            {
+                normalize_repo_path(item)
+                for item in (document.get("codeScope") or ())
+                if isinstance(item, str) and item.strip()
+            }
+        )
+    )
+
+
 def _single_record_paths(record: Record, kind: str) -> tuple[str, ...]:
     if kind == "weakness":
         anchor = record.document.get("anchor")
@@ -246,16 +271,9 @@ def _single_record_paths(record: Record, kind: str) -> tuple[str, ...]:
         if isinstance(doc, str) and doc.strip():
             return (normalize_repo_path(doc),)
     if kind == "assumption":
-        paths: set[str] = set()
-        for link in record.document.get("links") or ():
-            if not isinstance(link, Mapping):
-                continue
-            target = link.get("target")
-            if isinstance(target, str) and target.startswith("route:"):
-                paths.add(normalize_repo_path(target.removeprefix("route:")))
-            elif isinstance(target, Mapping) and isinstance(target.get("path"), str):
-                paths.add(normalize_repo_path(target["path"]))
-        return tuple(sorted(paths))
+        return _assumption_paths(record.document)
+    if kind == "formal_claim":
+        return _formal_claim_paths(record.document)
     return ()
 
 
@@ -322,6 +340,12 @@ def _primary_statement(record: Record) -> str:
         if isinstance(confirmed, Mapping) and isinstance(confirmed.get("statement"), str):
             return confirmed["statement"]
         return str(doc.get("document") or "")
+    if record.kind == "formal_claim":
+        covers = doc.get("covers")
+        if isinstance(covers, Mapping) and isinstance(covers.get("clauseSummary"), str):
+            return covers["clauseSummary"]
+    if record.kind == "proof_package":
+        return str(doc.get("entrypoint") or doc.get("title") or "")
     return ""
 
 

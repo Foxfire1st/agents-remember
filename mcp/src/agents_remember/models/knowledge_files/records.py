@@ -40,13 +40,25 @@ from agents_remember.models.knowledge_files.assumptions import (
     AssumptionAssessment,
     AssumptionAttribution,
 )
+from agents_remember.models.knowledge_files.formal import (
+    FormalEngine,
+    FormalException,
+    FormalRunEvidence,
+    FormalSourceFile,
+    FormalSourcePath,
+    GuaranteeRef,
+)
 from agents_remember.models.knowledge_files.ids import (
     DEFERRAL_ID_PATTERN,
     RECORD_PREFIXES,
+    AssumptionId,
+    FormalClaimId,
+    ProofPackageId,
     RecordKind,
 )
 from agents_remember.models.knowledge_files.shapes import (
     Anchor,
+    ContentHash,
     DecisionAdmission,
     DecisionId,
     FamilyAdmission,
@@ -93,6 +105,8 @@ RELATIONS_BY_KIND: Final[Mapping[RecordKind, frozenset[Relation]]] = {
     "term": frozenset({"defines_term_in"}),
     "weakness": frozenset({"burdens"}),
     "dependent": frozenset(),
+    "proof_package": frozenset(),
+    "formal_claim": frozenset(),
 }
 
 
@@ -553,6 +567,57 @@ class DependentRecord(_Record):
         return self
 
 
+class ProofPackageRecord(_Record):
+    """``ar-proof-package/v1``: one formal proof package referencing opaque files under ``knowledge/formal-sources/``."""
+
+    record_kind: ClassVar[RecordKind] = "proof_package"
+
+    schema_: Literal["ar-proof-package/v1"] = Field(default="ar-proof-package/v1", alias="schema")
+    id: ProofPackageId
+    revision: int = Field(ge=1)
+    status: RecordStatus | None = None
+    title: Label
+    engine: FormalEngine
+    toolchainResolutionId: Label
+    entrypoint: FormalSourcePath
+    sourceFiles: tuple[FormalSourceFile, ...] = Field(min_length=1)
+    latestRun: FormalRunEvidence | None = None
+
+    @model_validator(mode="after")
+    def _require_distinct_source_files(self) -> ProofPackageRecord:
+        require_unique(tuple(item.path for item in self.sourceFiles), what="sourceFiles paths")
+        return self
+
+
+class FormalClaimRecord(_Record):
+    """``ar-formal-claim/v1``: one checked formal declaration covering an invariant or family guarantee."""
+
+    record_kind: ClassVar[RecordKind] = "formal_claim"
+
+    schema_: Literal["ar-formal-claim/v1"] = Field(default="ar-formal-claim/v1", alias="schema")
+    id: FormalClaimId
+    revision: int = Field(ge=1)
+    status: RecordStatus | None = None
+    title: Label
+    packageId: ProofPackageId
+    declarationName: Label
+    declarationDigest: ContentHash
+    covers: GuaranteeRef
+    assumptions: tuple[AssumptionId, ...] = ()
+    codeScope: tuple[RepositoryPath, ...] = ()
+    dependsOnClaims: tuple[FormalClaimId, ...] = ()
+    exception: FormalException | None = None
+
+    @model_validator(mode="after")
+    def _require_distinct_claim_links(self) -> FormalClaimRecord:
+        require_unique(self.assumptions, what="assumptions")
+        require_unique(self.codeScope, what="codeScope")
+        require_unique(self.dependsOnClaims, what="dependsOnClaims")
+        if self.id in self.dependsOnClaims:
+            raise ValueError("a formal claim must not depend on itself")
+        return self
+
+
 KnowledgeRecord = (
     InvariantRecord
     | FamilyRecord
@@ -566,6 +631,8 @@ KnowledgeRecord = (
     | TermRecord
     | WeaknessRecord
     | DependentRecord
+    | ProofPackageRecord
+    | FormalClaimRecord
 )
 
 
@@ -599,4 +666,6 @@ RECORD_MODELS: Final[Mapping[RecordKind, type[KnowledgeRecord]]] = {
     "term": TermRecord,
     "weakness": WeaknessRecord,
     "dependent": DependentRecord,
+    "proof_package": ProofPackageRecord,
+    "formal_claim": FormalClaimRecord,
 }

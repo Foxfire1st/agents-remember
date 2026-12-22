@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from agents_remember.kernel._agentic_settings_core import DEFAULT_LOOP_MAX_ROUNDS
 from agents_remember.models.knowledge_files.assumptions import ProducerAssumptionAccount
+from agents_remember.models.knowledge_files.formal import FormalReplayAttestation
 from agents_remember.models.role_capsules.refusal_references import with_refusal_reference
 from agents_remember.tasks import (
     AddedFinding,
@@ -188,6 +189,12 @@ def record_task_review(  # noqa: PLR0913 -- independent review authority inputs
             if raw_assumptions is not None
             else None
         )
+        raw_formal_replay = payload.get("formalReplay") if mem else None
+        parsed_formal_replay = (
+            FormalReplayAttestation.model_validate(raw_formal_replay)
+            if raw_formal_replay is not None
+            else None
+        )
         facts = _RoundFacts(
             memory_tree=candidate if mem else None,
             recorded_by=_document(stamps.recorded_by if stamps else None),
@@ -195,6 +202,7 @@ def record_task_review(  # noqa: PLR0913 -- independent review authority inputs
             verdict=payload.get("verdict"),
             producer_checks_confirmed=pcc,
             assumptions=parsed_assumptions,
+            formal_replay=parsed_formal_replay,
         )
         updated = _with_recorded_round(state, updated, payload, facts)
     return document.model_copy(update={lane: updated})
@@ -274,6 +282,7 @@ class _RoundFacts:
     verdict: RouteReviewVerdict | None
     producer_checks_confirmed: bool | None = None
     assumptions: ProducerAssumptionAccount | None = None
+    formal_replay: FormalReplayAttestation | None = None
 
 
 def _with_recorded_round(
@@ -296,6 +305,7 @@ def _with_recorded_round(
                 ("verdict", facts.verdict),
                 ("producerChecksConfirmed", facts.producer_checks_confirmed),
                 ("assumptions", facts.assumptions),
+                ("formalReplay", facts.formal_replay),
             )
             if value is not None
         }
@@ -321,6 +331,7 @@ def _with_recorded_round(
         verdict=facts.verdict,
         producerChecksConfirmed=facts.producer_checks_confirmed,
         assumptions=facts.assumptions,
+        formalReplay=facts.formal_replay,
     )
     return updated.model_copy(update={"recordedRounds": [*state.recordedRounds, row]})
 
@@ -408,6 +419,38 @@ def _parse_candidate_tree(payload: dict[str, Any]) -> str | None:
     return candidate.strip()
 
 
+def _validate_lane_attestations(payload: dict[str, Any], kind: str) -> None:
+    assumptions = payload.get("assumptions")
+    if assumptions is not None:
+        if kind == "memory":
+            raise ReviewHistoryError("review-publication-invalid", "assumptions is code-only")
+        if not isinstance(assumptions, (dict, ProducerAssumptionAccount)):
+            raise ReviewHistoryError(
+                "review-publication-invalid", "assumptions must be an object with entries[]"
+            )
+        try:
+            ProducerAssumptionAccount.model_validate(assumptions)
+        except ValidationError as exc:
+            raise ReviewHistoryError(
+                "review-publication-invalid", f"invalid assumptions: {exc}"
+            ) from exc
+    formal_replay = payload.get("formalReplay")
+    if formal_replay is not None:
+        if kind == "code":
+            raise ReviewHistoryError("review-publication-invalid", "formalReplay is memory-only")
+        if not isinstance(formal_replay, (dict, FormalReplayAttestation)):
+            raise ReviewHistoryError(
+                "review-publication-invalid",
+                "formalReplay must be an object with confirmed and runs[]",
+            )
+        try:
+            FormalReplayAttestation.model_validate(formal_replay)
+        except ValidationError as exc:
+            raise ReviewHistoryError(
+                "review-publication-invalid", f"invalid formalReplay: {exc}"
+            ) from exc
+
+
 def _validate_publication_fields(payload: dict[str, Any]) -> None:
     allowed = {
         "verdict",
@@ -419,6 +462,7 @@ def _validate_publication_fields(payload: dict[str, Any]) -> None:
         "reviewKind",
         "producerChecksConfirmed",
         "assumptions",
+        "formalReplay",
     }
     kind = payload.get("reviewKind", "code")
     if kind not in {"code", "memory"}:
@@ -444,20 +488,7 @@ def _validate_publication_fields(payload: dict[str, Any]) -> None:
         raise ReviewHistoryError(
             "review-publication-invalid", "producerChecksConfirmed is code-only"
         )
-    assumptions = payload.get("assumptions")
-    if assumptions is not None:
-        if kind == "memory":
-            raise ReviewHistoryError("review-publication-invalid", "assumptions is code-only")
-        if not isinstance(assumptions, (dict, ProducerAssumptionAccount)):
-            raise ReviewHistoryError(
-                "review-publication-invalid", "assumptions must be an object with entries[]"
-            )
-        try:
-            ProducerAssumptionAccount.model_validate(assumptions)
-        except ValidationError as exc:
-            raise ReviewHistoryError(
-                "review-publication-invalid", f"invalid assumptions: {exc}"
-            ) from exc
+    _validate_lane_attestations(payload, kind)
 
 
 def _parse_approval_exception(

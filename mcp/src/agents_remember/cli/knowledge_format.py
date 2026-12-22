@@ -24,8 +24,13 @@ from agents_remember.memory_quality.knowledge_validator.trees import is_excluded
 from agents_remember.memory_quality.reference_state import is_converted_memory
 from agents_remember.models.knowledge_files.canonical import CanonicalFormatError, format_bytes
 from agents_remember.models.knowledge_files.documents import KNOWLEDGE_ROOT, ONBOARDING_ROOT
+from agents_remember.models.knowledge_files.formal import (
+    FORMAL_SOURCES_PREFIX,
+    is_formal_source_path,
+)
 
 _KNOWLEDGE_ROOT_NAMES = frozenset({KNOWLEDGE_ROOT, ONBOARDING_ROOT})
+_FORMAL_SOURCES_REL = FORMAL_SOURCES_PREFIX.rstrip("/")
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -37,27 +42,68 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _is_opaque_formal_source_path(resolved: Path) -> bool:
+    for candidate in (resolved, *resolved.parents):
+        if is_converted_memory(candidate):
+            formal_root = candidate / _FORMAL_SOURCES_REL
+            if resolved == formal_root or formal_root in resolved.parents:
+                return True
+    return False
+
+
+def _prune_subdirectories(
+    subdirectories: list[str],
+    relative: Path,
+    resolved_directory: Path,
+    knowledge_roots: set[Path],
+    formal_source_roots: set[Path],
+) -> None:
+    if resolved_directory not in knowledge_roots and knowledge_roots.isdisjoint(
+        resolved_directory.parents
+    ):
+        if is_converted_memory(resolved_directory):
+            knowledge_roots.update(resolved_directory / name for name in _KNOWLEDGE_ROOT_NAMES)
+            formal_source_roots.add(resolved_directory / _FORMAL_SOURCES_REL)
+        subdirectories[:] = [name for name in subdirectories if not name.startswith(".")]
+    subdirectories[:] = [
+        name
+        for name in subdirectories
+        if (resolved_directory / name) not in formal_source_roots
+        and (relative / name).as_posix() != _FORMAL_SOURCES_REL
+    ]
+
+
 def _directory_json_files(root: Path) -> Iterator[Path]:
     resolved_root = root.resolve()
+    if _is_opaque_formal_source_path(resolved_root):
+        return
     knowledge_roots = {
         directory / name
         for directory in resolved_root.parents
         if is_converted_memory(directory)
         for name in _KNOWLEDGE_ROOT_NAMES
     }
+    formal_source_roots = {
+        directory / _FORMAL_SOURCES_REL
+        for directory in (resolved_root, *resolved_root.parents)
+        if is_converted_memory(directory)
+    }
     for directory, subdirectories, filenames in root.walk():
         relative = directory.relative_to(root)
-        resolved_directory = resolved_root / relative
-        if resolved_directory not in knowledge_roots and knowledge_roots.isdisjoint(
-            resolved_directory.parents
-        ):
-            if is_converted_memory(resolved_directory):
-                knowledge_roots.update(resolved_directory / name for name in _KNOWLEDGE_ROOT_NAMES)
-            subdirectories[:] = [name for name in subdirectories if not name.startswith(".")]
+        _prune_subdirectories(
+            subdirectories,
+            relative,
+            resolved_root / relative,
+            knowledge_roots,
+            formal_source_roots,
+        )
         for name in filenames:
             path = directory / name
-            if path.match("*.json") and not is_excluded_from_knowledge(
-                (relative / name).as_posix()
+            rel_posix = (relative / name).as_posix()
+            if (
+                path.match("*.json")
+                and not is_formal_source_path(rel_posix)
+                and not is_excluded_from_knowledge(rel_posix)
             ):
                 yield path
 
@@ -67,7 +113,8 @@ def iter_json_files(paths: list[Path]) -> Iterator[Path]:
 
     for path in paths:
         if not path.is_dir():
-            yield path
+            if not _is_opaque_formal_source_path(path.resolve()):
+                yield path
             continue
         yield from sorted(_directory_json_files(path))
 

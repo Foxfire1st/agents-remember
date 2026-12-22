@@ -18,6 +18,7 @@ from pydantic import (
 from agents_remember.models.curation_pipeline.contracts import RepairDirective
 from agents_remember.models.knowledge.base import REFERENCE_MAX_LENGTH
 from agents_remember.models.knowledge_files.assumptions import ProducerAssumptionAccount
+from agents_remember.models.knowledge_files.formal import FormalReplayAttestation
 from agents_remember.models.knowledge_files.writer_stamp import WriterStamp
 from agents_remember.models.lifecycles.evidence_dependencies import (
     EvidenceDependencies,
@@ -174,6 +175,8 @@ class ReviewRound(_RouteReviewDoc):
     producerChecksConfirmed: bool | None = None
     # Typed Reviewer assumption account persisted on code review rounds only.
     assumptions: ProducerAssumptionAccount | None = None
+    # Read-only Reviewer formal replay attestation persisted on memory review rounds only.
+    formalReplay: FormalReplayAttestation | None = None
 
     @field_validator("recordedBy", "handedOverBy")
     @classmethod
@@ -183,9 +186,11 @@ class ReviewRound(_RouteReviewDoc):
         return WriterStamp.model_validate(value).to_document()
 
     @model_validator(mode="after")
-    def _require_code_only_assumptions(self) -> Self:
+    def _require_lane_specific_attestations(self) -> Self:
         if self.kind == "memory" and self.assumptions is not None:
             raise ValueError("assumptions is code-only on ReviewRound")
+        if self.kind == "code" and self.formalReplay is not None:
+            raise ValueError("formalReplay is memory-only on ReviewRound")
         return self
 
     @model_serializer(mode="wrap")
@@ -199,6 +204,7 @@ class ReviewRound(_RouteReviewDoc):
             "verdict",
             "producerChecksConfirmed",
             "assumptions",
+            "formalReplay",
         ):
             if dumped.get(name) is None:
                 dumped.pop(name, None)

@@ -25,6 +25,9 @@ from agents_remember.memory_quality.knowledge_validator import (
     rules_decisions as _rules_decisions,  # noqa: F401  # registers MIK-R13's decision content rules
 )
 from agents_remember.memory_quality.knowledge_validator import (
+    rules_formal as _rules_formal,  # noqa: F401  # registers formal proof-package and claim rules
+)
+from agents_remember.memory_quality.knowledge_validator import (
     rules_history as _rules_history,  # noqa: F401  # registers MIK-R09's open history row rule
 )
 from agents_remember.memory_quality.knowledge_validator import (
