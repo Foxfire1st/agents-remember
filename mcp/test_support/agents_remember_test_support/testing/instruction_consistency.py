@@ -115,6 +115,12 @@ UNDOCUMENTED_COMMANDS = frozenset(
         "memory-backfill",
         "upgrade-user-settings",
         "removed-stores",
+        # Operator-only formal verification toolchain commands documented in
+        # docs/reference/runtime-layout.md; only `verification check` belongs in commands.md.
+        "verification",
+        "verification readiness",
+        "verification manifest",
+        "verification bootstrap",
     }
 )
 

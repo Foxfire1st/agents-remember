@@ -42,6 +42,7 @@ from agents_remember.kernel.agentic_settings import (
 from agents_remember.kernel.memory_init import provision_memory_pre_push_hook
 from agents_remember.kernel.primitives.gate_vocab import STORED_GATE_WAY_OUT
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.memory_quality.verification import check_readiness
 
 IGNORED_COPY_NAMES = {"__pycache__"}
 IGNORED_COPY_SUFFIXES = {".pyc", ".pyo"}
@@ -668,6 +669,12 @@ def _install_runtime(scope: RuntimeInstallScope) -> InstallSummary:
     return summary
 
 
+def _verification_readiness_summary() -> dict[str, Any]:
+    """Read-only formal verification readiness hook for ``runtime_install`` (never downloads)."""
+
+    return check_readiness().to_compact_summary()
+
+
 def install_runtime_from_config(
     config: McpRuntimeConfig,
     request: RuntimeInstallRequest,
@@ -727,6 +734,7 @@ def install_runtime_from_config(
             "replacedLinks": summary.replaced_links,
             "removedPaths": summary.removed_paths,
         },
+        "verificationReady": _verification_readiness_summary(),
     }
     if memory_hooks:
         payload["memoryPrePushHooks"] = memory_hooks

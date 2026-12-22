@@ -71,6 +71,14 @@ the exact value necessary; a change to one of them moves every carrier in one ch
   in `dashboard/package-lock.json`. The dashboard lock is the one source: the script's `--check`
   and the fast hook report a stale copy, and a test fails when the module, the generated file,
   the Dagger image tag or the explainer's answer drifts from the lock.
+- **The formal verification toolchain manifest.**
+  `mcp/src/agents_remember/package_data/verification/toolchain_manifest.json` (loaded via
+  `importlib.resources`) pins exact Bend2 (`v2.0.41`) and Lean (`v4.34.0`) `linux-x64` release
+  archive URLs and SHA-256 digests, plus `bend`, `base.bend`, `bendtt.lean`, `effs` tree, and
+  deterministic smoke `.bendtt` digests. It intentionally carries no hardcoded compiled kernel
+  binary SHA-256; explicit `agents-remember verification bootstrap` compiles `bendtt.lean`
+  locally, verifies smoke pass and false-control rejection, and records the local kernel digest in
+  `install-receipt.json` under `~/.cache/agents-remember/verification/`.
 
 ## Refreshing the locks
 

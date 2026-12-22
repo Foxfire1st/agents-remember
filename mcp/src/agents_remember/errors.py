@@ -802,3 +802,14 @@ class ContractSidecarError(AgentsRememberError, OSError):
     at retirement, landing, and sync boundaries catch it uniformly without conflating symlinks,
     ``ENOTDIR`` parents, malformed canonical files, or I/O failures with genuine ``ENOENT`` absence.
     """
+
+
+class VerificationError(AgentsRememberError):
+    """Formal verification manifest, readiness, bootstrap, or execution failed closed."""
+
+    def __init__(self, code: str, detail: str, *, remedy: str | None = None) -> None:
+        self.code = code
+        self.detail = detail
+        self.remedy = remedy
+        message = f"{code}: {detail}" if remedy is None else f"{code}: {detail} ({remedy})"
+        super().__init__(message)
