@@ -5,7 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from agents_remember.application.knowledge_gate.direct import direct_source, direct_verdict
-from agents_remember.application.knowledge_gate.gate import evaluate_leaf_gate
+from agents_remember.application.knowledge_gate.gate import (
+    evaluate_leaf_gate,
+    evaluate_pre_review_leaf_gate,
+)
 from agents_remember.application.knowledge_gate.landing import landing_refusal, landing_verdict
 from agents_remember.application.knowledge_gate.sync_stale import evaluate_sync_stale_entries
 from agents_remember.worktrees.services import (
@@ -38,6 +41,20 @@ class KnowledgeGate:
             contract,
             candidate,
             parent_memory_tip=parent_memory_tip,
+            persist_worklist=persist_worklist,
+        )
+        return None if result is None else result.refusal()
+
+    def pre_review_leaf_refusal(
+        self,
+        contract: WorktreeContract,
+        candidate: CandidateTrees,
+        *,
+        persist_worklist: bool = True,
+    ) -> str | None:
+        result = evaluate_pre_review_leaf_gate(
+            contract,
+            candidate,
             persist_worklist=persist_worklist,
         )
         return None if result is None else result.refusal()

@@ -324,6 +324,8 @@ def _verdict(
         cache_directory=default_base_cache_directory(contract.coordination_root),
         coordination_root=contract.coordination_root,
         repo_name=contract.repo_name,
+        task_root=contract.task_root,
+        require_reviewer_replay=True,
     )
     result = judge(document, None, trees, owner)
     return DirectGateVerdict(True, owner, result.refusal())

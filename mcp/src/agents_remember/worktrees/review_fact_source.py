@@ -152,15 +152,18 @@ def _review_fact(
         task_root=task_root,
     )
     stamps = _Stamps(document_stamp_owner(leaf_json.parent, document), now())
-    return ReviewFact.model_validate(
-        {
-            "round": round_.round,
-            "verdictRef": verdict_ref,
-            "tree": round_.memoryTree,
-            "reviewer": _reviewer(round_, stamps).to_document(),
-            "handedOverBy": _handed_over_by(round_, stamps.owner).to_document(),
-        }
-    )
+    payload: dict[str, object] = {
+        "round": round_.round,
+        "verdictRef": verdict_ref,
+        "tree": round_.memoryTree,
+        "reviewer": _reviewer(round_, stamps).to_document(),
+        "handedOverBy": _handed_over_by(round_, stamps.owner).to_document(),
+    }
+    if round_.formalReplay is not None:
+        payload["formalReplay"] = round_.formalReplay.model_dump(
+            mode="json", by_alias=True, exclude_none=True
+        )
+    return ReviewFact.model_validate(payload)
 
 
 def _reviewer(round_: ReviewRound, stamps: _Stamps) -> WriterStamp:

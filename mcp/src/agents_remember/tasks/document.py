@@ -44,6 +44,7 @@ from agents_remember.models.knowledge_files.planned import (
     DECLARED_SUBJECT_PATTERN,
     REQUIREMENT_REF_PATTERN,
 )
+from agents_remember.models.knowledge_files.shapes import FamilyId, InvariantId, require_unique
 from agents_remember.models.role_identity import canonical_role
 from agents_remember.models.task_document import DocStatus, MasterExecutionNature, StepStatus
 from agents_remember.models.task_document_ref import TaskDocumentRef
@@ -1048,6 +1049,8 @@ class TaskDocument(_Doc):
     # MIK-R11: the invariant and family effects the leaf expects, declared before implementation.
     # Absent means no declaration: every worklist item is ``unplanned``.
     expectedKnowledgeEffects: list[ExpectedKnowledgeEffect] | None = None
+    # Guarantees independently requiring formal proof coverage regardless of FCL-* existence.
+    proofRequiredTargets: tuple[InvariantId | FamilyId, ...] = ()
     # The families and rules a consolidation pass reads again; a non-empty list makes the document
     # a consolidation task (:mod:`.consolidation_list`). Absent: an ordinary task.
     consolidationList: ConsolidationList | None = None
@@ -1118,7 +1121,10 @@ class TaskDocument(_Doc):
     def _preserve_unreadable_review(
         self, handler: SerializerFunctionWrapHandler, info: SerializationInfo
     ) -> dict[str, Any]:
-        return preserve_unreadable_review(handler(self), self._unreadable_review, info)
+        serialized = preserve_unreadable_review(handler(self), self._unreadable_review, info)
+        if not self.proofRequiredTargets:
+            serialized.pop("proofRequiredTargets", None)
+        return serialized
 
     @model_validator(mode="after")
     def _check_kind_fields(self) -> Self:
@@ -1136,6 +1142,7 @@ class TaskDocument(_Doc):
             [one for one in self.requirements if isinstance(one, ApprovedRequirementPacketRef)],
         )
         check_consolidation_list(self.kind, self.consolidationList)
+        require_unique(self.proofRequiredTargets, what="proofRequiredTargets")
         return self
 
     def _check_master_fields(self) -> None:

@@ -96,4 +96,6 @@ def knowledge_briefs(
         briefs["knowledgeWorklist"] = worklist_summary(*worklist)
     if gate is not None:
         briefs["knowledgeGate"] = gate.brief()
+        if gate.formal_summary is not None:
+            briefs["formalGate"] = dict(gate.formal_summary)
     return briefs

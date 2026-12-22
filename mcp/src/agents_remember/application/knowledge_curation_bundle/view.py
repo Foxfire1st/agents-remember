@@ -260,6 +260,11 @@ def build_for_request(request: BundleRequest) -> tuple[BuiltBundle, dict[str, An
                 max_hunk_bytes=request.max_hunk_bytes,
                 max_bundle_bytes=request.max_bundle_bytes,
                 obligations_context=obligation_ctx,
+                memory_worktree=(
+                    sides.contract.memory_worktree
+                    if sides.contract is not None
+                    else request.memory_worktree
+                ),
             )
         )
     finally:
@@ -417,6 +422,14 @@ def _answer(
         "markdownReport": markdown_report.as_posix(),
         "readOn": _READ_ON,
     }
+    if isinstance(formal := document.get("formalImpact"), Mapping):
+        payload["formalImpactSummary"] = {
+            "state": formal.get("state"),
+            "totalClaims": formal.get("totalClaims", 0),
+            "affectedClaimCount": formal.get("affectedClaimCount", 0),
+            "affectedPackageCount": formal.get("affectedPackageCount", 0),
+            "statusCounts": formal.get("statusCounts", {}),
+        }
     return {
         "ok": True,
         "operation": "knowledge_read",

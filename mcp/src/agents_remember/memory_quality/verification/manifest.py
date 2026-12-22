@@ -79,6 +79,18 @@ def load_toolchain_manifest() -> ToolchainManifest:
         ) from error
 
 
+def toolchain_manifest_digest(manifest: ToolchainManifest | None = None) -> str:
+    """Return canonical ``sha256:<hex>`` digest of the packaged verification toolchain manifest."""
+
+    active = load_toolchain_manifest() if manifest is None else manifest
+    payload = json.dumps(
+        active.model_dump(mode="json", by_alias=True),
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return f"sha256:{hashlib.sha256(payload).hexdigest()}"
+
+
 def file_sha256(path: Path) -> str:
     """Return ``sha256:<hex>`` of a regular file via streaming reads."""
 
@@ -367,5 +379,6 @@ __all__ = [
     "file_sha256",
     "load_toolchain_manifest",
     "resolve_verification_cache_root",
+    "toolchain_manifest_digest",
     "verify_installed_toolchain",
 ]

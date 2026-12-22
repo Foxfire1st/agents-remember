@@ -113,6 +113,7 @@ __all__ = [
     "GateResult",
     "GateTrees",
     "evaluate_leaf_gate",
+    "evaluate_pre_review_leaf_gate",
     "item_verdicts",
     "judge",
     "recompute_for_gate",
@@ -177,6 +178,8 @@ class GateTrees:
     file closed there is frozen for the validator though no base holds it."""
     coordination_root: Path | None = None
     repo_name: str | None = None
+    task_root: Path | None = None
+    require_reviewer_replay: bool = True
 
 
 @dataclass(frozen=True)
@@ -198,6 +201,7 @@ class GateResult:
     worklist_path: str | None
     findings: tuple[GateFinding, ...]
     reports: tuple[GateFinding, ...] = ()
+    formal_summary: Mapping[str, Any] | None = None
 
     @property
     def ok(self) -> bool:
@@ -210,7 +214,8 @@ class GateResult:
         if self.worklist.get("state") != "complete":
             return False
         return not any(
-            finding.code in (RUN_INCOMPLETE, f"{VALIDATOR}-unreadable") for finding in self.findings
+            finding.code in (RUN_INCOMPLETE, f"{VALIDATOR}-unreadable", "formal-impact-incomplete")
+            for finding in self.findings
         )
 
     def count(self, code: str) -> int:
@@ -219,7 +224,7 @@ class GateResult:
     def brief(self) -> dict[str, Any]:
         """The compact wire summary a route carries (the tool response's ``knowledgeGate``)."""
 
-        return {
+        summary: dict[str, Any] = {
             "state": "pass" if self.ok else "refused",
             "owner": self.owner,
             "worklistState": self.worklist.get("state"),
@@ -233,6 +238,9 @@ class GateResult:
             ),
             "reportOnlyCount": len(self.reports),
         }
+        if self.formal_summary is not None:
+            summary["formalGate"] = dict(self.formal_summary)
+        return summary
 
     def refusal(self) -> str | None:
         """Every finding as one refusal text, or ``None`` when the gate passes."""
@@ -275,6 +283,53 @@ def recompute_for_gate(
         )
 
 
+@dataclass(frozen=True)
+class _LeafEvalOptions:
+    persist_worklist: bool = True
+    shared_parses: CallParsePool | None = None
+    require_reviewer_replay: bool = True
+
+
+def _run_leaf_gate(
+    contract: WorktreeContract,
+    candidate: CandidateTrees,
+    parent_memory_tip: str | None,
+    options: _LeafEvalOptions,
+) -> GateResult | None:
+    if not _applies(contract, candidate):
+        return None  # the worklist's own cheap probe: nothing converted, nothing more is read
+    unreadable: list[GateFinding] = []
+    if parent_memory_tip is None:
+        parent_memory_tip, unreadable = _resolved_tip(contract)
+    head = _leaf_memory_head(contract)
+    lines = _MemoryLines(parent_memory_tip, head, tuple(unreadable))
+    key = (
+        None
+        if unreadable
+        else memo.memo_key(
+            contract,
+            candidate,
+            parent_memory_tip,
+            head,
+            require_reviewer_replay=options.require_reviewer_replay,
+        )
+    )
+    kept = None if key is None else memo.remembered(key)
+    if kept is not None:
+        if options.persist_worklist:
+            _persist(
+                contract, kept.worklist
+            )  # the latest worklist beside the contract stays this one
+        return kept
+    # Every requirement file the evaluation reads for approval state is recorded with the verdict.
+    with recorded_reads() as reads:
+        result = _evaluate(contract, candidate, lines, options=options)
+    replay_reads(reads)
+    if key is not None and result is not None:
+        memo.remember(key, result, reads)
+    return result
+
+
 def evaluate_leaf_gate(
     contract: WorktreeContract,
     candidate: CandidateTrees,
@@ -283,44 +338,39 @@ def evaluate_leaf_gate(
     persist_worklist: bool = True,
     shared_parses: CallParsePool | None = None,
 ) -> GateResult | None:
-    """The gate over a leaf's exact closeout candidate; ``None`` when neither side is converted.
+    """The gate over a leaf's exact closeout candidate; ``None`` when neither side is converted."""
 
-    ``parent_memory_tip`` is the parent line's memory tip, the validator's comparison base; when it
-    is not given it is read from the contract, and only once the gate is known to apply, so an
-    unconverted leaf reads nothing more than before. With ``persist_worklist=False`` the
-    recomputed worklist is never written beside the contract: a judging route that must leave
-    every file untouched on refusal (MIK-R52 F02) passes False; the verdict is identical either
-    way.
-    """
-
-    if not _applies(contract, candidate):
-        return None  # the worklist's own cheap probe: nothing converted, nothing more is read
-    unreadable: list[GateFinding] = []
-    if parent_memory_tip is None:
-        parent_memory_tip, unreadable = _resolved_tip(contract)
-    head = _leaf_memory_head(contract)
-    lines = _MemoryLines(parent_memory_tip, head, tuple(unreadable))
-    key = None if unreadable else memo.memo_key(contract, candidate, parent_memory_tip, head)
-    kept = None if key is None else memo.remembered(key)
-    if kept is not None:
-        if persist_worklist:
-            _persist(
-                contract, kept.worklist
-            )  # the latest worklist beside the contract stays this one
-        return kept
-    # Every requirement file the evaluation reads for approval state is recorded with the verdict.
-    with recorded_reads() as reads:
-        result = _evaluate(
-            contract,
-            candidate,
-            lines,
+    return _run_leaf_gate(
+        contract,
+        candidate,
+        parent_memory_tip,
+        _LeafEvalOptions(
             persist_worklist=persist_worklist,
             shared_parses=shared_parses,
-        )
-    replay_reads(reads)
-    if key is not None and result is not None:
-        memo.remember(key, result, reads)
-    return result
+            require_reviewer_replay=True,
+        ),
+    )
+
+
+def evaluate_pre_review_leaf_gate(
+    contract: WorktreeContract,
+    candidate: CandidateTrees,
+    *,
+    persist_worklist: bool = True,
+    shared_parses: CallParsePool | None = None,
+) -> GateResult | None:
+    """Pre-review Curator gate: enforces formal bindings and reports missing Reviewer replay."""
+
+    return _run_leaf_gate(
+        contract,
+        candidate,
+        None,
+        _LeafEvalOptions(
+            persist_worklist=persist_worklist,
+            shared_parses=shared_parses,
+            require_reviewer_replay=False,
+        ),
+    )
 
 
 def _leaf_memory_head(contract: WorktreeContract) -> str | None:
@@ -375,8 +425,7 @@ def _evaluate(
     candidate: CandidateTrees,
     lines: _MemoryLines,
     *,
-    persist_worklist: bool = True,
-    shared_parses: CallParsePool | None = None,
+    options: _LeafEvalOptions,
 ) -> GateResult | None:
     memory_repository = contract.memory_repo_path or contract.memory_worktree
     worklist_candidate = (
@@ -387,7 +436,7 @@ def _evaluate(
     document = recompute_for_gate(contract, worklist_candidate)
     if document is None or memory_repository is None:
         return None
-    path = _persist(contract, document) if persist_worklist else None
+    path = _persist(contract, document) if options.persist_worklist else None
     trees = GateTrees(
         code_repository=contract.code_repo_path,
         code_tree=candidate.code,
@@ -400,8 +449,16 @@ def _evaluate(
         frozen=closed_out_memory(contract),
         coordination_root=contract.coordination_root,
         repo_name=contract.repo_name,
+        task_root=contract.task_root,
+        require_reviewer_replay=options.require_reviewer_replay,
     )
-    result = judge(document, path, trees, contract.leaf_id or None, shared_parses=shared_parses)
+    result = judge(
+        document,
+        path,
+        trees,
+        contract.leaf_id or None,
+        shared_parses=options.shared_parses,
+    )
     return (
         replace(result, findings=(*lines.unreadable, *result.findings))
         if lines.unreadable
@@ -459,6 +516,7 @@ def judge(
     findings: list[GateFinding] = []
     advisory: list[GateFinding] = []
     context: GateContext | GateFinding | None = None
+    formal_summary: Mapping[str, Any] | None = None
     if document.get("state") != "complete":
         findings += [
             GateFinding(
@@ -486,22 +544,33 @@ def judge(
             ),
         ]
         if isinstance(context, GateContext):
-            # Deferred: ``deferrals`` imports this module's types, so a module-scope import cycles.
+            # Deferred: ``deferrals`` and ``formal`` import this module's types.
             from agents_remember.application.knowledge_gate.deferrals import (  # noqa: PLC0415
                 deferral_gate_findings,
+            )
+            from agents_remember.application.knowledge_gate.formal import (  # noqa: PLC0415
+                formal_leaf_gate_findings,
             )
 
             deferral_refusing, deferral_reports = deferral_gate_findings(
                 trees, owner, context=context
             )
-            refusing = [*refusing, *deferral_refusing]
-            reports = [*reports, *deferral_reports]
+            formal_refusing, formal_reports, formal_summary = formal_leaf_gate_findings(
+                trees,
+                owner,
+                context=context,
+                worklist=document,
+                shared_parses=shared_parses,
+            )
+            refusing = [*refusing, *deferral_refusing, *formal_refusing]
+            reports = [*reports, *deferral_reports, *formal_reports]
     return GateResult(
         owner=owner,
         worklist=document,
         worklist_path=path,
         findings=tuple([*findings, *refusing]),
         reports=tuple([*advisory, *reports]),
+        formal_summary=formal_summary,
     )
 
 

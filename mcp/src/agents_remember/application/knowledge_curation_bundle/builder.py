@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import json
 import subprocess
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
@@ -31,9 +31,19 @@ from agents_remember.application.knowledge_worklist.code import CodeTrees, Hunk
 from agents_remember.application.knowledge_worklist.compute import WorklistRun
 from agents_remember.application.knowledge_worklist.knowledge import KnowledgeSide
 from agents_remember.application.knowledge_worklist.linkage import LinkedHunk
+from agents_remember.application.verification_impact import (
+    FormalImpactOptions,
+    TreeFormalGraphView,
+    analyze_formal_impact,
+)
 from agents_remember.kernel.canonical_json import (
     canonical_json_bytes,
     prefixed_sha256_digest,
+)
+from agents_remember.kernel.git_command import (
+    GIT_METADATA_TIMEOUT_SECONDS,
+    GitRunnerOptions,
+    run_git_bytes,
 )
 from agents_remember.models.knowledge_files.records import (
     FamilyRecord,
@@ -90,6 +100,7 @@ class BundleInputs:
     max_hunk_bytes: int = DEFAULT_MAX_HUNK_BYTES
     max_bundle_bytes: int = DEFAULT_MAX_BUNDLE_BYTES
     obligations_context: ObligationContext | None = None
+    memory_worktree: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -232,7 +243,7 @@ def _payload(inputs: BundleInputs, worklist: Mapping[str, Any]) -> dict[str, Any
         subprocess.SubprocessError,
     ) as error:
         obligations = degraded_obligations(str(error))
-    return {
+    payload: dict[str, Any] = {
         "schema": BUNDLE_SCHEMA,
         "state": "complete",
         "incomplete": [],
@@ -246,6 +257,84 @@ def _payload(inputs: BundleInputs, worklist: Mapping[str, Any]) -> dict[str, Any
         "unexplainedHunks": unexplained,
         "obligations": obligations,
     }
+    formal_impact = _formal_impact(inputs, worklist)
+    if formal_impact is not None:
+        payload["formalImpact"] = formal_impact
+    return payload
+
+
+def _git_source_reader(
+    repository: Path | None, treeish: str | None
+) -> Callable[[str], bytes | None] | None:
+    if repository is None or not treeish:
+        return None
+
+    def _read(path: str) -> bytes | None:
+        try:
+            result = run_git_bytes(
+                repository,
+                ["cat-file", "blob", f"{treeish}:{path}"],
+                GitRunnerOptions(timeout=GIT_METADATA_TIMEOUT_SECONDS),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return result.stdout if result.returncode == 0 else None
+
+    return _read
+
+
+def _cand_source_reader(inputs: BundleInputs) -> Callable[[str], bytes | None] | None:
+    if inputs.memory_worktree is not None and inputs.memory_worktree.is_dir():
+        root = inputs.memory_worktree
+
+        def _read_disk(path: str) -> bytes | None:
+            target = root / path
+            try:
+                return target.read_bytes() if target.is_file() else None
+            except OSError:
+                return None
+
+        return _read_disk
+    meta = inputs.git_meta
+    raw_repo = meta.get("memoryRepository")
+    raw_tree = meta.get("memoryCandidateTree")
+    return _git_source_reader(
+        Path(str(raw_repo)) if raw_repo else None,
+        str(raw_tree) if raw_tree else None,
+    )
+
+
+def _formal_impact(inputs: BundleInputs, worklist: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Zero-SQLite formal dependency impact over ``inputs.base`` and ``inputs.candidate``."""
+
+    meta = inputs.git_meta
+    raw_repo = meta.get("memoryRepository")
+    mem_repo = Path(str(raw_repo)) if raw_repo else None
+    raw_base = meta.get("memoryBaseCommit")
+    base_reader = _git_source_reader(mem_repo, str(raw_base) if raw_base else None)
+    cand_reader = _cand_source_reader(inputs)
+    base_view = TreeFormalGraphView.from_knowledge_side(inputs.base, read_source_bytes=base_reader)
+    cand_view = TreeFormalGraphView.from_knowledge_side(
+        inputs.candidate, read_source_bytes=cand_reader
+    )
+    if not (base_view.all_claims() or cand_view.all_claims()):
+        return None
+    changed_paths = {
+        str(change["path"])
+        for change in worklist.get("changes") or ()
+        if isinstance(change, Mapping) and isinstance(change.get("path"), str)
+    }
+    try:
+        code_blobs = inputs.code.candidate()
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        code_blobs = None
+    report = analyze_formal_impact(
+        base=base_view,
+        candidate=cand_view,
+        changed_code_paths=changed_paths,
+        options=FormalImpactOptions(candidate_code_blobs=code_blobs),
+    )
+    return report.to_bundle_summary() if report.has_formal_surface else None
 
 
 def _obligation_context(inputs: BundleInputs) -> ObligationContext:

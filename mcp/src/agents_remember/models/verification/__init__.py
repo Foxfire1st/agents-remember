@@ -2,6 +2,21 @@
 
 from __future__ import annotations
 
+from agents_remember.models.verification.graph import (
+    FORMAL_IMPACT_TRIGGERS,
+    FormalAssumptionNode,
+    FormalClaimImpact,
+    FormalClaimNode,
+    FormalClaimStatus,
+    FormalGraphProblem,
+    FormalGraphView,
+    FormalGuaranteeNode,
+    FormalImpactReport,
+    FormalImpactTrigger,
+    FormalIncompleteDiagnostic,
+    FormalPackageNode,
+    FormalTriggerHit,
+)
 from agents_remember.models.verification.manifest import (
     DEFAULT_VERIFICATION_TIMEOUT_SECONDS,
     SUPPORTED_VERIFICATION_PLATFORM,
@@ -28,6 +43,7 @@ from agents_remember.models.verification.results import (
 
 __all__ = [
     "DEFAULT_VERIFICATION_TIMEOUT_SECONDS",
+    "FORMAL_IMPACT_TRIGGERS",
     "SUPPORTED_VERIFICATION_PLATFORM",
     "VERIFICATION_CACHE_ENV",
     "VERIFICATION_MANIFEST_SCHEMA",
@@ -36,6 +52,18 @@ __all__ = [
     "BootstrapReport",
     "BootstrapStatus",
     "CheckStatus",
+    "FormalAssumptionNode",
+    "FormalClaimImpact",
+    "FormalClaimNode",
+    "FormalClaimStatus",
+    "FormalGraphProblem",
+    "FormalGraphView",
+    "FormalGuaranteeNode",
+    "FormalImpactReport",
+    "FormalImpactTrigger",
+    "FormalIncompleteDiagnostic",
+    "FormalPackageNode",
+    "FormalTriggerHit",
     "InstallReceipt",
     "LeanToolchainPin",
     "NegativeControlOutcome",

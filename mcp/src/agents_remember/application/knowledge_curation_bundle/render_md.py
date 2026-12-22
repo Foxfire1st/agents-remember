@@ -79,7 +79,11 @@ def render_curation_bundle_markdown(
 
     prefix_head = ["# Knowledge curation bundle", "", *_header(bundle), *_summary(bundle)[:-1]]
     prefix = [*prefix_head, ""]
-    suffix = [*render_obligations_markdown(bundle), *_catalog_appendix(bundle)]
+    suffix = [
+        *render_obligations_markdown(bundle),
+        *_formal_impact_section(bundle),
+        *_catalog_appendix(bundle),
+    ]
     unexplained = _records(bundle.get("unexplainedHunks"))
     linked = _records(bundle.get("linkedItems"))
     invariant_catalog = _mapping(bundle.get("invariantCatalog"))
@@ -699,6 +703,31 @@ def _file_block(one: Mapping[str, Any]) -> list[str]:
         ]
     )
     return lines
+
+
+def _formal_impact_section(bundle: Mapping[str, Any]) -> list[str]:
+    formal = bundle.get("formalImpact")
+    if not isinstance(formal, Mapping):
+        return []
+    lines = [
+        "## Formal impact",
+        "",
+        f"- state: **{formal.get('state')}**; total claims: {formal.get('totalClaims', 0)}; "
+        f"affected: {formal.get('affectedClaimCount', 0)} claim(s) across "
+        f"{formal.get('affectedPackageCount', 0)} package(s)",
+    ]
+    for claim in _records(formal.get("claims")):
+        triggers = ", ".join(str(hit.get("trigger")) for hit in _records(claim.get("triggers")))
+        suffix = f" ({triggers})" if triggers else ""
+        exc = " [exception]" if claim.get("hasException") else ""
+        lines.append(
+            f"- `{claim.get('claimId')}` [{claim.get('status')}]{exc} "
+            f"`{claim.get('packageId')}` -> `{claim.get('targetId')}` "
+            f"(`{claim.get('declarationName')}`){suffix}"
+        )
+    for diag in _records(formal.get("incomplete")):
+        lines.append(f"- incomplete `{diag.get('input')}`: {diag.get('detail')}")
+    return [*lines, ""]
 
 
 def _catalog_appendix(bundle: Mapping[str, Any]) -> list[str]:

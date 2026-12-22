@@ -25,6 +25,7 @@ from agents_remember.application.knowledge_query_formatting import (
 )
 from agents_remember.application.knowledge_reader.paths import states_at
 from agents_remember.application.knowledge_reader.selection import ReaderSelection
+from agents_remember.application.verification_impact.reader_status import formal_claim_read_status
 from agents_remember.memory.knowledge_index import Entry, KnowledgeIndex, Record, RecordStanding
 
 MAX_BATCH_RECORD_IDS: Final = 25
@@ -85,7 +86,7 @@ def records_view(
 
     ordered_items = [
         _format_record(
-            index,
+            selection,
             found_records[rid],
             standings.get(rid),
             currentness,
@@ -140,11 +141,12 @@ def _clean_ids(record_ids: Sequence[str]) -> tuple[str, ...]:
 
 
 def _format_record(
-    index: KnowledgeIndex,
+    selection: ReaderSelection,
     record: Record,
     standing: RecordStanding | None,
     currentness: Currentness | None,
 ) -> dict[str, Any]:
+    index = selection.index
     if record.kind == "invariant":
         return _format_invariant(index, record, standing, currentness)
     row: dict[str, Any] = {
@@ -156,6 +158,12 @@ def _format_record(
     if isinstance(title, str) and title.strip():
         row["title"] = " ".join(title.split())
     row.update(_kind_fields(index, record))
+    if record.kind == "formal_claim":
+        live = formal_claim_read_status(selection, record.id)
+        if live is not None:
+            row["formalStatus"] = live["status"]
+            if live.get("triggers"):
+                row["formalTriggers"] = live["triggers"]
     return row
 
 

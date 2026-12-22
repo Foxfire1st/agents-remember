@@ -326,6 +326,11 @@ def _declared_scope_lines(doc: TaskDocument) -> list[str]:
         lines.append("**Knowledge maintenance scope:** `true`")
     if doc.intentReview is not None:  # MIK-R189 rule 8: the answer asked for before any start
         lines.append(_intent_review_line(doc.intentReview))
+    if doc.proofRequiredTargets:
+        lines.append(
+            "**Proof-required targets:** "
+            + ", ".join(f"`{target}`" for target in doc.proofRequiredTargets)
+        )
     return lines
 
 

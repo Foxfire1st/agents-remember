@@ -37,6 +37,7 @@ from agents_remember.application.knowledge_reader.marks import (
 from agents_remember.application.knowledge_reader.marks_compact import compact_dependent_rows
 from agents_remember.application.knowledge_reader.paths import states_at
 from agents_remember.application.knowledge_reader.selection import ReaderSelection
+from agents_remember.application.verification_impact.reader_status import formal_claims_for_scope
 from agents_remember.memory.knowledge_index import KnowledgeIndex, Record, RecordStanding
 
 DEFAULT_IMPACT_BUDGET_TOKENS: Final = 3150
@@ -100,6 +101,7 @@ class _PageContext:
     weaknesses: Sequence[dict[str, Any]]
     dependents: Sequence[dict[str, Any]]
     code_pairing: dict[str, Any]
+    formal_claims: Sequence[dict[str, Any]] = ()
 
 
 def impact_view(selection: ReaderSelection, query: ImpactQuery) -> dict[str, Any]:
@@ -169,6 +171,11 @@ def impact_view(selection: ReaderSelection, query: ImpactQuery) -> dict[str, Any
         weaknesses=_scope_weaknesses(selection, scope_set, query.folder),
         dependents=_scope_dependents(selection, scope_paths, set(inv_ids)),
         code_pairing=_code_pairing_block(selection, currentness_problem),
+        formal_claims=formal_claims_for_scope(
+            selection,
+            scope_paths=scope_paths,
+            target_ids={*inv_ids, *family_members},
+        ),
     )
     return _paginate_impact(page_ctx, budget_tokens=query.budget_tokens)
 
@@ -240,6 +247,9 @@ def _render_impact_page(
             body["weaknesses"] = list(ctx.weaknesses)
         if ctx.dependents:
             body["dependents"] = list(ctx.dependents)
+        if ctx.formal_claims:
+            body["formalClaims"] = list(ctx.formal_claims)
+            counts["formalClaims"] = len(ctx.formal_claims)
     if total_pages is not None and total_pages > 1:
         body["counts"]["totalPages"] = total_pages
         if not ctx.compact:

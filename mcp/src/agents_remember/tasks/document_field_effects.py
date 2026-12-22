@@ -188,6 +188,7 @@ TASK_DOCUMENT_FIELD_EFFECTS: dict[type[BaseModel], dict[str, FieldEffects]] = {
         "lifecycleId": LIFECYCLE,
         "knowledgeMaintenanceScope": LIFECYCLE,
         "expectedKnowledgeEffects": NORMATIVE,
+        "proofRequiredTargets": NORMATIVE,
         "consolidationList": LIFECYCLE,
         "intentReview": NORMATIVE,
         "objective": NORMATIVE,

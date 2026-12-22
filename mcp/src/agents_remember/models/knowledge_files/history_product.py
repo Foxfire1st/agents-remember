@@ -19,6 +19,7 @@ from pydantic import Field, StrictInt
 
 from agents_remember.kernel.canonical_json import prefixed_sha256_digest
 from agents_remember.models.knowledge_files.canonical import canonical_value
+from agents_remember.models.knowledge_files.formal import FormalReplayAttestation
 from agents_remember.models.knowledge_files.shapes import (
     ContentHash,
     FileModel,
@@ -128,3 +129,4 @@ class ReviewFact(FileModel):
     tree: GitBlobId | None = None
     reviewer: WriterStamp
     handed_over_by: WriterStamp = Field(alias="handedOverBy")
+    formal_replay: FormalReplayAttestation | None = Field(default=None, alias="formalReplay")
