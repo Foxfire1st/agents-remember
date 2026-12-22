@@ -214,7 +214,9 @@ def _verify_checked_code_lane(
         .resolve(TaskDocumentRef.model_validate(raw_ref))
         .document
     )
-    validate_canonical_code_pass_state(doc.reviewState, doc.routeReview)
+    validate_canonical_code_pass_state(
+        doc.reviewState, doc.routeReview, worker_assumptions=doc.workerAssumptions
+    )
     if doc.reviewState is None or doc.reviewState.candidateIdentity != str(rec_id):
         raise PipelineExecutionError(
             "Code review candidateIdentity drifted from checked intake evidence before Stage 0."

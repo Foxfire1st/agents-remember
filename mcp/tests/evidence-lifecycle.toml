@@ -352,6 +352,9 @@ consumers = [
   "mcp/tests/test_fixture_recorded_paths.py",
   "mcp/tests/test_fresh_repository_knowledge_path.py",
   "mcp/tests/test_fresh_user_harness.py",
+  "mcp/tests/test_fv3_r01_assumption_materialization.py",
+  "mcp/tests/test_fv3_r01_assumptions_and_handoff.py",
+  "mcp/tests/test_fv3_r01_task_doc_handoff.py",
   "mcp/tests/test_gate_certificate_authority.py",
   "mcp/tests/test_gate_certification_evidence.py",
   "mcp/tests/test_generated_copy_worklist.py",
@@ -1356,6 +1359,7 @@ consumers = [
   "mcp/tests/test_curation_pipeline_stage3_commit.py",
   "mcp/tests/test_curation_pipeline_stage3_mqc_coherence.py",
   "mcp/tests/test_curation_pipeline_writer_parity.py",
+  "mcp/tests/test_fv3_r01_assumption_materialization.py",
 ]
 
 [[artifact]]
@@ -3142,6 +3146,9 @@ consumers = [
   "mcp/tests/test_fixture_recorded_paths.py",
   "mcp/tests/test_fresh_repository_knowledge_path.py",
   "mcp/tests/test_fresh_user_harness.py",
+  "mcp/tests/test_fv3_r01_assumption_materialization.py",
+  "mcp/tests/test_fv3_r01_assumptions_and_handoff.py",
+  "mcp/tests/test_fv3_r01_task_doc_handoff.py",
   "mcp/tests/test_gate_certificate_authority.py",
   "mcp/tests/test_gate_certification_evidence.py",
   "mcp/tests/test_generated_copy_worklist.py",
@@ -4475,6 +4482,7 @@ consumers = [
   "mcp/tests/test_family_history_judgments.py",
   "mcp/tests/test_family_row_writer_gate_alignment.py",
   "mcp/tests/test_fresh_repository_knowledge_path.py",
+  "mcp/tests/test_fv3_r01_assumptions_and_handoff.py",
   "mcp/tests/test_generated_copy_worklist.py",
   "mcp/tests/test_handoff_check.py",
   "mcp/tests/test_knowledge_conversion_toolchain.py",
@@ -5786,6 +5794,7 @@ consumers = [
   "mcp/tests/test_deferred_held_seat_archive.py",
   "mcp/tests/test_family_history_judgments.py",
   "mcp/tests/test_family_row_writer_gate_alignment.py",
+  "mcp/tests/test_fv3_r01_assumptions_and_handoff.py",
   "mcp/tests/test_integration_branch_authority.py",
   "mcp/tests/test_knowledge_conversion_toolchain.py",
   "mcp/tests/test_knowledge_crossing.py",

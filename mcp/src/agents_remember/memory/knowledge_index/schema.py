@@ -24,7 +24,9 @@ from typing import Final
 # document or writes from it into the ix_* tables changes without a change to INDEX_DDL. It is not
 # derived from the serving build's source digest: a code change that leaves both constants
 # unchanged reuses every index, while a change here creates a new cache namespace and a rebuild.
-RECORD_MODEL_REVISION: Final = 1
+# v2: indexes live AssumptionRecord proposition, basis, attributions, and assessments in ix_fts
+# while strictly excluding retired ASM-* records.
+RECORD_MODEL_REVISION: Final = 2
 
 # v8: an ``ix_revision`` row carries what a consolidation pass did with the revision it read.
 # v5: ``ix_revision`` holds every revision a file of the tree names, with its writer and whether it

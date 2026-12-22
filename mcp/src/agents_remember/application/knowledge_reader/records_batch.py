@@ -176,6 +176,8 @@ def _kind_fields(index: KnowledgeIndex, record: Record) -> dict[str, Any]:
         return _dependent_fields(doc)
     if record.kind == "decision":
         return _decision_fields(doc)
+    if record.kind == "assumption":
+        return _assumption_fields(doc)
     return {
         key: doc[key]
         for key in ("statement", "applicability", "conditions", "exclusions")
@@ -214,6 +216,19 @@ def _decision_fields(doc: Mapping[str, Any]) -> dict[str, Any]:
         fields["consequences"] = list(doc["consequences"])
     if doc.get("alternatives"):
         fields["alternatives"] = list(doc["alternatives"])
+    return fields
+
+
+def _assumption_fields(doc: Mapping[str, Any]) -> dict[str, Any]:
+    fields: dict[str, Any] = {
+        "proposition": str(doc.get("proposition") or ""),
+        "basis": str(doc.get("basis") or ""),
+    }
+    if doc.get("status"):
+        fields["status"] = doc["status"]
+    for key in ("links", "attributions", "assessments"):
+        if doc.get(key):
+            fields[key] = list(doc[key])
     return fields
 
 

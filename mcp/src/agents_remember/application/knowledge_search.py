@@ -245,6 +245,17 @@ def _single_record_paths(record: Record, kind: str) -> tuple[str, ...]:
         doc = record.document.get("document")
         if isinstance(doc, str) and doc.strip():
             return (normalize_repo_path(doc),)
+    if kind == "assumption":
+        paths: set[str] = set()
+        for link in record.document.get("links") or ():
+            if not isinstance(link, Mapping):
+                continue
+            target = link.get("target")
+            if isinstance(target, str) and target.startswith("route:"):
+                paths.add(normalize_repo_path(target.removeprefix("route:")))
+            elif isinstance(target, Mapping) and isinstance(target.get("path"), str):
+                paths.add(normalize_repo_path(target["path"]))
+        return tuple(sorted(paths))
     return ()
 
 

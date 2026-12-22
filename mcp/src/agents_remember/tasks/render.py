@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
     from .master_order import MasterOrder
 
+from agents_remember.models.knowledge_files.assumptions import ProducerAssumptionAccount
 from agents_remember.models.task_intent import (
     AcceptanceObligationQuestion,
     ApprovedRequirementPacketRef,
@@ -74,6 +75,8 @@ def render_markdown(
         parts += _section("Acceptance", [doc.acceptance])
     parts += _section("Implementation Steps", _step_lines(doc.steps))
     parts += _section("Route Review", _route_review_lines(doc.routeReview))
+    if doc.workerAssumptions is not None:
+        parts += _section("Worker Assumptions", _worker_assumption_lines(doc.workerAssumptions))
     if doc.executionRegistrations:
         parts += _section(
             "Execution Registrations",
@@ -89,6 +92,16 @@ def render_markdown(
     for section in doc.sections:  # R4: freeform extra sections appended after the standard template
         parts += _section(section.heading, section.body.split("\n"))
     return "\n".join(parts) + "\n"
+
+
+def _worker_assumption_lines(account: ProducerAssumptionAccount) -> list[str]:
+    if not account.entries:
+        return ["_None declared._"]
+    lines: list[str] = []
+    for entry in account.entries:
+        targets = f" ({', '.join(entry.targets)})" if entry.targets else ""
+        lines.append(f"- `{entry.key}`{targets}: {entry.proposition} — _{entry.basis}_")
+    return lines
 
 
 def _execution_registration_lines(

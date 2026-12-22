@@ -39,6 +39,7 @@ from pydantic import (
 )
 
 from agents_remember.models.knowledge.effect import EffectLabel
+from agents_remember.models.knowledge_files.assumptions import ProducerAssumptionAccount
 from agents_remember.models.knowledge_files.planned import (
     DECLARED_SUBJECT_PATTERN,
     REQUIREMENT_REF_PATTERN,
@@ -1070,6 +1071,8 @@ class TaskDocument(_Doc):
     # begin/record review operations; generic task mutations cannot rewrite it.
     reviewState: ReviewState | None = None
     memoryReviewState: MemoryReviewState | None = None
+    # Typed Worker reliance assumptions handed off for deterministic ASM-* materialization.
+    workerAssumptions: ProducerAssumptionAccount | None = None
     openQuestions: list[str | AcceptanceObligationQuestion] = Field(default_factory=list)
     references: list[str] = Field(default_factory=list)
     # subTasks is the master series index (master-only). sections is the master's ordered
@@ -1143,10 +1146,11 @@ class TaskDocument(_Doc):
             or self.lifecycleId is not None
             or self.executionRegistrations
             or self.intentReview is not None
+            or self.workerAssumptions is not None
         ):
             raise ValueError(
                 "a master document has no steps, codeExamples, codeExamplesNote, lifecycleId, "
-                "executionRegistrations, or intentReview"
+                "executionRegistrations, intentReview, or workerAssumptions"
             )
 
     def _check_nonmaster_fields(self) -> None:

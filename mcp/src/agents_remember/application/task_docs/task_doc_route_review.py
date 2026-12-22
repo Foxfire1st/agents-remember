@@ -453,6 +453,7 @@ def _state_payload(payload: dict[str, Any], review: RouteReviewRecord) -> dict[s
             "addedFindings",
             "reviewKind",
             "producerChecksConfirmed",
+            "assumptions",
         )
         if key in payload
     }
@@ -469,6 +470,7 @@ def _route_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "addedFindings",
         "reviewKind",
         "producerChecksConfirmed",
+        "assumptions",
     }
     return {key: value for key, value in payload.items() if key not in excluded}
 

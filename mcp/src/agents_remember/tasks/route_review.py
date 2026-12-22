@@ -17,6 +17,7 @@ from pydantic import (
 
 from agents_remember.models.curation_pipeline.contracts import RepairDirective
 from agents_remember.models.knowledge.base import REFERENCE_MAX_LENGTH
+from agents_remember.models.knowledge_files.assumptions import ProducerAssumptionAccount
 from agents_remember.models.knowledge_files.writer_stamp import WriterStamp
 from agents_remember.models.lifecycles.evidence_dependencies import (
     EvidenceDependencies,
@@ -171,6 +172,8 @@ class ReviewRound(_RouteReviewDoc):
     verdict: RouteReviewVerdict | None = None
     # Explicit producer-check confirmation persisted on code review rounds.
     producerChecksConfirmed: bool | None = None
+    # Typed Reviewer assumption account persisted on code review rounds only.
+    assumptions: ProducerAssumptionAccount | None = None
 
     @field_validator("recordedBy", "handedOverBy")
     @classmethod
@@ -178,6 +181,12 @@ class ReviewRound(_RouteReviewDoc):
         if value is None:
             return None
         return WriterStamp.model_validate(value).to_document()
+
+    @model_validator(mode="after")
+    def _require_code_only_assumptions(self) -> Self:
+        if self.kind == "memory" and self.assumptions is not None:
+            raise ValueError("assumptions is code-only on ReviewRound")
+        return self
 
     @model_serializer(mode="wrap")
     def _omit_absent_stamp_facts(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
@@ -189,6 +198,7 @@ class ReviewRound(_RouteReviewDoc):
             "handedOverBy",
             "verdict",
             "producerChecksConfirmed",
+            "assumptions",
         ):
             if dumped.get(name) is None:
                 dumped.pop(name, None)

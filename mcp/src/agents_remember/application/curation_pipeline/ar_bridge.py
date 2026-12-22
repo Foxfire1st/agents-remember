@@ -19,6 +19,10 @@ from agents_remember.application import knowledge_curation_bundle as _kcb
 from agents_remember.application import knowledge_write_route as _kwr
 from agents_remember.application import memory_tools as _mt
 from agents_remember.application.knowledge_worklist.registry import ITEM_KINDS
+from agents_remember.application.knowledge_writer.assumption_materialization import (
+    MaterializationOptions,
+    materialize_leaf_assumptions,
+)
 from agents_remember.application.memory_quality.controller import run_memory_quality_request
 from agents_remember.errors import AgentsRememberError
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig, load_config
@@ -346,6 +350,34 @@ class InProcessARBridge:
         elif tx is not None and commit:
             _record_handoff_write_effects(tx, doc, doc_in)
         return doc
+
+    @_timed("materialize_assumptions")
+    def materialize_assumptions(self) -> _d.Row:
+        c, tx = self.cfg, self.transaction
+        if tx is not None:
+            self.require_leaf_writer_admission("knowledge_write")
+        if not _kwr.is_converted(c.memory_root):
+            return {
+                "ok": True,
+                "state": "no-op",
+                "workerGap": "absent",
+                "reviewerGap": "absent",
+                "wrote": False,
+            }
+        guard = defer_sigterm_during_commit() if tx is None else contextlib.nullcontext()
+        with guard:
+            res = materialize_leaf_assumptions(
+                self.contract,
+                config=self.runtime,
+                options=MaterializationOptions(
+                    commit=True,
+                    authorization_ref=c.authorization_ref,
+                    refresh_briefs=self.refresh_briefs,
+                ),
+            )
+        if tx is not None and res.ok and res.wrote and res.report_document:
+            _record_handoff_write_effects(tx, res.report_document, res.handoff_document)
+        return res.to_dict()
 
     @_timed("memory_quality_check")
     def memory_quality_check(self) -> _d.Row:

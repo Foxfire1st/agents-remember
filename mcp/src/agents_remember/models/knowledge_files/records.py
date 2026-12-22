@@ -32,10 +32,14 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from typing import Annotated, ClassVar, Final, Literal, get_args
+from typing import Annotated, Any, ClassVar, Final, Literal, get_args
 
-from pydantic import Field, model_validator
+from pydantic import Field, SerializerFunctionWrapHandler, model_serializer, model_validator
 
+from agents_remember.models.knowledge_files.assumptions import (
+    AssumptionAssessment,
+    AssumptionAttribution,
+)
 from agents_remember.models.knowledge_files.ids import (
     DEFERRAL_ID_PATTERN,
     RECORD_PREFIXES,
@@ -250,13 +254,25 @@ class IncidentRecord(_FacetRecord):
 
 
 class AssumptionRecord(_FacetRecord):
-    """``ar-assumption/v1``: a facet record with its own payload fields and ``links``."""
+    """``ar-assumption/v1``: a facet record with payload fields, ``links``, and attribution history."""
 
     record_kind: ClassVar[RecordKind] = "assumption"
 
     schema_: Literal["ar-assumption/v1"] = Field(default="ar-assumption/v1", alias="schema")
     proposition: Text
     basis: Text
+    attributions: tuple[AssumptionAttribution, ...] = ()
+    assessments: tuple[AssumptionAssessment, ...] = ()
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_attribution_history(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        dumped = handler(self)
+        for name in ("attributions", "assessments"):
+            if not dumped.get(name):
+                dumped.pop(name, None)
+        return dumped
 
 
 class LimitationRecord(_FacetRecord):

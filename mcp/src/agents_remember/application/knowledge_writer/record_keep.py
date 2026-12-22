@@ -8,12 +8,19 @@ fields, and semantic scope completeness strictly fail-closed.
 from __future__ import annotations
 
 import copy
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
+from pydantic import ValidationError
+
 from agents_remember.application.curator_scope import CuratorScope, read_curator_scope
 from agents_remember.application.knowledge_writer.memory_state import deep_copy
+from agents_remember.models.knowledge_files.assumptions import (
+    AssumptionAssessment,
+    AssumptionAttribution,
+)
 from agents_remember.models.knowledge_files.ids import RecordKind
 from agents_remember.models.knowledge_files.records import schema_name
 
@@ -373,6 +380,113 @@ def _account_for_base_fields(
     return ok
 
 
+_ASSUMPTION_APPEND_ONLY_FIELDS: Final[
+    tuple[tuple[str, type[AssumptionAttribution] | type[AssumptionAssessment]], ...]
+] = (
+    ("attributions", AssumptionAttribution),
+    ("assessments", AssumptionAssessment),
+)
+
+
+def _canonical_entry_key(entry: Mapping[str, Any]) -> str:
+    return json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _normalize_append_only_list(
+    operation: Authoring,
+    raw: Any,
+    model_cls: type[AssumptionAttribution] | type[AssumptionAssessment],
+    where: str,
+) -> list[dict[str, Any]] | None:
+    if not isinstance(raw, list):
+        operation.problem(where, "must be a list of objects")
+        return None
+    normalized: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    ok = True
+    for pos, item in enumerate(raw, start=1):
+        try:
+            doc = model_cls.model_validate(item).to_document()
+        except ValidationError as exc:
+            detail = "; ".join(
+                f"{'.'.join(str(p) for p in err['loc']) or '-'}: {err['msg']}"
+                for err in exc.errors()
+            )
+            operation.problem(f"{where}[{pos}]", detail)
+            ok = False
+            continue
+        key = _canonical_entry_key(doc)
+        if key not in seen:
+            seen.add(key)
+            normalized.append(doc)
+    return normalized if ok else None
+
+
+def _prior_append_only_entries(
+    before: Mapping[str, Any] | None,
+    field_name: str,
+    model_cls: type[AssumptionAttribution] | type[AssumptionAssessment],
+) -> list[dict[str, Any]]:
+    raw = before.get(field_name) if before is not None else None
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        try:
+            doc = model_cls.model_validate(item).to_document()
+        except ValidationError:
+            doc = dict(copy.deepcopy(item))
+        key = _canonical_entry_key(doc)
+        if key not in seen:
+            seen.add(key)
+            out.append(doc)
+    return out
+
+
+def _merge_assumption_append_only(
+    operation: Authoring,
+    request: RecordRequest,
+    before: Mapping[str, Any] | None,
+    fields: Mapping[str, Any],
+    document: dict[str, Any],
+) -> bool:
+    """Enforce append-only preservation and exact-entry retry deduplication on AssumptionRecord."""
+
+    record_id = str(document["id"])
+    ok = True
+    for field_name, model_cls in _ASSUMPTION_APPEND_ONLY_FIELDS:
+        prior = _prior_append_only_entries(before, field_name, model_cls)
+        if field_name not in fields:
+            if prior:
+                document[field_name] = copy.deepcopy(prior)
+            else:
+                document.pop(field_name, None)
+            continue
+        where = f"record {request.key}.{field_name}"
+        incoming = _normalize_append_only_list(operation, fields[field_name], model_cls, where)
+        if incoming is None:
+            ok = False
+            continue
+        prior_keys = [_canonical_entry_key(entry) for entry in prior]
+        incoming_keys = [_canonical_entry_key(entry) for entry in incoming]
+        if len(incoming_keys) < len(prior_keys) or incoming_keys[: len(prior_keys)] != prior_keys:
+            operation.problem(
+                where,
+                f"append-only '{field_name}' on {record_id} cannot delete, reorder, or mutate "
+                "prior entries; preserve all prior entries verbatim as a prefix and append new entries",
+            )
+            ok = False
+            continue
+        if incoming:
+            document[field_name] = incoming
+        else:
+            document.pop(field_name, None)
+    return ok
+
+
 def assemble_record_document(
     operation: Authoring,
     request: RecordRequest,
@@ -389,6 +503,10 @@ def assemble_record_document(
             else {"schema": schema_name(request.kind), "id": record_id}
         )
         document.update(fields)
+        if request.kind == "assumption" and not _merge_assumption_append_only(
+            operation, request, before, fields, document
+        ):
+            return None
         return document
     at = f"record {request.key}.keep"
     if before is None:
