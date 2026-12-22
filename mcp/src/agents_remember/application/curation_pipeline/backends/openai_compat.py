@@ -87,6 +87,7 @@ class _Exchange:
     completion_tokens: int | None = None
     cached_tokens: int | None = None
     error: str | None = None
+    json_error_detail: str | None = None
     used_schema_fallback: bool = False
 
 
@@ -166,6 +167,27 @@ class OpenAICompatBackend:
         while True:
             exchange = self._exchange(request, messages)
             if exchange.error is not None:
+                if (
+                    exchange.error == "json_invalid"
+                    and request.expect_json
+                    and json_retries < request.max_json_retries
+                ):
+                    next_messages = [
+                        *messages,
+                        {"role": "user", "content": _repair_prompt(exchange.json_error_detail)},
+                    ]
+                    if _messages_token_count(next_messages) > budget:
+                        return LLMCallResult(
+                            ok=False,
+                            json_error_detail=exchange.json_error_detail,
+                            elapsed_seconds=self._clock() - started,
+                            error="prompt_budget_exceeded",
+                            retries_used=json_retries,
+                            reasoning_content=exchange.reasoning,
+                        )
+                    json_retries += 1
+                    messages = next_messages
+                    continue
                 return _result(started, self._clock(), exchange=exchange, retries=json_retries)
             extraction = self._extract(request, exchange.text)
             if exchange.used_schema_fallback and (
@@ -249,7 +271,7 @@ class OpenAICompatBackend:
                     trying_fallback = True
                     continue
                 return self._read_response(response)
-            exhausted = _structured_length_exhaustion(response)
+            exhausted = _structured_length_exhaustion(response, api_key=self._api_key())
             if exhausted is not None:
                 return exhausted
             if response.status_code in _TRANSIENT_STATUS and attempt < _MAX_TRANSIENT_RETRIES:
@@ -441,24 +463,27 @@ def _is_schema_rejection_400(response: httpx.Response) -> bool:
     return is_schema_rejection_error_body(response.text)
 
 
-def _structured_length_exhaustion(response: httpx.Response) -> _Exchange | None:
-    """Classify gateway structured-output length exhaustion (e.g., Strata 502) as typed error."""
+def _structured_length_exhaustion(
+    response: httpx.Response, *, api_key: str | None = None
+) -> _Exchange | None:
+    """Classify gateway structured-output errors (e.g., Strata 502) into typed outcomes."""
     if response.is_success:
         return None
     try:
         body = response.json()
     except ValueError:
         return None
-    if not isinstance(body, dict):
+    err = body.get("error") if isinstance(body, dict) else None
+    if (
+        not isinstance(err, dict)
+        or str(err.get("code") or err.get("type") or "") != "structured_output_failed"
+    ):
         return None
-    err = body.get("error")
-    if not isinstance(err, dict):
-        return None
-    code = str(err.get("code") or err.get("type") or "")
     msg = str(err.get("message") or "")
-    if code == "structured_output_failed" and "finish_reason=length" in msg:
+    if "finish_reason=length" in msg:
         return _Exchange(finish_reason="length", error="reasoning_exhausted_tokens")
-    return None
+    detail = _redact(msg, api_key)[:_DETAIL_LIMIT] or "structured_output_failed"
+    return _Exchange(error="json_invalid", json_error_detail=detail)
 
 
 def _reasoning_text(message: dict[str, Any]) -> str | None:
@@ -552,6 +577,7 @@ def _result(
     if exchange.error is not None:
         return LLMCallResult(
             ok=False,
+            json_error_detail=exchange.json_error_detail,
             finish_reason=exchange.finish_reason,
             prompt_tokens=exchange.prompt_tokens,
             completion_tokens=exchange.completion_tokens,

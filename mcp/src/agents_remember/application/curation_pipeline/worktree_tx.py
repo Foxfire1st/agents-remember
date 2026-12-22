@@ -53,8 +53,11 @@ from .publisher import (
     rollback_live_promotion,
     write_atomic_bytes,
 )
+from .stage1.renderer import card_to_trace_subject
 
 if TYPE_CHECKING:
+    from agents_remember.application.knowledge_writer.reconsideration import OpenQuestions
+
     from .ar_bridge import InProcessARBridge
     from .batching import BatchModelClient
     from .repair.scoped_repair import ScopedWorkPlan
@@ -378,6 +381,8 @@ class MemoryTransaction:
         self.scratch_contract: WorktreeContract | None = None
         self.staged_coherence_publish: dict[str, Any] | None = None
         self.staged_coherence_binding: ScratchCoherenceBinding | None = None
+        self.staged_open_questions: dict[str, str] = {}
+        self.open_questions_port: OpenQuestions | None = None
         self.authorized_effects = AuthorizedEffects()
         self.last_publication: PublicationResult | None = None
         self._owned_lease: Any = None
@@ -465,17 +470,16 @@ class MemoryTransaction:
         self.authorized_effects.invariant_ids.update(c for i in invariant_ids if (c := i.strip()))
 
     def validate_authorized_effects(self, *, leaf_id: str = "") -> list[str]:
-        """Validate Round-1 file and shared-JSON delta strictly against recorded writer effects."""
         delta = self.candidate_delta()
         if delta.is_empty:
             return []
         file_bad = [rel for rel in delta.changed_paths if rel not in self.authorized_effects.paths]
-        bounds = _SharedJsonBounds(
+        b = _SharedJsonBounds(
             self.authorized_effects.history_subjects,
             frozenset(self.authorized_effects.invariant_ids),
             leaf_id,
         )
-        json_bad, _ = _check_shared_json_rows(self.active_memory_root, delta, bounds)
+        json_bad, _ = _check_shared_json_rows(self.active_memory_root, delta, b)
         return [*file_bad, *json_bad]
 
     def validate_confinement(self, scope: ScopedWorkPlan, *, leaf_id: str = "") -> list[str]:
@@ -484,10 +488,7 @@ class MemoryTransaction:
 
         delta = self.candidate_delta()
         allowed_history = set(scope.allowed_record_ids) | set(scope.allowed_cards)
-        allowed_history.update(
-            f"onboarding:{c.removeprefix('onboarding/').removesuffix('.md')}"
-            for c in scope.allowed_cards
-        )
+        allowed_history.update(card_to_trace_subject(c) for c in scope.allowed_cards)
         note_sidecars = {
             card_sidecar_path(c): (frozenset(str(n) for n in nums), c in scope.allowed_cards)
             for c, nums in scope.revise_notes.items()

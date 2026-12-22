@@ -86,6 +86,26 @@ def _commit_with_bounded_repair(ctx: Stage3Inputs) -> None:
     _cfg.abort(_cfg.StopReason.REPAIR_EXHAUSTED, msg)
 
 
+def _run_pre_coherence_kic(ctx: Stage3Inputs) -> None:
+    kic = ctx.bridge.knowledge_integrity_check()
+    ctx.result.kic = kic
+    refusals = int(kic.get("refusalCount") or 0)
+    ok = bool(kic.get("ok")) and refusals == 0
+    _cfg.emit_pipeline_event(
+        getattr(ctx.cfg, "event_sink", None),
+        "gate_checked",
+        gate="knowledge_integrity_check",
+        ok=ok,
+        refusals=refusals,
+        reports=int(kic.get("reportCount") or 0),
+    )
+    if not ok:
+        _cfg.abort(
+            _cfg.StopReason.MQC_REPAIR_EXHAUSTED,
+            f"pre-coherence KIC failed (refusals={refusals}): {kic}",
+        )
+
+
 def run_stage3(ctx: Stage3Inputs) -> Stage3Result:
     _mqc._run_prewrite_alignments(ctx, ctx.draft, enforce_flip_ban=False)
     hp = ctx.cfg.out_dir / "handoff.json"
@@ -100,6 +120,7 @@ def run_stage3(ctx: Stage3Inputs) -> Stage3Result:
     _commit_with_bounded_repair(ctx)
     _rej._refresh_route_index(ctx)
     _mqc._run_mqc_gate(ctx)
+    _run_pre_coherence_kic(ctx)
     _run_coherence(ctx)
     ctx.result.allocator_state = ctx.handle_allocator.to_state()
     return ctx.result

@@ -384,12 +384,38 @@ def _remove_unused(card: _Card) -> None:
     card.removed = len(unused)
 
 
+def _new_file_sidecar_source_problem(
+    card_path: str, sidecar: dict[str, Any], code: _Code
+) -> str | None:
+    """Refuse creating a new file sidecar whose source path is missing or not a regular file."""
+
+    if is_overview(card_path) or sidecar.get("schema") != FILE_SIDECAR_SCHEMA:
+        return None
+    own = str(sidecar.get("path", ""))
+    _objects, tree, symlinks = code.objects()
+    if own in symlinks:
+        return (
+            f"{card_path} cannot create a new file sidecar for symlink source {own!r}: "
+            "a file-level onboarding card must name an existing regular file in the code tree"
+        )
+    if own not in tree:
+        return (
+            f"{card_path} cannot create a new file sidecar for missing source {own!r}: "
+            "create the regular source file first or remove the orphan card"
+        )
+    return None
+
+
 def _author_card(memory_root: Path, path: str, code: _Code, report: _Report, named: bool) -> _Card:
     """The card with its rows authored in memory; raises :class:`_Refused` by name."""
 
     card = _load(memory_root, path, named=named)
     if card is None:
         return _Card(path, [], {}, created=False)
+    if card.created:
+        source_problem = _new_file_sidecar_source_problem(card.path, card.sidecar, code)
+        if source_problem is not None:
+            raise _Refused(source_problem)
     source = [line or "" for line in card.lines]
     for header, body in tables.tables(unfenced_lines(source)):
         columns = _citation_columns(header)
@@ -501,7 +527,8 @@ def _confined_operand(root: Path, relative: PurePosixPath, *, code: str, subject
         raise NoteRevisionRefused(
             code,
             f"{relative.as_posix()!r} leaves the admitted memory tree {root}: a note revision "
-            f"addresses a {subject} inside it by its onboarding-relative path",
+            f"addresses a {subject} inside it by its memory-root-relative path under "
+            f"{ONBOARDING_ROOT}/",
         )
     resolved = (root / relative).resolve()
     if not resolved.is_relative_to(root):
@@ -854,8 +881,13 @@ def author_structured_references(
     if not citations and existing is None:
         return WriteManifest()
     sidecar: dict[str, Any] = _new_sidecar(card_rel) if existing is None else existing
+    code = _active_code(code_root)
+    if existing is None:
+        source_problem = _new_file_sidecar_source_problem(card_rel, sidecar, code)
+        if source_problem is not None:
+            raise CardAuthoringError(source_problem)
     lines = card_file.read_text(encoding="utf-8").removesuffix("\n").split("\n")
-    ctx = _context(_Card(card_rel, list(lines), sidecar, existing is None), _active_code(code_root))
+    ctx = _context(_Card(card_rel, list(lines), sidecar, existing is None), code)
     builder = _StructuredAuthor(lines, sidecar, ctx)
     for c in citations:
         builder.add(c)

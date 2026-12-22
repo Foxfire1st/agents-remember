@@ -44,7 +44,7 @@ from agents_remember.memory_quality.knowledge_validator.registry import (
     register_rule,
     sidecar_entries,
 )
-from agents_remember.memory_quality.knowledge_validator.trees import KnowledgeTree
+from agents_remember.memory_quality.knowledge_validator.trees import CodeTree, KnowledgeTree
 from agents_remember.models.knowledge_files.shapes import (
     ROUTE_TARGET_PREFIX,
     AnchorTarget,
@@ -305,10 +305,31 @@ def _sidecar_anchors(context: ValidationContext) -> Iterator[_SidecarAnchor]:
             )
 
 
+def _new_orphan_file_sidecars(context: ValidationContext, code: CodeTree) -> Iterator[Finding]:
+    """Refuse newly added file sidecars whose declared source path is absent or non-regular."""
+
+    if not context.bases:
+        return
+    for sidecar in context.parsed.sidecars:
+        if not isinstance(sidecar.sidecar, FileSidecar):
+            continue
+        if any(sidecar.path in base.files for base in context.bases):
+            continue
+        source = sidecar.sidecar.path
+        if not code.has_file(source):
+            yield Finding(
+                sidecar.path,
+                "path",
+                f"newly added file-level onboarding card names missing or non-regular source "
+                f"{source} in the paired code tree {code.label}",
+            )
+
+
 def check_anchor_paths(context: ValidationContext) -> Iterator[Finding]:
     code = context.code
     if context.conversion or code is None:
         return
+    yield from _new_orphan_file_sidecars(context, code)
     if context.artifacts is not None and context.artifacts.absent_sidecar_anchors is not None:
         for anchor in context.artifacts.absent_sidecar_anchors:
             if not anchor.carried:

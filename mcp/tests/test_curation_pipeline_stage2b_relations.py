@@ -177,6 +177,9 @@ def test_stage2b_families_spillover_dependents_and_generic(tmp_path: Path) -> No
     assert res.dependent_outcomes["DPD-DEFERRED"]["action"] == "skip_deferred_unedited"
     assert draft.records[0]["fields"]["resolveDeferrals"] == ["DEF-1"]
     assert "DEC-1" in res.generic_outcomes
+    assert '"history_row":' in build_stage2b_prompt("families", [{"id": "FAM-1"}], pctx)
+    assert '"history_row":' in build_stage2b_prompt("dependents", [{"id": "DPD-1"}], pctx)
+    assert '"history_rows":' in build_stage2b_prompt("generic", [{"id": "DEC-1"}], pctx)
 
     # FAM-id#condition normalized via family_of & merged with reached_family; retired status skipped;
     # static-prefix family_briefs rendered ONCE before items (~24k for 2 items, not ~48k);
@@ -223,7 +226,7 @@ def test_stage2b_families_spillover_dependents_and_generic(tmp_path: Path) -> No
         p_two = build_stage2b_prompt(
             "families",
             [{"id": "handoff:a"}, {"id": "handoff:b"}],
-            StagePromptContext("L1", "t", (), {}, (), False, f_briefs),
+            StagePromptContext("L1", "t", (), {}, (), f_briefs),
         )
         assert len(p_two) < 26_000, f"n={n_fams} duplicated family briefs: {len(p_two)}"
         assert p_two.count("FAM-000000") == 1
@@ -292,6 +295,21 @@ def test_family_examined_and_stands_on_patch(tmp_path: Path) -> None:
             "history_row": {"subject": "FAM-1", "disposition": "no_impact"},
         },
     )
+    chg_no_rec = stage2_relations._validate_family_reply(
+        non_empty_fam,
+        {
+            "disposition": "changed",
+            "records": [],
+            "history_row": {
+                "subject": "FAM-1",
+                "disposition": "changed",
+                "effect": "strengthen",
+                "examined": ["INV-1"],
+                "reason": "Guarantee updated.",
+            },
+        },
+    )
+    assert chg_no_rec is not None and "changed_family_requires_record" in chg_no_rec
     assert (
         stage2_relations._validate_family_reply(
             empty_fam,
@@ -307,6 +325,23 @@ def test_family_examined_and_stands_on_patch(tmp_path: Path) -> None:
         )
         is None
     )
+
+    # Retired family with a touched member still enters spillover family items for reached_family closure.
+    fam_dir = tmp_path / "knowledge" / "families"
+    fam_dir.mkdir(parents=True)
+    (fam_dir / "FAM-RET001-retired.json").write_text(
+        json.dumps(
+            {
+                "id": "FAM-RET001",
+                "status": "retired",
+                "members": ["INV-TOUCHED", "INV-SIBLING"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    spill = stage2_relations._disk_spillover_families(tmp_path, {"INV-TOUCHED"})
+    assert [f["id"] for f in spill] == ["FAM-RET001"]
+    assert stage2_relations._disk_spillover_families(tmp_path, {"INV-OTHER"}) == []
 
     dep_dir = tmp_path / "knowledge" / "dependents"
     dep_dir.mkdir(parents=True)
@@ -686,6 +721,22 @@ def test_dependent_confirm_requires_changed_and_admitted_effect_never_coerced() 
         StagePromptContext(leaf_id="261210-GCP-L3", task_doc_ref="t/03.json"),
     )
     assert "`confirm`" in prompt and "`changed`" in prompt and "`effect`" in prompt
+    assert 'NEVER `"history_row":null`' in prompt and 'plural `"history_rows"`' in prompt
+    miss_h_err = stage2_relations._validate_dependent_reply(
+        {
+            "id": "DPD-Q4APMS",
+            "document_edited": False,
+            "deferred": False,
+            "facts": {"stalenessState": "stale"},
+        },
+        {"id": "DPD-Q4APMS", "action": "confirm", "record": None, "history_row": None},
+    )
+    assert (
+        miss_h_err is not None
+        and "missing_dependent_history" in miss_h_err
+        and "history_rows" in miss_h_err
+        and "stale_dependent_requires_record" in miss_h_err
+    )
 
     item = {"id": "DPD-Q4APMS", "document_edited": False, "existing_stands_on": []}
     bad_no_impact = {

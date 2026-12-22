@@ -74,6 +74,8 @@ class PublicationResult:
     live_mqc: dict[str, Any] = field(default_factory=dict)
     coherence_outcome: CoherencePublicationOutcome | None = None
     coherence_payload: dict[str, Any] = field(default_factory=dict)
+    questions_published: tuple[str, ...] = ()
+    questions_external_written: tuple[str, ...] = ()
 
     @property
     def briefs_status(self) -> str:
@@ -93,6 +95,8 @@ class PublicationResult:
             "coherenceOutcome": (
                 None if self.coherence_outcome is None else self.coherence_outcome.value
             ),
+            "questionsPublished": list(self.questions_published),
+            "externalWritten": list(self.questions_external_written),
         }
 
 
@@ -493,7 +497,13 @@ def _run_live_gates(
     publish_live_coherence: (
         Callable[[dict[str, Any]], tuple[CoherencePublicationOutcome, dict[str, Any]]] | None
     ),
-) -> tuple[dict[str, Any], CoherencePublicationOutcome | None, dict[str, Any]]:
+) -> tuple[
+    dict[str, Any],
+    tuple[str, ...],
+    tuple[str, ...],
+    CoherencePublicationOutcome | None,
+    dict[str, Any],
+]:
     live_mqc = run_live_mqc() if run_live_mqc is not None else {}
     if live_mqc and not _mqc_passed(live_mqc):
         raise HarnessAbort(
@@ -501,6 +511,9 @@ def _run_live_gates(
             f"post-promote live MQC failed: blocking={live_mqc.get('blockingCount')}, "
             f"status={live_mqc.get('qualityChecklistStatus')}",
         )
+    from .scratch_routes import flush_staged_questions_for_coherence  # noqa: PLC0415
+
+    q_keys, q_ext = flush_staged_questions_for_coherence(tx)
     coh_outcome: CoherencePublicationOutcome | None = None
     coh_payload: dict[str, Any] = {}
     if tx.staged_coherence_publish is not None and publish_live_coherence is not None:
@@ -513,7 +526,7 @@ def _run_live_gates(
                 StopReason.MQC_REPAIR_EXHAUSTED,
                 f"post-promote coherence failed ({coh_outcome}): {json.dumps(coh_payload)[:400]}",
             )
-    return live_mqc, coh_outcome, coh_payload
+    return live_mqc, q_keys, q_ext, coh_outcome, coh_payload
 
 
 def _quality_pair_paths(tx: MemoryTransaction) -> tuple[Path, ...]:
@@ -565,6 +578,7 @@ class Publisher:
                 else None
             )
             prior_quality = _capture_quality_pair(tx)
+            prior_binding = tx.staged_coherence_binding
             state = _PromotionState(delta=delta)
             try:
                 apply_delta_checked(tx, state)
@@ -584,7 +598,7 @@ class Publisher:
                 )
                 if after_finalize is not None:
                     after_finalize(staged_result)
-                live_mqc, coh_outcome, coh_payload = _run_live_gates(
+                live_mqc, q_keys, q_ext, coh_outcome, coh_payload = _run_live_gates(
                     tx, run_live_mqc=run_live_mqc, publish_live_coherence=publish_live_coherence
                 )
                 result = replace(
@@ -592,9 +606,12 @@ class Publisher:
                     live_mqc=live_mqc,
                     coherence_outcome=coh_outcome,
                     coherence_payload=coh_payload,
+                    questions_published=q_keys,
+                    questions_external_written=q_ext,
                 )
                 tx.last_publication = result
             except BaseException:
+                tx.staged_coherence_binding = prior_binding
                 rollback_live_promotion(tx, state)
                 _restore_quality_pair(prior_quality)
                 tx.mark_promoted(False)

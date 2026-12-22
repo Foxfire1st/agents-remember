@@ -27,7 +27,7 @@ from agents_remember.memory.conversion import card_authoring as _ca
 from agents_remember.memory_quality.knowledge_validator import rules_overviews as _ro
 from agents_remember.memory_quality.knowledge_validator import shared_parses as _sp
 from agents_remember.memory_quality.knowledge_validator import trees as _kt
-from agents_remember.memory_quality.knowledge_validator.validator import validate_tree
+from agents_remember.memory_quality.knowledge_validator.validator import LeafCommit, validate_tree
 from agents_remember.memory_quality.reference_anchors import REPAIR_JUDGMENT, census_for_memory
 from agents_remember.models import curation_pipeline as _cp_m
 from agents_remember.models.knowledge_files.documents import ONBOARDING_ROOT
@@ -35,6 +35,7 @@ from agents_remember.models.lifecycles.curator_coherence import CuratorCoherence
 from agents_remember.models.memory import MemoryQualitySyncRequest
 from agents_remember.worktrees.git_worktree_manager import contract_context
 from agents_remember.worktrees.integration.closeout import curator_coherence_publication as _ccp
+from agents_remember.worktrees.knowledge_gate import closed_out_memory
 from agents_remember.worktrees.worktree_contract import WorktreeContract, load_contract
 
 from . import config as _cfg
@@ -292,6 +293,16 @@ class InProcessARBridge:
         self._bundle_path.write_bytes(built.json_bytes)
         return dict(built.document)
 
+    def _scratch_questions(
+        self, tx: MemoryTransaction | None
+    ) -> tuple[_sr.StagingOpenQuestions | None, dict[str, str] | None]:
+        if tx is None:
+            return None, None
+        live_port = _kwr.LeafQuestions(contract=self._load_live_contract(), config=self.runtime)
+        tx.open_questions_port = live_port
+        staged = tx.staged_open_questions
+        return _sr.StagingOpenQuestions(live_port, staged), dict(staged)
+
     @_timed("leaf_write_report")
     def write_handoff(self, handoff_path: Path, *, commit: bool = True) -> _d.Row:
         c, tx = self.cfg, self.transaction
@@ -303,31 +314,36 @@ class InProcessARBridge:
             doc_in = json.loads(handoff_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as err:
             return _refused_write("handoff", f"unreadable handoff: {err}")
-        allow_raise = c.allow_developer_raise and tx is None
-        if not allow_raise and (err_doc := _check_forbidden_raise_rows(doc_in)):
-            return err_doc
+        questions, pre_staged = self._scratch_questions(tx)
         try:
             sub = _kwr.WriteSubmission(
                 doc_in, handoff_path.name, c.authorization_ref, commit=commit
             )
-            wcfg = self.runtime if allow_raise else None
             guard = (
                 defer_sigterm_during_commit() if commit and tx is None else contextlib.nullcontext()
             )
             with guard:
                 rep = _kwr.leaf_write_report(
-                    self.contract, sub, wcfg, refresh_briefs=self.refresh_briefs
+                    self.contract,
+                    sub,
+                    self.runtime,
+                    refresh_briefs=self.refresh_briefs,
+                    questions=questions,
                 )
         except Exception as err:
+            _restore_staged(tx, pre_staged)
             _cfg.abort(
                 _SR.SCHEMA_OR_REGISTRY_DRIFT,
                 f"leaf_write_report raised {type(err).__name__}: {err}",
             )
         if isinstance(rep, str):
+            _restore_staged(tx, pre_staged)
             return _refused_write("invocation", rep)
         doc = rep.to_document()
         doc["ok"] = rep.state in {"written", "planned"}
-        if tx is not None and commit and doc["ok"]:
+        if not doc["ok"]:
+            _restore_staged(tx, pre_staged)
+        elif tx is not None and commit:
             _record_handoff_write_effects(tx, doc, doc_in)
         return doc
 
@@ -353,16 +369,27 @@ class InProcessARBridge:
 
     @_timed("knowledge_integrity_check")
     def knowledge_integrity_check(self) -> _d.Row:
-        c, base = self.cfg, self.contract.memory_base_commit
+        c, contract = self.cfg, self.contract
+        base = contract.memory_base_commit
         try:
             bases = (
                 [_kt.knowledge_tree_from_git(c.memory_root, base, label=f"base {base}")]
                 if base
                 else []
             )
+            frozen = tuple(
+                _kt.history_tree_from_git(c.memory_root, commit)
+                for commit in closed_out_memory(contract)
+            )
             cdir = _kt.CodeDirectory(label=c.code_root.as_posix(), root=c.code_root)
             ktree = _kt.knowledge_tree_from_directory(c.memory_root)
-            rep = validate_tree(ktree, bases=bases, code=cdir, shared_parses=_sp.CallParsePool())
+            rep = validate_tree(
+                ktree,
+                bases=bases,
+                code=cdir,
+                leaf_publication=LeafCommit(frozen=frozen),
+                shared_parses=_sp.CallParsePool(),
+            )
         except (OSError, _kt.KnowledgeTreeReadError, ValueError) as err:
             d: _d.Row = {"ok": False, "state": "refused", "refusalCount": 1, "reportCount": 0}
             return d | {"detail": str(err), "violations": []}
@@ -475,6 +502,12 @@ class InProcessARBridge:
         return {"role": "curator", "task_document_ref": {"repository": c.repo_name, "path": ref}}
 
 
+def _restore_staged(tx: MemoryTransaction | None, pre_staged: dict[str, str] | None) -> None:
+    if tx is not None and pre_staged is not None:
+        tx.staged_open_questions.clear()
+        tx.staged_open_questions.update(pre_staged)
+
+
 def _refused_write(where: str, msg: str, *, vp: _cp_m.ValidationProblem | None = None) -> _d.Row:
     p = vp or _cp_m.ValidationProblem(
         code="write_refused", where_section="other", where_field=where, message=msg
@@ -484,28 +517,34 @@ def _refused_write(where: str, msg: str, *, vp: _cp_m.ValidationProblem | None =
     return d | {"writeManifest": _cp_m.WriteManifest().to_dict()}
 
 
-def _check_forbidden_raise_rows(document: object) -> _d.Row | None:
-    for idx, row in enumerate(_d.as_map(document).get("history") or ()):
-        if isinstance(row, Mapping) and _d.sval(row, "disposition") == "raise":
-            one, subj = idx + 1, _d.sval(row, "subject")
-            msg = f"history[{one}] ({subj}) uses 'raise', forbidden when allow_developer_raise is false"
-            kw: _d.Row = {"code": "developer_raise_forbidden", "where_section": "history"}
-            kw |= {"where_index": one, "where_field": "disposition", "target_id": subj or None}
-            vp = _cp_m.ValidationProblem(**kw, message=msg)
-            return _refused_write(f"history[{one}]", msg, vp=vp)
-    return None
-
-
 def _record_citation_fix_effects(
     tx: MemoryTransaction, res: Mapping[str, Any], rel: tuple[str, ...] | None
 ) -> None:
     auth = _d.as_map(res.get("authoring"))
     wm = _d.as_map(auth.get("writeManifest"))
-    paths = [str(p) for p in (res.get("rewrittenSidecars") or ())]
+    rewritten = [str(p) for p in (res.get("rewrittenSidecars") or ())]
+    paths = list(rewritten)
     paths += [str(p) for k in ("authoredCards", "createdSidecars") for p in (auth.get(k) or ())]
     paths += [str(p) for p in (*(wm.get("written") or ()), *(wm.get("removed") or ()))]
     paths += [f"{ONBOARDING_ROOT}/{d}" for d in (rel or ()) if _ro.is_overview(d)]
     tx.record_authorized_effects(paths=paths)
+
+
+def _carried_invariants(
+    memory_root: Path, paths: Sequence[str], carried_ids: set[str]
+) -> list[str]:
+    if not carried_ids:
+        return []
+    out: list[str] = []
+    for raw in paths:
+        if not (rel := str(raw).strip().lstrip("/")).endswith(".json"):
+            continue
+        doc = _d.read_json_dict(memory_root / rel)
+        for sec in ("realizes", "proves"):
+            for row in _d.as_maps(doc.get(sec)):
+                if _d.sval(row, "id") in carried_ids and (iid := _d.sval(row, "invariant")):
+                    out.append(iid)
+    return out
 
 
 def _record_handoff_write_effects(
@@ -519,9 +558,16 @@ def _record_handoff_write_effects(
     ps += [*(wm.get("written") or ()), *(wm.get("removed") or ())]
     ps += [_d.sval(r, "history") for r in hr] + [_d.sval(r, "path") for r in recs]
     ps += [_d.sval(e, "sidecar") for e in ents]
-    subjs = [*(_d.sval(r, "subject") for r in (*hr, *dh)), *(_d.sval(r, "id") for r in recs)]
+    subjs = [
+        *(_d.sval(r, "subject") for r in (*hr, *dh)),
+        *(_d.sval(r, "id") for r in recs),
+        *(str(s).strip() for s in (res.get("carriedHistorySubjects") or ()) if str(s).strip()),
+    ]
     invs = [*(_d.sval(e, "invariant") for e in ents), *(_d.sval(e, "invariant_id") for e in de)]
     invs += [rid for r in recs if (rid := _d.sval(r, "id")).startswith("INV-")]
+    invs += [s for s in subjs if s.startswith("INV-")]
+    carried = {str(x).strip() for x in (res.get("carried") or ()) if str(x).strip()}
+    invs += _carried_invariants(tx.active_memory_root, ps, carried)
     tx.record_authorized_effects(paths=ps, history_subjects=subjs, invariant_ids=invs)
 
 

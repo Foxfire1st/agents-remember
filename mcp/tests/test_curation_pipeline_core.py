@@ -34,6 +34,8 @@ from agents_remember.application.curation_pipeline.batching import (
 )
 from agents_remember.application.curation_pipeline.config import (
     HarnessAbort,
+    PipelineARSettings,
+    PipelineConfig,
     StopReason,
     merge_strip_roots,
 )
@@ -111,7 +113,12 @@ from agents_remember.application.knowledge_curation_bundle.view import (
     build_for_request,
 )
 from agents_remember.application.knowledge_writer.handoff import WRITER_OWNED_FIELDS
-from agents_remember.models.curation_pipeline import OpenAICompatProfileConfig
+from agents_remember.models.curation_pipeline import (
+    DEFAULT_MAX_ITEMS_PER_BATCH_HOST_SEAT,
+    DEFAULT_MAX_ITEMS_PER_BATCH_OPENAI,
+    LLMCallResult,
+    OpenAICompatProfileConfig,
+)
 from agents_remember.models.knowledge.effect import ADMITTED_EFFECT_LABELS
 from agents_remember.models.knowledge_files.history import (
     FAMILY_DISPOSITIONS,
@@ -357,6 +364,76 @@ def test_dual_bound_packing_output_cap_and_overbudget_fail_closed() -> None:
     assert call_exc.value.stop_reason is StopReason.SLICE_OVERFLOW
     assert client.telemetry.slice_overflows == 1
     assert backend.requests == []
+    _assert_strict_max_items_per_batch_enforcement()
+
+
+def _assert_strict_max_items_per_batch_enforcement() -> None:
+    """Strict max_items_per_batch holds across same_file & unexplained with/without/overflow prefix."""
+    assert not hasattr(BatchExecutionConfig, "max_items_multiplier")
+    pctx = StagePromptContext(leaf_id="261210-GCP-L3", task_doc_ref="leaf.json")
+    dummy_cfg = PipelineConfig(
+        contract_path=Path("/tmp/c.md"),
+        code_root=Path("/tmp/code"),
+        memory_root=Path("/tmp/mem"),
+        out_dir=Path("/tmp/out"),
+        config_path=Path("/tmp/cfg.json"),
+        ar=PipelineARSettings(repo_id="agents-remember"),
+    )
+    cases = (
+        (1, 3, [1, 1, 1], False),
+        (1, 3, [1, 1, 1], True),
+        (DEFAULT_MAX_ITEMS_PER_BATCH_OPENAI, 9, [4, 4, 1], False),
+        (DEFAULT_MAX_ITEMS_PER_BATCH_OPENAI, 9, [4, 4, 1], True),
+        (DEFAULT_MAX_ITEMS_PER_BATCH_HOST_SEAT, 18, [16, 2], False),
+        (DEFAULT_MAX_ITEMS_PER_BATCH_HOST_SEAT, 18, [16, 2], True),
+    )
+    for kind in ("same_file", "unexplained"):
+        for cap, n_items, expected_sizes, use_shared in cases:
+            items = [{"id": f"{kind}-{i}", "body": "x"} for i in range(n_items)]
+            replies: list[LLMCallResult | dict[str, Any]] = []
+            offset = 0
+            for sz in expected_sizes:
+                replies.append({"items": [{"id": f"{kind}-{offset + j}"} for j in range(sz)]})
+                offset += sz
+            be = _ScriptedBackend(replies=replies, budget=128_000, max_output=32_768, max_batch=cap)
+            sh = "SHARED PREFIX CONTEXT" if use_shared else ""
+            cl = BatchModelClient(backend=be, system_prompt="sys", shared_prefix=sh)
+            s0 = Stage0State("L3", "leaf.json", "abc", {}, {}, {}, [], {}, shared_prefix=sh)
+            inp = Stage2Inputs(dummy_cfg, s0, {}, cl, HandoffDraft(), ProvenanceLedger())
+            stage2_knowledge.exec_stage2_batch(inp, kind, items, pctx, (lambda _i, _a: None,))
+            assert len(be.requests) == len(expected_sizes)
+            for req, exp_sz in zip(be.requests, expected_sizes, strict=True):
+                payload_ids = json.loads(
+                    req.user_prompt.split("Expected IDs: ", 1)[1].split(".\n", 1)[0]
+                )
+                assert len(payload_ids) == exp_sz <= cap
+        # Prefix-overflow fallback path ALSO enforces strict max_items_per_batch (never multiplies).
+        for cap, n_items, expected_sizes in (
+            (1, 3, [1, 1, 1]),
+            (DEFAULT_MAX_ITEMS_PER_BATCH_OPENAI, 6, [4, 2]),
+        ):
+            items = [
+                {"id": f"ovf-{kind}-{i}", "diff": "+x\n", "_raw_diff": "+x\n"}
+                for i in range(n_items)
+            ]
+            replies = []
+            offset = 0
+            for sz in expected_sizes:
+                replies.append({"items": [{"id": f"ovf-{kind}-{offset + j}"} for j in range(sz)]})
+                offset += sz
+            be = _ScriptedBackend(replies=replies, budget=4_000, max_output=32_768, max_batch=cap)
+            big_sh = "prefix " * 5_000
+            cl = BatchModelClient(backend=be, system_prompt="sys", shared_prefix=big_sh)
+            s0 = Stage0State("L3", "leaf.json", "abc", {}, {}, {}, [], {}, shared_prefix=big_sh)
+            inp = Stage2Inputs(dummy_cfg, s0, {}, cl, HandoffDraft(), ProvenanceLedger())
+            stage2_knowledge.exec_stage2_batch(inp, kind, items, pctx, (lambda _i, _a: None,))
+            assert len(be.requests) == len(expected_sizes)
+            for req, exp_sz in zip(be.requests, expected_sizes, strict=True):
+                assert req.shared_prefix == ""
+                payload_ids = json.loads(
+                    req.user_prompt.split("Expected IDs: ", 1)[1].split(".\n", 1)[0]
+                )
+                assert len(payload_ids) == exp_sz <= cap
 
 
 def test_execute_batched_items_omitted_id_single_reask_and_exhaustion() -> None:
@@ -879,7 +956,11 @@ def test_stage0_registry_kinds_shared_prefix_and_test_scanners(tmp_path: Path) -
     # Python AST + TS/JS test scanning.
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests" / "test_py.py").write_text(
-        "def test_top():\n    pass\n\nclass TestSuite:\n    def test_inner(self):\n        pass\n",
+        "import unittest\n\ndef test_top():\n    pass\n\n"
+        "class _Base(unittest.TestCase):\n    def test_skip(self):\n        pass\n\n"
+        "class TestSuite:\n    def test_inner(self):\n        pass\n\n"
+        "class RangeTests(unittest.TestCase):\n    def test_range(self):\n        pass\n\n"
+        "class SubRange(_Base):\n    def test_sub(self):\n        pass\n",
         encoding="utf-8",
     )
     (tmp_path / "tests" / "app.test.ts").write_text(
@@ -890,6 +971,8 @@ def test_stage0_registry_kinds_shared_prefix_and_test_scanners(tmp_path: Path) -
     assert [c.nodeid for c in scanned["tests/test_py.py"]] == [
         "tests/test_py.py::test_top",
         "tests/test_py.py::TestSuite::test_inner",
+        "tests/test_py.py::RangeTests::test_range",
+        "tests/test_py.py::SubRange::test_sub",
     ]
     assert [c.nodeid for c in scanned["tests/app.test.ts"]] == [
         "tests/app.test.ts::Outer > handles ok",
@@ -998,6 +1081,13 @@ def _assert_bridge_and_card_edge_helpers(tmp_path: Path) -> Path:
     assert stage1_cards._load_sidecar_refs(mem, "onboarding/src/a.py.md", ["1"]) == {
         "1": {"locator": "fn"}
     }
+    big_sc = mem / "onboarding" / "src" / "big.py.json"
+    big_sc.write_text(
+        json.dumps({"references": {str(i): {"locator": "fn"} for i in range(1, 30)}}),
+        encoding="utf-8",
+    )
+    assert stage1_cards._load_sidecar_refs(mem, "onboarding/src/big.py.md", []) == {}
+    assert set(stage1_cards._load_sidecar_refs(mem, "onboarding/src/big.py.md", ["2"])) == {"2"}
     return mem
 
 

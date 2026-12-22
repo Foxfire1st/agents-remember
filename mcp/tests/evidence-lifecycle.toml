@@ -5485,6 +5485,7 @@ consumers = [
   "mcp/tests/test_mcp_build_staleness.py",
   "mcp/tests/test_mcp_cancelled_tool_log.py",
   "mcp/tests/test_mcp_dispatch_concurrency.py",
+  "mcp/tests/test_reference_note_revision.py",
   "mcp/tests/test_route_index_memory_scope.py",
   "mcp/tests/test_tool_answer_guard.py",
   "mcp/tests/test_tool_answer_log.py",

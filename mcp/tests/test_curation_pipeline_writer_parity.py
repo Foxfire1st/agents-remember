@@ -519,8 +519,21 @@ def test_prompt_vs_writer_parity_and_author_attach_reconsider_guards() -> None:
         )
         is None
     )
-    assert stage2_relations._validate_dependent_reply(
+    unedited = {**item, "document_edited": False}
+    err_redefer_edited = stage2_relations._validate_dependent_reply(
         item,
+        {
+            "action": "redefer",
+            "record": rec,
+            "history_row": {"disposition": "re_deferred", "reason": "Deferred."},
+        },
+    )
+    assert (
+        err_redefer_edited is not None
+        and "redefer_forbidden_on_edited_document" in err_redefer_edited
+    )
+    assert stage2_relations._validate_dependent_reply(
+        unedited,
         {
             "action": "redefer",
             "record": rec,
@@ -529,7 +542,7 @@ def test_prompt_vs_writer_parity_and_author_attach_reconsider_guards() -> None:
     )
     assert (
         stage2_relations._validate_dependent_reply(
-            item,
+            unedited,
             {
                 "action": "redefer",
                 "record": rec,
@@ -614,7 +627,6 @@ def test_prompt_vs_writer_parity_and_author_attach_reconsider_guards() -> None:
                 }
             ]
         },
-        allow_raise=False,
     )
     assert stage2_relations._validate_generic_reply(
         ritem,
@@ -627,7 +639,6 @@ def test_prompt_vs_writer_parity_and_author_attach_reconsider_guards() -> None:
                 }
             ]
         },
-        allow_raise=False,
     )
     assert (
         stage2_relations._validate_generic_reply(
@@ -641,7 +652,21 @@ def test_prompt_vs_writer_parity_and_author_attach_reconsider_guards() -> None:
                     }
                 ]
             },
-            allow_raise=False,
+        )
+        is None
+    )
+    assert (
+        stage2_relations._validate_generic_reply(
+            ritem,
+            {
+                "history_rows": [
+                    {
+                        "subject": "reconsider:DEC-1#1",
+                        "disposition": "raise",
+                        "reason": "Condition met; escalate to developer.",
+                    }
+                ]
+            },
         )
         is None
     )
@@ -649,7 +674,6 @@ def test_prompt_vs_writer_parity_and_author_attach_reconsider_guards() -> None:
     ref_err = stage2_relations._validate_generic_reply(
         pitem,
         {"history_rows": [{"subject": "planned:1", "ref": "INV-1"}]},
-        allow_raise=False,
     )
     assert ref_err is not None
     assert (
@@ -665,7 +689,6 @@ def test_prompt_vs_writer_parity_and_author_attach_reconsider_guards() -> None:
                     }
                 ]
             },
-            allow_raise=False,
         )
         is None
     )
@@ -707,8 +730,7 @@ def test_target_membership_and_reconsider_shape_and_disposition_guards() -> None
     for d in MEMBERSHIP_DISPOSITIONS:
         assert d in fam_prompt
     for d in RECONSIDER_DISPOSITIONS:
-        if d != "raise":
-            assert d in gen_prompt
+        assert d in gen_prompt
 
     # nested locator.path rejected on author & attach.
     nested_target = [{"locator": {"kind": "symbol", "name": "f", "path": "a.py"}, "rationale": "x"}]
@@ -803,7 +825,7 @@ def test_target_membership_and_reconsider_shape_and_disposition_guards() -> None
     )
 
     # reconsider:* requires non-empty history_rows & RECONSIDER_DISPOSITIONS.
-    assert stage2_relations._validate_generic_reply(ritem, {"history_rows": []}, allow_raise=False)
+    assert stage2_relations._validate_generic_reply(ritem, {"history_rows": []})
     assert stage2_relations._validate_generic_reply(
         ritem,
         {
@@ -811,7 +833,6 @@ def test_target_membership_and_reconsider_shape_and_disposition_guards() -> None
                 {"subject": "reconsider:DEC-1#1", "disposition": "no_impact", "reason": "Bad."}
             ]
         },
-        allow_raise=False,
     )
 
 

@@ -302,7 +302,7 @@ def _other_leaf_write(world: World, document: dict[str, Any]):
 
 
 def test_existing_own_leaf_row_renews_after_anchor_moves_without_worklist_item(
-    tmp_path: Path,
+    tmp_path: Path, subtests: pytest.Subtests
 ) -> None:
     world = build_world(tmp_path)
     authored = run(
@@ -375,6 +375,189 @@ def test_existing_own_leaf_row_renews_after_anchor_moves_without_worklist_item(
     written = tree_bytes(world.memory)
     assert run(world, renewal, worklist=persisted).state == "written"
     assert tree_bytes(world.memory) == written
+    _assert_same_owner_carry_authorizes_tx(tmp_path / "carry-tx", subtests)
+    _assert_prior_still_rejected_repair(tmp_path / "recon", subtests)
+
+
+def _assert_same_owner_carry_authorizes_tx(carry_root: Path, subtests: pytest.Subtests) -> None:
+    from agents_remember.application.curation_pipeline.ar_bridge import (  # noqa: PLC0415
+        _record_handoff_write_effects,
+    )
+    from agents_remember.application.curation_pipeline.worktree_tx import (  # noqa: PLC0415
+        MemoryTransaction,
+        TransactionConfig,
+    )
+
+    with subtests.test("same_owner_carry_populates_carried_history_subjects_and_authorizes_tx"):
+        world = build_world(carry_root)
+        authored = run(
+            world,
+            [entry("A1", scope=SCOPE, admission=ADMISSION, target=[target("Helper.check")])],
+        )
+        assert authored.state == "written", authored.render()
+        subject = authored.records[0].id
+        realization = authored.entries[0].id
+        eligible = prepare_worklist(
+            WriteRequest(world.memory, world.code, OWNER, "notes/handoff.json", {})
+        ).worklist
+        assert eligible is not None
+        first = run(
+            world,
+            {
+                "history": [
+                    {
+                        "subject": subject,
+                        "disposition": "extended",
+                        "reason": "Initial realization recorded.",
+                        "covers": [{"handoff": "A1"}],
+                    }
+                ]
+            },
+            worklist=eligible,
+        )
+        assert first.state == "written", first.render()
+        history_path = first.rows[0].history
+        commit_all(world.memory, "seed open own-leaf row before shift")
+        write(world.code, {CODE_FILE: "# shifted line for same-owner carry\n" + CODE})
+        coord = carry_root / "coordination"
+        coord.mkdir(parents=True, exist_ok=True)
+        tx_cfg = TransactionConfig(
+            live_memory_root=world.memory,
+            code_root=world.code,
+            coordination_root=coord,
+        )
+        with MemoryTransaction(tx_cfg) as tx:
+            scratch = tx.active_memory_root
+            req = prepare_worklist(
+                WriteRequest(scratch, world.code, OWNER, "notes/handoff.json", {}, commit=True)
+            )
+            rep = native_write_knowledge(req)
+            assert rep.state == "written", rep.render()
+            assert realization in rep.carried
+            assert rep.carried_history_subjects == (subject,)
+            doc = rep.to_document()
+            assert doc["carriedHistorySubjects"] == [subject]
+            _record_handoff_write_effects(tx, doc, {})
+            assert tx.validate_authorized_effects(leaf_id=OWNER.id) == []
+
+            # Unrelated history subject edit on the same file stays refused.
+            hfile = scratch / history_path
+            hdata = json.loads(hfile.read_text(encoding="utf-8"))
+            hdata["rows"].append(
+                {
+                    "id": "ROW-ROGUE1",
+                    "subject": "INV-ROGUE1",
+                    "disposition": "stands",
+                    "reason": "Unauthorized row.",
+                }
+            )
+            hfile.write_text(canonical_text(hdata), encoding="utf-8")
+            assert f"{history_path}::subject:INV-ROGUE1" in tx.validate_authorized_effects(
+                leaf_id=OWNER.id
+            )
+
+
+def _assert_prior_still_rejected_repair(recon_root: Path, subtests: pytest.Subtests) -> None:
+    decision_id = "DEC-R3C0N1"
+    decision_path = f"knowledge/decisions/{decision_id}-repair-subject.json"
+    decision_doc = canonical_text(
+        {
+            "schema": "ar-decision/v1",
+            "id": decision_id,
+            "revision": 1,
+            "status": "active",
+            "context": "Reconsideration fixture.",
+            "alternatives": [
+                {"option": "Keep", "status": "chosen", "reason": "Current path."},
+                {
+                    "option": "Drop",
+                    "status": "rejected",
+                    "reason": "Too risky.",
+                    "reconsider_when": "Risk drops.",
+                },
+                {
+                    "option": "Split",
+                    "status": "rejected",
+                    "reason": "Not needed.",
+                    "reconsider_when": "Scale grows.",
+                },
+            ],
+            "consequences": ["Current path stays."],
+            "decider": "developer",
+            "supersedes": [],
+            "links": [
+                {"relation": "constrains", "target": "route:pkg"},
+                {"relation": "reconsider_on", "target": BASE_INVARIANT, "alternative": 1},
+                {"relation": "reconsider_on", "target": BASE_FAMILY, "alternative": 2},
+            ],
+            "admission": {"criteria": ["real_alternatives"], "justification": "Weighed."},
+            "origin": {"task": "260101-OLD", "leaf": "260101-OLD-L1"},
+        }
+    )
+    prior_subject = f"reconsider:{decision_id}#1"
+    unknown_subject = f"reconsider:{decision_id}#2"
+    recon_world = build_world(recon_root)
+    write(recon_world.memory, {decision_path: decision_doc})
+    commit_all(recon_world.memory, "seed decision for reconsideration repair")
+    initial_item = {
+        "id": "sha256:" + "c" * 64,
+        "kind": "reconsideration",
+        "subject": prior_subject,
+        "facts": {},
+    }
+    seeded = run(
+        recon_world,
+        {
+            "history": [
+                {
+                    "subject": prior_subject,
+                    "disposition": "still_rejected",
+                    "reason": "Initial judgment holds.",
+                }
+            ]
+        },
+        worklist={"items": [initial_item]},
+    )
+    assert seeded.state == "written", seeded.render()
+
+    with subtests.test("prior_own_still_rejected_repair_accepted"):
+        repaired = run(
+            recon_world,
+            {
+                "history": [
+                    {
+                        "subject": prior_subject,
+                        "disposition": "still_rejected",
+                        "reason": "Repair pass keeps prior reconsideration judgment.",
+                    }
+                ]
+            },
+            worklist={"items": []},
+        )
+        assert repaired.state == "written", repaired.render()
+        assert repaired.rows[0].id == seeded.rows[0].id
+        updated = read_json(recon_world.memory, f"knowledge/history/{LEAF_ID}.json")
+        (recon_row,) = [r for r in updated["rows"] if r["subject"] == prior_subject]
+        assert recon_row["reason"] == "Repair pass keeps prior reconsideration judgment."
+
+    with subtests.test("unknown_still_rejected_subject_still_refused"):
+        before_unknown = tree_bytes(recon_world.memory)
+        refused = run(
+            recon_world,
+            {
+                "history": [
+                    {
+                        "subject": unknown_subject,
+                        "disposition": "still_rejected",
+                        "reason": "Never in worklist or prior history.",
+                    }
+                ]
+            },
+            worklist={"items": []},
+        )
+        assert refused.refused
+        assert f"{unknown_subject}: it answers no item of the leaf's worklist" in refused.render()
+        assert tree_bytes(recon_world.memory) == before_unknown
 
 
 @pytest.mark.parametrize("subject", ["literal", "handoff:A1", "A1"])

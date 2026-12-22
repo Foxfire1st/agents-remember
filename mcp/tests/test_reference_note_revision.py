@@ -21,7 +21,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 from unittest import mock
 
 MCP_SRC = Path(__file__).resolve().parents[1] / "src"
@@ -34,6 +34,8 @@ from agents_remember.application.file_briefs.folder import tree_named
 from agents_remember.application.memory_tools import CitationOperationScope
 from agents_remember.kernel import atomic_write as aw_mod
 from agents_remember.kernel.memory_ignore import briefs_ignored, ignore_briefs
+from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.mcp.tools import memory as mcp_memory_tools
 from agents_remember.memory.conversion import card_authoring
 from agents_remember.memory.conversion.code_objects import CodeObjects
 from agents_remember.memory.conversion.convert import convert_memory
@@ -51,6 +53,7 @@ from knowledge_conversion_test_support import (
     code_repository,
     memory_repository,
 )
+from tool_answer_l110_rows import assert_production_answer
 
 FIXED_GIT_ENV = {
     "GIT_AUTHOR_NAME": "Fixture",
@@ -343,6 +346,9 @@ class NoteRevisionTests(unittest.TestCase):
                             author=LEAF,
                         )
                     self.assertEqual(refused.exception.code, code)
+                    self.assertIn(
+                        "memory-root-relative path under onboarding/", str(refused.exception)
+                    )
                     self.assertEqual(_digest(sibling_sidecar), before)
             link = memory / "onboarding" / "linked"
             link.mkdir(exist_ok=True)
@@ -429,6 +435,8 @@ class NoteRevisionTests(unittest.TestCase):
         ):
             code_table, mem_table = _converted(Path(raw) / "table")
             code_struct, mem_struct = _converted(Path(raw) / "struct")
+            (code_table.root / "src/pkg/fresh.py").write_text("# fresh\n", encoding="utf-8")
+            (code_struct.root / "src/pkg/fresh.py").write_text("# fresh\n", encoding="utf-8")
             fresh_card = "onboarding/src/pkg/fresh.py.md"
             fresh_sidecar = "onboarding/src/pkg/fresh.py.json"
             base_md = "# Fresh\n\n## Evidence\n"
@@ -511,6 +519,7 @@ class NoteRevisionTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as raw,
         ):
             code, memory = _converted(Path(raw))
+            (code.root / "src/pkg/fenced.py").write_text("# fenced\n", encoding="utf-8")
             fenced_card = "onboarding/src/pkg/fenced.py.md"
             fenced_sidecar = "onboarding/src/pkg/fenced.py.json"
             (memory / fenced_card).write_text(
@@ -540,6 +549,8 @@ class NoteRevisionTests(unittest.TestCase):
             root = Path(raw)
             c1, m1 = _converted(root / "structured")
             c2, m2 = _converted(root / "interactive")
+            (c1.root / "src/pkg/fresh_placeholder.py").write_text("# p\n", encoding="utf-8")
+            (c2.root / "src/pkg/fresh_placeholder.py").write_text("# p\n", encoding="utf-8")
             rel_card = "onboarding/src/pkg/fresh_placeholder.py.md"
             rel_sc = "onboarding/src/pkg/fresh_placeholder.py.json"
             (m1 / rel_card).write_text("# Fresh\n\n## Evidence\n", encoding="utf-8")
@@ -572,6 +583,7 @@ class NoteRevisionTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as raw,
         ):
             code, memory = _converted(Path(raw))
+            (code.root / "src/pkg/atomic_fresh.py").write_text("# atomic\n", encoding="utf-8")
             fresh_card = "onboarding/src/pkg/atomic_fresh.py.md"
             fresh_sidecar = "onboarding/src/pkg/atomic_fresh.py.json"
             fresh_initial = b"# Atomic fresh\n\n## Evidence\n"
@@ -678,6 +690,7 @@ class NoteRevisionTests(unittest.TestCase):
         ):
             code, memory = _converted(Path(raw))
             for count in (10, 100):
+                (code.root / f"src/pkg/scale_{count}.py").write_text("# scale\n", encoding="utf-8")
                 card_rel = f"onboarding/src/pkg/scale_{count}.py.md"
                 (memory / card_rel).write_text("# Scale\n\n## Evidence\n", encoding="utf-8")
                 batch = [
@@ -715,6 +728,16 @@ class NoteRevisionTests(unittest.TestCase):
                 )
 
 
+def _runtime_config(root: Path) -> McpRuntimeConfig:
+    coord = root / "coordination"
+    return McpRuntimeConfig(
+        config_path=root / "settings.json",
+        coordination_root=coord,
+        workspace_root=root,
+        transcript_root=coord / "transcripts",
+    )
+
+
 class NoteRevisionToolTests(unittest.TestCase):
     """The application route: the leaf's own memory worktree, the leaf recorded as author."""
 
@@ -726,7 +749,7 @@ class NoteRevisionToolTests(unittest.TestCase):
                 memory_tools, "_leaf_memory_writer_scope", return_value=_leaf_scope(memory, code)
             ):
                 result = memory_tools.citation_note_revision_tool(
-                    cast(Any, None),
+                    _runtime_config(Path(raw)),
                     repo_id="demo",
                     contract_path="contract.md",
                     card=APP_CARD,
@@ -742,6 +765,160 @@ class NoteRevisionToolTests(unittest.TestCase):
                 parse_json(sidecar.read_text(encoding="utf-8"))["references"]["7"]["note"],
                 "The test proves alpha, at the test file's first commit.",
             )
+        self._assert_brief_refresh_and_problem_surfacing()
+
+    def _assert_brief_refresh_and_problem_surfacing(self) -> None:
+        with (
+            self.subTest("changed_non_dry_run_refreshes_brief"),
+            _frozen_git(),
+            tempfile.TemporaryDirectory() as raw,
+        ):
+            code, memory = _converted(Path(raw))
+            ignore_briefs(memory)
+            sidecar = memory / APP_SIDECAR
+            cfg = _runtime_config(Path(raw))
+            with mock.patch.object(
+                memory_tools, "_leaf_memory_writer_scope", return_value=_leaf_scope(memory, code)
+            ):
+                result = memory_tools.citation_note_revision_tool(
+                    cfg,
+                    repo_id="demo",
+                    contract_path="contract.md",
+                    card=APP_CARD,
+                    reference=7,
+                    note="Refreshed brief note.",
+                    base_digest=_digest(sidecar),
+                )
+            self.assertTrue(result["ok"], result)
+            self.assertNotIn("briefsProblem", result)
+            brief = memory / "briefs" / f"{APP}.md"
+            self.assertTrue(brief.is_file())
+            self.assertEqual(tree_named(brief), directory_key(memory))
+            self.assertIn(f"briefs/{APP}.md", result["writeManifest"]["written"])
+
+        self._assert_brief_manifest_merge()
+
+        with (
+            self.subTest("dry_run_and_unchanged_skip_brief_refresh"),
+            _frozen_git(),
+            tempfile.TemporaryDirectory() as raw,
+        ):
+            code, memory = _converted(Path(raw))
+            ignore_briefs(memory)
+            sidecar = memory / APP_SIDECAR
+            cfg = _runtime_config(Path(raw))
+            current_note = parse_json(sidecar.read_text(encoding="utf-8"))["references"]["7"][
+                "note"
+            ]
+            with (
+                mock.patch.object(
+                    memory_tools,
+                    "_leaf_memory_writer_scope",
+                    return_value=_leaf_scope(memory, code),
+                ),
+                mock.patch.object(
+                    memory_tools,
+                    "after_memory_files_written",
+                    wraps=memory_tools.after_memory_files_written,
+                ) as refresh_spy,
+            ):
+                dry = memory_tools.citation_note_revision_tool(
+                    cfg,
+                    repo_id="demo",
+                    contract_path="contract.md",
+                    card=APP_CARD,
+                    reference=7,
+                    note="Preview only.",
+                    base_digest=_digest(sidecar),
+                    dry_run=True,
+                )
+                noop = memory_tools.citation_note_revision_tool(
+                    cfg,
+                    repo_id="demo",
+                    contract_path="contract.md",
+                    card=APP_CARD,
+                    reference=7,
+                    note=current_note,
+                    base_digest=_digest(sidecar),
+                    dry_run=False,
+                )
+            self.assertTrue(dry["ok"] and dry["changed"])
+            self.assertTrue(noop["ok"] and not noop["changed"])
+            self.assertEqual(refresh_spy.call_count, 0)
+            self.assertFalse((memory / "briefs").exists())
+
+        with (
+            self.subTest("briefs_problem_surfaces_in_tool_and_payload"),
+            _frozen_git(),
+            tempfile.TemporaryDirectory() as raw,
+        ):
+            code, memory = _converted(Path(raw))
+            sidecar = memory / APP_SIDECAR
+            cfg = _runtime_config(Path(raw))
+            with mock.patch.object(
+                memory_tools, "_leaf_memory_writer_scope", return_value=_leaf_scope(memory, code)
+            ):
+                answer = mcp_memory_tools.citation_note_revision_payload(
+                    cfg,
+                    "demo",
+                    "contract.md",
+                    card=APP_CARD,
+                    reference=7,
+                    note="Revised without briefs ignore rule.",
+                    base_digest=_digest(sidecar),
+                )
+            self.assertTrue(answer["ok"], answer)
+            self.assertIn("effective /briefs/ rule", answer.get("briefsProblem", ""))
+            assert_production_answer(self, "citation_note_revision", answer)
+
+    def _assert_brief_manifest_merge(self) -> None:
+        with (
+            self.subTest("brief_refresh_merges_existing_manifest_preserving_all_fields"),
+            _frozen_git(),
+            tempfile.TemporaryDirectory() as raw,
+        ):
+            code, memory = _converted(Path(raw))
+            ignore_briefs(memory)
+            sidecar = memory / APP_SIDECAR
+            cfg = _runtime_config(Path(raw))
+            orig_revise = card_authoring.revise_reference_note
+
+            def _revise_with_extra(rev: Any, *, dry_run: bool = False) -> dict[str, Any]:
+                out = orig_revise(rev, dry_run=dry_run)
+                wm = WriteManifest.model_validate(out["writeManifest"])
+                out["writeManifest"] = wm.merge(
+                    WriteManifest(
+                        removed=("onboarding/old.md",),
+                        external_written=("tasks/demo/leaf.json",),
+                    )
+                ).to_dict()
+                return out
+
+            with (
+                mock.patch.object(
+                    memory_tools,
+                    "_leaf_memory_writer_scope",
+                    return_value=_leaf_scope(memory, code),
+                ),
+                mock.patch.object(
+                    card_authoring, "revise_reference_note", side_effect=_revise_with_extra
+                ),
+            ):
+                merged = memory_tools.citation_note_revision_tool(
+                    cfg,
+                    repo_id="demo",
+                    contract_path="contract.md",
+                    card=APP_CARD,
+                    reference=7,
+                    note="Merged manifest note.",
+                    base_digest=_digest(sidecar),
+                )
+            self.assertTrue(merged["ok"], merged)
+            wm_out = merged["writeManifest"]
+            self.assertIn(APP_SIDECAR, wm_out["written"])
+            self.assertIn(f"briefs/{APP}.md", wm_out["written"])
+            self.assertEqual(wm_out["removed"], ["onboarding/old.md"])
+            self.assertEqual(wm_out["external_written"], ["tasks/demo/leaf.json"])
 
     def test_the_tool_refuses_a_stale_input_with_a_named_code(self) -> None:
         with _frozen_git(), tempfile.TemporaryDirectory() as raw:
@@ -750,7 +927,7 @@ class NoteRevisionToolTests(unittest.TestCase):
                 memory_tools, "_leaf_memory_writer_scope", return_value=_leaf_scope(memory, code)
             ):
                 result = memory_tools.citation_note_revision_tool(
-                    cast(Any, None),
+                    _runtime_config(Path(raw)),
                     repo_id="demo",
                     contract_path="contract.md",
                     card=APP_CARD,
@@ -774,7 +951,7 @@ class NoteRevisionToolTests(unittest.TestCase):
             )
             with mock.patch.object(memory_tools, "_leaf_memory_writer_scope", return_value=scope):
                 result = memory_tools.citation_note_revision_tool(
-                    cast(Any, None),
+                    _runtime_config(root),
                     repo_id="demo",
                     contract_path="contract.md",
                     card=APP_CARD,
@@ -805,7 +982,7 @@ class MechanicalNonRewriteTests(unittest.TestCase):
                 # The coordination root holds the read index the briefs are written from
                 # after the fix.
                 result = memory_tools.citation_fix_tool(
-                    cast(Any, SimpleNamespace(coordination_root=Path(raw) / "coordination")),
+                    _runtime_config(Path(raw)),
                     repo_id="demo",
                     contract_path="contract.md",
                     operation_scope=CitationOperationScope(document="src/pkg/app.py.md"),

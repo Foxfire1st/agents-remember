@@ -47,6 +47,20 @@ class KnowledgeTreeReadError(ValueError):
     """A tree could not be read exactly."""
 
 
+def has_regular_file(root: Path, path: str) -> bool:
+    """Answer whether ``path`` under ``root`` is an existing regular file with no symlink component."""
+
+    parts = Path(path).parts
+    if not parts or Path(path).is_absolute() or ".." in parts:
+        return False
+    current = root
+    for part in parts:
+        current /= part
+        if current.is_symlink():
+            return False
+    return current.is_file()
+
+
 def is_excluded_from_knowledge(relative: str) -> bool:
     """Answer whether a relative path names a generated route-index cache."""
 
@@ -158,8 +172,11 @@ class CodePathSet:
         blob = None if self.blobs is None else self.blobs.get(path)
         if blob is not None and self.repository is not None:
             return read_git_blobs_bytes(self.repository, [blob])[blob]
-        target = None if self.root is None else self.root / path
-        return target.read_bytes() if target is not None and target.is_file() else None
+        return (
+            (self.root / path).read_bytes()
+            if self.root is not None and has_regular_file(self.root, path)
+            else None
+        )
 
     @cached_property
     def directories(self) -> frozenset[str]:
@@ -189,17 +206,16 @@ class CodeDirectory:
     _read: dict[str, bytes] = field(default_factory=dict, compare=False, repr=False)
 
     def has_file(self, path: str) -> bool:
-        return (self.root / path).is_file()
+        return has_regular_file(self.root, path)
 
     def has_directory(self, path: str) -> bool:
         return (self.root / path).is_dir()
 
     def read(self, path: str) -> bytes | None:
         if path not in self._read:
-            target = self.root / path
-            if not target.is_file():
+            if not has_regular_file(self.root, path):
                 return None
-            self._read[path] = target.read_bytes()
+            self._read[path] = (self.root / path).read_bytes()
         return self._read[path]
 
 
@@ -209,9 +225,7 @@ def code_tree_from_working_directory(root: Path) -> CodePathSet:
     if result.returncode != 0:
         raise KnowledgeTreeReadError(f"cannot list the files of {root}: {result.stderr}")
     paths = frozenset(
-        path
-        for path in result.stdout.split("\0")
-        if path and not (root / path).is_symlink() and (root / path).is_file()
+        path for path in result.stdout.split("\0") if path and has_regular_file(root, path)
     )
     return CodePathSet(label=root.as_posix(), paths=paths, root=root)
 

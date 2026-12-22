@@ -66,6 +66,7 @@ from agents_remember.memory_quality.knowledge_validator.trees import (
 from agents_remember.memory_quality.knowledge_validator.validator import validate_tree
 from agents_remember.memory_quality.memory_census import build_memory_census
 from agents_remember.memory_quality.memory_census_scope import (
+    MemoryCensusCodeInput,
     MemoryCensusPathChange,
     MemoryCensusScope,
 )
@@ -74,6 +75,7 @@ from agents_remember.memory_quality.reference_state import (
     fix_references,
 )
 from agents_remember.models.knowledge_files.canonical import canonical_text
+from agents_remember.models.lifecycles.memory_candidate import MemoryCandidatePairIdentity
 from agents_remember.models.memory import MemoryQualitySyncRequest
 from agents_remember.worktrees.knowledge_crossing import unconverted_line_refusal
 from agents_remember.worktrees.modules.git import worktree_candidate_tree
@@ -315,30 +317,50 @@ def _tree(repository: Path) -> str:
         return worktree_candidate_tree(repository, Path(scratch) / "index")
 
 
-def _census(memory: Path, head: str, compared: str, changed: tuple[str, ...]) -> Any:
+def _census(
+    code: CodeFixture, memory: Path, head: str, compared: str, changed: tuple[str, ...]
+) -> Any:
     """The census of the memory worktree's working tree against ``compared`` (K_B, or its
     conversion), for a leaf whose code changed ``changed``."""
 
     candidate = _tree(memory)
+    code_tree = git(code.root, "rev-parse", f"{code.head}^{{tree}}")
     listed = git(memory, "diff", "--name-only", compared, candidate).splitlines()
-    pair = SimpleNamespace(
-        memoryRoot=str(memory),
-        onboardingRoot=str(memory / "onboarding"),
+    pair = MemoryCandidatePairIdentity(
         repoId="demo",
-        codeRoot=str(memory),
+        contractPath=str(memory / "contract.md"),
+        contractDigest="0" * 64,
+        codeRoot=str(code.root),
+        memoryRoot=str(memory),
+        codeSourceBranch="main",
+        codeWorkBranch="work/demo",
+        codeBaseCommit=code.head,
+        memorySourceBranch="main",
+        memoryWorkBranch="work/demo",
+        memoryBaseCommit=head,
+        onboardingRoot=str(memory / "onboarding"),
+        ledgerPath=str(memory / "ledger.json"),
     )
-    scope = SimpleNamespace(
+    code_input = MemoryCensusCodeInput(
+        mode="current-head-memory-only",
+        pairIdentity=pair,
+        observedCodeHead=code.head,
+        codeBaseCommit=code.head,
+        targetCodeTree=code_tree,
+        targetCodeCommit=code.head,
+    )
+    scope = MemoryCensusScope(
         pair_identity=pair,
-        memory_baseline_commit=head,
+        code_input=code_input,
         memory_candidate_tree=candidate,
-        memory_comparison_tree=compared,
-        working_changes=(),
-        working_paths=changed,
-        committed_paths=(),
-        memory_paths=tuple(listed),
+        memory_baseline_commit=head,
+        verified_code_commit=None,
+        working_changes=tuple(MemoryCensusPathChange("M", path, path) for path in changed),
+        committed_changes=(),
         memory_changes=tuple(MemoryCensusPathChange("M", path, path) for path in listed),
+        memory_comparison_tree=compared,
     )
-    result = build_memory_census(cast(MemoryCensusScope, scope), settings=StorageSettings())
+    result = build_memory_census(scope, settings=StorageSettings())
     return SimpleNamespace(scope=scope, result=result)
 
 
@@ -374,7 +396,7 @@ def test_the_census_compares_a_converting_leaf_with_its_converted_base(
             memory, "rev-parse", f"{head}:{kept}"
         )
 
-    census = _census(memory, head, compared, (APP,))
+    census = _census(code, memory, head, compared, (APP,))
     assert census.result.blockers == ()
     rows = {row.identity.memoryRootRelativePath: row for row in census.result.rows}
     assert set(rows) == {f"onboarding/{APP}.md", ROUTE_CARD}
@@ -384,17 +406,17 @@ def test_the_census_compares_a_converting_leaf_with_its_converted_base(
         (APP, "file-sidecar"),
         ("src", "route-overview"),
     }
-    unconverted_comparison = _census(memory, head, head, (APP,))
+    unconverted_comparison = _census(code, memory, head, head, (APP,))
     assert len(unconverted_comparison.result.rows) > len(rows)  # every card read as edited
 
     sidecar = json.loads((memory / APP_SIDECAR).read_text(encoding="utf-8"))
     sidecar["references"]["1"]["targets"][0]["anchor"]["blob"] = "0" * 40  # mechanical only
     (memory / APP_SIDECAR).write_text(canonical_text(sidecar), encoding="utf-8")
-    mechanical = _census(memory, head, compared, ())
+    mechanical = _census(code, memory, head, compared, ())
     assert mechanical.result.rows == ()
     sidecar["references"]["1"]["note"] = "A curator's new note."
     (memory / APP_SIDECAR).write_text(canonical_text(sidecar), encoding="utf-8")
-    counted = _census(memory, head, compared, ())
+    counted = _census(code, memory, head, compared, ())
     assert [row.reasons for row in counted.result.rows] == [("task-edited-onboarding",)]
 
 
@@ -596,6 +618,7 @@ def test_one_converted_card_is_fixed_by_its_document_alone_and_unconverted_is_re
 
     _convert_in_place(memory, code)
     (code.root / EXTRA).write_text(EXTRA_SOURCE, encoding="utf-8")
+    (code.root / "src/pkg/other.py").write_text("# other\n", encoding="utf-8")
     table = (
         f"| Finding | Anchor | Source |\n| --- | --- | --- |\n| Extra. | `extra` | {EXTRA}:1-2 |\n"
     )
@@ -763,6 +786,8 @@ def test_the_fixer_checks_every_card_first_and_refuses_by_name(tmp_path: Path) -
     memory_repository(memory, code)
     _convert_in_place(memory, code)
     (code.root / EXTRA).write_text(EXTRA_SOURCE, encoding="utf-8")
+    (code.root / "src/pkg/a_first.py").write_text("# a\n", encoding="utf-8")
+    (code.root / "src/pkg/z_last.py").write_text("# z\n", encoding="utf-8")
     row = f"| Extra. | `extra` | {EXTRA}:1-2 |"
     first = _card_with_rows(memory, "src/pkg/a_first.py", row)
     last = _card_with_rows(memory, "src/pkg/z_last.py", row)
@@ -947,6 +972,8 @@ def test_two_tables_with_no_blank_line_between_them_are_refused_by_name(
     memory_repository(memory, code)
     _convert_in_place(memory, code)
     (code.root / EXTRA).write_text(EXTRA_SOURCE, encoding="utf-8")
+    (code.root / "src/pkg/below.py").write_text("# below\n", encoding="utf-8")
+    (code.root / "src/pkg/dashes.py").write_text("# dashes\n", encoding="utf-8")
     header = "| Finding | Anchor | Source |\n| --- | --- | --- |\n"
     row = f"| Extra. | `extra` | {EXTRA}:1-2 |\n"
     plain = "| Name | Meaning |\n| --- | --- |\n| a | b |\n"

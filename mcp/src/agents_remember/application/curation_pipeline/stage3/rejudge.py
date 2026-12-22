@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from typing import Any, Final
 
 from agents_remember.application.curation_pipeline.backends.token_gate import count_tokens
+from agents_remember.memory_quality.converted_cards import is_overview
+from agents_remember.memory_quality.knowledge_validator.family_routes import route_covers
 
 from .. import batching as _b
 from .. import config as _cfg
@@ -28,6 +30,7 @@ class Stage3Result:
     dry_run: _d.Row = field(default_factory=dict)
     commit: _d.Row = field(default_factory=dict)
     mqc: _d.Row = field(default_factory=dict)
+    kic: _d.Row = field(default_factory=dict)
     coherence_prepare: _d.Row = field(default_factory=dict)
     coherence_publish: _d.Row = field(default_factory=dict)
     coherence_validate: _d.Row = field(default_factory=dict)
@@ -139,15 +142,22 @@ def _prob_dedup_keys(it: Any) -> list[tuple[str, str, str, str]]:
 
 
 def _extract_reply_problems(reply: Mapping[str, Any]) -> list[Any]:
+    ro_keys = {
+        (_d.sval(v, "rule"), _d.sval(v, "path"))
+        for v in _d.as_maps(reply.get("violations"))
+        if v.get("reportOnly")
+    }
     out: list[Any] = []
     seen: set[tuple[str, str, str, str]] = set()
     for vp in _d.as_maps(reply.get("validationProblems")):
+        if (_d.sval(vp, "code"), _d.sval(vp, "target_id")) in ro_keys:
+            continue
         ks = _prob_dedup_keys(vp)
         if not any(k in seen for k in ks):
             seen.update(ks)
             out.append(vp)
     for it in (*(reply.get("problems") or ()), *(reply.get("violations") or ())):
-        if it is None:
+        if it is None or (isinstance(it, Mapping) and it.get("reportOnly")):
             continue
         ks = _prob_dedup_keys(it)
         if not any(k in seen for k in ks):
@@ -217,6 +227,219 @@ def build_scoped_rejudgment_diffs(
     return scoped or dict(stage0.file_diffs)
 
 
+def _norm_rel(raw: str) -> str:
+    return raw.strip().lstrip("/")
+
+
+def _add_test_path(exact: set[str], raw: str) -> None:
+    if "::" in raw and (p := _norm_rel(raw.partition("::")[0])):
+        exact.add(p)
+
+
+def _add_link_target(
+    exact: set[str],
+    raw_t: Any,
+    routes: list[str] | None,
+    linked_ids: list[str] | None,
+) -> None:
+    if isinstance(raw_t, Mapping):
+        if p := _norm_rel(_d.sval(raw_t, "path")):
+            exact.add(p)
+        if p := _norm_rel(_d.sval(_d.as_map(raw_t.get("anchor")), "path")):
+            exact.add(p)
+    elif isinstance(raw_t, str):
+        if routes is not None and raw_t.startswith("route:"):
+            if rt := raw_t.removeprefix("route:").strip():
+                routes.append(rt)
+        elif linked_ids is not None and raw_t.startswith("INV-"):
+            linked_ids.append(raw_t.strip())
+
+
+def _add_link_paths(
+    exact: set[str],
+    links: Sequence[Mapping[str, Any]],
+    routes: list[str] | None = None,
+    linked_ids: list[str] | None = None,
+) -> None:
+    for lk in links:
+        if p := _norm_rel(_d.sval(lk, "path")):
+            exact.add(p)
+        if p := _norm_rel(_d.sval(_d.as_map(lk.get("anchor")), "path")):
+            exact.add(p)
+        _add_link_target(exact, lk.get("target"), routes, linked_ids)
+
+
+def _add_record_proof_and_route_paths(
+    exact: set[str], routes: list[str], src: Mapping[str, Any]
+) -> list[str]:
+    for key in ("realizedIn", "proofs"):
+        for it in src.get(key) or ():
+            if isinstance(it, str):
+                _add_test_path(exact, it)
+            elif isinstance(it, Mapping):
+                _add_link_paths(exact, [it], routes)
+                if t := _d.sval(it, "test"):
+                    _add_test_path(exact, t)
+    routes.extend(
+        cleaned
+        for rt in (src.get("routes") or ())
+        if isinstance(rt, str) and (cleaned := rt.strip())
+    )
+    return [
+        mid
+        for m in (src.get("members") or ())
+        if (mid := _d.sval(m, "id") if isinstance(m, Mapping) else str(m).strip()).startswith(
+            "INV-"
+        )
+    ]
+
+
+def _add_record_structured_paths(
+    exact: set[str], routes: list[str], rec: Mapping[str, Any]
+) -> list[str]:
+    members: list[str] = []
+    for src in (rec, _d.as_map(rec.get("fields"))):
+        if doc_p := _norm_rel(_d.sval(src, "document")):
+            exact.add(doc_p)
+        if anc_p := _norm_rel(_d.sval(_d.as_map(src.get("anchor")), "path")):
+            exact.add(anc_p)
+        _add_link_paths(exact, _d.as_maps(src.get("target")), routes)
+        _add_link_paths(exact, _d.as_maps(src.get("stands_on")), routes)
+        _add_link_paths(exact, _d.as_maps(src.get("links")), routes, members)
+        patch = _d.as_map(src.get("stands_on_patch"))
+        _add_link_paths(
+            exact, [*_d.as_maps(patch.get("add")), *_d.as_maps(patch.get("remove"))], routes
+        )
+        for upd in _d.as_maps(patch.get("update")):
+            _add_link_paths(exact, [_d.as_map(upd.get("old")), _d.as_map(upd.get("new"))], routes)
+        members.extend(_add_record_proof_and_route_paths(exact, routes, src))
+    return members
+
+
+def _add_onboarding_subject_path(exact: set[str], routes: list[str], tid: str) -> None:
+    if tid.startswith("onboarding:"):
+        tail = _norm_rel(tid.removeprefix("onboarding:"))
+        if tail == "overview":
+            routes.append(".")
+        elif tail.endswith("/overview"):
+            routes.append(tail.removesuffix("/overview"))
+        elif tail:
+            exact.add(tail)
+        return
+    rel = _norm_rel(tid.removeprefix("onboarding/"))
+    if is_overview(tid):
+        routes.append(rel.rsplit("/", 1)[0] if "/" in rel else ".")
+    elif rel.endswith(".md"):
+        exact.add(rel[:-3])
+    elif rel.endswith(".json"):
+        exact.add(rel[:-5])
+
+
+def _add_target_subject_paths(exact: set[str], routes: list[str], tid: str) -> None:
+    if tid.startswith(("onboarding:", "onboarding/")):
+        _add_onboarding_subject_path(exact, routes, tid)
+        return
+    raw = ""
+    if tid.startswith("file:"):
+        raw = tid.removeprefix("file:").split("@", 1)[0]
+    elif tid.startswith("hunk:") and "@" in tid and not tid.startswith("hunk:sha256:"):
+        raw = tid.removeprefix("hunk:").split("@", 1)[0]
+    if p := _norm_rel(raw):
+        exact.add(p)
+
+
+def _add_bundle_linked_paths(exact: set[str], bundle: Mapping[str, Any], rec_ids: set[str]) -> None:
+    for li in _d.as_maps(bundle.get("linkedItems")):
+        if _d.sval(li, "invariantId") in rec_ids:
+            _add_link_paths(exact, [*_d.as_maps(li.get("anchors")), *_d.as_maps(li.get("hunks"))])
+    for wl in _d.as_maps(_d.as_map(bundle.get("obligations")).get("worklistItems")):
+        if _d.sval(wl, "subject") not in rec_ids:
+            continue
+        facts = _d.as_map(wl.get("facts"))
+        _add_link_paths(exact, _d.as_maps(facts.get("entries") or facts.get("covers")))
+        exact.update(p for k in ("path", "sourcePath") if (p := _norm_rel(_d.sval(facts, k))))
+        exact.update(
+            p for s in (facts.get("sources") or ()) if isinstance(s, str) and (p := _norm_rel(s))
+        )
+
+
+def _add_draft_and_sidecar_paths(exact: set[str], ctx: Stage3Inputs, rec_ids: set[str]) -> None:
+    for e in ctx.draft.entries:
+        if _d.sval(e, "invariant_id") in rec_ids or _d.sval(e, "id") in rec_ids:
+            _add_link_paths(exact, _d.as_maps(e.get("target")))
+            for prf in _d.as_maps(e.get("proofs")):
+                if t := _d.sval(prf, "test"):
+                    _add_test_path(exact, t)
+    inv_ids = {r for r in rec_ids if r.startswith("INV-")}
+    if not (inv_ids and ctx.cfg.memory_root.is_dir()):
+        return
+    for raw_p in ctx.stage0.file_diffs:
+        np = _norm_rel(raw_p)
+        sc = ctx.cfg.memory_root / "onboarding" / f"{np}.json"
+        if sc.is_file() and any(
+            _d.sval(rel, "invariant") in inv_ids
+            for rel in _d.as_maps(_d.read_json_dict(sc).get("realizes"))
+        ):
+            exact.add(np)
+
+
+def collect_structured_scoped_linkage(
+    ctx: Stage3Inputs,
+    records: Sequence[Mapping[str, Any]],
+    target_ids: Sequence[str] = (),
+) -> tuple[set[str], list[str]]:
+    """Collect exact code paths and route prefixes strictly from typed linkage fields."""
+    exact, routes = set[str](), list[str]()
+    rec_ids = {t for t in target_ids if t}
+    for rec in records:
+        if rid := _d.sval(rec, "id"):
+            rec_ids.add(rid)
+        rec_ids.update(_add_record_structured_paths(exact, routes, rec))
+    for tid in target_ids:
+        _add_target_subject_paths(exact, routes, tid)
+    for rid in rec_ids:
+        exact.update(_norm_rel(p) for p in ctx.stage2.linked_paths_by_inv.get(rid, ()) if p.strip())
+    _add_bundle_linked_paths(exact, ctx.stage1.post_stage1_bundle or ctx.stage0.bundle, rec_ids)
+    _add_draft_and_sidecar_paths(exact, ctx, rec_ids)
+    return exact, list(dict.fromkeys(routes))
+
+
+def compact_scoped_diffs(
+    ctx: Stage3Inputs,
+    records: Sequence[Mapping[str, Any]],
+    target_ids: Sequence[str] = (),
+    *,
+    budget: int = 8_000,
+    per_file_cap: int = 2_500,
+) -> dict[str, str]:
+    """Select changed-file diffs by explicit structured linkage (exact path > route > fallback)."""
+    file_diffs = ctx.stage0.file_diffs
+    if not file_diffs:
+        return {}
+    exact, routes = collect_structured_scoped_linkage(ctx, records, target_ids)
+    specific_routes = tuple(r for r in routes if r != ".")
+    has_root = "." in routes
+
+    def _rank(path: str) -> tuple[int, str]:
+        np = _norm_rel(path)
+        if np in exact:
+            return (0, path)
+        if any(route_covers(r, np) for r in specific_routes):
+            return (1, path)
+        if has_root:
+            return (2, path)
+        return (3, path)
+
+    out, rem = dict[str, str](), budget
+    for path, diff in sorted(file_diffs.items(), key=lambda kv: _rank(kv[0])):
+        if not diff or rem <= 0:
+            continue
+        piece = diff[: min(per_file_cap, rem)]
+        out[path] = piece
+        rem -= len(piece)
+    return out
+
+
 def apply_non_destructive_withdrawal(
     draft: _d.HandoffDraft, subject: str, withdrawn_entry_id: str, prov: _d.ProvenanceLedger
 ) -> bool:
@@ -276,12 +499,7 @@ def _call_rejudge_validated(
     corpus, diffs, owned = ev
     s0 = ctx.stage0
     pctx = StagePromptContext(
-        s0.leaf_id,
-        s0.task_doc_rel_str,
-        ctx.strip_roots,
-        s0.verified_test_nodeids,
-        (),
-        ctx.cfg.allow_developer_raise,
+        s0.leaf_id, s0.task_doc_rel_str, ctx.strip_roots, s0.verified_test_nodeids
     )
     err: str | None = None
     for att in (1, 2):
@@ -359,8 +577,11 @@ def _rejudge_one_invariant(
         )
         for r in raw_r
     ]
+    raw_w = ans.get("withdraw_entry_ids")
     wids = [
-        w.strip() for w in (ans.get("withdraw_entry_ids") or ()) if isinstance(w, str) and w.strip()
+        w.strip()
+        for w in (raw_w if isinstance(raw_w, list) else ())
+        if isinstance(w, str) and w.strip()
     ]
     _merge_rejudge_covers(ex, hrow, disp, wids)
     nh = [_cl.normalize_history_row_for_handoff(hrow)]

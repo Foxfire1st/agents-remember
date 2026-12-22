@@ -366,13 +366,14 @@ def _handoff_refusal(
     )
 
 
-def leaf_write_report(
+def leaf_write_report(  # noqa: PLR0913 -- optional OpenQuestions port preserves LeafQuestions default
     contract: WorktreeContract,
     submission: WriteSubmission,
     config: McpRuntimeConfig | None = None,
     command: CommandRoute | None = None,
     *,
     refresh_briefs: bool = True,
+    questions: OpenQuestions | None = None,
 ) -> WriteReport | str:
     """One leaf write's report, or why the invocation itself is refused (MIK-R73 rule 1).
 
@@ -418,7 +419,11 @@ def leaf_write_report(
             decisions=leaf_decisions(contract),
             coordination_root=contract.coordination_root,
             repo_name=contract.repo_name,
-            questions=LeafQuestions(contract, config=config, command=command),
+            questions=(
+                questions
+                if questions is not None
+                else LeafQuestions(contract, config=config, command=command)
+            ),
             worklist=resolved.document,
             code_base=contract.code_base_commit or None,
             memory_base=_leaf_memory_base(contract),

@@ -114,10 +114,12 @@ class WriteReport:
     notes: tuple[str, ...] = field(default=())
     authorization: str = ""
     carried: tuple[str, ...] = ()
+    carried_history_subjects: tuple[str, ...] = ()
     requirements: tuple[EndpointOutcome, ...] = ()
 
     planned_count: int = 0
     questions_published: tuple[str, ...] = ()
+    questions_staged: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.state == "refused":
@@ -125,7 +127,16 @@ class WriteReport:
                 len(items) for items in (self.records, self.entries, self.rows, self.carried)
             )
             object.__setattr__(self, "planned_count", self.planned_count or count)
-            for name in ("records", "entries", "rows", "carried", "evidence", "rulings"):
+            for name in (
+                "records",
+                "entries",
+                "rows",
+                "carried",
+                "carried_history_subjects",
+                "evidence",
+                "rulings",
+                "questions_staged",
+            ):
                 object.__setattr__(self, name, ())
 
     @property
@@ -183,10 +194,12 @@ class WriteReport:
             "notes": list(self.notes),
             "authorization": self.authorization,
             "carried": list(self.carried),
+            "carriedHistorySubjects": list(self.carried_history_subjects),
             "requirementEndpoints": [_endpoint(one) for one in self.requirements],
             "provisionalIds": self.provisional_ids,
             "plannedBeforeRefusal": self.planned_count,
             "questionsPublished": list(self.questions_published),
+            "questionsStaged": list(self.questions_staged),
         }
 
     def render(self) -> str:

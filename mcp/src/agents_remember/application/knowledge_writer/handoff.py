@@ -824,9 +824,18 @@ def _row(position: int, raw: Any, problems: list[Problem]) -> RowRequest | None:
     if subject is None or disposition is None or reason is None:
         site.err("a row carries 'subject', 'disposition' and 'reason'")
         return None
+    raw_covers = raw.get("covers")
+    if raw_covers is not None and not isinstance(raw_covers, list):
+        site.err(
+            "'covers' is a list of entry IDs or {id|handoff} objects",
+            "covers",
+            "list",
+            raw_covers,
+        )
+        raw_covers = []
     covers = [
         c
-        for i, o in enumerate(raw.get("covers") or [], 1)
+        for i, o in enumerate(raw_covers or [], 1)
         if (c := _cover(o, site.sub(f".covers[{i}]", f"covers[{i}]"))) is not None
     ]
     because, deferral_ids = raw.get("because") or [], _row_deferral_ids(raw, site)

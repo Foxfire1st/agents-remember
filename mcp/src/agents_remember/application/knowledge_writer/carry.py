@@ -19,6 +19,7 @@ A row of the owner's open history file that covers a carried entry with the entr
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 from agents_remember.application.knowledge_worklist.code import CodeReadError, CodeTrees
@@ -26,7 +27,15 @@ from agents_remember.application.knowledge_writer.code_anchors import CodeSnapsh
 from agents_remember.application.knowledge_writer.memory_state import MemoryState, Owner
 from agents_remember.memory.conversion.code_objects import CodeObjects
 
-__all__ = ["carry_entries", "mapped_anchor"]
+__all__ = ["CarryResult", "carry_entries", "mapped_anchor"]
+
+
+@dataclass(frozen=True, slots=True)
+class CarryResult:
+    """Exact carried sidecar entry IDs and open history subjects updated by carry-forward."""
+
+    entry_ids: tuple[str, ...] = ()
+    history_subjects: tuple[str, ...] = ()
 
 
 def mapped_anchor(
@@ -61,8 +70,8 @@ def _carried_anchor(code: CodeTrees, source: str, anchor: dict[str, Any], blob: 
     return mapped
 
 
-def carry_entries(state: MemoryState, snapshot: CodeSnapshot, owner: Owner) -> tuple[str, ...]:
-    """Re-record every carried entry of the candidate at C; return their IDs (sorted)."""
+def carry_entries(state: MemoryState, snapshot: CodeSnapshot, owner: Owner) -> CarryResult:
+    """Re-record every carried entry of the candidate at C; return exact carried IDs & subjects."""
 
     code = CodeTrees(CodeObjects(snapshot.root), snapshot.tree, snapshot.tree)
     moved: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
@@ -85,20 +94,24 @@ def carry_entries(state: MemoryState, snapshot: CodeSnapshot, owner: Owner) -> t
                     {**anchor, "path": source},
                     {**carried, "path": source},
                 )
-    _carry_rows(state, owner, moved)
-    return tuple(sorted(moved))
+    carried_subjects = _carry_rows(state, owner, moved)
+    return CarryResult(entry_ids=tuple(sorted(moved)), history_subjects=carried_subjects)
 
 
 def _carry_rows(
     state: MemoryState, owner: Owner, moved: dict[str, tuple[dict[str, Any], dict[str, Any]]]
-) -> None:
+) -> tuple[str, ...]:
     path, _attempt = state.history_target(owner)
     history = state.document(path)
     if not moved or history is None or history.get("closed") is True:
-        return
+        return ()
+    updated_subjects: set[str] = set()
     for row in history.get("rows") or ():
         for cover in row.get("covers") or ():
             carried = moved.get(str(cover.get("id")))
             if carried is not None and cover.get("after") == carried[0]:
                 cover["after"] = carried[1]
                 state.touch(path)
+                if isinstance(subject := row.get("subject"), str) and subject.strip():
+                    updated_subjects.add(subject.strip())
+    return tuple(sorted(updated_subjects))

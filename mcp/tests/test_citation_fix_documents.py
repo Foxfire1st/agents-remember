@@ -47,6 +47,7 @@ from agents_remember.memory.conversion.inputs import memory_from_directory, writ
 from agents_remember.memory.knowledge_index.tree import directory_key
 from agents_remember.memory_quality import reference_state as rs_mod
 from agents_remember.memory_quality.style.citations import extents as ext_mod
+from agents_remember.models.curation_pipeline.contracts import StructuredCitation
 from agents_remember.models.lifecycles.curator_coherence import MAX_CURATOR_SOURCE_CANDIDATES
 from knowledge_conversion_test_support import (
     APP,
@@ -397,6 +398,88 @@ class ConvertedListFixTests(unittest.TestCase):
             self.assertIn(f"onboarding/{app_doc}", refused_cards)
             self.assertEqual(broken.read_bytes(), b"{ not json")
             self.assertEqual(result["refusedCount"], 1)
+        self._assert_new_file_sidecar_source_guards()
+
+    def _assert_new_file_sidecar_source_guards(self) -> None:
+        citation = StructuredCitation(finding="Alpha.", anchor="`alpha`", source=f"{APP}:4-5")
+        table = f"# Card\n\n## Evidence\n\n| Finding | Anchor | Source |\n| --- | --- | --- |\n| Alpha. | `alpha` | {APP}:4-5 |\n"
+
+        for kind, source in (("missing", "src/pkg/phantom.py"), ("symlink", "src/pkg/link.py")):
+            with (
+                self.subTest(new_file_card_refused=kind),
+                _frozen_git(),
+                tempfile.TemporaryDirectory() as raw,
+            ):
+                code, memory = self._stale_converted_tree(Path(raw))
+                if kind == "symlink":
+                    (code.root / source).symlink_to("app.py")
+                card_rel, sidecar_rel = f"onboarding/{source}.md", f"onboarding/{source}.json"
+                (memory / card_rel).write_text(table, encoding="utf-8")
+                before_md = (memory / card_rel).read_bytes()
+
+                report = ca_mod.author_card_references(memory, code.root, only=f"{source}.md")
+                self.assertEqual([r["card"] for r in report["refused"]], [card_rel])
+                self.assertIn(source, report["refused"][0]["reason"])
+                self.assertEqual((memory / card_rel).read_bytes(), before_md)
+                self.assertFalse((memory / sidecar_rel).exists())
+
+                with self.assertRaises(ca_mod.CardAuthoringError) as caught:
+                    ca_mod.author_structured_references(memory, code.root, card_rel, [citation])
+                self.assertIn(card_rel, str(caught.exception))
+                self.assertIn(source, str(caught.exception))
+                self.assertEqual((memory / card_rel).read_bytes(), before_md)
+                self.assertFalse((memory / sidecar_rel).exists())
+
+        with (
+            self.subTest("new_overview_card_allowed_both_routes"),
+            _frozen_git(),
+            tempfile.TemporaryDirectory() as raw,
+        ):
+            root = Path(raw)
+            c1, m1 = self._stale_converted_tree(root / "table")
+            c2, m2 = self._stale_converted_tree(root / "struct")
+            ov_rel, ov_sc = "onboarding/src/pkg/overview.md", "onboarding/src/pkg/overview.json"
+            (m1 / ov_rel).write_text(table, encoding="utf-8")
+            (m2 / ov_rel).write_text("# Package\n\n## Evidence\n", encoding="utf-8")
+            r1 = ca_mod.author_card_references(m1, c1.root, only="src/pkg/overview.md")
+            self.assertEqual(r1["refused"], [])
+            self.assertTrue((m1 / ov_sc).is_file())
+            m_struct = ca_mod.author_structured_references(m2, c2.root, ov_rel, [citation])
+            self.assertIn(ov_sc, m_struct.written)
+            self.assertTrue((m2 / ov_sc).is_file())
+
+        with (
+            self.subTest("existing_card_deleted_source_allowed_both_routes"),
+            _frozen_git(),
+            tempfile.TemporaryDirectory() as raw,
+        ):
+            root = Path(raw)
+            c1, m1 = self._stale_converted_tree(root / "table")
+            c2, m2 = self._stale_converted_tree(root / "struct")
+            (c1.root / APP).unlink()
+            (c2.root / APP).unlink()
+            card_rel = f"onboarding/{APP}.md"
+            (m1 / card_rel).write_text(
+                (m1 / card_rel).read_text(encoding="utf-8")
+                + "\n| Finding | Anchor | Source |\n| --- | --- | --- |\n| Test exists. | `test_alpha` | tests/test_app.py:1-2 |\n",
+                encoding="utf-8",
+            )
+            r1 = ca_mod.author_card_references(m1, c1.root, only=f"{APP}.md")
+            self.assertEqual(r1["refused"], [])
+            self.assertEqual(r1["authoredCards"], [card_rel])
+            m_struct = ca_mod.author_structured_references(
+                m2,
+                c2.root,
+                card_rel,
+                [
+                    StructuredCitation(
+                        finding="Test exists.",
+                        anchor="`test_alpha`",
+                        source="tests/test_app.py:1-2",
+                    )
+                ],
+            )
+            self.assertIn(card_rel, m_struct.written)
 
     def test_returned_refusals_are_excluded_from_the_refresh(self) -> None:
         # The exact composition the multi-card loop must keep: authoring

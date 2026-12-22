@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from agents_remember.application.knowledge_worklist.classify import COVERING_CLASSES
 from agents_remember.application.knowledge_writer import handoff as _ar_ho
 from agents_remember.application.knowledge_writer.handoff import WRITER_OWNED_FIELDS
 from agents_remember.application.knowledge_writer.record_keep import KEEPABLE_FIELDS
@@ -57,7 +58,11 @@ def sanitize_keep_row(
         out.pop("keep", None)
         return out
     fields = _d.as_map(out.get("fields"))
-    keep = [k for x in (out.get("keep") or ()) if (k := str(x)) in keepable and k not in fields]
+    keep = [
+        k
+        for x in (out.get("keep") or ())
+        if (k := str(x)) in keepable and k not in fields and (not base or base.get(k) is not None)
+    ]
     if base:
         keep += [
             f
@@ -266,25 +271,12 @@ def _record_synthesized_family_prov(fid: str, provenance: _d.ProvenanceLedger | 
     if provenance is None:
         return
     src = next(
-        (
-            it
-            for it in reversed(provenance.items)
-            if it.item_kind == "history" and it.item_key == fid
-        ),
-        next((it for it in reversed(provenance.items) if it.item_kind == "entry"), None),
+        (i for i in reversed(provenance.items) if i.item_kind == "history" and i.item_key == fid),
+        next((i for i in reversed(provenance.items) if i.item_kind == "entry"), None),
     )
     if src is not None:
-        provenance.record(
-            _d.ProvenanceItem(
-                "record",
-                fid,
-                src.source_call_id,
-                src.phase,
-                src.prompt_sha256,
-                src.model_reasoning,
-                src.parent_call_ids,
-            )
-        )
+        args = (src.source_call_id, src.phase, src.prompt_sha256, src.model_reasoning)
+        provenance.record(_d.ProvenanceItem("record", fid, *args, src.parent_call_ids))
 
 
 def _apply_stored_family_routes(
@@ -473,3 +465,184 @@ def cleanup_superseded_same_file_hunks(
         {"kind": "drop_superseded_hunk", "subject": s} for s in removed
     )
     return removed
+
+
+_INV_MEANING_FIELDS = frozenset({"statement", "applicability", "conditions", "exclusions"})
+
+
+def required_cover_ids(kind: Any, anchors: Sequence[_d.Row]) -> list[str]:
+    req = [
+        k
+        for e in anchors
+        if (k := _d.sval(e, "id") or _d.sval(e, "entryId"))
+        and (
+            str(kind) == "stale_invariant"
+            or (_d.sval(e, "entryClass") or _d.sval(e, "class")) in COVERING_CLASSES
+        )
+    ]
+    return sorted(set(req))
+
+
+def check_required_covers(
+    bag: Any, hrow: Mapping[str, Any] | None, required: Sequence[str]
+) -> None:
+    if hrow is None:
+        return
+    raw_cov = hrow.get("covers")
+    if raw_cov is not None and not isinstance(raw_cov, list):
+        if not any(p.code == "invalid_covers_shape" for p in bag.items):
+            obs = type(raw_cov).__name__
+            bag.add("invalid_covers_shape", "covers must be a list", "covers", exp="list", obs=obs)
+        return
+    if not required:
+        return
+    covered = {
+        c.strip() if isinstance(c, str) else _d.sval(_d.as_map(c), "id") for c in (raw_cov or ())
+    }
+    if missing := sorted(set(required) - covered):
+        msg = f"history_row.covers MUST include {{'id': ...}} for {missing} (touched/stale anchors)"
+        bag.add("missing_required_covers", msg, "covers")
+
+
+def _check_entry_proof_test_keys(bag: Any, entries: Sequence[_d.Row]) -> None:
+    for i, e in enumerate(entries):
+        if isinstance(raw_p := e.get("proofs"), list):
+            for pi, prf in enumerate(raw_p):
+                if isinstance(prf, Mapping) and not prf.get("test"):
+                    msg = f"proofs[{pi}] missing 'test' key — use {{'test':'<path>::<name>','facet':'...'}}"
+                    bag.add("missing_proof_test", msg, f"proofs[{pi}].test", i, sec="entries")
+
+
+def has_retained_handoff_entry(
+    existing_handles: frozenset[str], ans: Mapping[str, Any], *, bag: Any = None
+) -> bool:
+    raw = ans.get("withdraw_entry_ids")
+    if raw is not None and (not isinstance(raw, list) or any(not isinstance(w, str) for w in raw)):
+        if bag is not None:
+            obs, fld = type(raw).__name__, "withdraw_entry_ids"
+            bag.add(
+                "invalid_withdraw_entry_ids",
+                f"{fld} must be a list of strings",
+                fld,
+                exp="list[str]",
+                obs=obs,
+            )
+        return False
+    if not existing_handles:
+        return False
+    return bool(existing_handles - {w.strip() for w in (raw or ()) if w.strip()})
+
+
+def check_non_changed_invariant_edits(
+    bag: Any,
+    disp: str,
+    payload: tuple[Sequence[_d.Row], Sequence[_d.Row]],
+    *,
+    corpus: str,
+    has_existing_entry: bool = False,
+) -> None:
+    entries, records = payload
+    _check_entry_proof_test_keys(bag, entries)
+    if disp not in ("extended", "moved", "no_impact"):
+        return
+    subj = str(bag.target)
+    if (
+        disp == "extended"
+        and not has_existing_entry
+        and not any(
+            (not _d.sval(e, "invariant_id") or _d.sval(e, "invariant_id") == subj)
+            and (e.get("target") or e.get("proofs"))
+            for e in entries
+        )
+    ):
+        bag.add(
+            "extended_requires_added_entry",
+            "disposition='extended' REQUIRES at least one entry in entries[] (with 'id', "
+            "'invariant_id', 'keep':['statement'], and 'target' or 'proofs') so the row covers "
+            "a newly added realization/proof; otherwise use 'not_affected'/'moved'/'no_impact' "
+            "(or 'changed' + effect to modify stored record text)",
+            "entries",
+            sec="entries",
+        )
+    stored = {ln.strip() for ln in corpus.splitlines() if ln.strip()}
+    for i, e in enumerate(entries):
+        iid = _d.sval(e, "invariant_id")
+        if iid and iid != subj:
+            continue
+        stmt = _d.sval(e, "statement")
+        if (stmt and stmt not in stored) or "scope" in e or "scope_updates" in e:
+            bag.add(
+                "extended_forbids_statement_edit",
+                f"{disp!r} keeps K_B invariant statement/scope unchanged; set keep=['statement'] "
+                "and omit statement/scope (or use disposition='changed' + effect)",
+                "statement",
+                i,
+                sec="entries",
+            )
+    for i, r in enumerate(records):
+        rid = _d.sval(r, "id") or _d.sval(r, "key")
+        if rid == subj and (set(_d.as_map(r.get("fields"))) & _INV_MEANING_FIELDS):
+            bag.add(
+                "extended_forbids_record_edit",
+                f"{disp!r} keeps K_B revision unchanged; omit records[] for {subj} "
+                "(or use disposition='changed' + effect)",
+                "fields",
+                i,
+                sec="records",
+            )
+
+
+_S2_INTERNAL_KEYS = frozenset({"_raw_diffs", "_raw_diff", "_raw_brief"})
+
+
+def strip_stage2_internal(items: Sequence[_d.Row], *, restore_diffs: bool) -> list[_d.Row]:
+    out: list[_d.Row] = []
+    for it in items:
+        row = {k: v for k, v in it.items() if k not in _S2_INTERNAL_KEYS}
+        if restore_diffs:
+            if "_raw_diffs" in it:
+                row["diffs"] = dict(it["_raw_diffs"])
+            if "_raw_diff" in it:
+                row["diff"] = it["_raw_diff"]
+        out.append(row)
+    return out
+
+
+def compact_invariant_facts(facts: Mapping[str, Any], shared_diff_files: frozenset[str]) -> _d.Row:
+    out = dict(facts)
+    if shared_diff_files and isinstance(hunks := out.get("hunks"), list):
+        out["hunks"] = [
+            (
+                {**dict(h), "diffText": "(see LEAF SHARED CONTEXT)"}
+                if isinstance(h, Mapping)
+                and _d.sval(h, "path") in shared_diff_files
+                and h.get("diffText")
+                else h
+            )
+            for h in hunks
+        ]
+    return out
+
+
+def build_same_file_items(
+    same_by_file: Mapping[str, Sequence[_d.Row]],
+    file_diffs: Mapping[str, str],
+    shared_diff_files: frozenset[str],
+    known_outcomes: Mapping[str, Any],
+    linked_paths: dict[str, list[str]],
+) -> tuple[list[_d.Row], dict[str, frozenset[str]]]:
+    sf, owned_map = list[_d.Row](), dict[str, frozenset[str]]()
+    for src, briefs in sorted(same_by_file.items()):
+        raw_d = file_diffs.get(src, "")
+        sh_d = "(see LEAF SHARED CONTEXT)" if src in shared_diff_files else raw_d
+        for b in briefs:
+            if (bid := str(b["id"])) not in known_outcomes:
+                lp = linked_paths.setdefault(bid, [])
+                if src not in lp:
+                    lp.append(src)
+                    lp.sort()
+                key = f"{src}::{bid}"
+                owned_map[key] = frozenset(str(x) for x in (b.get("owned_entry_ids") or ()) if x)
+                it: _d.Row = {"id": key, "path": src, "invariant_id": bid}
+                sf.append(it | {"brief": b, "diff": sh_d, "_raw_diff": raw_d})
+    return sf, owned_map

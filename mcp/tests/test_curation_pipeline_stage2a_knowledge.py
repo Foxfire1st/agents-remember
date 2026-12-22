@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import json
 import re
+import tempfile
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import pytest
 from agents_remember.application.curation_pipeline.batching import BatchModelClient
+from agents_remember.application.curation_pipeline.config import HarnessAbort, StopReason
 from agents_remember.application.curation_pipeline.draft import HandoffDraft, ProvenanceLedger
 from agents_remember.application.curation_pipeline.prompts import (
     ENTRY_KEEP_NOTE,
@@ -16,7 +20,10 @@ from agents_remember.application.curation_pipeline.prompts import (
     LEAF_INVARIANT_DISPOSITIONS,
     StagePromptContext,
     build_stage2a_knowledge_prompt,
+    build_stage3_repair_prompt,
+    compact_json,
 )
+from agents_remember.application.curation_pipeline.stage2 import closure as stage2_closure
 from agents_remember.application.curation_pipeline.stage2 import dtos as stage2_dtos
 from agents_remember.application.curation_pipeline.stage2 import knowledge as stage2_knowledge
 from agents_remember.application.curation_pipeline.stage2 import relations as stage2_relations
@@ -199,6 +206,192 @@ def test_stage2_invariants_quote_downgrade_same_file_and_unexplained(tmp_path: P
     assert "keep" not in draft.entries[0]
     assert any(h["subject"] == "hunk:src/a.py:10" for h in draft.history)
     assert any(h["subject"] == "hunk:src/a.py:20" for h in draft.history)
+    assert s2.max_brief_chars_observed > 0
+    assert s2.max_single_brief_chars_observed > 0
+    assert s2.to_summary()["maxBriefCharsObserved"] == s2.max_brief_chars_observed
+    assert client.calls[-1].brief_chars == s2.max_brief_chars_observed
+    assert client.calls[-1].to_document()["briefChars"] == s2.max_brief_chars_observed
+    _assert_brief_telemetry_and_malformed_nested_retries(tmp_path)
+
+
+def _assert_brief_telemetry_and_malformed_nested_retries(tmp_path: Path) -> None:
+    """Brief-size telemetry across Stage 2A/2B + bounded typed retry/refusal on malformed nested values."""
+    events: list[dict[str, Any]] = []
+
+    class _Sink:
+        def emit(self, event: Mapping[str, Any]) -> None:
+            events.append(dict(event))
+
+    cfg = replace(_make_cfg(tmp_path / "tel"), event_sink=_Sink())
+    fam_bundle = {
+        "obligations": {"worklistItems": []},
+        "familyCatalog": {
+            "FAM-1": {
+                "id": "FAM-1",
+                "title": "Prompt family",
+                "guarantee": "Bounds every prompt strictly within configured limits.",
+                "members": ["INV-1"],
+                "status": "accepted",
+            }
+        },
+        "invariantCatalog": {
+            "INV-1": {
+                "id": "INV-1",
+                "title": "Strict cap",
+                "statement": "Never exceed maxItemsPerBatch.",
+            }
+        },
+        "unexplainedHunks": [
+            {"coverageState": "covered", "rowSubject": "hunk:src/x.py:1", "path": "src/x.py"}
+        ],
+    }
+    be_tel = _ScriptedBackend(
+        replies=[
+            {"items": [{"id": "hunk:src/x.py:1", "decision": "no_invariant", "reason": "local"}]},
+            {
+                "items": [
+                    {
+                        "id": "FAM-1",
+                        "disposition": "no_impact",
+                        "history_row": {
+                            "subject": "FAM-1",
+                            "disposition": "no_impact",
+                            "examined": ["INV-1"],
+                            "reason": "unchanged",
+                        },
+                    }
+                ]
+            },
+        ]
+    )
+    cl_tel = BatchModelClient(backend=be_tel, system_prompt="sys", event_sink=cfg.event_sink)
+    s2_tel = run_stage2(
+        Stage2Inputs(
+            cfg,
+            _make_stage0(bundle=fam_bundle),
+            fam_bundle,
+            cl_tel,
+            HandoffDraft(),
+            ProvenanceLedger(),
+        )
+    )
+    measured = [e for e in events if e.get("kind") == "candidate_briefs_measured"]
+    assert {e["briefKind"] for e in measured} == {"invariants", "families"}
+    assert s2_tel.max_brief_chars_observed == max(e["briefChars"] for e in measured)
+    assert all(
+        c.brief_chars > 0 and c.to_document()["briefChars"] == c.brief_chars for c in cl_tel.calls
+    )
+
+    # Malformed nested values (int 1, dict {}) enter bounded typed validation/retry/refusal (ZERO TypeError).
+    pctx = StagePromptContext(leaf_id="261210-GCP-L3", task_doc_ref="leaf.json")
+    for bad_val in (1, {}):
+        # 1) covers malformed -> single-item re-ask surfaces invalid_covers_shape -> valid retry passes.
+        be_cov = _ScriptedBackend(
+            replies=[
+                {
+                    "items": [
+                        {
+                            "id": "INV-1",
+                            "disposition": "moved",
+                            "history_row": {
+                                "subject": "INV-1",
+                                "disposition": "moved",
+                                "covers": bad_val,
+                                "reason": "shifted",
+                            },
+                        }
+                    ]
+                },
+                {
+                    "items": [
+                        {
+                            "id": "INV-1",
+                            "disposition": "moved",
+                            "history_row": {
+                                "subject": "INV-1",
+                                "disposition": "moved",
+                                "covers": [{"id": "RLZ-1"}],
+                                "reason": "shifted",
+                            },
+                        }
+                    ]
+                },
+            ]
+        )
+        cl_cov = BatchModelClient(backend=be_cov, system_prompt="sys")
+        inp_cov = Stage2Inputs(cfg, _make_stage0(), {}, cl_cov, HandoffDraft(), ProvenanceLedger())
+
+        def _val_cov(_it: Mapping[str, Any], a: Mapping[str, Any]) -> str | None:
+            return stage2_knowledge.validate_invariant_reply(
+                a, ("stmt", {}, ["RLZ-1"]), check_quotes=False, owned_entry_ids=frozenset({"RLZ-1"})
+            )
+
+        res_cov = exec_stage2_batch(inp_cov, "invariants", [{"id": "INV-1"}], pctx, (_val_cov,))
+        assert len(res_cov) == 1 and cl_cov.telemetry.item_reasks == 1
+        assert "invalid_covers_shape" in be_cov.requests[1].user_prompt
+        assert "covers" in be_cov.requests[1].user_prompt
+
+        # 2) withdraw_entry_ids malformed twice -> fails closed as LLM_SCHEMA_INVALID naming item & field.
+        bad_w_reply = {
+            "items": [
+                {
+                    "id": "INV-1",
+                    "disposition": "extended",
+                    "withdraw_entry_ids": bad_val,
+                    "history_row": {
+                        "subject": "INV-1",
+                        "disposition": "extended",
+                        "reason": "retained",
+                    },
+                }
+            ]
+        }
+        be_w = _ScriptedBackend(replies=[bad_w_reply, bad_w_reply])
+        cl_w = BatchModelClient(backend=be_w, system_prompt="sys")
+        inp_w = Stage2Inputs(cfg, _make_stage0(), {}, cl_w, HandoffDraft(), ProvenanceLedger())
+
+        def _val_w(_it: Mapping[str, Any], a: Mapping[str, Any]) -> str | None:
+            return stage2_knowledge.validate_invariant_reply(
+                a,
+                ("stmt", {}, []),
+                check_quotes=False,
+                existing_handoff_handles=frozenset({"s2-0001"}),
+            )
+
+        with pytest.raises(HarnessAbort) as ab_w:
+            exec_stage2_batch(inp_w, "invariants", [{"id": "INV-1"}], pctx, (_val_w,))
+        assert ab_w.value.stop_reason is StopReason.LLM_SCHEMA_INVALID
+        assert "INV-1" in ab_w.value.detail
+        assert "invalid_withdraw_entry_ids" in ab_w.value.detail
+        assert "withdraw_entry_ids" in ab_w.value.detail
+
+        # 3) admission.criteria malformed on author -> single-item re-ask surfaces exact field -> valid passes.
+        good_ent = {
+            "id": "e1",
+            "title": "New rule",
+            "statement": "Enforces invariant.",
+            "scope": {"applicability": "all", "conditions": ["always"], "exclusions": ["none"]},
+            "admission": {"criteria": ["spans_locations"], "justification": "Spans modules."},
+            "target": [{"path": "src/a.py", "locator": {"kind": "file"}, "rationale": "Owns it."}],
+            "proofs": [],
+        }
+        bad_ent = {**good_ent, "admission": {"criteria": bad_val, "justification": "Bad."}}
+        be_adm = _ScriptedBackend(
+            replies=[
+                {"items": [{"id": "hunk:1", "decision": "author", "entries": [bad_ent]}]},
+                {"items": [{"id": "hunk:1", "decision": "author", "entries": [good_ent]}]},
+            ]
+        )
+        cl_adm = BatchModelClient(backend=be_adm, system_prompt="sys")
+        inp_adm = Stage2Inputs(cfg, _make_stage0(), {}, cl_adm, HandoffDraft(), ProvenanceLedger())
+
+        def _val_adm(it: Mapping[str, Any], a: Mapping[str, Any]) -> str | None:
+            return stage2_knowledge._validate_unexplained(it, a, frozenset())
+
+        res_adm = exec_stage2_batch(inp_adm, "unexplained", [{"id": "hunk:1"}], pctx, (_val_adm,))
+        assert len(res_adm) == 1 and cl_adm.telemetry.item_reasks == 1
+        assert "invalid_admission_criteria" in be_adm.requests[1].user_prompt
+        assert "admission.criteria" in be_adm.requests[1].user_prompt
 
 
 def test_stage2a_entry_shapes_use_read_handoff_shapes_and_proof_validation() -> None:
@@ -329,6 +522,150 @@ def test_stage2a_entry_shapes_use_read_handoff_shapes_and_proof_validation() -> 
     )
     assert inv_err is not None
     assert "a proof is {test, facet}" in inv_err
+    # Records omitting local `key` when `id` is set default `key` to `id` in Stage 2A validation.
+    # Extended invariant with empty entries[] is rejected immediately in Stage 2A.
+    empty_ext_err = stage2_knowledge.validate_invariant_reply(
+        {
+            "id": "INV-BT54AJ",
+            "disposition": "extended",
+            "diff_quote": "def _evaluate_external_spawner(): pass",
+            "record_quote": "attached-only confirmation holds",
+            "entries": [],
+            "history_row": {"subject": "INV-BT54AJ", "disposition": "extended", "reason": "r"},
+        },
+        (
+            "attached-only confirmation holds",
+            {"src/a.py": "+def _evaluate_external_spawner(): pass"},
+            [],
+        ),
+        check_quotes=True,
+    )
+    assert empty_ext_err is not None and "extended_requires_added_entry" in empty_ext_err
+    assert stage2_closure.sanitize_keep_row(
+        {
+            "id": "INV-NO-TITLE",
+            "kind": "invariant",
+            "fields": {"statement": "s"},
+            "keep": ["title", "applicability"],
+        },
+        {"statement": "old", "applicability": "a", "conditions": ["c"], "exclusions": ["e"]},
+    )["keep"] == ["applicability", "conditions", "exclusions"]
+    assert any(
+        "fields has history keys" in e
+        for e in stage2_dtos.validate_patch_pre(
+            {
+                "upsert_records": [
+                    {"id": "INV-1", "key": "INV-1", "kind": "invariant", "fields": {"covers": []}}
+                ]
+            }
+        )
+    )
+    keyless_rec_err = stage2_knowledge.validate_invariant_reply(
+        {
+            "id": "INV-BT54AJ",
+            "disposition": "changed",
+            "diff_quote": "def _evaluate_external_spawner(): pass",
+            "record_quote": "attached-only confirmation holds",
+            "entries": [],
+            "records": [
+                {
+                    "id": "INV-BT54AJ",
+                    "kind": "invariant",
+                    "fields": {"statement": "Updated invariant statement."},
+                    "keep": ["applicability", "conditions", "exclusions", "title"],
+                }
+            ],
+            "history_row": {
+                "subject": "INV-BT54AJ",
+                "disposition": "changed",
+                "effect": "clarify",
+                "reason": "Updated statement.",
+            },
+        },
+        (
+            "attached-only confirmation holds",
+            {
+                "mcp/src/agents_remember/cli/role_launch_confirmation.py": "+def _evaluate_external_spawner(): pass"
+            },
+            [],
+        ),
+        check_quotes=True,
+    )
+    assert keyless_rec_err is None
+    # Extended disposition forbids mutating stored statement/record (keeps K_B revision unchanged).
+    ext_stmt_err = stage2_knowledge.validate_invariant_reply(
+        {
+            "id": "INV-BT54AJ",
+            "disposition": "extended",
+            "diff_quote": "def _evaluate_external_spawner(): pass",
+            "record_quote": "attached-only confirmation holds",
+            "entries": [
+                {
+                    "id": "ent-ext-stmt",
+                    "invariant_id": "INV-BT54AJ",
+                    "statement": "Rewritten summary statement that differs from stored.",
+                    "target": [
+                        {
+                            "path": "mcp/src/agents_remember/cli/role_launch_confirmation.py",
+                            "locator": {"kind": "file"},
+                            "rationale": "Adds detached fallback.",
+                        }
+                    ],
+                }
+            ],
+            "history_row": {
+                "subject": "INV-BT54AJ",
+                "disposition": "extended",
+                "reason": "Adds realization.",
+            },
+        },
+        (
+            "attached-only confirmation holds",
+            {
+                "mcp/src/agents_remember/cli/role_launch_confirmation.py": "+def _evaluate_external_spawner(): pass"
+            },
+            [],
+        ),
+        check_quotes=True,
+    )
+    assert ext_stmt_err is not None and "extended_forbids_statement_edit" in ext_stmt_err
+    # Touched/stale required_cover_ids MUST appear in history_row.covers during Stage 2A validation.
+    miss_cov_err = stage2_knowledge.validate_invariant_reply(
+        {
+            "id": "INV-BT54AJ",
+            "disposition": "moved",
+            "entries": [],
+            "records": [],
+            "history_row": {
+                "subject": "INV-BT54AJ",
+                "disposition": "moved",
+                "covers": [],
+                "reason": "Moved without covering touched realization.",
+            },
+        },
+        ("attached-only confirmation holds", {}, ["RLZ-TOUCHED1"]),
+        check_quotes=True,
+        owned_entry_ids=frozenset({"RLZ-TOUCHED1"}),
+    )
+    assert miss_cov_err is not None and "missing_required_covers" in miss_cov_err
+    ok_cov_err = stage2_knowledge.validate_invariant_reply(
+        {
+            "id": "INV-BT54AJ",
+            "disposition": "moved",
+            "entries": [],
+            "records": [],
+            "history_row": {
+                "subject": "INV-BT54AJ",
+                "disposition": "moved",
+                "covers": [{"id": "RLZ-TOUCHED1"}],
+                "reason": "Re-anchors touched realization.",
+            },
+        },
+        ("attached-only confirmation holds", {}, ["RLZ-TOUCHED1"]),
+        check_quotes=True,
+        owned_entry_ids=frozenset({"RLZ-TOUCHED1"}),
+    )
+    assert ok_cov_err is None
 
 
 def test_validators_collect_all_errors_without_short_circuiting() -> None:
@@ -426,6 +763,148 @@ def test_validators_collect_all_errors_without_short_circuiting() -> None:
     assert dep_err is not None
     assert "dependent_confirm_requires_changed" in dep_err
     assert "duplicate_stands_on_add" in dep_err
+
+    # Malformed nested values (int 1, dict {}, str) produce typed ValidationProblems without TypeError.
+    for bad in (1, {}, "guarded_by_test"):
+        bad_entry = {
+            "id": "e1",
+            "title": "Rule",
+            "statement": "Enforces rule.",
+            "scope": {"applicability": "all", "conditions": ["c"], "exclusions": ["e"]},
+            "admission": {"criteria": bad, "justification": "j"},
+            "target": [{"path": "src/a.py", "locator": {"kind": "file"}, "rationale": "r"}],
+            "proofs": [],
+        }
+        adm_probs = stage2_dtos.validate_entry_problems(
+            bad_entry, subject="hunk:mal", new_rule=True, index=2
+        )
+        hit_adm = [p for p in adm_probs if p.code == "invalid_admission_criteria"]
+        assert len(hit_adm) == 1
+        assert hit_adm[0].where_field == "admission.criteria"
+        assert hit_adm[0].target_id == "hunk:mal" and hit_adm[0].where_index == 2
+
+    for bad in (1, {}):
+        cov_bag = stage2_dtos.ProblemBag("INV-MAL", "history")
+        stage2_closure.check_required_covers(cov_bag, {"covers": bad}, ["RLZ-1"])
+        assert [p.code for p in cov_bag.items] == ["invalid_covers_shape"]
+        assert cov_bag.items[0].where_field == "covers"
+        assert not stage2_closure.has_retained_handoff_entry(
+            frozenset({"s2-0001"}), {"withdraw_entry_ids": bad}
+        )
+        inv_mal_err = stage2_knowledge.validate_invariant_reply(
+            {
+                "id": "INV-MAL",
+                "disposition": "extended",
+                "withdraw_entry_ids": bad,
+                "history_row": {
+                    "subject": "INV-MAL",
+                    "disposition": "extended",
+                    "covers": bad,
+                    "reason": "r",
+                },
+            },
+            ("stmt", {}, ["RLZ-1"]),
+            check_quotes=False,
+            owned_entry_ids=frozenset({"RLZ-1"}),
+            existing_handoff_handles=frozenset({"s2-0001"}),
+        )
+        assert inv_mal_err is not None
+        assert "invalid_covers_shape" in inv_mal_err
+        assert "invalid_withdraw_entry_ids" in inv_mal_err
+        patch_cov_errs = stage2_dtos.validate_patch_pre(
+            {
+                "upsert_history": [
+                    {
+                        "subject": "INV-MAL",
+                        "disposition": "moved",
+                        "covers": bad,
+                        "reason": "r",
+                    }
+                ]
+            }
+        )
+        assert any("invalid_covers_shape" in e for e in patch_cov_errs)
+    _assert_attach_malformed_covers_and_retry(pctx)
+
+
+def _assert_attach_malformed_covers_and_retry(pctx: StagePromptContext) -> None:
+    """Attach reply carrying scalar/falsy covers returns field-specific error (0 TypeError)."""
+    valid_attach_entry = {
+        "id": "e1",
+        "invariant_id": "INV-1",
+        "keep": ["statement"],
+        "target": [{"path": "src/a.py", "locator": {"kind": "file"}, "rationale": "r"}],
+    }
+    unexp_item = {"id": "hunk:sha256:attach1"}
+    for bad_cov in (1, 0, "", {}):
+        attach_err = stage2_knowledge._validate_unexplained(
+            unexp_item,
+            {
+                "id": "hunk:sha256:attach1",
+                "decision": "attach",
+                "entries": [valid_attach_entry],
+                "records": [],
+                "history_rows": [
+                    {
+                        "subject": "INV-1",
+                        "disposition": "extended",
+                        "reason": "r",
+                        "covers": bad_cov,
+                    }
+                ],
+            },
+            frozenset({"INV-1"}),
+        )
+        assert attach_err is not None
+        assert "covers" in attach_err and "list" in attach_err
+    ok_attach = {
+        "id": "hunk:sha256:attach1",
+        "decision": "attach",
+        "entries": [valid_attach_entry],
+        "records": [],
+        "history_rows": [
+            {
+                "subject": "INV-1",
+                "disposition": "extended",
+                "reason": "r",
+                "covers": [{"handoff": "e1"}],
+            }
+        ],
+    }
+    assert (
+        stage2_knowledge._validate_unexplained(unexp_item, ok_attach, frozenset({"INV-1"})) is None
+    )
+    bad_attach = {
+        **ok_attach,
+        "history_rows": [
+            {"subject": "INV-1", "disposition": "extended", "reason": "r", "covers": 1}
+        ],
+    }
+    be_att = _ScriptedBackend(replies=[{"items": [bad_attach]}, {"items": [ok_attach]}])
+    cl_att = BatchModelClient(backend=be_att, system_prompt="sys")
+    with tempfile.TemporaryDirectory() as raw_att:
+        inp_att = Stage2Inputs(
+            _make_cfg(Path(raw_att)),
+            _make_stage0(),
+            {},
+            cl_att,
+            HandoffDraft(),
+            ProvenanceLedger(),
+        )
+        res_att = exec_stage2_batch(
+            inp_att,
+            "unexplained",
+            [unexp_item],
+            pctx,
+            (
+                lambda it, ans: stage2_knowledge._validate_unexplained(
+                    it, ans, frozenset({"INV-1"})
+                ),
+            ),
+        )
+    assert len(be_att.requests) == 2 and cl_att.telemetry.item_reasks == 1
+    assert "covers" in be_att.requests[1].user_prompt
+    assert res_att[0][1]["history_rows"][0]["covers"] == [{"handoff": "e1"}]
 
 
 def test_leaf_dispositions_exclude_consolidation_dispositions() -> None:
@@ -537,6 +1016,38 @@ def test_unexplained_hunk_and_family_effect_hygiene(tmp_path: Path) -> None:
     assert u_draft.history == []
     assert any(a["kind"] == "drop_stray_attach_hunk_row" for a in u_prov.deterministic_alignments)
 
+    # New invariant entry claiming guarded_by_test without proofs[] is refused in Stage 2A.
+    no_proof_new = {
+        "id": "e1",
+        "title": "New guarded rule",
+        "statement": "Enforces bound.",
+        "scope": {"applicability": "all", "conditions": ["always"], "exclusions": ["none"]},
+        "admission": {"criteria": ["spans_locations", "guarded_by_test"], "justification": "Test."},
+        "target": [{"path": "src/a.py", "locator": {"kind": "file"}, "rationale": "Owns it."}],
+        "proofs": [],
+    }
+    probs_gbt = stage2_dtos.validate_entry_problems(no_proof_new, subject="hunk:1", new_rule=True)
+    assert any(p.code == "guarded_by_test_requires_proof" for p in probs_gbt)
+    assert (
+        stage2_dtos.validate_entry_problems(
+            {
+                **no_proof_new,
+                "admission": {"criteria": ["spans_locations"], "justification": "Ok."},
+            },
+            subject="hunk:1",
+            new_rule=True,
+        )
+        == []
+    )
+    assert (
+        stage2_dtos.validate_entry_problems(
+            {**no_proof_new, "proofs": [{"test": "tests/t.py::test_a", "facet": "guards bound"}]},
+            subject="hunk:1",
+            new_rule=True,
+        )
+        == []
+    )
+
     # Family changed without valid effect triggers re-ask; non-changed effect is stripped + logged.
     assert stage2_relations._validate_family_reply(
         {"id": "FAM-1"},
@@ -579,6 +1090,97 @@ def test_unexplained_hunk_and_family_effect_hygiene(tmp_path: Path) -> None:
     assert any(
         a["kind"] == "strip_family_non_changed_effect" for a in f_prov.deterministic_alignments
     )
+
+    # Prompt/validator alignment: unique 2-entry handles, keep restricted to invariant/family,
+    # and extended allows retained existing handoff sibling without adding a new entry.
+    unexp_prompt = build_stage2a_knowledge_prompt("unexplained", [{"id": "hunk:2ent"}], pctx)
+    assert '"id":"e1", "invariant_id"' not in unexp_prompt
+    assert 'unique local handle `"id"`' in unexp_prompt
+    assert '"e1", `"e2"`' in unexp_prompt or '"e1"`, `"e2"' in unexp_prompt
+    two_entries = [
+        {
+            "id": "e1",
+            "invariant_id": "INV-1",
+            "keep": ["statement"],
+            "target": [{"path": "src/a.py", "locator": {"kind": "file"}, "rationale": "First."}],
+        },
+        {
+            "id": "e2",
+            "invariant_id": "INV-2",
+            "keep": ["statement"],
+            "target": [{"path": "src/a.py", "locator": {"kind": "file"}, "rationale": "Second."}],
+        },
+    ]
+    assert (
+        stage2_knowledge._validate_unexplained(
+            {"id": "hunk:2ent"},
+            {"decision": "attach", "entries": two_entries},
+            frozenset({"INV-1", "INV-2"}),
+        )
+        is None
+    )
+    be_2, _, _, _ = stage2_dtos.LocalHandleAllocator(run_tag="s2a").bind_item_handles(
+        "hunk:2ent", two_entries, [], []
+    )
+    assert len({e["id"] for e in be_2}) == 2
+    with pytest.raises(ValueError, match="duplicate raw entry id"):
+        stage2_dtos.LocalHandleAllocator(run_tag="s2a").bind_item_handles(
+            "hunk:dup", [two_entries[0], {**two_entries[1], "id": "e1"}], [], []
+        )
+
+    rep_prompt = build_stage3_repair_prompt(
+        stage_label="MQC", round_num=1, payload={"problems": [], "affected": {}, "context": {}}
+    )
+    assert "ONLY on `kind:'invariant'` and `kind:'family'` updates" in rep_prompt
+    assert "NEVER on `dependent`/`decision`/`weakness`" in rep_prompt
+    for bad_kind, bad_id in (("dependent", "DPD-1"), ("decision", "DEC-1"), ("weakness", "WKN-1")):
+        k_errs = stage2_dtos.validate_patch_pre(
+            {
+                "upsert_records": [
+                    {
+                        "id": bad_id,
+                        "key": bad_id,
+                        "kind": bad_kind,
+                        "fields": {},
+                        "keep": ["statement"],
+                    }
+                ]
+            }
+        )
+        assert any("supported only on 'invariant' and 'family'" in e for e in k_errs), k_errs
+
+    inv_prompt = build_stage2a_knowledge_prompt("invariants", [{"id": "INV-1"}], pctx)
+    retained_clause = (
+        "unless an existing handoff entry for this subject is already retained in the draft"
+    )
+    assert retained_clause in inv_prompt
+    assert retained_clause in rep_prompt
+    ret_reply = {
+        "id": "INV-1",
+        "disposition": "extended",
+        "diff_quote": "def keep_sibling(): pass",
+        "record_quote": "Invariant statement holds.",
+        "entries": [],
+        "history_row": {"subject": "INV-1", "disposition": "extended", "reason": "Retain sibling."},
+    }
+    ev_ret = ("Invariant statement holds.", {"src/a.py": "+def keep_sibling(): pass\n"}, [])
+    assert (
+        stage2_knowledge.validate_invariant_reply(
+            ret_reply,
+            ev_ret,
+            check_quotes=True,
+            existing_handoff_handles=frozenset({"s2-0001"}),
+        )
+        is None
+    )
+    withdrawn_err = stage2_knowledge.validate_invariant_reply(
+        {**ret_reply, "withdraw_entry_ids": ["s2-0001"]},
+        ev_ret,
+        check_quotes=True,
+        existing_handoff_handles=frozenset({"s2-0001"}),
+    )
+    assert withdrawn_err is not None and "extended_requires_added_entry" in withdrawn_err
+    assert compact_json(two_entries)  # ensures compact_json stays exercised
 
 
 def test_entry_keep_note_parity_hint_and_real_attach_dry_run(tmp_path: Path) -> None:
@@ -1048,6 +1650,60 @@ def _assert_stage2a_identities_ownership_and_overflow(
         per_file,
     )
     assert s2_sf.linked_paths_by_inv.get("INV-LIVE01") == ["src/m.py"]
+    # _run_same_file deduplicates shared diffs and downgrades persistently ungrounded verdicts.
+    ungrounded_sf = {
+        "items": [
+            {
+                "id": "src/m.py::INV-LIVE01",
+                "invariant_id": "INV-LIVE01",
+                "path": "src/m.py",
+                "verdict": "extended",
+                "diff_quote": "invented diff text",
+                "record_quote": "invented record text",
+                "entries": [
+                    {
+                        "id": "e1",
+                        "invariant_id": "INV-LIVE01",
+                        "keep": ["statement"],
+                        "target": [
+                            {"path": "src/m.py", "locator": {"kind": "file"}, "rationale": "r"}
+                        ],
+                    }
+                ],
+                "records": [],
+                "history_row": {
+                    "subject": "INV-LIVE01",
+                    "disposition": "extended",
+                    "reason": "ungrounded",
+                },
+            }
+        ]
+    }
+    be_sf_down = _ScriptedBackend(replies=[ungrounded_sf, ungrounded_sf])
+    cl_sf_down = BatchModelClient(backend=be_sf_down, system_prompt="sys", shared_prefix="SH")
+    s0_sf_down = _make_stage0(
+        file_diffs={"src/m.py": "+UNIQUE_DIFF_TOKEN = 9\n"}, shared_prefix="SH"
+    )
+    s0_sf_down.shared_diff_files = frozenset({"src/m.py"})
+    s0_sf_down.shared_has_verified_tests = True
+    s2_sf_down, prov_sf_down = Stage2Result(), ProvenanceLedger()
+    stage2_knowledge._run_same_file(
+        Stage2Inputs(cfg, s0_sf_down, {}, cl_sf_down, HandoffDraft(), prov_sf_down),
+        s2_sf_down,
+        pctx,
+        stage2_dtos.LocalHandleAllocator(run_tag="s2a"),
+        per_file,
+    )
+    req0 = be_sf_down.requests[0].user_prompt
+    assert "(see LEAF SHARED CONTEXT)" in req0 and "UNIQUE_DIFF_TOKEN" not in req0
+    assert (
+        "INV-LIVE01" not in s2_sf_down.same_file_flagged
+        and cl_sf_down.telemetry.quote_downgrades == 1
+        and any(
+            a.get("kind") == "downgrade_same_file_ungrounded"
+            for a in prov_sf_down.deterministic_alignments
+        )
+    )
 
     # Stage 2 prefix overflow restores full diffs instead of sending placeholder with prefix off.
     be_ovf = _ScriptedBackend(

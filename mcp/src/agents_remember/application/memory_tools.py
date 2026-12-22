@@ -16,7 +16,10 @@ from agents_remember.application.citation_fix_converted import (
     converted_citation_fix,
 )
 from agents_remember.application.file_briefs.folder import WriteReport as BriefWriteReport
-from agents_remember.application.file_briefs.triggers import after_citation_fix
+from agents_remember.application.file_briefs.triggers import (
+    after_citation_fix,
+    after_memory_files_written,
+)
 from agents_remember.application.memory_quality.converted_base import converted_check_base
 from agents_remember.application.memory_scope import (
     MemoryScope,
@@ -500,12 +503,31 @@ def citation_note_revision_tool(  # noqa: PLR0913 -- a tool entry point: every a
             "nextAction": "citation_note_revision",
             **measuring_build_stamp(),
         }
+    briefs_problem: dict[str, str] = {}
+    if not dry_run and revision.get("changed"):
+        sidecar = revision.get("sidecar")
+        changed_files = (sidecar,) if isinstance(sidecar, str) else ()
+        writing = after_memory_files_written(
+            memory_root, scope.code_root, config.coordination_root, changed_files
+        )
+        if isinstance(writing, str):
+            briefs_problem["briefsProblem"] = writing
+        elif isinstance(writing, BriefWriteReport):
+            if writing.problem is not None:
+                briefs_problem["briefsProblem"] = writing.problem
+            if not writing.write_manifest.is_empty:
+                prior = WriteManifest.model_validate(revision.get("writeManifest") or {})
+                revision = {
+                    **revision,
+                    "writeManifest": prior.merge(writing.write_manifest).to_dict(),
+                }
     return {
         "repoId": scope.repo_id,
         "ok": True,
         "operation": "citation_note_revision",
         "onboardingRoot": scope.onboarding_root.as_posix(),
         **revision,
+        **briefs_problem,
         **measuring_build_stamp(),
     }
 

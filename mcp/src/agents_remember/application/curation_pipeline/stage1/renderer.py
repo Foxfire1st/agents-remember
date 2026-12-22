@@ -22,6 +22,7 @@ from agents_remember.memory_quality.style.citations import model as _cit_model
 from agents_remember.memory_quality.style.document_shape import tables as md_tables
 from agents_remember.models.curation_pipeline.contracts import StructuredCitation
 from agents_remember.models.knowledge_files.documents import ONBOARDING_ROOT
+from agents_remember.worktrees.modules import onboarding_trace as _ot
 
 from ..config import LARGE_CARD_THRESHOLD_BYTES
 
@@ -89,26 +90,20 @@ def card_to_source_path(card_rel: str) -> str:
 
 
 def card_to_trace_subject(card_rel: str) -> str:
-    n = _normalize_card_rel(card_rel)
-    rel = n.removeprefix(f"{ONBOARDING_ROOT}/")
-    if rel == "overview.md":
-        return "onboarding:overview"
-    if rel.endswith("/overview.md"):
-        return f"onboarding:{rel.removesuffix('/overview.md')}/overview"
-    return f"onboarding:{rel.removesuffix('.md')}"
+    rel = _normalize_card_rel(card_rel).removeprefix(f"{ONBOARDING_ROOT}/")
+    if rel == _ot.OVERVIEW:
+        return _ot.route_subject(_ot.ROOT_ROUTE)
+    if rel.endswith(f"/{_ot.OVERVIEW}"):
+        return _ot.route_subject(rel.removesuffix(f"/{_ot.OVERVIEW}"))
+    return _ot.card_subject(rel.removesuffix(".md"))
 
 
 def trace_subject_to_card_rel(subject: str) -> str:
-    if not subject.startswith("onboarding:"):
+    if not subject.startswith(_ot.SUBJECT_PREFIX):
         return ""
-    body = subject.removeprefix("onboarding:").strip().lstrip("/")
-    if not body:
-        return ""
-    if body == "overview":
-        return f"{ONBOARDING_ROOT}/overview.md"
-    if body.endswith("/overview"):
-        return f"{ONBOARDING_ROOT}/{body}.md"
-    return source_to_card_paths(body)[0]
+    body = subject.removeprefix(_ot.SUBJECT_PREFIX).strip().lstrip("/")
+    paths = _ot.card_paths(f"{_ot.SUBJECT_PREFIX}{body}") if body else None
+    return _normalize_card_rel(paths[0]) if paths is not None else ""
 
 
 def resolve_confined_card_path(memory_root: Path, requested_card_rel: str) -> Path:
@@ -160,7 +155,10 @@ def _check_model_text(label: str, text: str | None, *, forbid_table: bool = True
     if not text:
         return
     if _has_citation_markers(text):
-        raise ValueError(f"{label} forbids processor-owned [N] citation markers")
+        raise ValueError(
+            f"{label} forbids processor-owned [N] citation markers "
+            "(write 'ref N' without square brackets instead)"
+        )
     if forbid_table and _has_gfm_citation_table(text):
         raise ValueError(f"{label} forbids GFM citation tables; emit add_citations instead")
 
@@ -186,14 +184,18 @@ class SectionEdit(BaseModel):
     @model_validator(mode="after")
     def _check_body(self) -> Self:
         if _heading_name(self.heading) in _PROTECTED:
-            raise ValueError(f"cannot {self.operation} protected heading {self.heading!r}")
+            raise ValueError(
+                f"cannot {self.operation} protected heading {self.heading!r} "
+                "(omit it from section_edits; use top-level 'governing_overview' on create)"
+            )
         _check_model_text("section_edits", self.body)
         if self.body:
             tlvl = _heading_level(self.heading)
             for _, lv, nm in scan_overview(self.body).headings:
                 if lv <= tlvl or nm.strip().lower() in _PROTECTED:
                     raise ValueError(
-                        f"section_edits.body cannot embed heading level <= {tlvl} or protected section"
+                        f"section_edits.body cannot embed heading level <= {tlvl} or protected section "
+                        "(emit separate section_edits entries; omit ## Governing Overview)"
                     )
         return self
 
@@ -232,8 +234,10 @@ class CardDecision(BaseModel):
 
     @model_validator(mode="after")
     def _validate_contract(self) -> Self:
-        if is_overview(self.card) and self.add_citations:
-            raise ValueError("overview.md cards forbid add_citations (R80.7)")
+        if is_overview(self.card) and any(c.reference_number is None for c in self.add_citations):
+            raise ValueError(
+                "overview.md cards forbid new add_citations without reference_number (R80.7)"
+            )
         _check_model_text("summary", self.summary)
         _check_model_text("title", self.title, forbid_table=False)
         _check_model_text("governing_overview", self.governing_overview)
@@ -242,6 +246,10 @@ class CardDecision(BaseModel):
         wds = self.withdraw_refs
         if any(n < 1 for n in wds) or len(set(wds)) != len(wds):
             raise ValueError("withdraw_refs must contain unique integers >= 1")
+        if self.action == "create" and rrefs:
+            raise ValueError(
+                "action='create' requires reference_number=null on all new add_citations (auto-numbered)"
+            )
         if len(set(nrefs)) != len(nrefs) or len(set(rrefs)) != len(rrefs):
             raise ValueError("duplicate reference numbers in revise_notes or add_citations")
         if set(wds) & (set(nrefs) | set(rrefs)):
@@ -261,7 +269,7 @@ class CardDecision(BaseModel):
 
 
 class Stage1BatchItem(CardDecision):
-    id: str = ""
+    id: str = Field(min_length=1)
 
 
 class Stage1BatchResponse(BaseModel):
@@ -425,7 +433,12 @@ def _validate_updated(
     allow = {str(n) for n in withdraw_refs}
     m_old, m_new = extract_citation_markers(existing), extract_citation_markers(updated)
     if dropped := sorted(m_old - m_new - allow, key=int):
-        raise ValueError(f"{card_rel} dropped markers {dropped} not in withdraw_refs")
+        raise ValueError(
+            f"{card_rel} dropped markers {dropped} not in withdraw_refs "
+            "(do not replace/delete sections containing existing [N] markers; "
+            "omit cited sections or use operation='append', and update refs via "
+            "revise_notes/add_citations/withdraw_refs)"
+        )
     if still := sorted(m_new & allow, key=int):
         raise ValueError(f"{card_rel} still contains withdrawn markers {still}")
     if added := sorted(m_new - m_old, key=int):
@@ -471,6 +484,16 @@ def _check_scope_bounds(card_rel: str, decision: CardDecision, scope: CardPlanSc
             if _heading_name(e.heading) not in allowed_keys
         ]:
             raise ValueError(f"{card_rel} edited headings outside assigned range: {bad_h}")
+    if is_overview(card_rel) and decision.add_citations:
+        bad_ov = sorted(
+            {c.reference_number for c in decision.add_citations if c.reference_number is not None}
+            - set(scope.required_stale_refs)
+        )
+        if bad_ov:
+            raise ValueError(
+                f"{card_rel} overview.md forbids inventing or adding citations {bad_ov} (R80.7); "
+                "leave add_citations=[] unless re-authoring an integer in required_stale_refs"
+            )
 
 
 def _resolve_plan_scope(
@@ -511,7 +534,11 @@ def _plan_mutate(
         {c.reference_number for c in cits if c.reference_number} | {e.ref for e in notes} | set(wds)
     )
     if missing := sorted(set(eff.required_stale_refs) - addr):
-        raise ValueError(f"{card_rel} did not address stale references {missing}")
+        raise ValueError(
+            f"{card_rel} did not address stale references {missing} "
+            "(re-author each stale ref via add_citations with reference_number=N using bare "
+            "repo source path or path:start-end, or remove via withdraw_refs)"
+        )
     if decision.action == "create":
         if existing_text is not None:
             raise ValueError(f"{card_rel} already exists; use action='update'")

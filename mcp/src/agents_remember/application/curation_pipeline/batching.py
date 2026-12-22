@@ -14,8 +14,9 @@ re-ask before failing closed.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from typing import Any, Final, NoReturn
 
 from agents_remember.application.curation_pipeline.backends.protocol import CurationModelBackend
@@ -28,6 +29,7 @@ from .stage1.renderer import HeadingSection
 
 #: Per-item output-token estimates governing the 45% output-budget rail.
 OUTPUT_TOKENS_INVARIANT: Final[int] = 1_200
+OUTPUT_TOKENS_TRIAGE: Final[int] = 350
 OUTPUT_TOKENS_CARD: Final[int] = 800
 OUTPUT_TOKENS_FAMILY: Final[int] = 800
 OUTPUT_TOKENS_DEPENDENT: Final[int] = 800
@@ -61,6 +63,7 @@ class CallRecord:
     shared_prefix_used: bool = False
     ok: bool = True
     error: str | None = None
+    brief_chars: int = 0
 
     def to_document(self) -> dict[str, Any]:
         doc: dict[str, Any] = {
@@ -80,6 +83,8 @@ class CallRecord:
             doc["error"] = self.error
         if self.reasoning_chars:
             doc["reasoningChars"] = self.reasoning_chars
+        if self.brief_chars:
+            doc["briefChars"] = self.brief_chars
         return doc
 
     def to_dict(self) -> dict[str, Any]:
@@ -464,6 +469,16 @@ class BatchModelClient:
     calls: list[CallRecord] = field(default_factory=list)
     telemetry: BatchRunTelemetry = field(default_factory=BatchRunTelemetry)
     _call_seq: int = field(default=0, init=False, repr=False)
+    _active_brief_chars: int = field(default=0, init=False, repr=False)
+
+    @contextmanager
+    def brief_chars_scope(self, brief_chars: int) -> Generator[None]:
+        prev = self._active_brief_chars
+        self._active_brief_chars = max(0, brief_chars)
+        try:
+            yield
+        finally:
+            self._active_brief_chars = prev
 
     @property
     def prompt_budget(self) -> int:
@@ -537,16 +552,23 @@ class BatchModelClient:
         raise HarnessAbort(StopReason.BACKEND_ERROR, f"{phase}:{slice_label}: {err}")
 
     def _emit_call_completed(
-        self, phase: str, slice_label: str, call_id: str, result: Any, *, error: str | None = None
+        self,
+        request: LLMCallRequest,
+        slice_label: str,
+        result: Any,
+        *,
+        error: str | None = None,
     ) -> None:
         fields: dict[str, Any] = {
-            "callId": call_id,
-            "phase": phase,
+            "callId": request.call_id,
+            "phase": request.phase,
             "sliceLabel": slice_label,
             "ok": error is None,
             "elapsedSeconds": round(result.elapsed_seconds, 3),
             "retriesUsed": result.retries_used,
         }
+        if self._active_brief_chars:
+            fields["briefChars"] = self._active_brief_chars
         if error is None:
             fields.update(
                 promptTokens=result.prompt_tokens,
@@ -558,34 +580,34 @@ class BatchModelClient:
         emit_pipeline_event(self.event_sink, "call_completed", **fields)
 
     def _record_and_unwrap(
-        self, request: LLMCallRequest, slice_label: str, prompt_sha: str, result: Any
+        self,
+        request: LLMCallRequest,
+        slice_label: str,
+        prompt_sha: str,
+        result: Any,
     ) -> CallRecord:
+        bc = self._active_brief_chars
         if not result.ok:
             error = str(result.error or "backend_error")
-            self.calls.append(
-                _build_call_record(request, slice_label, prompt_sha, result, error=error)
-            )
-            self._emit_call_completed(
-                request.phase, slice_label, request.call_id, result, error=error
-            )
+            rec = _build_call_record(request, slice_label, prompt_sha, result, error=error)
+            self.calls.append(replace(rec, brief_chars=bc) if bc else rec)
+            self._emit_call_completed(request, slice_label, result, error=error)
             self._abort_failed_result(request.phase, slice_label, result)
         parsed = result.parsed_json
         if not isinstance(parsed, dict):
             error = f"expected_json_object:{type(parsed).__name__}"
-            self.calls.append(
-                _build_call_record(request, slice_label, prompt_sha, result, error=error)
-            )
-            self._emit_call_completed(
-                request.phase, slice_label, request.call_id, result, error=error
-            )
+            rec = _build_call_record(request, slice_label, prompt_sha, result, error=error)
+            self.calls.append(replace(rec, brief_chars=bc) if bc else rec)
+            self._emit_call_completed(request, slice_label, result, error=error)
             raise HarnessAbort(
                 StopReason.LLM_SCHEMA_INVALID,
                 f"{request.phase}:{slice_label}: expected top-level JSON object, "
                 f"got {type(parsed).__name__}",
             )
-        record = _build_call_record(request, slice_label, prompt_sha, result)
+        rec = _build_call_record(request, slice_label, prompt_sha, result)
+        record = replace(rec, brief_chars=bc) if bc else rec
         self.calls.append(record)
-        self._emit_call_completed(request.phase, slice_label, request.call_id, result)
+        self._emit_call_completed(request, slice_label, result)
         return record
 
     def call_json(
@@ -647,6 +669,8 @@ class BatchExecutionConfig:
     build_prompt_without_shared: Callable[[Sequence[dict[str, Any]]], str] | None = None
     accept_reask_validator: Callable[[dict[str, Any], dict[str, Any]], str | None] | None = None
     response_schema: dict[str, Any] | None = None
+    id_keys: tuple[str, ...] = ("id",)
+    brief_chars: int = 0
 
 
 def _pack_with_fallback(
@@ -658,6 +682,7 @@ def _pack_with_fallback(
     prompt_fn = config.build_prompt
     sys_tok = count_tokens(client.system_prompt)
     prefix_tok = count_tokens(client.shared_prefix) if use_shared else 0
+    item_cap = max(1, client.max_items_per_batch)
     try:
         batches = pack_batches(
             items,
@@ -667,7 +692,7 @@ def _pack_with_fallback(
                 overhead_tokens=sys_tok + prefix_tok + 1_024,
                 max_output_tokens=client.default_max_tokens,
                 est_output_per_item=config.est_output_per_item,
-                max_items_per_batch=client.max_items_per_batch,
+                max_items_per_batch=item_cap,
                 label=config.phase,
             ),
         )
@@ -684,7 +709,7 @@ def _pack_with_fallback(
             overhead_tokens=sys_tok + 1_024,
             max_output_tokens=client.default_max_tokens,
             est_output_per_item=config.est_output_per_item,
-            max_items_per_batch=client.max_items_per_batch,
+            max_items_per_batch=item_cap,
             label=f"{config.phase}_no_prefix",
         ),
     )
@@ -805,7 +830,7 @@ def _resolve_batch_reply(
     active_cfg: BatchExecutionConfig,
     reasks_used: dict[str, int],
 ) -> list[tuple[dict[str, Any], dict[str, Any], CallRecord]]:
-    by_id, dups = _index_reply_items(call.parsed_json)
+    by_id, dups = _index_reply_items(call.parsed_json, id_keys=active_cfg.id_keys)
     resolved: list[tuple[dict[str, Any], dict[str, Any], CallRecord]] = []
     for item in batch:
         item_id = str(item["id"])
@@ -857,6 +882,8 @@ def execute_batched_items(
         use_shared_prefix=use_shared,
         accept_reask_validator=config.accept_reask_validator,
         response_schema=config.response_schema,
+        id_keys=config.id_keys,
+        brief_chars=config.brief_chars,
     )
     reasks_used: dict[str, int] = {}
     resolved: list[tuple[dict[str, Any], dict[str, Any], CallRecord]] = []
@@ -872,29 +899,34 @@ def execute_batched_items(
             overflowKind=abort.overflow_kind,
         )
 
-    for batch_idx, batch in enumerate(batches, start=1):
-        chunks = run_halving_batches(
-            batch,
-            lambda slice_items, label: _run_batched_slice(
-                client, slice_items, active_cfg, label, reasks_used
-            ),
-            telemetry=client.telemetry,
-            label_prefix=f"batch{batch_idx}_of_{len(batches)}",
-            on_halve=_on_halve,
-        )
-        for chunk in chunks:
-            resolved.extend(chunk)
+    with client.brief_chars_scope(active_cfg.brief_chars):
+        for batch_idx, batch in enumerate(batches, start=1):
+            chunks = run_halving_batches(
+                batch,
+                lambda slice_items, label: _run_batched_slice(
+                    client, slice_items, active_cfg, label, reasks_used
+                ),
+                telemetry=client.telemetry,
+                label_prefix=f"batch{batch_idx}_of_{len(batches)}",
+                on_halve=_on_halve,
+            )
+            for chunk in chunks:
+                resolved.extend(chunk)
     return resolved
 
 
-def _index_reply_items(parsed: Mapping[str, Any]) -> tuple[dict[str, dict[str, Any]], set[str]]:
+def _index_reply_items(
+    parsed: Mapping[str, Any], *, id_keys: tuple[str, ...] = ("id",)
+) -> tuple[dict[str, dict[str, Any]], set[str]]:
     raw = parsed.get("items")
     if not isinstance(raw, list):
         return {}, set()
     indexed: dict[str, dict[str, Any]] = {}
     dups: set[str] = set()
     for entry in raw:
-        if isinstance(entry, dict) and (eid := str(entry.get("id") or "").strip()):
+        if isinstance(entry, dict) and (
+            eid := next((val for key in id_keys if (val := str(entry.get(key) or "").strip())), "")
+        ):
             if eid in indexed:
                 dups.add(eid)
             else:
@@ -943,7 +975,7 @@ def _reask_single_item(
                 overflow_kind=None,
             ) from abort
         raise
-    by_id, dups = _index_reply_items(call.parsed_json)
+    by_id, dups = _index_reply_items(call.parsed_json, id_keys=config.id_keys)
     answer = None if item_id in dups else by_id.get(item_id)
     reask_validator = (
         config.accept_reask_validator
@@ -972,6 +1004,7 @@ __all__ = [
     "OUTPUT_TOKENS_FAMILY",
     "OUTPUT_TOKENS_GENERIC",
     "OUTPUT_TOKENS_INVARIANT",
+    "OUTPUT_TOKENS_TRIAGE",
     "BatchExecutionConfig",
     "BatchModelClient",
     "BatchRunTelemetry",

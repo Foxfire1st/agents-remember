@@ -7,10 +7,56 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import PurePosixPath
 from typing import Any, Final
 
+from .. import config as _cfg
 from ..draft import Row, sval
+from ..prompts import compact_json
 
 MAX_CANDIDATE_BRIEF_CHARS: Final[int] = 24_000
 _TIER2_CAP: Final[int] = 220
+
+
+def measure_candidate_briefs_chars(briefs: Sequence[Mapping[str, Any]]) -> tuple[int, int]:
+    """Return ``(total_serialized_chars, max_single_brief_chars)`` for rendered briefs."""
+    if not briefs:
+        return 0, 0
+    total = len(compact_json(list(briefs)))
+    max_one = max(len(compact_json(b)) for b in briefs)
+    return total, max_one
+
+
+def record_brief_telemetry(
+    res: Any,
+    briefs: Sequence[Mapping[str, Any]],
+    *,
+    kind: str,
+    event_sink: Any = None,
+) -> int:
+    """Measure rendered candidate briefs, record max chars on Stage2Result, and emit event."""
+    total, max_one = measure_candidate_briefs_chars(briefs)
+    if total:
+        res.max_brief_chars_observed = max(int(getattr(res, "max_brief_chars_observed", 0)), total)
+        res.max_single_brief_chars_observed = max(
+            int(getattr(res, "max_single_brief_chars_observed", 0)), max_one
+        )
+        _cfg.emit_pipeline_event(
+            event_sink,
+            "candidate_briefs_measured",
+            briefKind=kind,
+            count=len(briefs),
+            briefChars=total,
+            maxSingleBriefChars=max_one,
+            maxBriefCharsObserved=res.max_brief_chars_observed,
+        )
+    return total
+
+
+def brief_chars_for_prompt(kind: str, pctx: Any) -> int:
+    """Return serialized char length of the candidate briefs attached to a Stage 2 prompt."""
+    if kind == "unexplained":
+        return measure_candidate_briefs_chars(getattr(pctx, "invariant_briefs", ()))[0]
+    if kind == "families":
+        return measure_candidate_briefs_chars(getattr(pctx, "family_briefs", ()))[0]
+    return 0
 
 
 def _route_prefixes(paths: Sequence[str]) -> set[str]:

@@ -13,6 +13,7 @@ from pydantic import ValidationError
 
 from agents_remember.application.knowledge_gate import GateResult, evaluate_leaf_gate
 from agents_remember.application.knowledge_worklist.leaf import CandidateTrees
+from agents_remember.application.knowledge_writer.reconsideration import OpenQuestions
 from agents_remember.application.memory_quality import (
     answer,
     census,
@@ -44,6 +45,7 @@ from agents_remember.worktrees.integration.closeout import curator_coherence_pat
 from agents_remember.worktrees.modules.onboarding import entity_evidence_findings_for_candidate
 from agents_remember.worktrees.worktree_contract import WorktreeContract
 
+from .config import HarnessAbort, StopReason
 from .worktree_tx import ScratchCoherenceBinding, capture_memory_tree
 
 
@@ -496,12 +498,117 @@ def verify_live_coherence_candidates(
     return None
 
 
+@dataclass(frozen=True, slots=True)
+class OpenQuestionFlushResult:
+    """Typed outcome of flushing staged ``openQuestions`` into the live task document."""
+
+    keys: tuple[str, ...] = ()
+    external_written: tuple[str, ...] = ()
+
+
+@dataclass
+class StagingOpenQuestions:
+    """Scratch-safe ``OpenQuestions`` port: dry-run validates live ``task_doc`` and buffers."""
+
+    live_port: OpenQuestions
+    staged: dict[str, str]
+    staged_only: bool = True
+    written_paths: tuple[str, ...] = ()
+
+    def check(self, key: str, question: str) -> str | None:
+        return self.live_port.check(key, question)
+
+    def append(self, key: str, question: str) -> str | None:
+        if err := self.live_port.check(key, question):
+            return err
+        self.staged[key] = question
+        return None
+
+    def append_many(self, raised: list[tuple[str, str]]) -> str | None:
+        for key, question in raised:
+            if err := self.live_port.check(key, question):
+                return err
+        for key, question in raised:
+            self.staged[key] = question
+        return None
+
+
+def refresh_evidence_digests_for_written(
+    contract: WorktreeContract | None,
+    binding: ScratchCoherenceBinding,
+    external_written: Sequence[str],
+) -> ScratchCoherenceBinding:
+    """Re-hash cited ``evidence_digests`` entries whose path matches ``external_written``."""
+    if contract is None or not external_written or not binding.evidence_digests:
+        return binding
+    written_resolved = {Path(p).resolve(strict=False) for p in external_written}
+    refreshed: list[tuple[str, str]] = []
+    changed = False
+    for ref, sha in binding.evidence_digests:
+        try:
+            resolved = curator_coherence_paths.resolve_curator_evidence_ref(contract, ref).resolve(
+                strict=False
+            )
+        except (CuratorCoherenceError, OSError):
+            refreshed.append((ref, sha))
+            continue
+        if resolved in written_resolved:
+            refreshed.append((ref, hashlib.sha256(resolved.read_bytes()).hexdigest()))
+            changed = True
+        else:
+            refreshed.append((ref, sha))
+    return replace(binding, evidence_digests=tuple(refreshed)) if changed else binding
+
+
+def publish_staged_open_questions(
+    staged: Mapping[str, str],
+    *,
+    live_port: OpenQuestions | None = None,
+) -> OpenQuestionFlushResult:
+    """Flush buffered scratch ``openQuestions`` into the live task document via ``task_doc``."""
+    if not staged:
+        return OpenQuestionFlushResult()
+    if live_port is None:
+        raise HarnessAbort(
+            StopReason.SCHEMA_OR_REGISTRY_DRIFT,
+            "cannot publish staged openQuestions: no live task_doc port bound",
+        )
+    if refusal := live_port.append_many(list(staged.items())):
+        raise HarnessAbort(
+            StopReason.MQC_REPAIR_EXHAUSTED,
+            f"post-promote openQuestions flush refused: {refusal}",
+        )
+    ext = tuple(dict.fromkeys(str(p) for p in getattr(live_port, "written_paths", ()) if p))
+    return OpenQuestionFlushResult(keys=tuple(staged), external_written=ext)
+
+
+def flush_staged_questions_for_coherence(tx: Any) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Flush buffered scratch ``openQuestions`` and refresh cited task evidence digests."""
+    if not tx.staged_open_questions:
+        return (), ()
+    flush = publish_staged_open_questions(
+        tx.staged_open_questions, live_port=tx.open_questions_port
+    )
+    if tx.staged_coherence_binding is not None and flush.external_written:
+        tx.staged_coherence_binding = refresh_evidence_digests_for_written(
+            tx.live_contract or tx.scratch_contract,
+            tx.staged_coherence_binding,
+            flush.external_written,
+        )
+    return flush.keys, flush.external_written
+
+
 __all__ = [
+    "OpenQuestionFlushResult",
     "ScratchMqcContext",
+    "StagingOpenQuestions",
     "build_scratch_census",
     "canonical_candidates_digest",
     "check_expected_evidence_digests",
+    "flush_staged_questions_for_coherence",
     "prepare_scratch_coherence",
+    "publish_staged_open_questions",
+    "refresh_evidence_digests_for_written",
     "run_scratch_mqc",
     "stage_scratch_coherence_publish",
     "validate_scratch_coherence_binding",

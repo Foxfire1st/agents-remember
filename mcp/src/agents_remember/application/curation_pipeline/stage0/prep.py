@@ -206,6 +206,25 @@ def scan_test_files(code_root: Path, paths: Sequence[str]) -> dict[str, list[Dis
     return out
 
 
+def _base_name(expr: ast.expr) -> str:
+    if isinstance(expr, ast.Name):
+        return expr.id
+    if isinstance(expr, ast.Attribute):
+        return expr.attr
+    return ""
+
+
+def _is_python_test_class(node: ast.ClassDef, known_bases: set[str]) -> bool:
+    if node.name.startswith("_"):
+        return False
+    if node.name.startswith("Test") or node.name.endswith(("Test", "Tests", "TestCase")):
+        return True
+    return any(
+        (bn := _base_name(b)) and (bn.endswith(("TestCase", "Tests", "Test")) or bn in known_bases)
+        for b in node.bases
+    )
+
+
 def scan_python_tests(rel_path: str, source: str) -> list[DiscoveredTest]:
     try:
         tree = ast.parse(source)
@@ -213,10 +232,14 @@ def scan_python_tests(rel_path: str, source: str) -> list[DiscoveredTest]:
         return []
     out: list[DiscoveredTest] = []
     fn_t = (ast.FunctionDef, ast.AsyncFunctionDef)
+    known_bases: set[str] = set()
+    for n in tree.body:
+        if isinstance(n, ast.ClassDef) and any(_base_name(b).endswith("TestCase") for b in n.bases):
+            known_bases.add(n.name)
     for n in tree.body:
         if isinstance(n, fn_t) and n.name.startswith("test_"):
             out.append(DiscoveredTest(rel_path, n.name, f"{rel_path}::{n.name}"))
-        elif isinstance(n, ast.ClassDef) and n.name.startswith("Test"):
+        elif isinstance(n, ast.ClassDef) and _is_python_test_class(n, known_bases):
             for it in n.body:
                 if isinstance(it, fn_t) and it.name.startswith("test_"):
                     nm = f"{n.name}::{it.name}"

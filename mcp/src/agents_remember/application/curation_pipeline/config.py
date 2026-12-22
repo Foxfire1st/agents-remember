@@ -92,7 +92,6 @@ class PipelineConfig:
     authorization_ref: str = "admitted-curation"
     max_repair_rounds: int = DEFAULT_MAX_REPAIR_ROUNDS
     max_card_repair_rounds: int = DEFAULT_MAX_CARD_REPAIR_ROUNDS
-    allow_developer_raise: bool = False
     event_sink: PipelineEventSink | None = None
     writer_lease_held: bool = False
 

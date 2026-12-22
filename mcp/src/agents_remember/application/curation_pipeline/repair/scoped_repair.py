@@ -20,7 +20,7 @@ from .. import draft as _d
 from .. import orchestrator as _orch
 from .. import post_mqc_checkpoint as _ckpt
 from ..stage1.cards import Stage1Inputs, run_scoped_card_directives
-from ..stage1.renderer import card_to_source_path
+from ..stage1.renderer import card_to_trace_subject
 from ..stage2.dtos import LocalHandleAllocator
 from ..stage3 import coherence as _coh
 from ..stage3 import mqc as _mqc
@@ -75,6 +75,13 @@ class ScopedWorkPlan:
     allowed_cards: frozenset[str]
     allowed_record_ids: frozenset[str]
     allowed_history_subjects: frozenset[str]
+
+    def patch_bounds(self) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+        return (
+            self.allowed_record_ids,
+            self.allowed_history_subjects,
+            frozenset(self.rejudge_invariants),
+        )
 
 
 def _rows_of(doc: Mapping[str, Any]) -> list[_d.Row]:
@@ -142,9 +149,9 @@ def plan_scoped_repair(memory_root: Path, verdict: RepairVerdictSpec) -> ScopedW
     non_row = [t for t in ht if not t.startswith("ROW-")]
     hsubjs = frozenset([*non_row, *(s for _, s in hrows.values() if s)])
     cards = ed | dl
-    onb = {f"onboarding:{card_to_source_path(c)}" for c in cards}
+    onb = {card_to_trace_subject(c) for c in cards}
     h_all = frozenset(upd | set(rej) | hsubjs | onb)
-    r_all = frozenset(h_all | {f"onboarding:{card_to_source_path(c)}" for c in set(notes) - cards})
+    r_all = frozenset(h_all | {card_to_trace_subject(c) for c in set(notes) - cards})
     nmap = {k: tuple(sorted(v)) for k, v in sorted(notes.items())}
     return ScopedWorkPlan(dirs, ed, dl, nmap, upd, rej, hsubjs, hrows, ridx, cards, r_all, h_all)
 
@@ -202,11 +209,8 @@ def _check_route_index(tgt: str, ref: bool | Mapping[str, Any], chg: frozenset[s
     rem_stale = stale - written
     covered = written | {n for p in (ref.get("indexes") or ()) if (n := _norm_idx(p))}
     if tgt == "*":
-        return (
-            []
-            if not rem_stale and covered
-            else [f"refresh_route_index:* stale={sorted(rem_stale)}"]
-        )
+        st = sorted(rem_stale)
+        return [] if not st and covered else [f"refresh_route_index:* stale={st}"]
     ok = tgt not in rem_stale and (tgt in written or (tgt in covered and tgt not in stale))
     return [] if ok else [f"refresh_route_index:{tgt} missing"]
 
@@ -267,9 +271,8 @@ def _check_delta_one(
     if act == "revise_note":
         return _check_note_delta(cache, plan, chg, d)
     if act == "update_record":
-        return (
-            [] if any(_matches_record_path(p, t) for p in chg) else [f"{act}:{t} no record delta"]
-        )
+        ok = any(_matches_record_path(p, t) for p in chg)
+        return [] if ok else [f"{act}:{t} no record delta"]
     if act == "rejudge_invariant":
         ok = any(_matches_record_path(p, t) for p in chg) or _subject_changed(cache, hchg, t)
         return [] if ok else [f"{act}:{t} no delta"]
@@ -354,12 +357,10 @@ def _apply_directives_in_tx(
     if plan.rejudge_invariants:
         _mqc._commit_scoped_rejudgments(sctx, plan.rejudge_invariants, rn, reasons=r_rsn)
     if plan.update_records or plan.update_history_subjects or plan.update_history_rows:
-        bounds = (
-            plan.allowed_record_ids,
-            plan.allowed_history_subjects,
-            frozenset(plan.rejudge_invariants),
+        rmap = {rid: subj for rid, (_, subj) in plan.update_history_rows.items() if subj}
+        _mqc.run_scoped_directive_patch(
+            sctx, plan.directives, plan.patch_bounds(), rn, row_id_to_subject=rmap
         )
-        _mqc.run_scoped_directive_patch(sctx, plan.directives, bounds, rn)
     if plan.refresh_route_indexes or plan.allowed_cards:
         return _rej._refresh_route_index(sctx)
     return None
@@ -415,12 +416,9 @@ def _execute_repair_body(
         sctx.prior_logged_call_ids = frozenset(prior)
         refresh = _apply_directives_in_tx(sctx, plan, rn)
         _verify_tx_state(tx, plan, s0.leaf_id, refresh, "off-target")
-        bounds = (
-            plan.allowed_record_ids,
-            plan.allowed_history_subjects,
-            frozenset(plan.rejudge_invariants),
+        _mqc._run_mqc_gate(
+            sctx, patch_scope=_mqc.build_repair_patch_scope(sctx, plan.patch_bounds())
         )
-        _mqc._run_mqc_gate(sctx, patch_scope=_mqc.build_repair_patch_scope(sctx, bounds))
         _coh._run_coherence(sctx, attempt_round=rn)
         post_kic = sbr.knowledge_integrity_check()
         new_kic = sum((_kic_reports(post_kic) - pre_kic).values())

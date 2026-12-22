@@ -12,6 +12,7 @@ from agents_remember.application.curation_pipeline import ar_bridge
 from agents_remember.application.curation_pipeline.ar_bridge import InProcessARBridge
 from agents_remember.application.curation_pipeline.batching import (
     BatchModelClient,
+    _index_reply_items,
     chunk_stale_refs,
     max_stale_refs_per_chunk,
     needs_heading_range_batching,
@@ -25,7 +26,10 @@ from agents_remember.application.curation_pipeline.config import (
     StopReason,
 )
 from agents_remember.application.curation_pipeline.draft import HandoffDraft, ProvenanceLedger
-from agents_remember.application.curation_pipeline.prompts import build_stage1_cards_prompt
+from agents_remember.application.curation_pipeline.prompts import (
+    build_stage1_cards_prompt,
+    build_system_contract,
+)
 from agents_remember.application.curation_pipeline.stage0 import prep as stage0_prep
 from agents_remember.application.curation_pipeline.stage1 import cards as stage1_cards
 from agents_remember.application.curation_pipeline.stage1 import renderer as stage1_renderer
@@ -36,6 +40,7 @@ from agents_remember.application.curation_pipeline.stage1.cards import (
 )
 from agents_remember.models.curation_pipeline import LLMCallResult, StructuredCitation
 from agents_remember.models.knowledge_files import canonical_text
+from agents_remember.worktrees.modules import onboarding_trace as ar_onboarding_trace
 from curation_pipeline_test_support import (
     _git_fixture,
     _make_cfg,
@@ -125,6 +130,72 @@ def test_large_card_heading_range_batching_without_card_slicing(tmp_path: Path) 
     assert "Range 3 updated cleanly." in updated
 
 
+def _assert_canonical_trace_identity_and_source_blobs() -> None:
+    for subject, expected_card in (
+        ("onboarding:overview", "onboarding/overview.md"),
+        ("onboarding:pkg/sub/overview", "onboarding/pkg/sub/overview.md"),
+        ("onboarding:src/a.py", "onboarding/src/a.py.md"),
+        ("onboarding:src/a.md", "onboarding/src/a.md.md"),
+    ):
+        canon = ar_onboarding_trace.card_paths(subject)
+        assert canon is not None and canon[0] == expected_card
+        assert stage1_renderer.trace_subject_to_card_rel(subject) == expected_card
+        assert stage1_renderer.card_to_trace_subject(expected_card) == subject
+    assert stage1_renderer.trace_subject_to_card_rel("not-onboarding:x") == ""
+    assert stage1_renderer.trace_subject_to_card_rel("onboarding:") == ""
+    s0_blobs = _make_stage0(file_diffs={"src/a.py": "+a\n", "src/b.py": "+b\n"})
+    blob_diffs = stage1_cards._card_source_diffs(
+        "onboarding/overview.md",
+        {"facts": {"sourceBlobs": {"src/b.py": "deadbeef"}}},
+        None,
+        s0_blobs,
+    )
+    assert blob_diffs == {"src/b.py": "+b\n"}
+    # Stage1BatchItem schema requires `id` for constrained decoders; batching falls back to `card`.
+    schema = stage1_renderer.Stage1BatchResponse.model_json_schema()
+    item_def = schema["$defs"]["Stage1BatchItem"]
+    assert "id" in item_def.get("required", ()) and "card" in item_def.get("required", ())
+    card_only_reply = {"items": [{"card": "onboarding/src/a.py.md", "action": "unchanged"}]}
+    by_id, dups = _index_reply_items(card_only_reply, id_keys=("id", "card"))
+    assert list(by_id) == ["onboarding/src/a.py.md"] and not dups
+    dup_reply = {
+        "items": [
+            {"card": "onboarding/src/a.py.md", "action": "unchanged"},
+            {
+                "id": "onboarding/src/a.py.md",
+                "card": "onboarding/src/a.py.md",
+                "action": "unchanged",
+            },
+        ]
+    }
+    _, dup_ids = _index_reply_items(dup_reply, id_keys=("id", "card"))
+    assert dup_ids == {"onboarding/src/a.py.md"}
+    ov_reauth = stage1_renderer.CardDecision(
+        card="onboarding/pkg/overview.md",
+        action="update",
+        add_citations=[
+            StructuredCitation(finding="f", anchor="n/a", source="pkg/a.py", reference_number=7)
+        ],
+    )
+    assert ov_reauth.add_citations[0].reference_number == 7
+    sys_contract = build_system_contract()
+    assert "NEW `add_citations` on `overview.md`" in sys_contract
+    assert "required_stale_refs" in sys_contract
+    s1_ov_prompt = build_stage1_cards_prompt(
+        [{"card": "onboarding/pkg/overview.md", "required_stale_refs": [7]}]
+    )
+    assert "required_stale_refs" in s1_ov_prompt
+    ov_plan = stage1_renderer.plan_card_decision(
+        "# Ov\n\n## Role\n\n- Old ref. [7]\n", ov_reauth, required_stale_refs={7}
+    )
+    assert ov_plan.changed and len(ov_plan.add_citations) == 1
+    with pytest.raises(ValueError, match=r"R80\.7"):
+        stage1_renderer.plan_card_decision("# Ov\n", ov_reauth, required_stale_refs=set())
+    assert stage1_cards._CardWork(
+        "onboarding/src/a.py.md", "# A\n", {}, [], {}, ("2", "8")
+    ).to_item()["required_stale_refs"] == [2, 8]
+
+
 def test_card_renderer_decisions_r80_7_and_double_md_identity(tmp_path: Path) -> None:
     # Distinct double-.md vs bare identity preserved deterministically.
     assert stage1_renderer.source_to_card_paths("src/a.md") == (
@@ -135,6 +206,7 @@ def test_card_renderer_decisions_r80_7_and_double_md_identity(tmp_path: Path) ->
         "onboarding/src/a.md",
         "onboarding/src/a.json",
     )
+    _assert_canonical_trace_identity_and_source_blobs()
 
     # SectionEdit forbids GFM citation tables and deleting Governing Overview.
     with pytest.raises(ValidationError, match="GFM citation tables"):
@@ -143,10 +215,10 @@ def test_card_renderer_decisions_r80_7_and_double_md_identity(tmp_path: Path) ->
             operation="replace",
             body="| Finding | Anchor | Source |\n| --- | --- | --- |\n| x | y | z |\n",
         )
-    with pytest.raises(ValidationError, match="protected heading"):
+    with pytest.raises(ValidationError, match=r"protected heading.*governing_overview"):
         stage1_renderer.SectionEdit(heading="## Governing Overview", operation="delete")
 
-    # overview.md forbids add_citations on route overviews.
+    # overview.md forbids NEW add_citations on route overviews, but permits in-place re-authoring.
     with pytest.raises(ValidationError, match=r"R80\.7"):
         stage1_renderer.CardDecision(
             card="onboarding/pkg/overview.md",
@@ -988,8 +1060,18 @@ def test_normalize_citation_fix_duplicate_ref_and_census_lookup(tmp_path: Path) 
             withdraw_refs=[24],
         )
 
+    with pytest.raises(ValidationError, match="reference_number=null"):
+        stage1_renderer.CardDecision(
+            card="onboarding/x.md",
+            action="create",
+            add_citations=[
+                StructuredCitation(finding="one", anchor="a", source="a.py", reference_number=1),
+            ],
+        )
+
     p = build_stage1_cards_prompt([{"card": "onboarding/x.md", "judgment_anchors": []}])
     assert "Forbid GFM citation tables" in p
+    assert "reference_number: null" in p
 
     # Direct coverage of InProcessARBridge.untruncated_judgment_anchors projection.
     cfg = _make_cfg(tmp_path)

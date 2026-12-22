@@ -19,6 +19,7 @@ from agents_remember.kernel.git_command import run_git
 from agents_remember.memory_quality.knowledge_validator.trees import (
     CodePathSet,
     code_tree_from_working_directory,
+    has_regular_file,
 )
 
 MAX_SOURCE_BYTES = 4 * 1024 * 1024
@@ -51,7 +52,7 @@ class QualitySourceFiles:
         return code_tree_from_working_directory(self.root)
 
     def has_file(self, path: str) -> bool:
-        return (self.root / path).is_file()
+        return has_regular_file(self.root, path)
 
     def has_directory(self, path: str) -> bool:
         return (self.root / path).is_dir()

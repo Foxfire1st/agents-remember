@@ -86,7 +86,6 @@ def test_generic_subject_normalization_record_validation_and_weakness_dry_run(
                 {"subject": "WKN-OTHER1", "disposition": "no_impact", "reason": "Wrong."}
             ]
         },
-        allow_raise=False,
     )
     assert unrelated_err is not None
     assert "WKN-HSBTYW" in unrelated_err and "WKN-OTHER1" in unrelated_err
@@ -99,7 +98,6 @@ def test_generic_subject_normalization_record_validation_and_weakness_dry_run(
                 {"subject": "WKN-HSBTYW", "disposition": "changed", "reason": "Missing effect."}
             ]
         },
-        allow_raise=False,
     )
     assert bad_eff_err is not None and "effect" in bad_eff_err
     bad_def_err = stage2_relations._validate_generic_reply(
@@ -109,7 +107,6 @@ def test_generic_subject_normalization_record_validation_and_weakness_dry_run(
                 {"subject": "WKN-HSBTYW", "disposition": "deferred", "reason": "Not DPD."}
             ]
         },
-        allow_raise=False,
     )
     assert bad_def_err is not None
     assert (
@@ -120,7 +117,6 @@ def test_generic_subject_normalization_record_validation_and_weakness_dry_run(
                     {"subject": "WKN-HSBTYW", "disposition": "no_impact", "reason": "Stands."}
                 ]
             },
-            allow_raise=False,
         )
         is None
     )

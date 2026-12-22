@@ -13,7 +13,7 @@ from agents_remember.application.curation_pipeline.backends.token_gate import co
 from agents_remember.application.knowledge_worklist.unexplained import answering_trace_subjects
 from agents_remember.memory_quality.converted_cards import card_sidecar_path, is_overview
 from agents_remember.models.curation_pipeline.calls import response_schema_for_model
-from agents_remember.worktrees.modules.onboarding_trace import counted_change
+from agents_remember.worktrees.modules import onboarding_trace as _ot
 
 from .. import batching as _batch
 from .. import config as _cfg
@@ -74,13 +74,14 @@ class _CardWork:
             "id": self.card_rel,
             "card": self.card_rel,
             "exists": self.existing is not None,
-        }
-        it |= {"is_overview": is_overview(self.card_rel), "existing_markdown": self.existing or ""}
-        it |= {
+            "is_overview": is_overview(self.card_rel),
+            "existing_markdown": self.existing or "",
             "source_diffs": sd,
             "judgment_anchors": self.anchors,
             "sidecar_references": self.sidecar,
         }
+        if self.judgment_refs and not self.note_only:
+            it["required_stale_refs"] = [int(r) for r in self.judgment_refs if r.isdigit()]
         if self.allowed_note_refs is not None:
             it["required_note_revisions"] = list(self.allowed_note_refs)
         if self.allowed_actions is not None:
@@ -104,9 +105,9 @@ def _trace_card_rel(item: Mapping[str, Any]) -> str:
 
 def _uncovered_trace_sources(wl: Sequence[_d.Row], unexp: Sequence[_d.Row]) -> list[str]:
     out = {
-        s.removeprefix("onboarding:").lstrip("/")
+        s.removeprefix(_ot.SUBJECT_PREFIX).lstrip("/")
         for s in answering_trace_subjects(it for it in wl if not it.get("satisfiedBy"))
-        if s.startswith("onboarding:")
+        if s.startswith(_ot.SUBJECT_PREFIX)
     }
     for h in unexp:
         if (
@@ -136,7 +137,7 @@ def collect_stage1_targets(
         crel, _ = _r.source_to_card_paths(src)
         facts = {"markdown": crel, "cardPath": crel, "sources": [src], "sourcePath": src}
         traces.setdefault(
-            crel, {"kind": "onboarding_trace", "subject": f"onboarding:{src}", "facts": facts}
+            crel, {"kind": "onboarding_trace", "subject": _ot.card_subject(src), "facts": facts}
         )
     by_sc = _d.as_maps(_d.as_map(obs.get("referenceAnchors")).get("bySidecar"))
     refs = {
@@ -186,7 +187,9 @@ def _resolve_anchors(
 
 def _load_sidecar_refs(mem: Path, crel: str, nums: Sequence[str]) -> _d.Row:
     refs = _d.as_map(_d.read_json_dict(mem / card_sidecar_path(crel)).get("references"))
-    return {k: refs[k] for k in nums if k in refs} if nums else dict(refs)
+    if nums:
+        return {k: refs[k] for k in nums if k in refs}
+    return dict(refs) if len(refs) <= _batch.MAX_STALE_REFS_PER_CHUNK else {}
 
 
 def _card_source_diffs(
@@ -196,9 +199,8 @@ def _card_source_diffs(
     facts = _d.as_map(_d.as_map(tr).get("facts"))
     if src := _d.sval(facts, "sourcePath"):
         cands.add(src)
-    for item in facts.get("sources") or ():
-        if isinstance(item, str) and item.strip():
-            cands.add(item.strip())
+    raw_srcs = (*(facts.get("sources") or ()), *_d.as_map(facts.get("sourceBlobs")))
+    cands.update(s.strip() for s in raw_srcs if isinstance(s, str) and s.strip())
     cands.update(
         p for a in _d.as_maps(_d.as_map(ref).get("judgmentAnchors")) if (p := _d.sval(a, "path"))
     )
@@ -345,64 +347,66 @@ def _execute_work(
     retry_err: str | None = None,
 ) -> tuple[_r.CardDecision, _r.CardApplyPlan]:
     hrange, crefs = scope
-    allowed_h = frozenset(sec.heading for sec in hrange) if hrange else None
-    allowed_r = frozenset(int(r) for r in crefs if str(r).isdigit()) if crefs else None
+    cb = (
+        frozenset(sec.heading for sec in hrange) if hrange else None,
+        frozenset(int(r) for r in crefs if str(r).isdigit()) if crefs else None,
+    )
     schema = response_schema_for_model(_r.Stage1BatchResponse)
-    last_err, attempts = retry_err, max(1, ctx.cfg.max_card_repair_rounds + 1)
+    errs: list[str] = [retry_err] if retry_err else []
+    attempts = max(1, ctx.cfg.max_card_repair_rounds + 1)
     for att in range(1, attempts + 1):
         if att > 1:
             ctx.client.telemetry.item_reasks += 1
-        pr, use_sh = _build_single_prompt(ctx, work, hrange, crefs, last_err)
+        pr, use_sh = _build_single_prompt(
+            ctx, work, hrange, crefs, " | ".join(errs[-3:]) if errs else None
+        )
         ph = phase if att == 1 else f"{phase}_reask"
         ckw: _d.Row = {"phase": ph, "slice_label": f"{work.card_rel}_a{att}", "user_prompt": pr}
         call = ctx.client.call_json(**ckw, use_shared_prefix=use_sh, response_schema=schema)
         raw_items = _d.as_maps(_d.as_map(call.parsed_json).get("items"))
         if len(raw_items) != 1:
-            last_err = (
-                f"expected exactly 1 CardDecision item for {work.card_rel!r}, got {len(raw_items)}"
+            err = f"expected 1 CardDecision item for {work.card_rel!r}, got {len(raw_items)}"
+        else:
+            dec, plan, err = _parse_and_plan(
+                work,
+                raw_items[0],
+                ctx.cfg.code_root,
+                chunk_bounds=cb,
+                memory_root=ctx.cfg.memory_root,
             )
-            continue
-        dec, plan, err = _parse_and_plan(
-            work,
-            raw_items[0],
-            ctx.cfg.code_root,
-            chunk_bounds=(allowed_h, allowed_r),
-            memory_root=ctx.cfg.memory_root,
-        )
-        if err or dec is None or plan is None:
-            last_err = err or "missing CardDecision item"
-            continue
-        if (aerr := _apply_and_record(ctx, dec, plan, call)) is None:
-            return dec, plan
-        last_err = aerr
-    msg = f"{work.card_rel} failed after {attempts} attempts: {last_err}"
-    _cfg.abort(_cfg.StopReason.ANCHOR_RETRY_EXHAUSTED, msg)
+            if (
+                not err
+                and dec
+                and plan
+                and (err := _apply_and_record(ctx, dec, plan, call)) is None
+            ):
+                return dec, plan
+        if (e := err or "missing CardDecision item") not in errs:
+            errs.append(e)
+    _cfg.abort(
+        _cfg.StopReason.ANCHOR_RETRY_EXHAUSTED,
+        f"{work.card_rel} failed after {attempts} attempts: {errs[-1] if errs else ''}",
+    )
 
 
 def _process_small_cards(ctx: Stage1Inputs, works: Sequence[_CardWork]) -> None:
     if not works:
         return
     by_id, code, mem = {w.card_rel: w for w in works}, ctx.cfg.code_root, ctx.cfg.memory_root
-    sr = ctx.strip_roots
-    items = [w.to_item(ctx.stage0.shared_diff_files) for w in works]
-
-    def _no_sh(b: Sequence[_d.Row]) -> str:
-        return build_stage1_cards_prompt(
-            [by_id[str(it["id"])].to_item() for it in b], strip_roots=sr
-        )
-
-    def _val(it: Mapping[str, Any], ans: Mapping[str, Any]) -> str | None:
-        return _parse_and_plan(by_id[str(it["id"])], ans, code, memory_root=mem)[2]
-
+    sr, items = ctx.strip_roots, [w.to_item(ctx.stage0.shared_diff_files) for w in works]
     sch, sh = response_schema_for_model(_r.Stage1BatchResponse), bool(ctx.stage0.shared_prefix)
     bcfg = _batch.BatchExecutionConfig(
         "stage1_cards",
         lambda b: build_stage1_cards_prompt(b, strip_roots=sr),
         _batch.OUTPUT_TOKENS_CARD,
-        _val,
+        lambda it, ans: _parse_and_plan(by_id[str(it["id"])], ans, code, memory_root=mem)[2],
         sh,
+        build_prompt_without_shared=lambda b: build_stage1_cards_prompt(
+            [by_id[str(it["id"])].to_item() for it in b], strip_roots=sr
+        ),
+        response_schema=sch,
+        id_keys=("id", "card"),
     )
-    bcfg = replace(bcfg, build_prompt_without_shared=_no_sh, response_schema=sch)
     for item, ans, call in _batch.execute_batched_items(ctx.client, items, bcfg):
         w = by_id[str(item["id"])]
         dec, plan, _ = _parse_and_plan(w, ans, code, memory_root=mem)
@@ -428,6 +432,19 @@ def _finalize_chunked_judgment(
         }
 
 
+def _chunk_work(mem: Path, cp: Path, work: _CardWork, refs: Sequence[str]) -> _CardWork:
+    rs = set(refs)
+    ancs = [a for a in work.anchors if _anchor_num(a) in rs] if rs else []
+    sc = _load_sidecar_refs(mem, work.card_rel, refs) if rs else {}
+    return replace(
+        work,
+        existing=cp.read_text(encoding="utf-8"),
+        anchors=ancs,
+        judgment_refs=tuple(refs),
+        sidecar=sc,
+    )
+
+
 def _process_large_card(ctx: Stage1Inputs, work: _CardWork) -> None:
     mem, mtok = ctx.cfg.memory_root, ctx.client.default_max_tokens
     cp = _r.resolve_confined_card_path(mem, work.card_rel)
@@ -443,11 +460,7 @@ def _process_large_card(ctx: Stage1Inputs, work: _CardWork) -> None:
         for ch in _batch.chunk_stale_refs(work.judgment_refs, max_output_tokens=mtok):
             if not cp.is_file():
                 break
-            sc = _load_sidecar_refs(mem, work.card_rel, ch)
-            sub = replace(
-                work, existing=cp.read_text(encoding="utf-8"), judgment_refs=tuple(ch), sidecar=sc
-            )
-            dec, plan = _execute_work(ctx, sub, scope=(None, ch))
+            dec, plan = _execute_work(ctx, _chunk_work(mem, cp, work, ch), scope=(None, ch))
             decs.append((dec, plan))
             if plan.action == "delete":
                 return
@@ -460,9 +473,7 @@ def _process_large_card(ctx: Stage1Inputs, work: _CardWork) -> None:
         if not cp.is_file():
             break
         br = tuple(n for sec in grp for n in sec.marker_numbers if n in work.judgment_refs)
-        sc = _load_sidecar_refs(mem, work.card_rel, br)
-        sub = replace(work, existing=cp.read_text(encoding="utf-8"), judgment_refs=br, sidecar=sc)
-        dec, plan = _execute_work(ctx, sub, scope=(grp, None))
+        dec, plan = _execute_work(ctx, _chunk_work(mem, cp, work, br), scope=(grp, None))
         decs.append((dec, plan))
         if plan.action == "delete":
             return
@@ -487,7 +498,7 @@ def _is_counted(
     if bm is None and bs is None:
         bm, bs = pre_b.get(crel, (None, None))
     cm, cs = read_card_pair_bytes(mem, crel)
-    return counted_change({crel: bm, sc: bs}, {crel: cm, sc: cs}, crel, sc)
+    return _ot.counted_change({crel: bm, sc: bs}, {crel: cm, sc: cs}, crel, sc)
 
 
 def _emit_onboarding_traces(
@@ -496,14 +507,17 @@ def _emit_onboarding_traces(
     traces: Mapping[str, Mapping[str, Any]],
 ) -> None:
     obs = _d.as_map(ctx.result.post_stage1_bundle.get("obligations"))
-    wl_ot = [
-        it for it in _d.as_maps(obs.get("worklistItems")) if it.get("kind") == "onboarding_trace"
-    ]
-    post_t = {_d.sval(it, "subject"): it for it in wl_ot}
+    post_t = {
+        _d.sval(it, "subject"): it
+        for it in _d.as_maps(obs.get("worklistItems"))
+        if it.get("kind") == "onboarding_trace"
+    }
     for crel in sorted(set(traces) | set(ctx.result.card_judgments)):
         if (call := ctx.card_calls.get(crel)) is None:
             continue
         subj = _d.sval(_d.as_map(traces.get(crel)), "subject") or _r.card_to_trace_subject(crel)
+        if is_overview(crel) and crel not in traces and subj not in post_t:
+            continue
         judg = ctx.result.card_judgments.get(crel) or {}
         act = _d.sval(judg, "action", "unchanged")
         disp = "updated" if act in ("update", "create", "delete") else "no_impact"
@@ -514,33 +528,26 @@ def _emit_onboarding_traces(
             ctx.provenance.deterministic_alignments.append(al)
         rsn = _d.sval(judg, "summary", f"{act} {crel}")
         row = {"subject": subj, "disposition": disp, "reason": rsn}
-        hist_calls = ctx.card_call_history.get(crel) or [call]
-        parents = tuple(
-            dict.fromkeys(c.call_id for c in hist_calls[:-1] if c.call_id != call.call_id)
-        )
-        orig = _d.CallOrigin(
-            call.call_id, call.phase, call.prompt_sha256, call.reasoning_text, parents
-        )
+        hc = ctx.card_call_history.get(crel) or [call]
+        par = tuple(dict.fromkeys(c.call_id for c in hc[:-1] if c.call_id != call.call_id))
+        orig = _d.CallOrigin(call.call_id, call.phase, call.prompt_sha256, call.reasoning_text, par)
         _d.register_emitted(ctx.draft, ctx.provenance, _d.EmittedBatch(history_rows=[row]), orig)
 
 
 def _pass2_bad_cards(reply: Mapping[str, Any], fallback_cards: Sequence[str]) -> list[str]:
     out: set[str] = set()
     for key in ("refused", "unresolved", "unresolvedTargets", "unreadableSidecars", "stale"):
-        for item in reply.get(key) or ():
+        for it in reply.get(key) or ():
+            m = _d.as_map(it)
             raw = (
-                item
-                if isinstance(item, str)
-                else _d.sval(_d.as_map(item), "document")
-                or _d.sval(_d.as_map(item), "card")
-                or _d.sval(_d.as_map(item), "path")
+                it
+                if isinstance(it, str)
+                else (_d.sval(m, "document") or _d.sval(m, "card") or _d.sval(m, "path"))
             )
-            if raw:
-                rel = _r.as_onboarding_rel(raw)
-                if rel.endswith(".json"):
-                    rel = f"{rel[:-5]}.md"
-                if rel.endswith(".md"):
-                    out.add(rel)
+            rel = _r.as_onboarding_rel(raw) if raw else ""
+            rel = f"{rel[:-5]}.md" if rel.endswith(".json") else rel
+            if rel.endswith(".md"):
+                out.add(rel)
     return sorted(out) if out else list(fallback_cards)
 
 
@@ -548,6 +555,18 @@ def _needs_chunked(w: _CardWork, mtok: int) -> bool:
     return _r.requires_targeted_edits(w.existing) or _batch.needs_heading_range_batching(
         len(w.judgment_refs), max_output_tokens=mtok
     )
+
+
+def _build_card_work(
+    ctx: Stage1Inputs, c: str, tr: Mapping[str, Any] | None, ref: Mapping[str, Any] | None
+) -> _CardWork:
+    mem = ctx.cfg.memory_root
+    p = _r.resolve_confined_card_path(mem, c)
+    ex_t = p.read_text(encoding="utf-8") if p.is_file() else None
+    ancs, jrefs = _resolve_anchors(ctx, c, ref)
+    diffs = _card_source_diffs(c, tr, ref, ctx.stage0)
+    sc = _load_sidecar_refs(mem, c, jrefs)
+    return _fit_card_diffs(ctx, _CardWork(c, ex_t, diffs, ancs, sc, jrefs))
 
 
 def _verify_pass2_citations(
@@ -561,25 +580,15 @@ def _verify_pass2_citations(
     ctx.result.pass2_citation_fix = rep
     if citation_fix_clean(rep):
         return
-    mem, mtok = ctx.cfg.memory_root, ctx.client.default_max_tokens
-    rounds = max(0, ctx.cfg.max_card_repair_rounds)
-    for _ in range(rounds):
-        bad_cards = _pass2_bad_cards(rep, mut_cards)
-        for c in bad_cards:
-            p = _r.resolve_confined_card_path(mem, c)
-            ex_t = p.read_text(encoding="utf-8") if p.is_file() else None
-            ancs, jrefs = _resolve_anchors(ctx, c, refs.get(c))
-            diffs = _card_source_diffs(c, traces.get(c), refs.get(c), ctx.stage0)
-            sc = _load_sidecar_refs(mem, c, jrefs)
-            w = _fit_card_diffs(ctx, _CardWork(c, ex_t, diffs, ancs, sc, jrefs))
+    mtok = ctx.client.default_max_tokens
+    for _ in range(max(0, ctx.cfg.max_card_repair_rounds)):
+        for c in _pass2_bad_cards(rep, mut_cards):
+            w = _build_card_work(ctx, c, traces.get(c), refs.get(c))
             if _needs_chunked(w, mtok):
                 _process_large_card(ctx, w)
             else:
                 _execute_work(
-                    ctx,
-                    w,
-                    phase="stage1_pass2_repair",
-                    retry_err=f"Pass-2 citation_fix failed: {rep}",
+                    ctx, w, phase="stage1_pass2_repair", retry_err=f"Pass-2 citation_fix: {rep}"
                 )
         rep = ctx.bridge.citation_fix(documents=docs, dry_run=False)
         ctx.result.pass2_citation_fix = rep
@@ -625,20 +634,14 @@ def run_stage1(ctx: Stage1Inputs) -> Stage1Result:
     mem, traces, refs = ctx.cfg.memory_root, *collect_stage1_targets(ctx.stage0.bundle)
     all_cards = sorted(set(traces) | set(refs))
     pre_b = {c: read_card_pair_bytes(mem, c) for c in all_cards}
-    small, large = [], []
+    small, large, mtok = [], [], ctx.client.default_max_tokens
     for c in all_cards:
-        p = _r.resolve_confined_card_path(mem, c)
-        ex_t = p.read_text(encoding="utf-8") if p.is_file() else None
-        ancs, jrefs = _resolve_anchors(ctx, c, refs.get(c))
-        diffs = _card_source_diffs(c, traces.get(c), refs.get(c), ctx.stage0)
-        sc = _load_sidecar_refs(mem, c, jrefs)
-        w = _fit_card_diffs(ctx, _CardWork(c, ex_t, diffs, ancs, sc, jrefs))
-        mtok = ctx.client.default_max_tokens
+        w = _build_card_work(ctx, c, traces.get(c), refs.get(c))
         (large if _needs_chunked(w, mtok) else small).append(w)
     with shared_card_authoring_scope(ctx.cfg.code_root):
-        _process_small_cards(ctx, small)
         for w in large:
             _process_large_card(ctx, w)
+        _process_small_cards(ctx, small)
         if mut := sorted(set(ctx.result.edited_cards) | set(ctx.result.created_cards)):
             _verify_pass2_citations(ctx, mut, traces, refs)
     ctx.result.post_stage1_bundle = ctx.bridge.build_bundle()

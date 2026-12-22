@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 import curation_pipeline_repair_fixtures as fx
 from agents_remember.application.curation_pipeline import apply as cp_apply
+from agents_remember.application.curation_pipeline import ar_bridge as ar_br_mod
 from agents_remember.application.curation_pipeline import draft as cp_draft
 from agents_remember.application.curation_pipeline import lease as curation_lease
 from agents_remember.application.curation_pipeline import orchestrator as cp_orch
@@ -57,14 +58,16 @@ from agents_remember.errors import CuratorCoherenceError
 from agents_remember.kernel import route_index as kernel_route_index
 from agents_remember.kernel.file_lock import try_file_lease
 from agents_remember.kernel.route_index import build_route_indexes
+from agents_remember.memory_quality.knowledge_validator.validator import LeafCommit
 from agents_remember.models.curation_pipeline import CoherencePublicationOutcome, RepairDirective
+from agents_remember.models.knowledge_files import canonical_text
 from agents_remember.models.lifecycles import curator_coherence as cc_models
 from agents_remember.tasks.route_review import AddedFindingRef, ReviewFinding
 from agents_remember.worktrees.integration.closeout import curator_coherence_judgments as ccj
 from agents_remember.worktrees.integration.closeout import curator_coherence_paths as ccp
 from agents_remember.worktrees.integration.lifecycle import lifecycle_operation_location as loc_mod
 from agents_remember.worktrees.review import directives as review_directives
-from agents_remember.worktrees.worktree_contract import WorktreeContract
+from agents_remember.worktrees.worktree_contract import WorktreeContract, write_contract
 from curator_coherence_test_support import write_curator_attestation, write_curator_task_topology
 
 _CITE_OK = dict(ok=True, refused=[], unresolvedTargets=[], unreadableSidecars=[])
@@ -517,6 +520,58 @@ def _assert_full_scoped_repair(
     tc.assertNotEqual(ckpt.memory_tree_id, mtree)
 
 
+def _assert_inprocess_kic_leaf_commit(tc: unittest.TestCase, root: Path) -> None:
+    eq = tc.assertEqual
+    c2, _r2, ct2, _td2 = fx.build_leaf_world(root / "kic-leaf-commit")
+    assert ct2.memory_worktree is not None
+    mw2 = ct2.memory_worktree
+    seen_lp: list[Any] = []
+    orig_vt = ar_br_mod.validate_tree
+
+    def _spy_vt(*args: Any, **kw: Any) -> Any:
+        seen_lp.append(kw.get("leaf_publication"))
+        return orig_vt(*args, **kw)
+
+    cfg2 = _leaf_cfg(ct2, c2.config_path, c2.coordination_root, root / "kic-lc-out")
+    with patch.object(ar_br_mod, "validate_tree", side_effect=_spy_vt):
+        k_open = InProcessARBridge(cfg2).knowledge_integrity_check()
+    eq((k_open["ok"], k_open["refusalCount"]), (True, 0))
+    tc.assertIsInstance(seen_lp[-1], LeafCommit)
+    eq(seen_lp[-1].frozen, ())
+
+    # Overview body-citation rule runs only when leaf_publication is enabled via LeafCommit.
+    ov_p = _w(mw2 / "onboarding/overview.md", "# Ov\n\n## A\n\nBad [1].\n\n## B\n\nEnd.\n")
+    k_r80 = InProcessARBridge(cfg2).knowledge_integrity_check()
+    tc.assertTrue(not k_r80["ok"] and k_r80["refusalCount"] >= 1)
+    ov_p.unlink()
+
+    # Closed-out leaf forwards exact history tree of recorded memory_content_commit.
+    _w(
+        mw2 / _HIST,
+        canonical_text({"schema": "ar-history/v1", "leaf": _LEAF, "closed": True, "rows": []}),
+    )
+    _git(mw2, "add", _HIST)
+    _git(mw2, "commit", "-q", "-m", "recorded closeout")
+    closed_sha = _git(mw2, "rev-parse", "HEAD")
+    ct_closed = replace(ct2, closeout_status="completed", memory_content_commit=closed_sha)
+    write_contract(ct2.contract_path, ct_closed)
+    # Advance HEAD with an unrelated commit so HEAD != closed_sha.
+    _w(mw2 / "README-later.md", "later\n")
+    _git(mw2, "add", "README-later.md")
+    _git(mw2, "commit", "-q", "-m", "post-closeout")
+    seen_lp.clear()
+    tx_cfg2 = _TxCfg(mw2, ct2.code_worktree, c2.coordination_root, contract=ct_closed)
+    with patch.object(ar_br_mod, "validate_tree", side_effect=_spy_vt):
+        k_live = InProcessARBridge(cfg2).knowledge_integrity_check()
+        with _Tx(tx_cfg2) as tx2:
+            scfg2 = replace(cfg2, memory_root=tx2.active_memory_root)
+            k_scr = InProcessARBridge(scfg2, transaction=tx2).knowledge_integrity_check()
+    eq((k_live["ok"], k_scr["ok"], len(seen_lp)), (True, True, 2))
+    for lp in seen_lp:
+        tc.assertIsInstance(lp, LeafCommit)
+        eq([t.label for t in lp.frozen], [f"history of {closed_sha}"])
+
+
 def _assert_inprocess_kic(
     tc: unittest.TestCase, root: Path, cpath: Path, cfg: PipelineConfig
 ) -> None:
@@ -540,6 +595,9 @@ def _assert_inprocess_kic(
             (False, "refused", 1, 0),
         )
         tc.assertTrue(ref["violations"] == [] and ref["detail"])
+
+    with tc.subTest("KIC forwards LeafCommit(closed_out_memory(contract)), never HEAD"):
+        _assert_inprocess_kic_leaf_commit(tc, root)
 
 
 def _assert_rollback_and_noop(
@@ -765,29 +823,415 @@ def _assert_tx_cas_and_pruning(tc: unittest.TestCase, w: _TxWorld) -> None:
         eq((_wt_paths(lm), er.exists()), (bw, False))
 
 
+def _seed_raise_decision(lm: Path, inv_id: str, dec_id: str) -> None:
+    _w(
+        lm / f"knowledge/invariants/{inv_id}-rule.json",
+        canonical_text(
+            {
+                "schema": "ar-invariant/v1",
+                "id": inv_id,
+                "revision": 1,
+                "status": "accepted",
+                "statement": "Base invariant.",
+                "applicability": "Always.",
+                "conditions": [],
+                "exclusions": [],
+                "supersedes": [],
+                "admission": {
+                    "criteria": ["prevents_costly_mistake"],
+                    "justification": "Base invariant for reconsideration.",
+                },
+                "origin": {"task": "261210-DM", "leaf": _LEAF},
+            }
+        ),
+    )
+    _w(
+        lm / f"knowledge/decisions/{dec_id}-choice.json",
+        canonical_text(
+            {
+                "schema": "ar-decision/v1",
+                "id": dec_id,
+                "revision": 1,
+                "status": "active",
+                "context": "Choice subject to reconsideration.",
+                "alternatives": [
+                    {"option": "Keep", "status": "chosen", "reason": "Baseline."},
+                    {
+                        "option": "Switch",
+                        "status": "rejected",
+                        "reason": "Too costly.",
+                        "reconsider_when": "Cost drops.",
+                    },
+                ],
+                "consequences": ["Follows baseline."],
+                "decider": "developer",
+                "supersedes": [],
+                "links": [
+                    {"relation": "explains", "target": inv_id},
+                    {"relation": "reconsider_on", "target": inv_id, "alternative": 1},
+                ],
+                "admission": {
+                    "criteria": ["real_alternatives"],
+                    "justification": "Weighed alternatives.",
+                },
+                "origin": {"task": "261210-DM", "leaf": _LEAF},
+            }
+        ),
+    )
+    _git(lm, "add", "knowledge/")
+    _git(lm, "commit", "-q", "-m", "seed decision for raise test")
+
+
+def _assert_staged_raise_flush_and_rollback(
+    tc: unittest.TestCase, w: _TxWorld, subj: str, dec_id: str, rp2: Path
+) -> None:
+    eq, lm, CO = tc.assertEqual, w.live_mem, CoherencePublicationOutcome
+    leaf_doc = w.contract.task_root / "01_leaf.json"
+    leaf_md = leaf_doc.with_suffix(".md")
+    before_task, pre_tree = leaf_doc.read_bytes(), _cap(lm)
+
+    # Flush refusal rolls back live memory atomically and never runs coherence.
+    coh_called: list[bool] = []
+    with _Tx(w.tx_cfg) as tx:
+        tc.assertTrue(w.sb(tx).write_handoff(rp2, commit=True)["ok"])
+        assert tx.open_questions_port is not None
+        tx.staged_coherence_publish = {
+            "semantic_requirement_revision": "r1",
+            "delivery_attempt": "a1",
+            "judgments": [],
+        }
+        with (
+            patch.object(
+                type(tx.open_questions_port),
+                "append_many",
+                return_value="task_doc busy",
+            ),
+            tc.assertRaises(HarnessAbort) as ferr,
+        ):
+            _Pub().promote_and_finalize(
+                tx,
+                run_live_mqc=lambda: dict(_MQC_OK),
+                publish_live_coherence=lambda _p: (
+                    coh_called.append(True),
+                    (CO.PUBLISHED, {"ok": True}),
+                )[1],
+                refresh_briefs=False,
+            )
+        eq(ferr.exception.stop_reason, StopReason.MQC_REPAIR_EXHAUSTED)
+        eq(
+            (coh_called, tx.promoted, _cap(lm), leaf_doc.read_bytes()),
+            ([], False, pre_tree, before_task),
+        )
+
+    # Successful promote_and_finalize runs MQC before flush, then flushes openQuestions before
+    # coherence so coherence sees the final task bytes, and records keys + external paths.
+    gate_saw_untouched: list[bool] = []
+    with _Tx(w.tx_cfg) as tx:
+        wres = w.sb(tx).write_handoff(rp2, commit=True)
+        tc.assertTrue(wres["ok"])
+        key = wres["questionsStaged"][0]
+        tx.staged_coherence_publish = {
+            "semantic_requirement_revision": "r1",
+            "delivery_attempt": "a1",
+            "judgments": [],
+        }
+        pub = _Pub().promote_and_finalize(
+            tx,
+            run_live_mqc=lambda: (
+                gate_saw_untouched.append(leaf_doc.read_bytes() == before_task),
+                dict(_MQC_OK),
+            )[1],
+            publish_live_coherence=lambda _p: (
+                gate_saw_untouched.append(leaf_doc.read_bytes() == before_task),
+                (CO.PUBLISHED, {"ok": True}),
+            )[1],
+            refresh_briefs=False,
+        )
+        eq((gate_saw_untouched, pub.questions_published), ([True, False], (key,)))
+        expected_ext = {leaf_doc.as_posix(), leaf_md.as_posix()}
+        eq(set(pub.questions_external_written), expected_ext)
+        summary = pub.to_summary()
+        eq((summary["questionsPublished"], set(summary["externalWritten"])), ([key], expected_ext))
+    flushed_qs = json.loads(leaf_doc.read_text(encoding="utf-8")).get("openQuestions") or []
+    tc.assertTrue(any(subj in str(q) and "Cost dropped v2." in str(q) for q in flushed_qs))
+    dec_after = json.loads(
+        (lm / f"knowledge/decisions/{dec_id}-choice.json").read_text(encoding="utf-8")
+    )
+    eq(dec_after["status"], "under_reconsideration")
+
+
+def _prepare_atomic_coh_raise_world(root: Path) -> tuple[_TxWorld, str, str, Path]:
+    w = _build_tx_world(root)
+    dec_id = "DEC-CA5E02"
+    subj = f"reconsider:{dec_id}#1"
+    _seed_raise_decision(w.live_mem, "INV-BA5E02", dec_id)
+    _w(
+        w.live_mem / "onboarding/overview.md",
+        "# Demo Overview\n\n## Purpose\n\nDemo fixture repository.\n",
+    )
+    _git(w.live_mem, "add", "onboarding/overview.md")
+    _git(w.live_mem, "commit", "-q", "-m", "valid overview for coherence gate")
+    # Advance the leaf's recorded memory base to the seeded commit so seeded records belong
+    # to the base and only the code edit on src/app.py enters the leaf's knowledge gate.
+    new_mem_base = _git(w.live_mem, "rev-parse", "HEAD")
+    _git(w.live_mem, "update-ref", "refs/heads/main", new_mem_base)
+    _git(w.live_mem, "update-ref", "refs/remotes/origin/main", new_mem_base)
+    updated_ct = replace(w.contract, memory_base_commit=new_mem_base)
+    write_contract(w.contract.contract_path, updated_ct)
+    w = replace(w, contract=updated_ct, tx_cfg=replace(w.tx_cfg, contract=updated_ct))
+    write_curator_task_topology(w.contract)
+    sp_p = w.coord / "tasks" / w.contract.repo_name / "sprint/task.json"
+    _wj(sp_p, {**json.loads(sp_p.read_text("utf-8")), "integrationBranch": "sprint-int"})
+    tr = w.contract.task_root
+    (tr / "master.json").unlink(missing_ok=True)
+    ldoc = json.loads((tr / "01_leaf.json").read_text("utf-8"))
+    (tr / "01_leaf.json").unlink(missing_ok=True)
+    leaf_doc = _wj(tr / f"{_LEAF}.json", {**ldoc, "slug": _LEAF, "master": "task.md"})
+    _w(tr / f"{_LEAF}.md", "# Demo Leaf\n")
+    loc_mod.publish_new_lifecycle_operation_location(
+        w.contract, contract_text=w.contract.contract_path.read_text("utf-8")
+    )
+    return w, dec_id, subj, leaf_doc
+
+
+def _stage_real_raise_and_coh(
+    tc: unittest.TestCase, tx: _Tx, w: _TxWorld, subj: str, evidence_ref: str
+) -> tuple[list[dict[str, Any]], str]:
+    sb = w.sb(tx)
+    mqc_pre = sb.memory_quality_check()
+    wl_items = [
+        it
+        for it in (mqc_pre.get("knowledgeWorklist") or {}).get("items") or ()
+        if isinstance(it, dict)
+    ]
+    unexplained_by_trace: dict[str, list[str]] = {}
+    for it in wl_items:
+        if it.get("kind") in {"unexplained_hunk", "unexplained_file"}:
+            tsubj = ((it.get("facts") or {}).get("onboardingTrace") or {}).get("subject")
+            if isinstance(tsubj, str) and isinstance(it.get("id"), str):
+                unexplained_by_trace.setdefault(tsubj, []).append(it["id"])
+    history_rows: list[dict[str, Any]] = [
+        {"subject": subj, "disposition": "raise", "reason": "Threshold met."}
+    ]
+    for it in wl_items:
+        if it.get("kind") == "onboarding_trace" and isinstance(it.get("subject"), str):
+            tsubj = it["subject"]
+            ids = [it["id"], *unexplained_by_trace.get(tsubj, ())]
+            history_rows.append(
+                {
+                    "subject": tsubj,
+                    "disposition": "no_impact",
+                    "reason": "Card remains accurate.",
+                    "items": ids,
+                }
+            )
+    rp = _wj(
+        w.root / "raise-atomic-resolved.json",
+        {"entries": [], "records": [], "history": history_rows},
+    )
+    wres = sb.write_handoff(rp, commit=True)
+    tc.assertTrue(wres["ok"], wres)
+    key = wres["questionsStaged"][0]
+    cp = str(w.cfg.contract_path)
+    prep = sb.curator_coherence({"action": "prepare", "contract_path": cp})
+    tc.assertTrue(prep["ok"], prep)
+    cands = json.loads(Path(prep["candidatesPath"]).read_text("utf-8"))["candidates"]
+    tc.assertTrue(cands)
+    bj = dict(
+        disposition="reconciled", rationale="Verified against task doc.", evidenceRef=evidence_ref
+    )
+    req: dict[str, Any] = dict(
+        action="publish",
+        contract_path=cp,
+        delivery_attempt="attempt-1",
+        semantic_requirement_revision="rev-1",
+        expected_prepared_binding_digest=prep["preparedBindingDigest"],
+        judgments=[{**c, **bj} for c in cands],
+    )
+    pub_s = sb.curator_coherence(req)
+    tc.assertTrue(pub_s["ok"], pub_s)
+    return cands, key
+
+
+def _assert_atomic_raise_refusal_cases(tc: unittest.TestCase, base: Path) -> None:
+    eq = tc.assertEqual
+    for label, pre_canon in (
+        ("real staged coherence + task_doc refusal with absent canonical", None),
+        (
+            "real staged coherence + task_doc refusal with pre-existing canonical",
+            b'{"prior":"canonical-authority"}\n',
+        ),
+    ):
+        with tc.subTest(label):
+            slug = "absent-canon" if pre_canon is None else "pre-canon"
+            w, _dec, subj, leaf_doc = _prepare_atomic_coh_raise_world(base / slug)
+            cpaths = ccp.curator_coherence_paths(w.contract)
+            qpair = (
+                w.contract.worktree_group / "reports/curator-memory-quality.md",
+                w.contract.worktree_group / "reports/curator-memory-quality.json",
+            )
+            prior_q_bytes: tuple[bytes, bytes] | None = None
+            if pre_canon is not None:
+                cpaths.canonical.parent.mkdir(parents=True, exist_ok=True)
+                cpaths.canonical.write_bytes(pre_canon)
+                prior_q_att = write_curator_attestation(w.contract, source_candidates=[])
+                prior_q_bytes = (qpair[0].read_bytes(), prior_q_att.read_bytes())
+            before_task, pre_tree = leaf_doc.read_bytes(), _cap(w.live_mem)
+            live_br = InProcessARBridge(w.cfg)
+            with _Tx(w.tx_cfg) as tx:
+                cands, _key = _stage_real_raise_and_coh(tc, tx, w, subj, f"task:{_LEAF}.json")
+                live_br.bind_active_transaction(tx)
+                assert tx.open_questions_port is not None
+                try:
+                    with (
+                        patch.object(
+                            type(tx.open_questions_port),
+                            "append_many",
+                            return_value="task_doc refused",
+                        ),
+                        tc.assertRaises(HarnessAbort),
+                    ):
+                        _Pub().promote_and_finalize(
+                            tx,
+                            run_live_mqc=lambda ct=w.contract, cs=cands: (
+                                write_curator_attestation(ct, source_candidates=cs),
+                                dict(_MQC_OK),
+                            )[1],
+                            publish_live_coherence=live_br.publish_coherence_live,
+                            refresh_briefs=False,
+                        )
+                finally:
+                    live_br.bind_active_transaction(None)
+            eq((_cap(w.live_mem), leaf_doc.read_bytes()), (pre_tree, before_task))
+            if pre_canon is None:
+                tc.assertFalse(cpaths.canonical.exists())
+                tc.assertFalse(any(p.exists() for p in qpair))
+            else:
+                eq(cpaths.canonical.read_bytes(), pre_canon)
+                eq((qpair[0].read_bytes(), qpair[1].read_bytes()), prior_q_bytes)
+
+
+def _assert_atomic_raise_cited_task_success(tc: unittest.TestCase, root: Path) -> None:
+    eq, CO = tc.assertEqual, CoherencePublicationOutcome
+    w, dec_id, subj, leaf_doc = _prepare_atomic_coh_raise_world(root)
+    live_br = InProcessARBridge(w.cfg)
+    with _Tx(w.tx_cfg) as tx:
+        cands, key = _stage_real_raise_and_coh(tc, tx, w, subj, f"task:{_LEAF}.json")
+        live_br.bind_active_transaction(tx)
+        try:
+            pub = _Pub().promote_and_finalize(
+                tx,
+                run_live_mqc=lambda: (
+                    write_curator_attestation(w.contract, source_candidates=cands),
+                    dict(_MQC_OK),
+                )[1],
+                publish_live_coherence=live_br.publish_coherence_live,
+                refresh_briefs=False,
+            )
+        finally:
+            live_br.bind_active_transaction(None)
+    eq(pub.coherence_outcome, CO.PUBLISHED)
+    eq(pub.questions_published, (key,))
+    expected_ext = {leaf_doc.as_posix(), leaf_doc.with_suffix(".md").as_posix()}
+    eq(set(pub.questions_external_written), expected_ext)
+    eq(pub.to_summary()["questionsPublished"], [key])
+    eq(set(pub.to_summary()["externalWritten"]), expected_ext)
+    val = live_br.curator_coherence(
+        {"action": "validate", "contract_path": str(w.cfg.contract_path)}
+    )
+    eq((val.get("ok"), val.get("state")), (True, "valid"), val)
+    qs = json.loads(leaf_doc.read_text(encoding="utf-8")).get("openQuestions") or []
+    tc.assertTrue(any(subj in str(q) and "Threshold met." in str(q) for q in qs), qs)
+    dec_after = json.loads(
+        (w.live_mem / f"knowledge/decisions/{dec_id}-choice.json").read_text(encoding="utf-8")
+    )
+    eq(dec_after["status"], "under_reconsideration")
+
+
+def _assert_atomic_raise_coherence_end_to_end(tc: unittest.TestCase, base: Path) -> None:
+    from agents_remember.application.worktree_services import (  # noqa: PLC0415
+        bind_worktree_services,
+        build_default_worktree_services,
+    )
+
+    bind_worktree_services(build_default_worktree_services())
+    _assert_atomic_raise_refusal_cases(tc, base)
+    with tc.subTest(
+        "success with staged raise + coherence citing task:<leaf>.json validates current"
+    ):
+        _assert_atomic_raise_cited_task_success(tc, base / "success-cited-task")
+
+
 def _assert_tx_raise_and_busy_lease(tc: unittest.TestCase, w: _TxWorld) -> None:
     eq, lm = tc.assertEqual, w.live_mem
-    with tc.subTest("allow_developer_raise=False refusal & busy writer lease"):
-        tc.assertFalse(w.cfg.allow_developer_raise)
-        h = [dict(subject="INV-AAA111", disposition="raise", question="Keep?")]
-        rp, pre = (
-            _wj(w.root / "raise.json", dict(entries=[], records=[], history=h)),
-            _surface(w.contract),
+    with tc.subTest(
+        "retired allow_developer_raise, scratch-safe staged openQuestions & busy lease"
+    ):
+        tc.assertFalse(hasattr(w.cfg, "allow_developer_raise"))
+        dec_id = "DEC-CA5E01"
+        subj = f"reconsider:{dec_id}#1"
+        _seed_raise_decision(lm, "INV-BA5E01", dec_id)
+        leaf_doc = w.contract.task_root / "01_leaf.json"
+        raw_leaf = json.loads(leaf_doc.read_text(encoding="utf-8"))
+        raw_leaf.pop("master", None)
+        _wj(leaf_doc, raw_leaf)
+        before_task, pre_tree = leaf_doc.read_bytes(), _cap(lm)
+        rp1 = _wj(
+            w.root / "raise-v1.json",
+            {
+                "entries": [],
+                "records": [],
+                "history": [
+                    {"subject": subj, "disposition": "raise", "reason": "Cost dropped v1."}
+                ],
+            },
         )
+        rp2 = _wj(
+            w.root / "raise-v2.json",
+            {
+                "entries": [],
+                "records": [],
+                "history": [
+                    {"subject": subj, "disposition": "raise", "reason": "Cost dropped v2."}
+                ],
+            },
+        )
+
+        # Direct live dry-run (commit=False) validates via check() with zero disk writes.
+        dry = InProcessARBridge(w.cfg).write_handoff(rp1, commit=False)
+        eq((dry["ok"], dry["state"]), (True, "planned"), dry)
+        eq((leaf_doc.read_bytes(), _cap(lm)), (before_task, pre_tree))
+
+        # Scratch write_handoff stages latest-per-key with zero live task.json mutation; rollback leaves clean.
         with _Tx(w.tx_cfg) as tx:
-            reps = (
-                InProcessARBridge(w.cfg).write_handoff(rp, commit=True),
-                w.sb(tx).write_handoff(rp, commit=True),
-            )
-        for r in reps:
-            vp = (r.get("validationProblems") or [])[0]
-            eq((r["ok"], r["state"], vp["code"]), (False, "refused", "developer_raise_forbidden"))
+            r1 = w.sb(tx).write_handoff(rp1, commit=True)
             eq(
-                (vp["where_section"], vp["where_field"], vp["target_id"]),
-                ("history", "disposition", "INV-AAA111"),
+                (
+                    r1["ok"],
+                    r1["state"],
+                    r1["questionsPublished"],
+                    r1["writeManifest"]["external_written"],
+                ),
+                (True, "written", [], []),
             )
-            eq(r["writeManifest"], dict(written=[], removed=[], external_written=[]))
-        eq(_surface(w.contract), pre)
+            eq(len(tx.staged_open_questions), 1)
+            key = next(iter(tx.staged_open_questions))
+            eq(r1["questionsStaged"], [key])
+            tc.assertTrue(any("staged (deferred until promotion)" in n for n in r1["notes"]))
+            tc.assertFalse(any("published" in n for n in r1["notes"]))
+            tc.assertIn("Cost dropped v1.", tx.staged_open_questions[key])
+            eq(leaf_doc.read_bytes(), before_task)
+            r2 = w.sb(tx).write_handoff(rp2, commit=True)
+            eq(
+                (r2["ok"], r2["state"], r2["questionsPublished"], r2["questionsStaged"]),
+                (True, "written", [], [key]),
+            )
+            eq(len(tx.staged_open_questions), 1)
+            tc.assertIn("Cost dropped v2.", tx.staged_open_questions[key])
+            eq(leaf_doc.read_bytes(), before_task)
+        eq((leaf_doc.read_bytes(), _cap(lm)), (before_task, pre_tree))
+
+        _assert_staged_raise_flush_and_rollback(tc, w, subj, dec_id, rp2)
 
         lp, bw = w.root / "busy-lease-scratches", _wt_paths(lm)
         lp.mkdir(parents=True, exist_ok=True)
@@ -1291,6 +1735,7 @@ def _assert_admission_and_r1_confinement(tc: unittest.TestCase, base: Path, w: _
 
     with tc.subTest("Round-1 authorized effects confinement"), _Tx(w.tx_cfg) as tx:
         am, inv1 = tx.active_memory_root, ("INV-AAA111",)
+        tc.assertFalse(hasattr(tx, "record_rewritten_sidecar_invariants"))
         tx.record_authorized_effects(
             paths=(_APP_MD, _APP_SC, _HIST), history_subjects=inv1, invariant_ids=inv1
         )
@@ -1304,6 +1749,100 @@ def _assert_admission_and_r1_confinement(tc: unittest.TestCase, base: Path, w: _
         hp.unlink()
         _wj(am / _APP_SC, _sc([dict(id="RLZ-1", invariant="INV-ROGUE")]))
         tc.assertIn(f"{_APP_SC}::realizes:INV-ROGUE", tx.validate_authorized_effects(leaf_id=_LEAF))
+        _wj(
+            am / _APP_SC,
+            _sc(
+                [dict(id="RLZ-1", invariant="INV-AAA111"), dict(id="RLZ-2", invariant="INV-UNAUTH")]
+            ),
+        )
+        tc.assertIn(
+            f"{_APP_SC}::realizes:INV-UNAUTH", tx.validate_authorized_effects(leaf_id=_LEAF)
+        )
+        from agents_remember.application.curation_pipeline.ar_bridge import (  # noqa: PLC0415
+            _record_handoff_write_effects,
+        )
+
+        _record_handoff_write_effects(
+            tx,
+            {
+                "written": [_APP_SC, _HIST],
+                "carried": ["RLZ-2"],
+                "carriedHistorySubjects": ["INV-CARRY01"],
+            },
+            {"history": [], "entries": []},
+        )
+        _wj(am / _HIST, {"rows": [dict(subject="INV-CARRY01", disposition="moved")]})
+        eq(tx.validate_authorized_effects(leaf_id=_LEAF), [])
+
+    _assert_citation_fix_shared_sidecar_confinement(tc, base)
+
+
+def _assert_citation_fix_shared_sidecar_confinement(tc: unittest.TestCase, base: Path) -> None:
+    eq = tc.assertEqual
+    with tc.subTest(
+        "citation_fix on shared sidecar passes while unrelated realizes edit stays refused"
+    ):
+        from agents_remember.application.knowledge_writer.code_anchors import (  # noqa: PLC0415
+            CodeSnapshot,
+        )
+
+        w_cf = _build_tx_world(base / "cite-shared-json")
+        # Seed a real converted reference + an unrelated realizes row on onboarding/src/app.py.json,
+        # then shift src/app.py by one line so citation_fix rewrites references only.
+        src_p = w_cf.contract.code_worktree / "src/app.py"
+        head_snap = CodeSnapshot.at_commit(w_cf.contract.code_worktree, "HEAD")
+        run_anchor = head_snap.resolve(
+            "src/app.py", {"kind": "symbol", "name": "run"}
+        ).to_document()
+        file_anchor = head_snap.resolve("src/app.py", {"kind": "file"}).to_document()
+        head_src = _git(w_cf.contract.code_worktree, "show", "HEAD:src/app.py") + "\n"
+        _w(w_cf.live_mem / _APP_MD, "# app.py\n\n## Role\n\nRuns app [1].\n")
+        _wj(
+            w_cf.live_mem / _APP_SC,
+            {
+                "schema": "ar-onboarding-file/v1",
+                "path": "src/app.py",
+                "references": {
+                    "1": {
+                        "note": "Entrypoint.",
+                        "targets": [{"kind": "code", "anchor": run_anchor}],
+                    }
+                },
+                "realizes": [
+                    {
+                        "id": "RLZ-KEEP01",
+                        "invariant": "INV-KEEP01",
+                        "role": "primary-authority",
+                        "rationale": "Preserved.",
+                        "anchor": file_anchor,
+                    }
+                ],
+            },
+        )
+        _git(w_cf.live_mem, "add", _APP_MD, _APP_SC)
+        _git(w_cf.live_mem, "commit", "-q", "-m", "seed shared sidecar")
+        _w(src_p, "# shifted comment\n" + head_src)
+        with _Tx(w_cf.tx_cfg) as tx_cf:
+            sb_cf = w_cf.sb(tx_cf)
+            cres = sb_cf.citation_fix(documents=[_APP_MD], dry_run=False)
+            eq((cres["ok"], cres["rewrittenCount"]), (True, 1), cres)
+            eq(tx_cf.validate_authorized_effects(leaf_id=_LEAF), [])
+            # Now mutate an unrelated realizes row on that exact citation-refreshed sidecar: must refuse!
+            sc_path = tx_cf.active_memory_root / _APP_SC
+            sc_doc = json.loads(sc_path.read_text(encoding="utf-8"))
+            sc_doc["realizes"].append(
+                {
+                    "id": "RLZ-SNEAKY",
+                    "invariant": "INV-SNEAKY",
+                    "role": "primary-authority",
+                    "rationale": "Unrelated.",
+                    "anchor": sc_doc["realizes"][0]["anchor"],
+                }
+            )
+            _wj(sc_path, sc_doc)
+            tc.assertIn(
+                f"{_APP_SC}::realizes:INV-SNEAKY", tx_cf.validate_authorized_effects(leaf_id=_LEAF)
+            )
 
 
 def _assert_r1_orchestrator_partial_briefs(tc: unittest.TestCase, base: Path, w: _TxWorld) -> None:
@@ -1330,6 +1869,53 @@ def _assert_r1_orchestrator_partial_briefs(tc: unittest.TestCase, base: Path, w:
             eq(rec["briefsManifest"]["written"], ["briefs/src/app.py.md"])
             eq(rec["publication"]["briefsStatus"], "partial")
         eq(bcalls, [(_APP_MD,)])
+
+    with tc.subTest(
+        "Round-1 orchestrator persists questionsPublished and externalWritten in summary"
+    ):
+        w_q = _build_tx_world(base / "r1-raise-summary")
+        dec_id = "DEC-CA5E03"
+        subj = f"reconsider:{dec_id}#1"
+        _seed_raise_decision(w_q.live_mem, "INV-BA5E03", dec_id)
+        leaf_doc = w_q.contract.task_root / "01_leaf.json"
+        raw_leaf = json.loads(leaf_doc.read_text(encoding="utf-8"))
+        raw_leaf.pop("master", None)
+        _wj(leaf_doc, raw_leaf)
+        rp = _wj(
+            w_q.root / "r1-raise.json",
+            {
+                "entries": [],
+                "records": [],
+                "history": [{"subject": subj, "disposition": "raise", "reason": "Orchestrated."}],
+            },
+        )
+        base_stages = fx.make_r1_fake_stages_body(_LEAF, _APP_MD)
+        staged_keys: list[str] = []
+
+        def _stages_with_raise(env: Any) -> Any:
+            s0, s1, s2, s3 = base_stages(env)
+            wres = env.bridge.write_handoff(rp, commit=True)
+            tc.assertTrue(wres["ok"], wres)
+            eq(wres["questionsPublished"], [])
+            staged_keys.extend(wres["questionsStaged"])
+            return s0, s1, s2, s3
+
+        with (
+            patch(f"{_ORCH}._run_stages_body", side_effect=_stages_with_raise),
+            patch(f"{_WT}.after_memory_files_written", side_effect=_briefs_hook([])),
+            patch.object(InProcessARBridge, "memory_quality_check", return_value=_MQC_OK),
+        ):
+            rq = run_curation_pipeline(
+                replace(w_q.cfg, out_dir=base / "out-r1-raise"), backend=fx.ScriptedBackend([])
+            )
+        tc.assertTrue(rq.ok, rq.detail)
+        eq(len(staged_keys), 1)
+        expected_ext = {leaf_doc.as_posix(), leaf_doc.with_suffix(".md").as_posix()}
+        doc_q = rq.to_document()
+        prov_q = json.loads(Path(rq.provenance_path).read_text(encoding="utf-8"))
+        for rec in (doc_q["publication"], prov_q["publication"], prov_q["phases"]["publication"]):
+            eq(rec["questionsPublished"], staged_keys)
+            eq(set(rec["externalWritten"]), expected_ext)
 
 
 def _assert_zero_live_writes_on_failures(tc: unittest.TestCase, w: _TxWorld) -> None:
@@ -1949,6 +2535,7 @@ def _assert_hardening_scaling(tc: unittest.TestCase, root: Path, code_wt: Path) 
                     )
             eq(id_reads[0], 2 * n)
         # Actual citation authoring inside shared_card_authoring_scope builds code inventory once at 2 & 5 cards.
+        list(_w(code_wt / f"src/c{i}.py", f"def c{i}():\n    return {i}\n") for i in range(5))
         for n_cards in (2, 5):
             smem = root / f"cite-scale-{n_cards}"
             _wj(
@@ -2018,6 +2605,7 @@ class TestMemoryTransactionAndPublisher(unittest.TestCase):
             _assert_tx_parity_and_id_preservation(self, world)
             _assert_tx_cas_and_pruning(self, world)
             _assert_tx_raise_and_busy_lease(self, world)
+            _assert_atomic_raise_coherence_end_to_end(self, base / "atomic-coh-raise")
             _assert_promotion_safety_and_sigterm(self, base / "f01-f02")
             _assert_live_route_index_refresh_and_rollback(self, base / "f03")
             _assert_dirty_onboarding_route_index(self, base / "f03-dirty")

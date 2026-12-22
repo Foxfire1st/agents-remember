@@ -662,6 +662,24 @@ class TestOpenAICompatStructuredIO(unittest.TestCase):
                 r502 = b.complete_json(_request())
             assert not r502.ok and r502.error == "reasoning_exhausted_tokens"
             assert (r502.finish_reason, len(sc)) == ("length", 1)
+            j502_msgs: list[list[dict[str, str]]] = []
+            jerr = {
+                "error": {
+                    "code": "structured_output_failed",
+                    "message": "model did not return valid JSON: Expecting ',' delimiter",
+                }
+            }
+
+            def _h502(req: httpx.Request) -> httpx.Response:
+                j502_msgs.append(json.loads(req.content)["messages"])
+                if len(j502_msgs) == 1:
+                    return httpx.Response(502, json=jerr)
+                return httpx.Response(200, json=_chat_body('{"ok": true}'))
+
+            with _mk_openai(_h502) as b:
+                rj = b.complete_json(_request())
+            assert (rj.ok, rj.retries_used, len(j502_msgs)) == (True, 1, 2)
+            assert "Expecting ',' delimiter" in j502_msgs[1][-1]["content"]
 
     def _check_preflight_probe(self) -> None:
         ok_body, prof_s = _chat_json('{"ok": true}'), _probe_prof("json_schema")

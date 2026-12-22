@@ -280,6 +280,7 @@ _NOTE_REVISION_ANSWER_KEYS = (
     "referenceCount",
     "digestBefore",
     "digestAfter",
+    "briefsProblem",
     "code",
     "detail",
     "nextAction",

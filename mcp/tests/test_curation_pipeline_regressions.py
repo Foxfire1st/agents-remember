@@ -306,6 +306,22 @@ def test_batching_stage2_and_stage3_validation_invariants(tmp_path: Path) -> Non
 
     # Family validator refuses blank subject, mismatched row disposition, and foreign subject.
     assert stage2_relations._validate_family_reply({"id": ""}, {"disposition": "no_impact"})
+    assert "no_impact_forbids_records" in (
+        stage2_relations._validate_family_reply(
+            {"id": "FAM-1", "required_members": ["INV-1"]},
+            {
+                "disposition": "no_impact",
+                "records": [{"id": "FAM-1", "kind": "family", "fields": None}],
+                "history_row": {
+                    "subject": "FAM-1",
+                    "disposition": "no_impact",
+                    "examined": ["INV-1"],
+                    "reason": "ok",
+                },
+            },
+        )
+        or ""
+    )
     assert stage2_relations._validate_family_reply(
         {"id": "FAM-1"},
         {"disposition": "no_impact", "history_row": {"disposition": "changed"}},

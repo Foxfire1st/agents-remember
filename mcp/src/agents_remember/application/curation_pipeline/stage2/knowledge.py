@@ -16,15 +16,17 @@ from .. import draft as _d
 from .. import prompts as _pr
 from ..config import PipelineConfig, merge_strip_roots
 from ..stage0.prep import Stage0State, is_test_file
+from . import candidate_briefs as _cb
 from . import closure as _cl
 from . import dtos as _dtos
-from .candidate_briefs import build_invariant_candidate_briefs
 from .relations import run_stage2b
 
 VALID_INVARIANT_DISPOSITIONS = frozenset(_pr.LEAF_INVARIANT_DISPOSITIONS)
 _EFFECT_SET = frozenset(ADMITTED_EFFECT_LABELS)
-_S2_TOK = dict.fromkeys(("invariants", "same_file", "unexplained"), _batch.OUTPUT_TOKENS_INVARIANT)
-_S2_TOK |= {
+_S2_TOK = {
+    "invariants": _batch.OUTPUT_TOKENS_INVARIANT,
+    "same_file": _batch.OUTPUT_TOKENS_TRIAGE,
+    "unexplained": _batch.OUTPUT_TOKENS_TRIAGE,
     "families": _batch.OUTPUT_TOKENS_FAMILY,
     "dependents": _batch.OUTPUT_TOKENS_DEPENDENT,
     "generic": _batch.OUTPUT_TOKENS_GENERIC,
@@ -42,6 +44,16 @@ class Stage2Result:
     generic_outcomes: dict[str, _d.Row] = field(default_factory=dict)
     quote_downgrades: list[_d.Row] = field(default_factory=list)
     linked_paths_by_inv: dict[str, list[str]] = field(default_factory=dict)
+    max_brief_chars_observed: int = 0
+    max_single_brief_chars_observed: int = 0
+
+    def to_summary(self) -> _d.Row:
+        return {
+            "invariants": len(self.invariant_outcomes),
+            "families": len(self.family_outcomes),
+            "maxBriefCharsObserved": self.max_brief_chars_observed,
+            "maxSingleBriefCharsObserved": self.max_single_brief_chars_observed,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,7 +151,7 @@ def validate_invariant_reply(
     owned_entry_ids: frozenset[str] = frozenset(),
     existing_handoff_handles: frozenset[str] = frozenset(),
 ) -> str | None:
-    corpus, diffs, _ = evidence
+    corpus, diffs, req_cov = evidence
     subj, disp = _d.sval(ans, "id"), _d.sval(ans, "disposition")
     bag = _dtos.ProblemBag(subj, "history")
     if disp not in VALID_INVARIANT_DISPOSITIONS:
@@ -157,11 +169,9 @@ def validate_invariant_reply(
         if rdisp == "changed" and _d.sval(hrow, "effect") not in _EFFECT_SET:
             bag.add("missing_effect", "changed requires effect", "effect")
         bag.extend(_dtos.validate_because_problems(hrow, subject=subj))
-        if isinstance(covs := hrow.get("covers"), list):
-            ho = (
-                _dtos.owned_handoff_handles_for_subject(subj, entries, require_sidecar=True)
-                | existing_handoff_handles
-            )
+        if (covs := hrow.get("covers")) is not None:
+            ho = _dtos.owned_handoff_handles_for_subject(subj, entries, require_sidecar=True)
+            ho |= existing_handoff_handles
             kw = {"owned_entry_ids": owned_entry_ids, "owned_handoff_handles": ho}
             bag.extend(_dtos.validate_covers_ownership(covs, subject=subj, **kw, disposition=rdisp))
     for i, e in enumerate(entries):
@@ -178,6 +188,11 @@ def validate_invariant_reply(
             )
         ):
             bag.items.append(tp)
+    ex = _cl.has_retained_handoff_entry(existing_handoff_handles, ans, bag=bag)
+    _cl.check_non_changed_invariant_edits(
+        bag, disp, (entries, records), corpus=corpus, has_existing_entry=ex
+    )
+    _cl.check_required_covers(bag, hrow, req_cov)
     if hrow is not None and not bag.items:
         norm = _cl.normalize_history_row_for_handoff(
             {**dict(hrow), "subject": subj, "disposition": disp}
@@ -302,16 +317,6 @@ def _emit2a(
     )
 
 
-def _strip_internal(items: Sequence[_d.Row], *, restore_diffs: bool) -> list[_d.Row]:
-    out: list[_d.Row] = []
-    for it in items:
-        row = {k: v for k, v in it.items() if k != "_raw_diffs"}
-        if restore_diffs and "_raw_diffs" in it:
-            row["diffs"] = dict(it["_raw_diffs"])
-        out.append(row)
-    return out
-
-
 def exec_stage2_batch(
     inp: Stage2Inputs,
     kind: str,
@@ -326,21 +331,21 @@ def exec_stage2_batch(
     bfn = _pr.build_stage2b_prompt if is_2b else _pr.build_stage2a_knowledge_prompt
     reask = validators[1] if len(validators) > 1 else None
     sh, tok = bool(inp.stage0.shared_prefix), _S2_TOK[kind]
+    pctx_sh = (
+        replace(pctx, verified_tests={}) if sh and inp.stage0.shared_has_verified_tests else pctx
+    )
     bcfg = _batch.BatchExecutionConfig(
         ph,
-        lambda b: bfn(kind, _strip_internal(b, restore_diffs=False), pctx),
+        lambda b: bfn(kind, _cl.strip_stage2_internal(b, restore_diffs=False), pctx_sh),
         tok,
         validators[0],
         sh,
-    )
-    bcfg = replace(
-        bcfg,
         build_prompt_without_shared=lambda b: bfn(
-            kind, _strip_internal(b, restore_diffs=True), pctx
+            kind, _cl.strip_stage2_internal(b, restore_diffs=True), pctx
         ),
+        accept_reask_validator=reask,
+        brief_chars=_cb.brief_chars_for_prompt(kind, pctx_sh),
     )
-    if reask is not None:
-        bcfg = replace(bcfg, accept_reask_validator=reask)
     return list(_batch.execute_batched_items(inp.client, items, bcfg))
 
 
@@ -351,15 +356,8 @@ def _invariant_source_rows(
     for li in _d.as_maps(bundle.get("linkedItems")):
         if not li.get("satisfiedBy"):
             k = li.get("worklistItemKind") or "touched_invariant"
-            rows.append(
-                (
-                    _d.sval(li, "invariantId"),
-                    k,
-                    _d.as_maps(li.get("anchors")),
-                    li,
-                    _d.as_maps(li.get("hunks")),
-                )
-            )
+            es, hs = _d.as_maps(li.get("anchors")), _d.as_maps(li.get("hunks"))
+            rows.append((_d.sval(li, "invariantId"), k, es, li, hs))
     for wl in _d.as_maps(_d.as_map(bundle.get("obligations")).get("worklistItems")):
         if wl.get("kind") in ("touched_invariant", "stale_invariant") and not wl.get("satisfiedBy"):
             f = _d.as_map(wl.get("facts"))
@@ -396,10 +394,13 @@ def _collect_invariant_rows(
             p: ("(see LEAF SHARED CONTEXT)" if p in s0.shared_diff_files else t)
             for p, t in diffs.items()
         }
-        rec: _d.Row = {"id": iid, "kind": kind, "brief": cat.get(iid) or {}}
-        rec |= {"base": res.stored_base_by_id.get(iid) or {}, "facts": dict(facts)}
-        rec |= {"owned_entry_ids": sorted(owned), "diffs": sh, "_raw_diffs": diffs}
-        raw_by_id[iid] = rec
+        base_doc, brief_doc = res.stored_base_by_id.get(iid) or {}, cat.get(iid) or {}
+        cfacts = _cl.compact_invariant_facts(facts, s0.shared_diff_files)
+        rec: _d.Row = {"id": iid, "kind": kind, "brief": {} if base_doc else brief_doc}
+        rec |= {"base": base_doc, "facts": cfacts, "_raw_brief": brief_doc}
+        req_c = _cl.required_cover_ids(kind, ents)
+        rec |= {"owned_entry_ids": sorted(owned), "required_cover_ids": req_c}
+        raw_by_id[iid] = rec | {"diffs": sh, "_raw_diffs": diffs}
     return raw_by_id, owned_by_inv
 
 
@@ -415,7 +416,7 @@ def _run_invariants(
 
     def _val(it: Mapping[str, Any], ans: Mapping[str, Any], cq: bool) -> str | None:
         r = raw_by_id[str(it["id"])]
-        ev = (quote_corpus(r["brief"], r["base"]), r["_raw_diffs"], [])
+        ev = (quote_corpus(r["_raw_brief"], r["base"]), r["_raw_diffs"], r["required_cover_ids"])
         return validate_invariant_reply(
             ans, ev, check_quotes=cq, owned_entry_ids=owned_by_inv[str(it["id"])]
         )
@@ -423,7 +424,10 @@ def _run_invariants(
     vals = (lambda it, a: _val(it, a, True), lambda it, a: _val(it, a, False))
     for item, ans, call in exec_stage2_batch(inp, "invariants", items, pctx, vals):
         iid, r = str(item["id"]), raw_by_id[str(item["id"])]
-        orig_d, corp = _d.sval(ans, "disposition", "moved"), quote_corpus(r["brief"], r["base"])
+        orig_d, corp = (
+            _d.sval(ans, "disposition", "moved"),
+            quote_corpus(r["_raw_brief"], r["base"]),
+        )
         prep = InvariantPrepContext(
             "moved", r["_raw_diffs"], corp, bool(r["owned_entry_ids"]), prov
         )
@@ -442,38 +446,39 @@ def _run_same_file(
     alloc: _dtos.LocalHandleAllocator,
     same_by_file: Mapping[str, list[_d.Row]],
 ) -> None:
-    sf: list[_d.Row] = []
-    owned_map: dict[str, frozenset[str]] = {}
-    for src, briefs in sorted(same_by_file.items()):
-        diff = inp.stage0.file_diffs.get(src, "")
-        for b in briefs:
-            if (bid := b["id"]) not in res.invariant_outcomes:
-                lp = res.linked_paths_by_inv.setdefault(bid, [])
-                if src not in lp:
-                    lp.append(src)
-                    lp.sort()
-                key = f"{src}::{bid}"
-                owned_map[key] = frozenset(str(x) for x in (b.get("owned_entry_ids") or ()) if x)
-                it: _d.Row = {"id": key, "path": src, "invariant_id": bid}
-                sf.append(it | {"brief": b, "diff": diff})
+    s0 = inp.stage0
+    args = (same_by_file, s0.file_diffs, s0.shared_diff_files)
+    sf, owned_map = _cl.build_same_file_items(
+        *args, res.invariant_outcomes, res.linked_paths_by_inv
+    )
 
-    def _val(it: Mapping[str, Any], ans: Mapping[str, Any]) -> str | None:
+    def _val(it: Mapping[str, Any], ans: Mapping[str, Any], cq: bool) -> str | None:
         verdict = _d.sval(ans, "verdict", "not_affected")
         if verdict == "not_affected":
             return None
         if verdict not in ("changed", "extended"):
             return f"[invalid_verdict] verdict must be not_affected, changed, or extended (got {verdict!r})"
         base = res.stored_base_by_id.get(str(it["invariant_id"]))
-        ev = (quote_corpus(it["brief"], base), {str(it["path"]): str(it["diff"])}, [])
+        raw_d = str(it.get("_raw_diff") or it.get("diff") or "")
+        ev = (quote_corpus(it["brief"], base), {str(it["path"]): raw_d}, [])
         pay = {**dict(ans), "id": it["invariant_id"], "disposition": verdict}
         return validate_invariant_reply(
-            pay, ev, check_quotes=True, owned_entry_ids=owned_map.get(str(it["id"]), frozenset())
+            pay, ev, check_quotes=cq, owned_entry_ids=owned_map.get(str(it["id"]), frozenset())
         )
 
-    for item, ans, call in exec_stage2_batch(inp, "same_file", sf, pctx, (_val,)):
+    vals = (lambda it, a: _val(it, a, True), lambda it, a: _val(it, a, False))
+    for item, ans, call in exec_stage2_batch(inp, "same_file", sf, pctx, vals):
         if (verdict := _d.sval(ans, "verdict", "not_affected")) not in ("changed", "extended"):
             continue
-        iid = str(item["invariant_id"])
+        iid, raw_d = str(item["invariant_id"]), str(item.get("_raw_diff") or item.get("diff") or "")
+        corp = quote_corpus(item["brief"], res.stored_base_by_id.get(iid))
+        dq, rq = _d.sval(ans, "diff_quote"), _d.sval(ans, "record_quote")
+        if not _grounded(dq, rq, {str(item["path"]): raw_d}, corp):
+            inp.client.telemetry.quote_downgrades += 1
+            res.quote_downgrades.append({"subject": iid, "from": verdict, "to": "not_affected"})
+            al = {"kind": "downgrade_same_file_ungrounded", "subject": iid}
+            inp.provenance.deterministic_alignments.append(al)
+            continue
         res.same_file_flagged.add(iid)
         ents = [_norm_keep(e, iid, inp.provenance) for e in _d.as_maps(ans.get("entries"))]
         hrow = {**dict(_d.as_map(ans.get("history_row"))), "subject": iid, "disposition": verdict}
@@ -534,14 +539,12 @@ def _collect_unexplained_items(inp: Stage2Inputs) -> list[_d.Row]:
             by_gid[gid].setdefault("_group_row_subjects", []).append(rsubj)
             continue
         facts = dict(_d.as_map(rec.get("facts")) or rec)
-        it: _d.Row = {
-            "id": rsubj,
-            "kind": kind,
-            "path": path,
-            "facts": facts,
-            "diff": diff_txt or s0.file_diffs.get(path, ""),
-            "_group_row_subjects": [rsubj],
-        }
+        raw_d = diff_txt or s0.file_diffs.get(path, "")
+        sh_d = (
+            "(see LEAF SHARED CONTEXT)" if not diff_txt and path in s0.shared_diff_files else raw_d
+        )
+        it: _d.Row = {"id": rsubj, "kind": kind, "path": path, "facts": facts, "diff": sh_d}
+        it |= {"_raw_diff": raw_d, "_group_row_subjects": [rsubj]}
         by_gid[gid] = it
         items.append(it)
     return items
@@ -558,7 +561,7 @@ def _attach_entries_grounded(
         return False
     dq, rq = _d.sval(ans, "diff_quote"), _d.sval(ans, "record_quote")
     hunk_path = _d.sval(item, "path")
-    hunk_diff = {hunk_path or "hunk": str(item.get("diff") or "")}
+    hunk_diff = {hunk_path or "hunk": str(item.get("_raw_diff") or item.get("diff") or "")}
     seen_invs: set[str] = set()
     for e in ents:
         tinv = _d.sval(e, "invariant_id")
@@ -591,14 +594,13 @@ def _run_unexplained(
     items = [{k: v for k, v in it.items() if k != "_group_row_subjects"} for it in raw_items]
     cat = _d.catalog_items(inp.bundle.get("invariantCatalog"))
     flagged = sorted(set(res.invariant_outcomes) | res.same_file_flagged)
-    briefs = build_invariant_candidate_briefs(
+    briefs = _cb.build_invariant_candidate_briefs(
         cat, res.stored_base_by_id, touched_files=s0.changed_files, flagged_ids=flagged
     )
+    _cb.record_brief_telemetry(res, briefs, kind="invariants", event_sink=inp.cfg.event_sink)
     known = frozenset(k for c in cat if (k := _d.sval(c, "id"))) | frozenset(res.stored_base_by_id)
-    uctx, by_id = (
-        replace(pctx, invariant_briefs=briefs),
-        {k: b for b in briefs if (k := _d.sval(b, "id"))},
-    )
+    uctx = replace(pctx, invariant_briefs=briefs)
+    by_id = {k: b for b in briefs if (k := _d.sval(b, "id"))}
     vals = (lambda it, a: _validate_unexplained(it, a, known),)
     for item, ans, call in exec_stage2_batch(inp, "unexplained", items, uctx, vals):
         subj, dec = str(item["id"]), _d.sval(ans, "decision", "no_invariant")
@@ -638,10 +640,7 @@ def run_stage2(inputs: Stage2Inputs) -> Stage2Result:
         inputs.cfg.memory_root, s0.changed_files
     )
     roots = merge_strip_roots(inputs.client, inputs.cfg)
-    ar = inputs.cfg.allow_developer_raise
-    pctx = _pr.StagePromptContext(
-        s0.leaf_id, s0.task_doc_rel_str, roots, s0.verified_test_nodeids, (), ar
-    )
+    pctx = _pr.StagePromptContext(s0.leaf_id, s0.task_doc_rel_str, roots, s0.verified_test_nodeids)
     alloc = inputs.allocator or _dtos.LocalHandleAllocator.from_draft(inputs.draft, run_tag="s2a")
     _run_invariants(inputs, res, pctx, alloc)
     _run_same_file(inputs, res, pctx, alloc, same_by_file)

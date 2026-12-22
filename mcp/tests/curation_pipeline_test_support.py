@@ -114,6 +114,17 @@ class _StubBridge:
             }
         ]
     )
+    kic_replies: list[dict[str, Any]] = field(
+        default_factory=lambda: [
+            {
+                "ok": True,
+                "state": "reported",
+                "refusalCount": 0,
+                "reportCount": 0,
+                "violations": [],
+            }
+        ]
+    )
     coherence_replies: list[dict[str, Any]] = field(default_factory=list)
     stats: BridgeStats = field(default_factory=BridgeStats)
     calls: list[tuple[str, Any]] = field(default_factory=list)
@@ -164,6 +175,10 @@ class _StubBridge:
     def memory_quality_check(self) -> dict[str, Any]:
         self.calls.append(("memory_quality_check", None))
         return self.mqc_replies.pop(0) if len(self.mqc_replies) > 1 else self.mqc_replies[0]
+
+    def knowledge_integrity_check(self) -> dict[str, Any]:
+        self.calls.append(("knowledge_integrity_check", None))
+        return self.kic_replies.pop(0) if len(self.kic_replies) > 1 else self.kic_replies[0]
 
     def curator_coherence(self, payload: dict[str, Any]) -> dict[str, Any]:
         self.calls.append(("curator_coherence", payload))

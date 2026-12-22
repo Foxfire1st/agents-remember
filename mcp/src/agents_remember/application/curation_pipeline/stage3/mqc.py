@@ -156,7 +156,10 @@ def _run_prewrite_alignments(
 ) -> list[tuple[str, str, str]]:
     before, prov, allow = target.to_strict_dict(), ctx.provenance, not enforce_flip_ban
     target.records = [
-        _cl.normalize_record_for_handoff(r, index_hint=i) for i, r in enumerate(target.records)
+        _cl.sanitize_record_for_store(
+            _cl.normalize_record_for_handoff(r, index_hint=i), ctx.cfg.memory_root
+        )
+        for i, r in enumerate(target.records)
     ]
     target.history = [_cl.normalize_history_row_for_handoff(h) for h in target.history]
     for rec in target.records:
@@ -218,6 +221,16 @@ def _mqc_blocking(mqc: Mapping[str, Any]) -> bool:
     )
 
 
+def _is_unmatched_inv_problem(p: Mapping[str, Any], r_ids: set[str]) -> bool:
+    if _d.sval(p, "code") == "R27.2-new-record":
+        return True
+    tid = _d.sval(p, "target_id")
+    if not tid.startswith("knowledge/invariants/INV-"):
+        return False
+    stem = tid.rsplit("/", 1)[-1].removesuffix(".json")
+    return "-".join(stem.split("-", 2)[:2]) not in r_ids
+
+
 def _select_affected(draft: _d.HandoffDraft, problems: Sequence[Any]) -> _d.Row:
     dk, sv = _d.deterministic_record_key, _d.sval
     pos: dict[str, set[int]] = {"entries": set(), "records": set(), "history": set()}
@@ -229,11 +242,13 @@ def _select_affected(draft: _d.HandoffDraft, problems: Sequence[Any]) -> _d.Row:
     e_ids = {sv(e, "id") for e in draft.entries if sv(e, "id")}
     r_ids = {k for i, r in enumerate(draft.records) for k in (sv(r, "id"), dk(r, i)) if k}
     h_ids = {sv(h, "subject") for h in draft.history if sv(h, "subject")}
-    all_ids = e_ids | r_ids | h_ids
+    all_ids, inc_new = e_ids | r_ids | h_ids, False
     targets: set[str] = set()
     for p in _d.as_maps(problems):
         pt = {tv for tk in ("target_id", "subject", "item", "itemId") if (tv := sv(p, tk))}
         targets.update(pt)
+        if _is_unmatched_inv_problem(p, r_ids):
+            inc_new = True
         if pt & all_ids:
             continue
         sec, idx = sv(p, "where_section"), p.get("where_index")
@@ -247,7 +262,11 @@ def _select_affected(draft: _d.HandoffDraft, problems: Sequence[Any]) -> _d.Row:
                     and (z := _cl.resolve_one_based_index(int(inn), lens[nm])) is not None
                 ):
                     idxs.add(z)
-    es = [e for i, e in enumerate(draft.entries) if i in pos["entries"] or sv(e, "id") in targets]
+    es = [
+        e
+        for i, e in enumerate(draft.entries)
+        if i in pos["entries"] or sv(e, "id") in targets or (inc_new and not sv(e, "invariant_id"))
+    ]
     rs = [
         r
         for i, r in enumerate(draft.records)
@@ -489,8 +508,8 @@ def _run_scoped_patch_loop(
     patch_scope: _d.PatchScope | None = None,
 ) -> None:
     auth = patch_scope.authorized_flip_subjects if patch_scope is not None else frozenset()
-    last_errs: list[Any] = []
-    for att in (1, 2):
+    last_errs, prior_pre, prior_ref = list[Any](), list[str](), list[Any]()
+    for att in (1, 2, 3):
         ph = (
             "stage3_review_repair_knowledge" if att == 1 else "stage3_review_repair_knowledge_reask"
         )
@@ -498,10 +517,12 @@ def _run_scoped_patch_loop(
         pre, cerrs = _call_and_commit_patch(ctx, meta, payload, auth, patch_scope)
         if pre:
             last_errs = list(pre)
-            payload["previous_patch_errors"] = pre
+            prior_pre = [*prior_pre, *pre][-8:]
+            payload["previous_patch_errors"] = prior_pre
         elif cerrs:
             last_errs = list(cerrs)
-            payload["previous_write_refusals"] = cerrs
+            prior_ref = [*prior_ref, *cerrs][-8:]
+            payload["previous_write_refusals"] = prior_ref
         else:
             return
     detail = "; ".join(str(x) for x in last_errs)[:600]
@@ -524,25 +545,45 @@ def build_repair_patch_scope(
     return _d.PatchScope(allowed_recs, allowed_hist, allowed_rejudge, ok_e, non_inv_flips)
 
 
+def _compact_scoped_diffs(
+    ctx: _rej.Stage3Inputs, recs: Sequence[Any], targets: Sequence[str] = ()
+) -> dict[str, str]:
+    return _rej.compact_scoped_diffs(ctx, _d.as_maps(recs), targets)
+
+
 def run_scoped_directive_patch(
     ctx: _rej.Stage3Inputs,
     directives: Sequence[Any],
     bounds: tuple[frozenset[str], frozenset[str], frozenset[str]],
     rn: int,
+    *,
+    row_id_to_subject: Mapping[str, str] | None = None,
 ) -> None:
-    allowed_recs = bounds[0]
-    tgts = [{"target_id": t} for t in sorted(allowed_recs)]
-    dirs_j = [d.model_dump(mode="json") for d in directives]
+    allowed_recs, allowed_hist = bounds[0], bounds[1]
+    kdirs = [d for d in directives if d.action in ("update_record", "update_history")] or list(
+        directives
+    )
+    all_tgts = sorted(allowed_recs | allowed_hist)
+    tgts = [{"target_id": t} for t in all_tgts]
+    dirs_j = [d.model_dump(mode="json") for d in kdirs]
     probs = [
-        {"code": d.action, "target_id": d.target, "message": d.reason or d.action}
-        for d in directives
+        {"code": d.action, "target_id": d.target, "message": d.reason or d.action} for d in kdirs
     ]
     aff = _select_affected_committed(ctx.cfg.memory_root, ctx.draft, tgts)
-    pay: _d.Row = {
-        "context": {"leaf_id": ctx.stage0.leaf_id, "directives": dirs_j},
-        "problems": probs,
-        "affected": aff,
+    row_map = {
+        rid: subj
+        for r in _d.as_maps(aff.get("history"))
+        if (rid := _d.sval(r, "id")) and (subj := _d.sval(r, "subject"))
     }
+    for rid, subj in (row_id_to_subject or {}).items():
+        if rid and subj:
+            row_map[rid] = subj
+    sh_ctx: _d.Row = {"leaf_id": ctx.stage0.leaf_id, "directives": dirs_j}
+    if row_map:
+        sh_ctx["row_id_to_subject"] = row_map
+    if diffs := _compact_scoped_diffs(ctx, _d.as_maps(aff.get("records")), all_tgts):
+        sh_ctx["file_diffs"] = diffs
+    pay: _d.Row = {"context": sh_ctx, "problems": probs, "affected": aff}
     scope = build_repair_patch_scope(ctx, bounds)
     _run_scoped_patch_loop(
         ctx, pay, stage_label="SCOPED DIRECTIVE REPAIR", round_num=rn, patch_scope=scope

@@ -284,7 +284,7 @@ def _ingest(world: World, listed: Path, *extra: str) -> int:
 
 
 def test_the_command_line_round_trips_every_kind(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], subtests: pytest.Subtests
 ) -> None:
     """``knowledge-ingest`` on converted memory writes all ten record kinds, entries and rows."""
 
@@ -337,7 +337,7 @@ def test_the_command_line_round_trips_every_kind(
         and index_cache not in path.parents
     ]
     assert datasets == []
-    _assert_writer_contracts_and_refresh_opt_out(tmp_path)
+    _assert_writer_contracts_and_refresh_opt_out(tmp_path, subtests)
     assert not list(tmp_path.rglob("provider-runtime"))
 
 
@@ -1133,7 +1133,7 @@ def test_a_master_line_crossing_records_its_rows_through_the_writer(tmp_path: Pa
     assert run(series, crossing) == refused  # frozen at the crossing sync's commit
 
 
-def _assert_writer_contracts_and_refresh_opt_out(tmp_path: Path) -> None:
+def _assert_writer_contracts_and_refresh_opt_out(tmp_path: Path, subtests: pytest.Subtests) -> None:
     # 1. Refused WriteReport exposes structured ValidationProblem and empty WriteManifest
     #    without changing existing refusal text.
     bad_world = build_world(tmp_path / "bad-writer")
@@ -1285,6 +1285,89 @@ def _assert_writer_contracts_and_refresh_opt_out(tmp_path: Path) -> None:
     ), hist_probs
     _assert_history_test_validation_kinds()
     _assert_writer_brief_refresh_and_partial_failure(tmp_path)
+    _assert_tracked_symlink_refusal_and_regular_control(tmp_path, subtests)
+
+
+def _assert_tracked_symlink_refusal_and_regular_control(
+    tmp_path: Path, subtests: pytest.Subtests
+) -> None:
+    from agents_remember.application.knowledge_writer.code_anchors import (  # noqa: PLC0415
+        CodeSnapshot,
+    )
+
+    with subtests.test("writer_refuses_new_file_locator_on_tracked_symlink_regular_control_ok"):
+        sym_world = build_world(tmp_path / "tracked-symlink")
+        (sym_world.code / "pkg/link.py").symlink_to("landing.py")
+        write(sym_world.code, {"pkg/regular.py": "def regular() -> int:\n    return 1\n"})
+        commit_all(sym_world.code, "add tracked symlink and regular file")
+        snap = CodeSnapshot.capture(sym_world.code)
+        assert "pkg/link.py" in snap.symlinks and "pkg/link.py" in snap.blobs
+        assert "pkg/regular.py" not in snap.symlinks
+
+        symlink_doc = {
+            "entries": [
+                entry(
+                    "SYM-1",
+                    scope=SCOPE,
+                    admission=ADMISSION,
+                    target=[
+                        {
+                            "path": "pkg/link.py",
+                            "locator": {"kind": "file"},
+                            "role": "primary-authority",
+                            "rationale": "Targets tracked symlink.",
+                        }
+                    ],
+                )
+            ]
+        }
+        refused = write_knowledge(
+            WriteRequest(
+                memory_root=sym_world.memory,
+                code_root=sym_world.code,
+                owner=OWNER,
+                handoff_path="notes/symlink.json",
+                document=symlink_doc,
+                commit=True,
+                worklist={"items": []},
+            )
+        )
+        assert refused.state == "refused", refused.render()
+        assert any(v.path == "onboarding/pkg/link.py.json" for v in refused.violations), (
+            refused.violations
+        )
+        assert not (sym_world.memory / "onboarding/pkg/link.py.json").exists()
+
+        regular_doc = {
+            "entries": [
+                entry(
+                    "REG-1",
+                    scope=SCOPE,
+                    admission=ADMISSION,
+                    target=[
+                        {
+                            "path": "pkg/regular.py",
+                            "locator": {"kind": "file"},
+                            "role": "primary-authority",
+                            "rationale": "Targets tracked regular file.",
+                        }
+                    ],
+                )
+            ]
+        }
+        accepted = write_knowledge(
+            WriteRequest(
+                memory_root=sym_world.memory,
+                code_root=sym_world.code,
+                owner=OWNER,
+                handoff_path="notes/regular.json",
+                document=regular_doc,
+                commit=True,
+                worklist={"items": []},
+            )
+        )
+        assert accepted.state == "written", accepted.render()
+        assert (sym_world.memory / "onboarding/pkg/regular.py.json").is_file()
 
 
 def _assert_history_test_validation_kinds() -> None:

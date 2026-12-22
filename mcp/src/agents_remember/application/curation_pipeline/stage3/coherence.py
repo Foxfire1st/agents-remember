@@ -37,6 +37,7 @@ class _CoherenceEnv:
     attempt_round: int = 1
     judged_evidence_digests: dict[str, str] = field(default_factory=dict)
     truth_by_pair: dict[tuple[str, str], _ct.CoherenceCandidateTruth] = field(default_factory=dict)
+    last_errors: list[_d.Row] = field(default_factory=list)
 
 
 def _tuple_key(row: Mapping[str, Any]) -> TupleKey:
@@ -87,7 +88,9 @@ def _run_coherence(ctx: Stage3Inputs, *, attempt_round: int = 1) -> None:
     ctx.result.coherence_candidates = len(cands)
     c = getattr(ctx.bridge, "contract", None)
     mbase = str(getattr(c, "memory_base_commit", "") or "")
-    tctx = _ct.CoherenceTruthContext(ctx.stage0.base_commit, mbase, c, ctx.stage0.task_doc_rel_str)
+    tctx = _ct.CoherenceTruthContext(
+        ctx.stage0.base_commit, mbase, c, ctx.stage0.task_doc_rel_str, ctx.stage0.file_diffs
+    )
     truth = _ct.collect_coherence_truth(ctx.cfg.code_root, ctx.cfg.memory_root, cands, tctx)
     disps = {k: v.get("disposition") for k, v in ctx.stage2.invariant_outcomes.items()}
     sums = {"edited_cards": ctx.stage1.edited_cards, "invariant_dispositions": disps}
@@ -140,7 +143,10 @@ def _judge_coherence_batches(
     )
     ordered = [valid[_tuple_key(x)] for x in cands if _tuple_key(x) in valid]
     if len(ordered) != len(cands):
-        _cfg.abort(_SR.MQC_REPAIR_EXHAUSTED, f"coherence covered {len(ordered)}/{len(cands)}")
+        miss = [_tuple_key(x) for x in cands if _tuple_key(x) not in valid][:4]
+        errs = getattr(coh, "last_errors", ())[-3:]
+        tail = f" missing={miss} last_errors={errs}" if (miss or errs) else ""
+        _cfg.abort(_SR.MQC_REPAIR_EXHAUSTED, f"coherence covered {len(ordered)}/{len(cands)}{tail}")
     return ordered
 
 
@@ -158,6 +164,31 @@ def _verify_digests(contract: Any, digests: Mapping[str, str]) -> None:
             _cfg.abort(_SR.CHECKPOINT_DRIFT, f"cited coherence evidence drifted: {ref}")
 
 
+def _evidence_ref_hint(
+    contract: Any, ref: str, exc: Exception, truth: _ct.CoherenceCandidateTruth | None
+) -> str:
+    if truth is not None and truth.fallback_evidence_ref:
+        return f"{exc} (source and card deleted; use {truth.fallback_evidence_ref})"
+    if (
+        truth is not None
+        and truth.card_md_exists
+        and (ref.startswith("code:") or not truth.source_exists)
+    ):
+        return f"{exc} (use memory:{truth.card_rel})"
+    if truth is not None and truth.source_exists and not truth.card_md_exists:
+        return f"{exc} (onboarding card absent; use code:{truth.source_file})"
+    if ref.startswith("memory:") and not ref.startswith("memory:onboarding/"):
+        cand = f"memory:onboarding/{ref[7:].lstrip('/')}"
+        try:
+            resolve_curator_evidence_ref(contract, cand)
+            return f"{exc} (did you mean {cand}?)"
+        except CuratorCoherenceError:
+            pass
+    if truth is not None and truth.card_md_exists:
+        return f"{exc} (use memory:{truth.card_rel})"
+    return str(exc)
+
+
 def _validate_coherence_evidence_ref(
     contract: Any,
     ref: str,
@@ -170,17 +201,8 @@ def _validate_coherence_evidence_ref(
     try:
         parsed = EvidenceRef.parse(ref)
         ev_p = resolve_curator_evidence_ref(contract, parsed.render())
-    except ValueError as exc:
-        if truth is not None and truth.fallback_evidence_ref:
-            return f"{exc} (source and card deleted; use {truth.fallback_evidence_ref})"
-        if ref.startswith("memory:") and not ref.startswith("memory:onboarding/"):
-            cand = f"memory:onboarding/{ref[7:].lstrip('/')}"
-            try:
-                resolve_curator_evidence_ref(contract, cand)
-                return f"{exc} (did you mean {cand}?)"
-            except CuratorCoherenceError:
-                pass
-        return str(exc)
+    except (ValueError, CuratorCoherenceError) as exc:
+        return _evidence_ref_hint(contract, ref, exc, truth)
     if judged_evidence_digests is not None:
         try:
             sha = hashlib.sha256(ev_p.read_bytes()).hexdigest()
@@ -200,20 +222,36 @@ def _retry_missing(
     label: str,
 ) -> None:
     _, valid, ref_errors = state
-    if not (pend := [c for c in missing if _tuple_key(c) not in valid]):
-        return
-    pend_keys = {_tuple_key(c) for c in pend}
-    ref: _d.Row = {
-        "missing": len(pend),
-        **({"invalid_evidence_refs": ref_errors} if ref_errors else {}),
-    }
-    pr = _prompt(ctx, coh, _enrich(pend, getattr(coh, "truth_by_pair", {})), ref)
-    retry = ctx.client.call_json(
-        phase="stage3_coherence_repair", slice_label=label, user_prompt=pr, use_shared_prefix=False
-    )
-    _absorb_judgments(
-        retry.parsed_json, pend_keys, valid, coh, contract=getattr(ctx.bridge, "contract", None)
-    )
+    errs: list[_d.Row] = list(ref_errors)
+    contract = getattr(ctx.bridge, "contract", None)
+    for attempt in (1, 2, 3):
+        if not (pend := [c for c in missing if _tuple_key(c) not in valid]):
+            return
+        pend_keys = {_tuple_key(c) for c in pend}
+        ref: _d.Row = {
+            "missing": len(pend),
+            **({"validation_errors": errs} if errs else {}),
+        }
+        pr = _prompt(ctx, coh, _enrich(pend, getattr(coh, "truth_by_pair", {})), ref)
+        slbl = label if attempt == 1 else f"{label}_a{attempt}"
+        retry = ctx.client.call_json(
+            phase="stage3_coherence_repair",
+            slice_label=slbl,
+            user_prompt=pr,
+            use_shared_prefix=False,
+        )
+        new_errs = _absorb_judgments(retry.parsed_json, pend_keys, valid, coh, contract=contract)
+        if not [c for c in missing if _tuple_key(c) not in valid]:
+            return
+        if new_errs:
+            errs = [*errs, *new_errs][-6:]
+            ref_errors.extend(new_errs)
+        else:
+            om = {
+                "error": f"omitted {len(pend)} pending candidate(s); return every candidate in judgments[]"
+            }
+            errs = [*errs, om][-6:]
+            ref_errors.append(om)
 
 
 def _judge_one_coherence_batch(
@@ -240,6 +278,8 @@ def _judge_one_coherence_batch(
             telemetry=tel,
             label_prefix=f"{label}_missing",
         )
+        if ref_errs and isinstance(le := getattr(coh, "last_errors", None), list):
+            le.extend(ref_errs[-4:])
     _verify_digests(c, coh.judged_evidence_digests)
 
 
@@ -254,13 +294,33 @@ def _absorb_judgments(
     errs: list[_d.Row] = []
     for row in _d.as_maps(parsed.get("judgments")):
         key = _tuple_key(row)
-        if key not in expected or key in valid or _d.sval(row, "disposition") not in _VALID_DISP:
+        if key in valid:
+            continue
+        if key not in expected:
+            errs.append(
+                {
+                    "sourceFile": key[0],
+                    "onboardingFile": key[1],
+                    "classification": key[2],
+                    "error": "copy candidate sourceFile, onboardingFile (no extra 'onboarding/' prefix), and classification verbatim",
+                }
+            )
+            continue
+        if (disp := _d.sval(row, "disposition")) not in _VALID_DISP:
+            errs.append(
+                {
+                    "sourceFile": key[0],
+                    "onboardingFile": key[1],
+                    "error": f"invalid disposition {disp!r}; expected one of {sorted(_VALID_DISP)}",
+                }
+            )
             continue
         try:
             cl = CuratorCoherenceJudgment.model_validate(
                 {k: row.get(k) for k in _JUDG_FLDS}
             ).model_dump()
-        except Exception:
+        except Exception as exc:
+            errs.append({"sourceFile": key[0], "onboardingFile": key[1], "error": str(exc)[:240]})
             continue
         truth = getattr(coh, "truth_by_pair", {}).get((key[0].lstrip("/"), key[1].lstrip("/")))
         src, onb = cl["sourceFile"], cl["onboardingFile"]

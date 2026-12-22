@@ -16,7 +16,7 @@ from .. import draft as _d
 from .. import prompts as _pr
 from . import closure as _cl
 from . import dtos as _dtos
-from .candidate_briefs import build_family_candidate_briefs
+from .candidate_briefs import build_family_candidate_briefs, record_brief_telemetry
 
 if TYPE_CHECKING:
     from .knowledge import Stage2Inputs, Stage2Result
@@ -141,6 +141,22 @@ def _validate_family_reply(item: Mapping[str, Any], ans: Mapping[str, Any]) -> s
         return _check_membership(bag, disp, hrow, recs)
     if disp not in _FAMILY_DISPS:
         bag.add("invalid_family_disposition", f"bad disposition {disp!r}")
+    if disp == "no_impact" and recs:
+        bag.add(
+            "no_impact_forbids_records",
+            "no_impact leaves FAM-* unchanged; set records:[] (or use disposition='changed' + effect with a fields object)",
+            sec="records",
+        )
+    if disp == "changed" and not any(
+        (_d.sval(r, "id") or _d.sval(r, "key") or tid) == tid for r in recs
+    ):
+        bag.add(
+            "changed_family_requires_record",
+            f"disposition='changed' on {tid} requires a matching family record in records[] "
+            f"({{'id':'{tid}','key':'{tid}','kind':'family','fields':{{'guarantee':'...'}},'keep':[...]}}) "
+            "or use disposition='no_impact' with records:[]",
+            sec="records",
+        )
     if hrow is None:
         bag.add("missing_family_history_row", "FAM-* needs history_row")
     else:
@@ -156,6 +172,35 @@ def _validate_family_reply(item: Mapping[str, Any], ans: Mapping[str, Any]) -> s
     return bag.format()
 
 
+def _check_dependent_row(
+    bag: _dtos.ProblemBag,
+    dep_id: str,
+    act: str,
+    rec: Mapping[str, Any] | None,
+    hrow: Mapping[str, Any] | None,
+) -> None:
+    if hrow is None:
+        bag.add(
+            "missing_dependent_history",
+            f"{act!r} requires a non-null singular 'history_row' JSON object "
+            f"({{'subject':'{dep_id}','disposition':'changed'|'no_impact'|'retired'|'deferred'|'re_deferred',"
+            "'effect':'<if changed|retired>','reason':'...'}}); NEVER null or plural 'history_rows'",
+        )
+        return
+    disp, eff = _d.sval(hrow, "disposition"), _d.sval(hrow, "effect")
+    if act == "confirm" and rec is not None and (disp != "changed" or eff not in _EFFECT_SET):
+        bag.add(
+            "dependent_confirm_requires_changed",
+            "confirm+record needs changed+effect",
+            "effect",
+        )
+    elif act == "retire" and (disp != "retired" or eff != "retire"):
+        bag.add("dependent_retire_requires_retire", "retire needs retired+retire", "effect")
+    elif act == "redefer" and (disp not in ("deferred", "re_deferred") or eff):
+        bag.add("dependent_redefer_requires_deferred", "redefer forbids effect", "effect")
+    bag.extend(_dtos.validate_because_problems(hrow, subject=dep_id))
+
+
 def _validate_dependent_reply(item: Mapping[str, Any], ans: Mapping[str, Any]) -> str | None:
     dep_id, act = _d.sval(item, "id"), _d.sval(ans, "action")
     bag = _dtos.ProblemBag(dep_id, "history")
@@ -166,23 +211,29 @@ def _validate_dependent_reply(item: Mapping[str, Any], ans: Mapping[str, Any]) -
         if not (bool(item.get("deferred")) and not bool(item.get("document_edited"))):
             bag.add("invalid_skip_deferred", "skip_deferred_unedited forbidden")
         return bag.format()
+    if act == "redefer" and bool(item.get("document_edited")):
+        bag.add(
+            "redefer_forbidden_on_edited_document",
+            f"redefer is forbidden for {dep_id} because document_edited=true (changed_document "
+            "requires action='confirm' with a non-null 'record' and history_row "
+            "disposition='changed'+effect, or 'retire' if deleted)",
+        )
+        return bag.format()
     rec = ans.get("record") if isinstance(ans.get("record"), Mapping) else None
     hrow = ans.get("history_row") if isinstance(ans.get("history_row"), Mapping) else None
-    if hrow is None:
-        bag.add("missing_dependent_history", f"{act!r} requires history_row")
-    else:
-        disp, eff = _d.sval(hrow, "disposition"), _d.sval(hrow, "effect")
-        if act == "confirm" and rec is not None and (disp != "changed" or eff not in _EFFECT_SET):
-            bag.add(
-                "dependent_confirm_requires_changed",
-                "confirm+record needs changed+effect",
-                "effect",
-            )
-        elif act == "retire" and (disp != "retired" or eff != "retire"):
-            bag.add("dependent_retire_requires_retire", "retire needs retired+retire", "effect")
-        elif act == "redefer" and (disp not in ("deferred", "re_deferred") or eff):
-            bag.add("dependent_redefer_requires_deferred", "redefer forbids effect", "effect")
-        bag.extend(_dtos.validate_because_problems(hrow, subject=dep_id))
+    stale_needs_rec = bool(item.get("document_edited")) or (
+        _d.sval(_d.as_map(item.get("facts")), "stalenessState") == "stale"
+        and not bool(item.get("deferred"))
+    )
+    if act == "confirm" and rec is None and stale_needs_rec:
+        bag.add(
+            "stale_dependent_requires_record",
+            f"confirm on stale/edited {dep_id} requires a non-null 'record' object "
+            "({'id':...,'key':...,'kind':'dependent','fields':{'document':...,'confirmed':{'statement':'...'},"
+            "'stands_on_patch':{'keep_unchanged':true}}}) AND history_row with disposition='changed'+effect",
+            sec="records",
+        )
+    _check_dependent_row(bag, dep_id, act, rec, hrow)
     if rec is not None:
         ex = _d.as_maps(item.get("existing_stands_on"))
         bag.extend(_dtos.validate_stands_on_patch_problems(rec, ex, dep_id=dep_id))
@@ -202,14 +253,12 @@ def _norm_gen_subj(raw: str, allowed: str) -> str:
     return allowed if (s == f"weakness:{allowed}" and allowed.startswith("WKN-")) else s
 
 
-def _check_generic_row(
-    bag: _dtos.ProblemBag, r: _d.Row, i: int, allowed: str, allow_raise: bool
-) -> None:
+def _check_generic_row(bag: _dtos.ProblemBag, r: _d.Row, i: int, allowed: str) -> None:
     subj, disp = _norm_gen_subj(_d.sval(r, "subject"), allowed), _d.sval(r, "disposition")
     if subj != allowed:
         bag.add("subject_mismatch", f"subject {subj!r} != {allowed!r}", idx=i)
     elif subj.startswith("reconsider:"):
-        if disp not in _RECONSIDER_DISPS or (disp == "raise" and not allow_raise):
+        if disp not in _RECONSIDER_DISPS:
             bag.add("invalid_reconsider_disposition", f"bad disposition {disp!r}", idx=i)
     elif subj.partition("-")[0] in _hist.RECORD_ROW_PREFIXES:
         if disp not in _REC_DISPS or (disp == "deferred" and not subj.startswith("DPD-")):
@@ -219,9 +268,7 @@ def _check_generic_row(
     bag.extend(_dtos.validate_because_problems(r, subject=subj, index=i))
 
 
-def _validate_generic_reply(
-    item: Mapping[str, Any], ans: Mapping[str, Any], *, allow_raise: bool
-) -> str | None:
+def _validate_generic_reply(item: Mapping[str, Any], ans: Mapping[str, Any]) -> str | None:
     allowed = _d.sval(item, "subject") or _d.sval(item, "id")
     bag = _dtos.ProblemBag(allowed, "history")
     _check_map_list(bag, ans, "history_rows")
@@ -230,7 +277,7 @@ def _validate_generic_reply(
     if allowed.startswith("reconsider:") and not hrows:
         bag.add("missing_reconsider_row", "requires history row")
     for i, r in enumerate(hrows):
-        _check_generic_row(bag, r, i, allowed, allow_raise)
+        _check_generic_row(bag, r, i, allowed)
     if not bag.items:
         norm_h = [
             _cl.normalize_history_row_for_handoff(
@@ -256,11 +303,7 @@ def _disk_spillover_families(memory_root: Path, active: set[str]) -> list[_d.Row
     out: list[_d.Row] = []
     for p in sorted(fdir.glob("FAM-*.json")):
         doc = _d.read_json_dict(p)
-        if (
-            not _is_retired(doc)
-            and _d.sval(doc, "id")
-            and (set(_stored_family_member_ids(doc)) & active)
-        ):
+        if _d.sval(doc, "id") and (set(_stored_family_member_ids(doc)) & active):
             out.append(doc)
     return out
 
@@ -345,14 +388,11 @@ def _active_family_briefs(inp: Stage2Inputs, res: Stage2Result) -> list[_d.Row]:
 def _collect_family_items(
     inp: Stage2Inputs, res: Stage2Result, wl: Sequence[_d.Row]
 ) -> list[_d.Row]:
-    fam_cat = [
-        f
-        for f in _d.catalog_items(inp.bundle.get("familyCatalog"))
-        if f.get("id") and not _is_retired(f)
-    ]
+    all_cat = [f for f in _d.catalog_items(inp.bundle.get("familyCatalog")) if f.get("id")]
+    fam_cat = [f for f in all_cat if not _is_retired(f)]
     active = set(res.invariant_outcomes) | res.same_file_flagged
     fam_by_id, unassigned = dict[str, _d.Row](), dict[str, _d.Row]()
-    _collect_wl_families(wl, {_d.sval(f, "id"): f for f in fam_cat}, fam_by_id, unassigned)
+    _collect_wl_families(wl, {_d.sval(f, "id"): f for f in all_cat}, fam_by_id, unassigned)
     for fam in (*fam_cat, *_disk_spillover_families(inp.cfg.memory_root, active)):
         if (fid := _d.sval(fam, "id")) and fid not in fam_by_id:
             _merge_family_entry(
@@ -374,6 +414,9 @@ def _run_families(
     run_b: Callable[..., Any],
 ) -> None:
     items, briefs = _collect_family_items(inp, res, wl), _active_family_briefs(inp, res)
+    record_brief_telemetry(
+        res, briefs, kind="families", event_sink=getattr(inp.cfg, "event_sink", None)
+    )
     mem, fctx = inp.cfg.memory_root, replace(pctx, family_briefs=briefs)
     for item, ans, call in run_b(inp, "families", items, fctx, (_validate_family_reply,)):
         tid, disp = str(item["id"]), _d.sval(ans, "disposition")
@@ -411,7 +454,10 @@ def _collect_dependent_items(inp: Stage2Inputs, wl: Sequence[_d.Row]) -> list[_d
     items: list[_d.Row] = []
     for did, f in by_id.items():
         doc_p = _d.sval(f, "document")
-        ed = bool(f.get("inChangedDocument")) or doc_p in inp.stage0.changed_files
+        ed = (
+            bool(f.get("inChangedDocument") or f.get("inChangedDocumentWorklist"))
+            or doc_p in inp.stage0.changed_files
+        )
         dids = [str(z) for z in (f.get("deferralIds") or ()) if str(z).strip()]
         it: _d.Row = {"id": did, "document": doc_p, "deferred": bool(f.get("deferred"))}
         it |= {"document_edited": ed, "deferral_ids": dids, "facts": f}
@@ -466,9 +512,8 @@ def _run_generic(
             it: _d.Row = {"id": iid, "subject": _d.sval(w, "subject"), "kind": w.get("kind")}
             it["facts"] = dict(_d.as_map(w.get("facts")))
             items.append(it)
-    mem, ar = inp.cfg.memory_root, inp.cfg.allow_developer_raise
-    val = (lambda it, a: _validate_generic_reply(it, a, allow_raise=ar),)
-    for item, ans, call in run_b(inp, "generic", items, pctx, val):
+    mem = inp.cfg.memory_root
+    for item, ans, call in run_b(inp, "generic", items, pctx, (_validate_generic_reply,)):
         allowed = str(item["subject"])
         recs = [_cl.sanitize_record_for_store(r, mem) for r in _d.as_maps(ans.get("records"))]
         hrows: list[_d.Row] = []
