@@ -205,6 +205,7 @@ def test_a_hand_closed_leaf_file_is_refused_at_closeout_validation_and_record_la
     assert refusal is not None and "R09-history-rows" in refusal and "RLZ-A00001" in refusal
 
     landed = commit(world.memory, {}, trailer=world.code_base)
+    git(world.memory, "update-ref", "refs/heads/main", landed)
     refused = _record(world, landed)
     assert "R09-history-rows" in refused.payload["detail"]
     assert "RLZ-A00001" in refused.payload["detail"]
@@ -218,7 +219,9 @@ def test_a_hand_closed_leaf_file_is_refused_at_closeout_validation_and_record_la
     git(
         world.memory, "merge", "-q", "--no-ff", "-m", f"m\n\nCode-Commit: {world.code_base}", "side"
     )
-    for later in (child, git(world.memory, "rev-parse", "HEAD")):
+    merge_tip = git(world.memory, "rev-parse", "HEAD")
+    git(world.memory, "update-ref", "refs/heads/main", merge_tip)
+    for later in (child, merge_tip):
         refused = _record(world, later)
         assert "R09-history-rows" in refused.payload["detail"]
         assert "RLZ-A00001" in refused.payload["detail"]
@@ -288,6 +291,7 @@ def test_record_landing_refuses_through_its_route_entry(world: Gated, ports: Non
     """M01: an invalid converted memory commit is refused before anything is recorded."""
 
     broken = commit(world.memory, {"onboarding/pkg/a.py.md": "# a [4]\n"}, trailer=world.code_base)
+    git(world.memory, "update-ref", "refs/heads/main", broken)
     refused = _record(world, broken)
     assert "R22.3-markers" in refused.payload["detail"]
 
@@ -929,10 +933,22 @@ def test_record_landing_on_unconverted_memory_refuses_before_reading_the_landed_
     world: Gated, ports: None
 ) -> None:
     unreadable = "f" * 40
-    # Converted: an unreadable commit refuses, named -- through the rule-1 pair judgment, which
-    # reads the judged pair where the old probe read the landed commit (MIK-R52 rule 2).
-    refused = _record(world, unreadable)
-    assert "cannot read the judged pair" in refused.payload["detail"]
+    # Route-level reachability refuses an unreachable/unreadable commit before gate reads, while
+    # the gate itself names the unreadable judged pair on a converted line (MIK-R52 rule 2).
+    unreachable = record_landing.record_landing_result(
+        WorktreeArgs(
+            contract_path=world.contract_path(),
+            dry_run=True,
+            landed_code_commit=world.code_base,
+            landed_memory_content_commit=unreadable,
+        )
+    )
+    assert unreachable.returncode == 2
+    assert unreachable.payload["code"] == "commit-not-on-landing-target"
+    gate_converted = record_landing._knowledge_gate_refusal(
+        world.contract, world.code_base, unreadable
+    )
+    assert gate_converted is not None and "cannot read the judged pair" in gate_converted
     for branch in ("main", "leaf"):
         git(world.memory, "checkout", "-q", branch)
         git(world.memory, "rm", "-q", "knowledge/layout.json")
@@ -941,8 +957,20 @@ def test_record_landing_on_unconverted_memory_refuses_before_reading_the_landed_
     refused = _record(world, world.memory_base, code="legacy-format")
     assert "code legacy-format" in refused.payload["detail"]
     assert refused.payload["nextStep"]["summary"]
-    refused = _record(world, unreadable)
-    assert "cannot read" in refused.payload["detail"]
+    unreachable_legacy = record_landing.record_landing_result(
+        WorktreeArgs(
+            contract_path=world.contract_path(),
+            dry_run=True,
+            landed_code_commit=world.code_base,
+            landed_memory_content_commit=unreadable,
+        )
+    )
+    assert unreachable_legacy.returncode == 2
+    assert unreachable_legacy.payload["code"] == "commit-not-on-landing-target"
+    gate_legacy = record_landing._knowledge_gate_refusal(
+        world.contract, world.code_base, unreadable
+    )
+    assert gate_legacy is not None and "cannot read" in gate_legacy
 
 
 # --------------------------------------------------------------------------------------------------

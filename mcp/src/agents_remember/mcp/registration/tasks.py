@@ -30,17 +30,12 @@ class TaskDocAddedFindingInput(TaskDocReviewFindingInput):
 
 class TaskDocReviewInput(BaseModel):
     model_config = ConfigDict(extra="allow")
-    reviewKind: Literal["code", "memory"] | None = None
-    verdict: Literal["pass", "pass-with-notes", "block"] | None = None
     candidateTree: str | None = None
     verdictRef: str | None = None
     findings: list[TaskDocReviewFindingInput] | None = None
     addedFindings: list[TaskDocAddedFindingInput] | None = None
-    remainingFindingIds: list[str] | None = None
     producerChecksConfirmed: StrictBool | None = None
-    approval: dict[str, Any] | None = None
     additionalRounds: StrictInt | None = None
-    routes: list[dict[str, Any]] | None = None
 
 
 def _register_closeout_queue_tools(server: MCPServer[Any], config: McpRuntimeConfig) -> None:
@@ -86,7 +81,7 @@ def _register_task_finalizer_tools(server: MCPServer[Any], config: McpRuntimeCon
         )
 
 
-_TASK_DOC_TOOL_DESCRIPTION = """Write task docs (read .md as file). Kind: subTask or master. Ops: create, replace, set_status, set_field, set_step, add_step, remove_step, skip_step, set_subtask, remove_subtask, set_section, append_decision, put_open_question, begin_review, record_review, record_route_review, author_execution_graph, attach_master, detach_master, retire_master, archive_sprint, linkage_report. Packet writes add alignmentSweep. Memory block findings require directives. Docs: docs/reference/mcp-tools.md."""
+_TASK_DOC_TOOL_DESCRIPTION = """Write task docs (read .md as file). Kind: subTask or master. Supports edits, reviews, execution graphs, and archive_sprint. Packet writes add alignmentSweep. Memory block findings require directives. Docs: docs/reference/mcp-tools.md."""
 
 
 def _register_task_document_tools(server: MCPServer[Any], config: McpRuntimeConfig) -> None:

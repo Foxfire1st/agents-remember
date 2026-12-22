@@ -166,6 +166,7 @@ def test_refused_record_landing_writes_nothing(world: Gated, ports: None) -> Non
     """F02 record route: a refused recorded landing changes no contract, ref, or file."""
 
     broken = commit(world.memory, {"onboarding/pkg/a.py.md": "# a [4]\n"}, trailer=world.code_base)
+    _git(world.memory, "update-ref", "refs/heads/main", broken)
     contract = world.contract
     candidate = Path(contract.contract_path)
     before = _snapshot(world, contract)

@@ -221,6 +221,8 @@ class ProductionOwnerClockTests(unittest.IsolatedAsyncioTestCase):
                 # loop reads (``_app_common.py``: ``explainer_application: ... = None``);
                 # leaving it off the fake raised AttributeError before the sweep ran.
                 explainer_application=None,
+                # Detached curation-pipeline recovery hook checked by the held loop.
+                pipeline_recovery=None,
             )
             for case in _cases(cast(_ServingRuntime, fields), config):
                 modes = [("success", None)]

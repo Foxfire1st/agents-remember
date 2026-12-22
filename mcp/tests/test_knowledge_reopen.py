@@ -260,7 +260,7 @@ def test_a_reopened_leaf_writes_its_next_attempt_and_its_history_is_every_file(
     open_refusal = record_landing._knowledge_gate_refusal(
         world.contract, git(world.code, "rev-parse", "HEAD"), open_commit
     )
-    assert open_refusal is not None and f"- {SECOND}: [knowledge-history-not-closed]" in (
+    assert open_refusal is not None and f"- [knowledge-history-not-closed] {SECOND}:" in (
         open_refusal
     )
 

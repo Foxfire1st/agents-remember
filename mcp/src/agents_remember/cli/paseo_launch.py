@@ -69,10 +69,10 @@ PASEO_AGENT_KIND = "paseo-agent"
 NATIVE_ANTIGRAVITY = "antigravity"
 CURATOR_OBSERVER_PROVIDER = "ar-curator-observer"
 NATIVE_ANTIGRAVITY_REPLAY_MISSING = REPLAY_AGENT_MISSING
-# Package and source inspection of pinned @getpaseo/server / @getpaseo/client 0.17.4 together
-# with cli/paseo_bridge.mjs (FIRST_MESSAGE_SUFFIX, sendFirstMessage, agentHasMessage) confirms
-# opening prompts are sent under ``<effective_idempotencyKey>:first-message`` and queried via
-# projected timeline user_message clientMessageId / messageId (INV-0TCWT9).
+# Source inspection of pinned Paseo 0.17.4 server/client packages and the Paseo bridge
+# (FIRST_MESSAGE_SUFFIX, sendFirstMessage, agentHasMessage) confirms opening prompts are sent
+# under ``<effective_idempotencyKey>:first-message`` and queried via projected timeline
+# user_message clientMessageId / messageId (INV-0TCWT9).
 LAUNCH_IDEMPOTENCY_PREFIX = "ar-role-launch:"
 FIRST_MESSAGE_SUFFIX = ":first-message"
 # The labels every role agent carries; a task reference is `<repository>/<document path>`.
@@ -875,9 +875,9 @@ def opening_first_message_id(
 ) -> str:
     """Compute Paseo's ``<effective_idempotencyKey>:first-message`` ID for attempt 1 or retry 2.
 
-    Derived from package and source inspection of pinned ``@getpaseo/server`` 0.17.4 and
-    ``cli/paseo_bridge.mjs`` (``FIRST_MESSAGE_SUFFIX`` / ``sendFirstMessage`` / ``agentHasMessage``)
-    paired with ``role_launch_confirmation._retry_launch_call`` (``:retry-1`` / ``:open-retry-1``).
+    Derived from inspection of the pinned Paseo 0.17.4 server package and the Paseo bridge
+    (``FIRST_MESSAGE_SUFFIX`` / ``sendFirstMessage`` / ``agentHasMessage``) paired with
+    ``role_launch_confirmation._retry_launch_call`` (``:retry-1`` / ``:open-retry-1``).
     """
     effective_base = base_idempotency_key or _base_idempotency_key(request_id, receipt)
     if candidate_id == original_agent_id:

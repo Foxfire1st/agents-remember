@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import Any, Literal, Self
 from unittest.mock import patch
 
+from _user_settings_guard import user_settings_path_for_write
 from agents_remember.application.curation_pipeline import lease as curation_lease
 from agents_remember.application.curation_pipeline import worktree_tx as wt_mod
 from agents_remember.application.curation_pipeline.ar_bridge import InProcessARBridge
@@ -43,7 +44,6 @@ from agents_remember.cli.pipeline.seat_store import GUIDED_PIPELINE_EXECUTION_KI
 from agents_remember.cli.role_launch_receipts import _receipt_path
 from agents_remember.kernel.agentic_settings import (
     CuratorProfileSettings,
-    user_agentic_settings_path,
 )
 from agents_remember.kernel.coordination_context.models import StorageSettings
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig, RepositoryScope
@@ -154,7 +154,7 @@ def _init_leaf_repos(repo_root: Path, mem_repo_root: Path) -> tuple[str, str]:
 def _write_leaf_runtime_config(
     root: Path, coord: Path, repo_root: Path, mem_repo_root: Path, max_rounds: int
 ) -> McpRuntimeConfig:
-    settings_file = user_agentic_settings_path()
+    settings_file = user_settings_path_for_write()
     settings_file.parent.mkdir(parents=True, exist_ok=True)
     settings_file.write_text(
         json.dumps({"orchestration": {"loops": {"defaults": {"maxRounds": max_rounds}}}}),

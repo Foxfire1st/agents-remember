@@ -739,6 +739,67 @@ def _bundle_read(request: ReadToolRequest, *, coordination_root: str | None) -> 
     )
 
 
+def _knowledge_read_body(
+    request: ReadToolRequest,
+    *,
+    workspace_root: str | None = None,
+    coordination_root: str | None = None,
+    relative_locations: bool | None = None,
+    repositories: Mapping[str, RepositoryScope] | None = None,
+) -> dict[str, Any]:
+    if request.view == BUNDLE_VIEW:
+        body = _bundle_read(request, coordination_root=coordination_root)
+        if body["state"] == "refused":
+            body.setdefault("threshold", threshold_block())
+        return body
+
+    resolved_request, root_refusal = resolve_memory_root(
+        request,
+        workspace_root=workspace_root,
+        repositories=repositories,
+    )
+    if root_refusal is not None:
+        body = _refused_read(request.view, request.repository_id, *root_refusal)
+        body.setdefault("threshold", threshold_block())
+        return body
+    if relative_locations is None:
+        relative_locations = names_worktree_relative_locations(
+            resolved_request.selected_memory_root(), repositories
+        )
+    body, selected, shared = _read_result(
+        resolved_request,
+        workspace_root=workspace_root,
+        coordination_root=coordination_root,
+        relative_locations=relative_locations,
+        repositories=repositories,
+    )
+    if body["state"] == "refused":
+        # MIK-R02 rule 1: a refusal states the threshold too (a page states it in page).
+        body.setdefault("threshold", threshold_block())
+        return body
+    if selected is None:
+        if resolved_request.view == BUNDLE_VIEW:
+            # The bundle answers from its contract and publishes its own pair; it selects no
+            # derived index, so there is no selection to bind or project.
+            return body
+        # Unreachable: a non-refused body always carries the selection that
+        # read it. The guard refuses rather than projecting unbound rows.
+        code, detail = _selection_refusal(
+            resolved_request.selected_memory_root(),
+            MemoryTreeError(f"{resolved_request.selected_memory_root()} read without a selection"),
+        )
+        return _refused_read(request.view, request.repository_id, code, detail)
+    return _projected_body(
+        body,
+        resolved_request,
+        selected,
+        naming=ProjectionNaming(
+            relative_locations=relative_locations,
+            resolver=shared,
+        ),
+    )
+
+
 def knowledge_read_payload(
     request: ReadToolRequest,
     *,
@@ -769,58 +830,16 @@ def knowledge_read_payload(
     resolution could answer a different refusal.
     """
 
-    if request.view == BUNDLE_VIEW:
-        body = _bundle_read(request, coordination_root=coordination_root)
-        if body["state"] == "refused":
-            body.setdefault("threshold", threshold_block())
-        return _tool_payload("knowledge_read", body)
-
-    resolved_request, root_refusal = resolve_memory_root(
-        request,
-        workspace_root=workspace_root,
-        repositories=repositories,
+    return _tool_payload(
+        "knowledge_read",
+        _knowledge_read_body(
+            request,
+            workspace_root=workspace_root,
+            coordination_root=coordination_root,
+            relative_locations=relative_locations,
+            repositories=repositories,
+        ),
     )
-    if root_refusal is not None:
-        body = _refused_read(request.view, request.repository_id, *root_refusal)
-        body.setdefault("threshold", threshold_block())
-        return _tool_payload("knowledge_read", body)
-    if relative_locations is None:
-        relative_locations = names_worktree_relative_locations(
-            resolved_request.selected_memory_root(), repositories
-        )
-    body, selected, shared = _read_result(
-        resolved_request,
-        workspace_root=workspace_root,
-        coordination_root=coordination_root,
-        relative_locations=relative_locations,
-        repositories=repositories,
-    )
-    if body["state"] == "refused":
-        # MIK-R02 rule 1: a refusal states the threshold too (a page states it in page).
-        body.setdefault("threshold", threshold_block())
-    elif selected is None:
-        if resolved_request.view == BUNDLE_VIEW:
-            # The bundle answers from its contract and publishes its own pair; it selects no
-            # derived index, so there is no selection to bind or project.
-            return _tool_payload("knowledge_read", body)
-        # Unreachable: a non-refused body always carries the selection that
-        # read it. The guard refuses rather than projecting unbound rows.
-        code, detail = _selection_refusal(
-            resolved_request.selected_memory_root(),
-            MemoryTreeError(f"{resolved_request.selected_memory_root()} read without a selection"),
-        )
-        body = _refused_read(request.view, request.repository_id, code, detail)
-    else:
-        body = _projected_body(
-            body,
-            resolved_request,
-            selected,
-            naming=ProjectionNaming(
-                relative_locations=relative_locations,
-                resolver=shared,
-            ),
-        )
-    return _tool_payload("knowledge_read", body)
 
 
 def _projected_body(

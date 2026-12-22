@@ -150,7 +150,7 @@ def _profile_model_option(
     if profile.kind == "host_seat":
         if profile.harness != preflight.SUPPORTED_HOST_SEAT_HARNESS:
             available = False
-            reason = preflight.non_claude_host_seat_reason(name, profile.harness or "")
+            reason = preflight.unsupported_host_seat_reason(name, profile.harness or "")
         elif not paseo_available:
             available = False
             reason = (

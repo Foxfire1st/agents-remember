@@ -20,8 +20,8 @@ from agents_remember.application.curation_pipeline.ar_bridge import InProcessARB
 from agents_remember.application.curation_pipeline.backends.preflight import (
     SUPPORTED_HOST_SEAT_HARNESS,
     host_seat_exclusion_error,
-    non_claude_host_seat_reason,
     pinned_paseo_version,
+    unsupported_host_seat_reason,
 )
 from agents_remember.application.curation_pipeline.batching import BatchModelClient
 from agents_remember.application.curation_pipeline.config import (
@@ -1124,7 +1124,7 @@ class CurationPipelineReviewRepairTests(unittest.TestCase):
                 "0.18.0",
             ):
                 self.assertEqual(pinned_paseo_version(), "0.18.0")
-                self.assertIn("0.18.0", non_claude_host_seat_reason("CloudCodex", "codex"))
+                self.assertIn("0.18.0", unsupported_host_seat_reason("CloudCodex", "codex"))
             with tempfile.TemporaryDirectory() as tmp:
                 prefix = Path(tmp)
                 (prefix / "package-lock.json").write_text('{"version":"0.18.0"}', encoding="utf-8")

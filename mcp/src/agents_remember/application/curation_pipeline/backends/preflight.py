@@ -1,6 +1,6 @@
 """Exact profile resolution and read-only pre-flight checks for guided curation profiles.
 
-Enforces exact profile ID matching across CLI, defaults, and dashboard, validates the Claude-only
+Enforces exact profile ID matching across CLI, defaults, and dashboard, validates the
 ``host_seat`` serverExclusion boundary on pinned Paseo 0.17.4 before any mutation, checks
 ``prompt_budget()``, and probes backend reachability for ``agents-remember curate --check``.
 """
@@ -40,7 +40,7 @@ from agents_remember.models.host.port import (
     host_port,
 )
 
-SUPPORTED_HOST_SEAT_HARNESS = "claude"
+SUPPORTED_HOST_SEAT_HARNESS = agent_binding.exclusion_supported_harness()
 _PREFLIGHT_TIMEOUT_SECONDS = 10.0
 _STRUCTURED_PROBE_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -55,15 +55,10 @@ def pinned_paseo_version() -> str:
     return PASEO_VERSION
 
 
-def non_claude_host_seat_reason(profile_name: str, harness: str) -> str:
-    """Actionable refusal naming the Claude-only boundary on the pinned Paseo host."""
-    version = pinned_paseo_version()
-    return (
-        f"host_seat curation profile {profile_name!r} uses harness {harness!r}, which is "
-        f"unsupported on pinned Paseo {version}: per-launch MCP serverExclusion is verified for "
-        f"harness {SUPPORTED_HOST_SEAT_HARNESS!r} only (Codex, ACP harnesses, and Pi stay "
-        f"fail-closed). Configure harness {SUPPORTED_HOST_SEAT_HARNESS!r} or an "
-        f"openai_compatible profile in user settings."
+def unsupported_host_seat_reason(profile_name: str, harness: str) -> str:
+    """Actionable refusal naming the supported serverExclusion boundary on the pinned Paseo host."""
+    return agent_binding.unsupported_host_seat_exclusion_reason(
+        profile_name, harness, paseo_version=pinned_paseo_version()
     )
 
 
@@ -106,10 +101,10 @@ def host_seat_exclusion_error(
     *,
     host: HostPort | None = None,
 ) -> str | None:
-    """Return an actionable error string if a ``host_seat`` profile fails Claude/exclusion check."""
+    """Return an actionable error string if a ``host_seat`` profile fails exclusion checks."""
     harness = profile.harness or ""
     if harness != SUPPORTED_HOST_SEAT_HARNESS:
-        return non_claude_host_seat_reason(profile_name, harness)
+        return unsupported_host_seat_reason(profile_name, harness)
     bound_host = host if host is not None else host_port()
     denied = tuple(
         dict.fromkeys(
@@ -148,7 +143,7 @@ def verify_host_seat_preflight(
     *,
     host: HostPort | None = None,
 ) -> None:
-    """Fail closed before any seat or memory mutation if ``host_seat`` lacks Claude exclusion."""
+    """Fail closed before any seat or memory mutation if ``host_seat`` lacks verified exclusion."""
     error = host_seat_exclusion_error(profile_name, profile, config, host=host)
     if error is not None:
         raise CurationBackendError(error)
@@ -540,10 +535,10 @@ def run_profile_preflight(
 __all__ = [
     "SUPPORTED_HOST_SEAT_HARNESS",
     "host_seat_exclusion_error",
-    "non_claude_host_seat_reason",
     "pinned_paseo_version",
     "probe_openai_structured_output",
     "resolve_profile_name",
     "run_profile_preflight",
+    "unsupported_host_seat_reason",
     "verify_host_seat_preflight",
 ]

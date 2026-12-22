@@ -19,8 +19,8 @@ from agents_remember.application.curation_pipeline.backends.host_seat import (
 from agents_remember.application.curation_pipeline.backends.openai_compat import OpenAICompatBackend
 from agents_remember.application.curation_pipeline.backends.preflight import (
     SUPPORTED_HOST_SEAT_HARNESS,
-    non_claude_host_seat_reason,
     resolve_profile_name,
+    unsupported_host_seat_reason,
     verify_host_seat_preflight,
 )
 from agents_remember.application.curation_pipeline.backends.protocol import CurationModelBackend
@@ -66,7 +66,7 @@ def _backend_for(
     if profile.kind == "host_seat":
         host_profile = _host_seat_profile(name, profile)
         if host_profile.harness != SUPPORTED_HOST_SEAT_HARNESS:
-            raise CurationBackendError(non_claude_host_seat_reason(name, host_profile.harness))
+            raise CurationBackendError(unsupported_host_seat_reason(name, host_profile.harness))
         if verify_exclusion:
             verify_host_seat_preflight(name, profile, config)
         return HostSeatBackend(

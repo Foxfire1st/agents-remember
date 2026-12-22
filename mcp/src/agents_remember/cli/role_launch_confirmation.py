@@ -274,7 +274,7 @@ def _confirm_single_external(
         kind = "detached bound" if detached else "bound"
         return _failed(
             "multiple-bound-servers",
-            f"Multiple live {kind} tool servers match seat {snap.agent_id} outside its harness subtree (PIDs: {pids}).",
+            f"Multiple live {kind} tool servers match seat {snap.agent_id} outside its harness subtree (process IDs: {pids}).",
             snap.elapsed_ms,
             root_pids=root_pids,
         )
@@ -375,7 +375,7 @@ def _evaluate_without_roots(
         pids = ", ".join(str(r.pid) for r in attached)
         return _failed(
             "multiple-bound-servers",
-            f"Multiple live bound tool servers match seat {snap.agent_id} (PIDs: {pids}).",
+            f"Multiple live bound tool servers match seat {snap.agent_id} (process IDs: {pids}).",
             snap.elapsed_ms,
         )
     for match in attached:
