@@ -39,6 +39,8 @@ from agents_remember.models.lifecycles.memory_census import (
 )
 from agents_remember.worktrees.modules.onboarding_trace import counted_sidecar_change
 
+_REGULAR_FILE_MODES = frozenset({"100644", "100755"})
+
 
 def _git(root: Path, arguments: list[str]) -> str:
     result = run_git(root, arguments)
@@ -84,7 +86,7 @@ class _Tree:
             for path, mode in self.members.items()
             if path.startswith(f"{prefix}/")
             and path.endswith(".md")
-            and mode in {"100644", "100755"}
+            and mode in _REGULAR_FILE_MODES
         ]
 
     def _load_converted_metadata(self, prefix: str) -> None:
@@ -101,7 +103,7 @@ class _Tree:
 
     def text(self, path: str) -> str:
         require_git_relative_path(path)
-        if self.members.get(path) not in {"100644", "100755"}:
+        if self.members.get(path) not in _REGULAR_FILE_MODES:
             raise ValueError(f"governed artifact is not a regular Git file: {path}")
         if path not in self.texts:
             self.texts[path] = _git(self.root, ["show", f"{self.tree}:{path}"])
@@ -178,9 +180,13 @@ class _Census:
     before: _Tree
     after: _Tree
     onboarding: str
+    code_after: _Tree
     rows: dict[tuple[bytes, bytes, int, bytes], MemoryCensusRow] = field(default_factory=dict)
     blockers: list[MemoryCensusBlocker] = field(default_factory=list)
     unonboarded: set[str] = field(default_factory=set)
+
+    def _is_regular_code_file(self, source: str) -> bool:
+        return self.code_after.members.get(source) in _REGULAR_FILE_MODES
 
     def block(
         self,
@@ -215,7 +221,7 @@ class _Census:
                 identity=identity,
             )
             return
-        if path in self.after.members and self.after.members[path] not in {"100644", "100755"}:
+        if path in self.after.members and self.after.members[path] not in _REGULAR_FILE_MODES:
             self.block(
                 "unsupported-artifact-file-type",
                 "Governed artifact is not a regular file.",
@@ -266,7 +272,7 @@ class _Census:
             for path, mode in tree.members.items()
             if path.startswith(f"{self.onboarding}/")
             and path.endswith(".md")
-            and mode in {"100644", "100755"}
+            and mode in _REGULAR_FILE_MODES
         }
 
     def sources(self, documents: tuple[dict[str, dict[str, str]], ...]) -> set[str]:
@@ -327,7 +333,7 @@ class _Census:
         mapped.update(path for path in historical_mapped if path not in self.after.members)
         if expected in self.after.members or expected in self.before.members:
             mapped.add(expected)
-        if not mapped:
+        if not mapped and self._is_regular_code_file(source):
             if required:
                 self.add(
                     GovernedArtifactIdentity(
@@ -375,14 +381,15 @@ class _Census:
             )
             return
         before = (
-            path in self.before.members
+            self.before.members.get(path) in _REGULAR_FILE_MODES
             and extract_inline_onboarding_block(self.before.text(path)) is not None
         )
         present = (
-            path in self.after.members
+            self.after.members.get(path) in _REGULAR_FILE_MODES
             and extract_inline_onboarding_block(self.after.text(path)) is not None
         )
-        if before or present or required:
+        regular = self._is_regular_code_file(source)
+        if before or present or (required and regular):
             self.add(
                 GovernedArtifactIdentity(
                     artifactType="inline-onboarding", memoryRootRelativePath=path
@@ -392,7 +399,7 @@ class _Census:
                 before=before,
                 present=present,
             )
-        else:
+        elif regular:
             self.unonboarded.add(source)
 
     def overviews(
@@ -504,6 +511,7 @@ class _Census:
                         f"Current sidecar {path} must map to {expected}; correct it and recompute.",
                         source=source,
                     )
+                self._check_edited_file_onboarding(path, source, expected, documents)
                 self.add(
                     GovernedArtifactIdentity(
                         artifactType="file-sidecar", memoryRootRelativePath=path
@@ -511,6 +519,56 @@ class _Census:
                     source=source,
                     reason="task-edited-onboarding",
                 )
+
+    def _check_edited_file_onboarding(
+        self,
+        path: str,
+        source: str,
+        expected: str,
+        documents: tuple[dict[str, dict[str, str]], ...],
+    ) -> None:
+        historical, current = documents
+        if path in current and path not in historical:
+            self._check_added_file_onboarding(path, source)
+        elif path not in current and path in historical:
+            self._check_deleted_file_onboarding(path, source, expected, current)
+
+    def _check_added_file_onboarding(self, path: str, source: str) -> None:
+        if not self._is_regular_code_file(source):
+            self.block(
+                "orphan-onboarding-card",
+                f"Newly added onboarding card {path} maps to {source}, which is not a "
+                "regular file in the target code tree; remove the orphan card or add the "
+                "regular source file and recompute.",
+                source=source,
+            )
+
+    def _check_deleted_file_onboarding(
+        self,
+        path: str,
+        source: str,
+        expected: str,
+        current: Mapping[str, Mapping[str, str]],
+    ) -> None:
+        if not self._is_regular_code_file(source):
+            return
+        mode = resolve_storage_for_source(source, self.settings, self.scope.pair_identity.repoId)
+        if mode == "disabled" or not is_sidecar_storage(mode):
+            return
+        expected_meta = current.get(expected)
+        if (
+            expected_meta is not None
+            and expected_meta.get("doc_type") == "file-level-onboarding"
+            and expected_meta.get("path") == source
+        ):
+            return
+        self.block(
+            "uncovered-source",
+            f"Deleted base onboarding card {path} leaves regular source {source} without "
+            f"its canonical card {expected}; restore the card or remove the source file "
+            "and recompute.",
+            source=source,
+        )
 
     def entities(self, sources: set[str], documents: tuple[dict[str, dict[str, str]], ...]) -> None:
         catalogs = {
@@ -580,7 +638,8 @@ def build_memory_census(
     # and the baseline is not (MIK-R24 rule 7), so the conversion itself is never an edit.
     before = _Tree(memory_root, scope.memory_comparison_tree)
     after = _Tree(memory_root, scope.memory_candidate_tree)
-    census = _Census(scope, settings, before, after, onboarding)
+    code_after = _Tree(Path(pair.codeRoot), scope.code_input.targetCodeTree)
+    census = _Census(scope, settings, before, after, onboarding, code_after)
     try:
         documents = (census.documents(before), census.documents(after))
         sources = census.sources(documents)

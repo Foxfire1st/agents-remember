@@ -7,22 +7,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
-from agents_remember.application.curation_pipeline import (
-    stage0_prep,
-    stage1_cards,
-)
-from agents_remember.application.curation_pipeline.assembler import (
-    HandoffDraft,
-    ProvenanceLedger,
-)
-from agents_remember.application.curation_pipeline.batching import (
-    BatchModelClient,
-    CallRecord,
-)
-from agents_remember.application.curation_pipeline.config import (
-    PipelineARSettings,
-    PipelineConfig,
-)
+import pytest
+from agents_remember.application.curation_pipeline import apply as cp_apply
+from agents_remember.application.curation_pipeline.batching import CallRecord
+from agents_remember.application.curation_pipeline.draft import HandoffDraft, ProvenanceLedger
 from agents_remember.application.curation_pipeline.prompts import (
     StagePromptContext,
     build_stage1_cards_prompt,
@@ -30,21 +18,19 @@ from agents_remember.application.curation_pipeline.prompts import (
     build_system_contract,
     sanitize_prompt_text,
 )
-from agents_remember.application.curation_pipeline.stage1_cards import (
-    Stage1Result,
-)
-from agents_remember.models.curation_pipeline import LLMCallResult
-from curation_pipeline_test_support import (
-    _make_cfg,
-    _make_stage0,
-)
+from agents_remember.application.curation_pipeline.stage1 import cards as stage1_cards
+from agents_remember.application.curation_pipeline.stage1 import renderer as stage1_renderer
+from agents_remember.application.curation_pipeline.stage1.cards import Stage1Inputs, Stage1Result
+from agents_remember.models.curation_pipeline import StructuredCitation
+from agents_remember.models.knowledge_files import canonical_text
+from curation_pipeline_test_support import _make_cfg, _make_stage0
+from pydantic import ValidationError
 
 
-def test_citation_source_guard_and_pass2_unresolved_monotonicity(tmp_path: Path) -> None:
-    """Source prefix/path guard pre-write, dry_run=True authoring preflight, and unresolved monotonicity."""
+def test_citation_source_guard_and_unresolved_rollback(tmp_path: Path) -> None:
+    """Scheme-prefix/path guards at validation & rollback on new unresolved targets in apply_card_plan."""
     code_root = tmp_path / "code"
     mem_root = tmp_path / "mem"
-    out_dir = tmp_path / "out"
     (code_root / "mcp" / "tests").mkdir(parents=True)
     (code_root / "mcp" / "tests" / "test_knowledge_curation_bundle.py").write_text(
         "def test_ok():\n    assert True\n", encoding="utf-8"
@@ -52,277 +38,136 @@ def test_citation_source_guard_and_pass2_unresolved_monotonicity(tmp_path: Path)
     (code_root / "mcp" / "tests" / "test_other.py").write_text(
         "def test_b():\n    assert True\n", encoding="utf-8"
     )
-    out_dir.mkdir()
 
-    # prompt forbids scheme prefixes and shows bare repo-relative syntax.
-    p = build_stage1_cards_prompt([{"card_rel": "onboarding/overview.md"}])
-    assert "NEVER use scheme prefixes like `code:`" in p
+    p = build_stage1_cards_prompt([{"card": "onboarding/overview.md"}])
+    assert "scheme prefixes (`code:`/`memory:`/`task:`/`file:`)" in p
 
-    # Prefixed code:mcp/tests/... source token rejected pre-write (with and without code_root).
-    orig = "# Overview\n\n## Evidence\n\n- Old note. [1]\n"
-    prefixed_decision = {
-        "action": "update",
-        "targeted_hunks": [
-            {
-                "find": "- Old note. [1]",
-                "replace": (
-                    "\n| Finding | Anchor | Source |\n| --- | --- | --- |\n"
-                    "| Bundle note. [1] | n/a | code:mcp/tests/test_knowledge_curation_bundle.py |\n"
-                ),
-            }
-        ],
-    }
-    bad_pref = stage1_cards.validate_card_decision(orig, prefixed_decision)
-    assert not bad_pref.ok and bad_pref.error is not None and "scheme prefix" in bad_pref.error
+    orig = "# Card\n\n## Evidence\n\n- Old note. [1]\n"
+    card_rel = "onboarding/mcp/tests/test_knowledge_curation_bundle.py.md"
+
+    # Scheme prefix rejected at CardDecision validation.
+    with pytest.raises(ValidationError, match="scheme prefixes"):
+        stage1_renderer.CardDecision(
+            card=card_rel,
+            action="update",
+            add_citations=[
+                StructuredCitation(
+                    finding="Bundle note.",
+                    anchor="n/a",
+                    source="code:mcp/tests/test_knowledge_curation_bundle.py",
+                    reference_number=1,
+                )
+            ],
+        )
 
     # Nonexistent file rejected when code_root supplied.
-    missing_decision = {
-        "action": "update",
-        "targeted_hunks": [
-            {
-                "find": "- Old note. [1]",
-                "replace": (
-                    "\n| Finding | Anchor | Source |\n| --- | --- | --- |\n"
-                    "| Missing note. [1] | n/a | mcp/tests/does_not_exist.py |\n"
-                ),
-            }
+    missing_dec = stage1_renderer.CardDecision(
+        card=card_rel,
+        action="update",
+        add_citations=[
+            StructuredCitation(
+                finding="Missing note.",
+                anchor="n/a",
+                source="mcp/tests/does_not_exist.py",
+                reference_number=1,
+            )
         ],
-    }
-    bad_path = stage1_cards.validate_card_decision(orig, missing_decision, code_root=code_root)
-    assert not bad_path.ok and bad_path.error is not None and "does not exist" in bad_path.error
+    )
+    with pytest.raises(ValueError, match="citation source path missing"):
+        stage1_renderer.plan_card_decision(orig, missing_dec, code_root=code_root)
 
     # Semicolon-separated backtick-stripped bare paths pass with code_root.
-    good_decision = {
-        "action": "update",
-        "targeted_hunks": [
-            {
-                "find": "- Old note. [1]",
-                "replace": (
-                    "\n| Finding | Anchor | Source |\n| --- | --- | --- |\n"
-                    "| Good note. [1] | n/a | `mcp/tests/test_knowledge_curation_bundle.py`; "
-                    "mcp/tests/test_other.py:1-2 |\n"
-                ),
-            }
+    good_dec = stage1_renderer.CardDecision(
+        card=card_rel,
+        action="update",
+        add_citations=[
+            StructuredCitation(
+                finding="Good note.",
+                anchor="n/a",
+                source="`mcp/tests/test_knowledge_curation_bundle.py`; mcp/tests/test_other.py:1-2",
+                reference_number=1,
+            )
         ],
-    }
-    assert stage1_cards.validate_card_decision(orig, good_decision, code_root=code_root).ok
+    )
+    assert stage1_renderer.plan_card_decision(orig, good_dec, code_root=code_root).changed
 
-    # _dry_run_authoring_clean ignores stale on dry_run=True, catches authoring errors.
-    assert stage1_cards._dry_run_authoring_clean(
-        {"ok": False, "stale": [{"field": "references.1"}]}
-    )
-    assert not stage1_cards._dry_run_authoring_clean(
-        {"ok": False, "unresolvedTargets": [{"card": "onboarding/a.md", "text": "code:x.py"}]}
-    )
-    assert not stage1_cards._dry_run_authoring_clean(
-        {"ok": False, "refused": [{"card": "onboarding/a.md", "reason": "dup"}]}
-    )
-
-    # sidecar unresolved monotonicity ignores pre-existing carried debt, fails on NEW unresolved.
-    card_rel = "onboarding/mcp/src/agents_remember/application/overview.md"
+    # sidecar_unresolved_targets + apply_card_plan rollback on new unresolved targets.
     card_path = mem_root / card_rel
     card_path.parent.mkdir(parents=True)
-    card_path.write_text("# Overview\n\n## Evidence\n\n- Kept. [1]\n", encoding="utf-8")
+    card_path.write_text("# Card\n\n## Evidence\n\n- Kept. [1]\n", encoding="utf-8")
     sidecar_path = card_path.with_suffix(".json")
-    sidecar_path.write_text(
-        json.dumps(
-            {
-                "references": {
-                    "1": {"targets": [{"kind": "unresolved", "text": "carried-debt"}]},
-                }
-            }
-        ),
-        encoding="utf-8",
+    carried = canonical_text(
+        {
+            "schema": "ar-onboarding-file/v1",
+            "path": "mcp/tests/test_knowledge_curation_bundle.py",
+            "realizes": [],
+            "references": {"1": {"targets": [{"kind": "unresolved", "text": "carried-debt"}]}},
+        }
     )
-    pre_snap = {card_rel: stage1_cards._sidecar_unresolved_targets(mem_root, card_rel)}
-    assert pre_snap[card_rel] == {("1", "carried-debt")}
+    sidecar_path.write_text(carried, encoding="utf-8")
+    pre_u = cp_apply.sidecar_unresolved_targets(mem_root, card_rel)
+    assert len(pre_u) == 1 and next(iter(pre_u))[0] == "1"
 
-    # Carried debt alone stays clean.
-    same_reply = stage1_cards._augment_new_unresolved(
-        {"ok": True, "unresolvedTargets": []}, mem_root, [card_rel], pre_snap
+    # Inject a new unresolved target via monkeypatched author_structured_references -> rolls back!
+    snap_md, snap_sc = card_path.read_bytes(), sidecar_path.read_bytes()
+    orig_author = cp_apply._ca.author_structured_references
+
+    def _inject_unresolved(
+        memory_root: Path, code_root: Path, card: str, citations: Any, *, dry_run: bool = False
+    ) -> Any:
+        del memory_root, code_root, card, citations, dry_run
+        doc = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        doc["references"]["545"] = {"targets": [{"kind": "unresolved", "text": "bad-target"}]}
+        sidecar_path.write_text(canonical_text(doc), encoding="utf-8")
+        return cp_apply.WriteManifest(written=(card_rel, card_rel.replace(".md", ".json")))
+
+    plan = stage1_renderer.plan_card_decision(orig, good_dec, code_root=code_root)
+    cp_apply._ca.author_structured_references = _inject_unresolved
+    try:
+        res = cp_apply.apply_card_plan(mem_root, code_root, plan, author="L109")
+    finally:
+        cp_apply._ca.author_structured_references = orig_author
+    assert not res.ok and res.new_unresolved
+    assert card_path.read_bytes() == snap_md and sidecar_path.read_bytes() == snap_sc
+
+
+def test_withdrawn_refs_strict_int_and_dropped_marker_guard() -> None:
+    """StrictInt withdraw_refs, dropped-marker refusal, valid withdrawal, and contract text."""
+    orig = "# test_record_integrity\n\n## Lanes\n\n- The lane this module is registered in. [17]\n"
+    card_rel = "onboarding/mcp/tests/test_record_integrity.py.md"
+
+    # Dropping [17] without listing it in withdraw_refs is refused.
+    dropped = stage1_renderer.CardDecision(
+        card=card_rel,
+        action="update",
+        section_edits=[
+            stage1_renderer.SectionEdit(
+                heading="## Lanes", body="- The lane registration is tracked."
+            )
+        ],
     )
-    assert stage1_cards.citation_fix_clean(same_reply)
+    with pytest.raises(ValueError, match="dropped markers \\['17'\\] not in withdraw_refs"):
+        stage1_renderer.plan_card_decision(orig, dropped)
 
-    # New R22.3 unresolved target (refs 545) injected on disk -> FAILS citation_fix_clean!
-    sidecar_path.write_text(
-        json.dumps(
-            {
-                "references": {
-                    "1": {"targets": [{"kind": "unresolved", "text": "carried-debt"}]},
-                    "545": {
-                        "targets": [
-                            {
-                                "kind": "unresolved",
-                                "text": "code:mcp/tests/test_knowledge_curation_bundle.py",
-                            }
-                        ]
-                    },
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    leaked_reply = stage1_cards._augment_new_unresolved(
-        {"ok": True, "unresolvedTargets": []}, mem_root, [card_rel], pre_snap
-    )
-    assert not stage1_cards.citation_fix_clean(leaked_reply)
-    assert any(
-        "code:mcp/tests/test_knowledge_curation_bundle.py" in str(u)
-        for u in leaked_reply["unresolvedTargets"]
-    )
-
-    # _pass2_fix_and_repair runs dry_run=True BEFORE dry_run=False and repairs authoring first.
-    cf_calls: list[bool] = []
-    sidecar_path.write_text(
-        json.dumps(
-            {"references": {"1": {"targets": [{"kind": "unresolved", "text": "carried-debt"}]}}}
-        ),
-        encoding="utf-8",
-    )
-
-    class _PreflightBridge:
-        def citation_fix(
-            self, *, documents: list[str] | None = None, dry_run: bool = False
-        ) -> dict[str, Any]:
-            del documents
-            cf_calls.append(dry_run)
-            if dry_run and len(cf_calls) == 1:
-                return {
-                    "ok": False,
-                    "stale": [{"path": "onboarding/x.json", "field": "references.9"}],
-                    "unresolvedTargets": [
-                        {
-                            "card": card_rel,
-                            "text": "code:mcp/tests/test_knowledge_curation_bundle.py",
-                        }
-                    ],
-                }
-            return {"ok": True, "refused": [], "unresolvedTargets": [], "stale": []}
-
-    class _RepairBackend:
-        profile_name = "stub"
-        default_max_tokens = 16_384
-        max_items_per_batch = 4
-
-        def prompt_budget(self) -> int:
-            return 200_000
-
-        def complete_json(self, request: Any) -> Any:
-            del request
-            reply = {"items": [{"id": card_rel, "action": "keep", "summary": "ok"}]}
-            return LLMCallResult(
-                ok=True,
-                raw_text=json.dumps(reply),
-                parsed_json=reply,
-                prompt_tokens=10,
-                completion_tokens=10,
-                cached_tokens=0,
+    # Bracketed or string withdraw_refs are rejected by StrictInt validation.
+    for bad_raw in (["[17]"], ["17"]):
+        with pytest.raises(ValidationError):
+            stage1_renderer.CardDecision.model_validate(
+                {"card": card_rel, "action": "update", "withdraw_refs": bad_raw}
             )
 
-    cfg = PipelineConfig(
-        contract_path=tmp_path / "contract.md",
-        config_path=tmp_path / "cfg.json",
-        code_root=code_root,
-        memory_root=mem_root,
-        out_dir=out_dir,
-        ar=PipelineARSettings(repo_id="agents-remember", coordination_root=tmp_path),
+    # Integer withdraw_refs=[17] cleanly strips [17] and satisfies required_stale_refs={17}.
+    withdraw_dec = stage1_renderer.CardDecision(
+        card=card_rel,
+        action="update",
+        withdraw_refs=[17],
     )
-    s0 = stage0_prep.Stage0State(
-        leaf_id="261130-FEA-L5",
-        task_doc_rel_str="task.json",
-        base_commit="abc",
-        bundle={},
-        pass1_citation_fix={"ok": True},
-        file_diffs={},
-        changed_files=[],
-        verified_test_nodeids={},
-        shared_prefix="",
-        shared_diff_files=frozenset(),
-    )
-    res = stage1_cards.Stage1Result(edited_cards=[card_rel])
-    ctx = stage1_cards._Stage1Context(
-        cfg=cfg,
-        stage0=s0,
-        bridge=cast(Any, _PreflightBridge()),
-        client=BatchModelClient(backend=cast(Any, _RepairBackend()), system_prompt="sys"),
-        draft=HandoffDraft(),
-        provenance=ProvenanceLedger(),
-        result=res,
-        card_calls={},
-    )
-    work = stage1_cards._CardWork(card_rel, card_path.read_text(encoding="utf-8"), {}, [], {})
-    final_cf = stage1_cards._pass2_fix_and_repair(ctx, {card_rel: work}, pre_snap)
-    assert stage1_cards.citation_fix_clean(final_cf)
-    assert cf_calls == [True, True, False]
+    plan = stage1_renderer.plan_card_decision(orig, withdraw_dec, required_stale_refs={17})
+    assert plan.changed and plan.rendered_markdown is not None
+    assert "[17]" not in plan.rendered_markdown
 
-
-def test_withdrawn_refs_normalization_and_neutral_dropped_marker_hint() -> None:
-    """Canonical withdrawn_refs normalization, neutral _check_markers hint, and contract text."""
-    orig = (
-        "# test_record_integrity\n\n## Lanes\n\n"
-        "- The lane this module is registered in, so the fail-closed manifest admits it. "
-        'Source caption: "mcp/tests/test_record_integrity.py" [17]\n'
-    )
-    # Dropping [17] without withdrawing returns a strictly neutral hint naming both options + pairing rule.
-    dropped_decision = {
-        "action": "update",
-        "targeted_hunks": [
-            {
-                "find": (
-                    "- The lane this module is registered in, so the fail-closed manifest admits it. "
-                    'Source caption: "mcp/tests/test_record_integrity.py" [17]'
-                ),
-                "replace": (
-                    "\n| Finding | Anchor | Source |\n| --- | --- | --- |\n"
-                    "| The lane this module is registered in. | n/a | "
-                    "mcp/tests/test-evidence-lanes.toml |\n"
-                ),
-            }
-        ],
-    }
-    bad = stage1_cards.validate_card_decision(orig, dropped_decision, required_stale_refs={"17"})
-    assert not bad.ok and bad.error is not None
-    assert "['[17]']" in bad.error
-    assert "Finding" in bad.error and "withdrawn_refs" in bad.error
-    assert "never leave `[N]` in the card text when withdrawing it" in bad.error
-
-    # Both ["[17]"] and ["17"] (and [17]) cleanly withdraw [17] when removed from card text.
-    for raw_withdrawn in (["[17]"], ["17"], [17]):
-        withdraw_decision = {
-            "action": "update",
-            "withdrawn_refs": raw_withdrawn,
-            "targeted_hunks": [
-                {
-                    "find": (
-                        "- The lane this module is registered in, so the fail-closed manifest admits it. "
-                        'Source caption: "mcp/tests/test_record_integrity.py" [17]'
-                    ),
-                    "replace": "- The lane registration is tracked in the lane manifest.",
-                }
-            ],
-        }
-        ok = stage1_cards.validate_card_decision(
-            orig, withdraw_decision, required_stale_refs={"17"}
-        )
-        assert ok.ok, ok.error
-
-    # Bracket-strip normalization is counted in provenance; bare "17" is not.
-    prov = ProvenanceLedger()
-    stage1_cards._log_bracketed_withdrawn(
-        "onboarding/mcp/tests/test_record_integrity.py.md", {"withdrawn_refs": ["[17]"]}, prov
-    )
-    stage1_cards._log_bracketed_withdrawn(
-        "onboarding/mcp/tests/test_record_integrity.py.md", {"withdrawn_refs": ["17"]}, prov
-    )
-    assert len(prov.deterministic_alignments) == 1
-    assert prov.deterministic_alignments[0]["kind"] == "normalize_withdrawn_ref_brackets"
-    assert prov.deterministic_alignments[0]["raw"] == ["[17]"]
-
-    # System contract clarifies new vs re-cited [N].
     contract_text = build_system_contract()
-    assert (
-        "Author NEW citations" in contract_text and "re-cite EXISTING stale `[N]`" in contract_text
-    )
+    assert "CardDecision" in contract_text and "forbid GFM citation tables" in contract_text
 
 
 def test_onboarding_trace_uses_counted_change(tmp_path: Path) -> None:
@@ -384,14 +229,16 @@ def test_onboarding_trace_uses_counted_change(tmp_path: Path) -> None:
         prompt_sha256="sha1",
         parsed_json={},
     )
+    judg = {card_rel: {"action": "update", "summary": "updated"}}
 
     # Case 1: post_stage1_bundle explicitly reports countedChange=False -> no_impact + alignment log.
     draft1, prov1 = HandoffDraft(), ProvenanceLedger()
-    res1 = stage1_cards.Stage1Result(
+    res1 = Stage1Result(
+        card_judgments=dict(judg),
         edited_cards=[card_rel],
         post_stage1_bundle={"obligations": {"worklistItems": [work_item]}},
     )
-    ctx1 = stage1_cards._Stage1Context(
+    ctx1 = Stage1Inputs(
         cfg,
         _make_stage0(bundle={"obligations": {"worklistItems": [work_item]}}),
         cast(Any, object()),
@@ -401,10 +248,13 @@ def test_onboarding_trace_uses_counted_change(tmp_path: Path) -> None:
         res1,
         {card_rel: call},
     )
-    stage1_cards._emit_onboarding_traces(ctx1, {card_rel: (orig_md, orig_sc)})
+    stage1_cards._emit_onboarding_traces(
+        ctx1, {card_rel: (orig_md, orig_sc)}, {card_rel: work_item}
+    )
     assert draft1.history[0]["disposition"] == "no_impact"
     assert any(
-        a["kind"] == "uncounted_card_edit_to_no_impact" and a["card"] == card_rel
+        a["kind"] == "uncounted_card_edit_to_no_impact"
+        and a["subject"] == "onboarding:mcp/tests/test-evidence-lanes.toml"
         for a in prov1.deterministic_alignments
     )
 
@@ -415,11 +265,12 @@ def test_onboarding_trace_uses_counted_change(tmp_path: Path) -> None:
         "facts": {"cardPath": card_rel},
     }
     draft2, prov2 = HandoffDraft(), ProvenanceLedger()
-    res2 = stage1_cards.Stage1Result(
+    res2 = Stage1Result(
+        card_judgments=dict(judg),
         edited_cards=[card_rel],
         post_stage1_bundle={"obligations": {"worklistItems": [no_flag_item]}},
     )
-    ctx2 = stage1_cards._Stage1Context(
+    ctx2 = Stage1Inputs(
         cfg,
         _make_stage0(bundle={"obligations": {"worklistItems": [no_flag_item]}}),
         cast(Any, object()),
@@ -429,17 +280,20 @@ def test_onboarding_trace_uses_counted_change(tmp_path: Path) -> None:
         res2,
         {card_rel: call},
     )
-    stage1_cards._emit_onboarding_traces(ctx2, {card_rel: (orig_md, orig_sc)})
+    stage1_cards._emit_onboarding_traces(
+        ctx2, {card_rel: (orig_md, orig_sc)}, {card_rel: no_flag_item}
+    )
     assert draft2.history[0]["disposition"] == "no_impact"
 
     # Case 3: real Markdown edit stays 'updated'.
     md_path.write_bytes(orig_md + b"- Added new prewarm module.\n")
     draft3, prov3 = HandoffDraft(), ProvenanceLedger()
-    res3 = stage1_cards.Stage1Result(
+    res3 = Stage1Result(
+        card_judgments=dict(judg),
         edited_cards=[card_rel],
         post_stage1_bundle={"obligations": {"worklistItems": [no_flag_item]}},
     )
-    ctx3 = stage1_cards._Stage1Context(
+    ctx3 = Stage1Inputs(
         cfg,
         _make_stage0(bundle={"obligations": {"worklistItems": [no_flag_item]}}),
         cast(Any, object()),
@@ -449,7 +303,9 @@ def test_onboarding_trace_uses_counted_change(tmp_path: Path) -> None:
         res3,
         {card_rel: call},
     )
-    stage1_cards._emit_onboarding_traces(ctx3, {card_rel: (orig_md, orig_sc)})
+    stage1_cards._emit_onboarding_traces(
+        ctx3, {card_rel: (orig_md, orig_sc)}, {card_rel: no_flag_item}
+    )
     assert draft3.history[0]["disposition"] == "updated"
     assert not prov3.deterministic_alignments
 
@@ -458,7 +314,6 @@ def test_uncovered_unexplained_hunks_1_item_per_file_and_oversized_diff_fallback
     tmp_path: Path,
 ) -> None:
     """uncovered hunks collapse to 1 item/file (2 not 297), emit traces, summarize huge diffs."""
-    # Simulate many hunks across two files (295 in package-lock.json + 2 in panda.config.ts).
     hunks = [
         {
             "path": "dashboard/package-lock.json",
@@ -501,7 +356,6 @@ def test_uncovered_unexplained_hunks_1_item_per_file_and_oversized_diff_fallback
         "onboarding/dashboard/panda.config.ts.md",
     }
 
-    # Oversized single-file diff falls back to compact structural summary + provenance entry.
     cfg = _make_cfg(tmp_path)
     huge_diff = "\n".join(
         f'@@ -{i * 10},3 +{i * 10},4 @@\n-  "pkg-{i}": "1.0.0",\n+  "pkg-{i}": "1.0.1",'
@@ -510,7 +364,7 @@ def test_uncovered_unexplained_hunks_1_item_per_file_and_oversized_diff_fallback
     prov = ProvenanceLedger()
     stage0 = _make_stage0(bundle=bundle, file_diffs={"dashboard/package-lock.json": huge_diff})
     client = SimpleNamespace(prompt_budget=4000)
-    ctx = stage1_cards._Stage1Context(
+    ctx = Stage1Inputs(
         cfg,
         stage0,
         cast(Any, object()),
@@ -537,7 +391,7 @@ def test_uncovered_unexplained_hunks_1_item_per_file_and_oversized_diff_fallback
     )
     fitted = stage1_cards._fit_card_diffs(ctx, work)
     assert (
-        "OVERSIZED DIFF SUMMARY for dashboard/package-lock.json"
+        "[oversized diff summarized for dashboard/package-lock.json:"
         in fitted.source_diffs["dashboard/package-lock.json"]
     )
     assert any(
@@ -545,8 +399,7 @@ def test_uncovered_unexplained_hunks_1_item_per_file_and_oversized_diff_fallback
         for a in prov.deterministic_alignments
     )
 
-    # _emit_onboarding_traces emits onboarding:<path> rows for both uncovered files.
-    stage1_cards._emit_onboarding_traces(ctx, {}, trace_by_card=trace_by_card)
+    stage1_cards._emit_onboarding_traces(ctx, {}, trace_by_card)
     emitted_subjects = {h["subject"] for h in ctx.draft.history}
     assert emitted_subjects == {
         "onboarding:dashboard/package-lock.json",
@@ -559,7 +412,7 @@ def test_verbatim_preservation_and_hunk_sha256() -> None:
     card_prompt = build_stage1_cards_prompt(
         [
             {
-                "id": "onboarding/docs/reference/runtime-layout.md.md",
+                "card": "onboarding/docs/reference/runtime-layout.md.md",
                 "existing_markdown": "Uses `/var/tmp/agents-remember/` outside scratch.\n",
                 "source_diffs": {"a.py": "+path = '/var/tmp/agents-remember/x'\n"},
                 "judgment_anchors": [],
@@ -573,7 +426,7 @@ def test_verbatim_preservation_and_hunk_sha256() -> None:
     hunk_id = "hunk:sha256:" + ("a" * 64)
     pctx = StagePromptContext(leaf_id="L3", task_doc_ref="t/leaf.json")
     unexp_prompt = build_stage2a_knowledge_prompt(
-        "unexplained_hunks", [{"id": hunk_id, "subject": hunk_id}], pctx
+        "unexplained", [{"id": hunk_id, "subject": hunk_id}], pctx
     )
     assert unexp_prompt.count(hunk_id) >= 2
     assert "hunk:<sha256>" not in unexp_prompt

@@ -36,9 +36,11 @@ def _maybe_start_curator_pipeline(
     request: RoleDispatchRequest,
     start_ctx: object,
 ) -> JSONResponse | None:
-    from agents_remember.cli.role_pipeline_dispatch import (  # noqa: PLC0415
-        resolve_effective_curator_decision,
+    from agents_remember.cli.pipeline.dispatch import (  # noqa: PLC0415
         start_pipeline_curator_execution,
+    )
+    from agents_remember.cli.pipeline.options import (  # noqa: PLC0415
+        resolve_effective_curator_decision,
     )
 
     decision = resolve_effective_curator_decision(
@@ -99,7 +101,7 @@ def start_execution(
             return prior
     _refuse_reused_request_id(config, path, request)
     if request.role == "curator":
-        from agents_remember.cli.role_pipeline_dispatch import (  # noqa: PLC0415
+        from agents_remember.cli.pipeline.dispatch import (  # noqa: PLC0415
             PipelineStartContext,
         )
 

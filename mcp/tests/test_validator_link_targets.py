@@ -2,10 +2,21 @@
 
 from __future__ import annotations
 
+import subprocess
+from pathlib import Path
 from typing import Any
 
 import pytest
-from agents_remember.memory_quality.knowledge_validator import validate_tree
+from agents_remember.memory_quality.knowledge_validator import (
+    CodeDirectory,
+    CodePathSet,
+    code_tree_from_git,
+    validate_tree,
+)
+from agents_remember.memory_quality.knowledge_validator.trees import (
+    code_tree_from_working_directory,
+)
+from agents_remember.memory_quality.source_files import QualitySourceFiles
 from knowledge_validator_test_support import (
     CODE_PATHS,
     DIRECT_LANDING,
@@ -16,6 +27,7 @@ from knowledge_validator_test_support import (
     LEGACY_COUNT,
     code,
     edit_json,
+    encode,
     fixture_tree_files,
     tree,
 )
@@ -24,7 +36,126 @@ from test_knowledge_validator import _add_reference, _code_anchor, _rules, _vali
 # Rule 6: anchors (moved without changing their assertions from test_knowledge_validator.py).
 
 
-def test_an_added_anchor_must_name_an_existing_path() -> None:
+def _assert_symlink_and_regular_code_tree_parity(
+    tmp_path: Path, base_files: dict[str, bytes]
+) -> None:
+    code_dir = tmp_path / "code"
+    code_dir.mkdir(parents=True, exist_ok=True)
+    for args in (
+        ["git", "init", "-q", "-b", "main"],
+        ["git", "config", "user.email", "fixture@example.invalid"],
+        ["git", "config", "user.name", "Fixture"],
+    ):
+        subprocess.run(args, cwd=code_dir, check=True)
+    for rel in CODE_PATHS:
+        p = code_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("# fixture\n", encoding="utf-8")
+    fresh_source = "mcp/src/fresh.py"
+    (code_dir / fresh_source).parent.mkdir(parents=True, exist_ok=True)
+    (code_dir / fresh_source).write_text("VALUE = 1\n", encoding="utf-8")
+    link_source = "mcp/src/link.py"
+    (code_dir / link_source).symlink_to("fresh.py")
+    (code_dir / "mcp/src/linked_dir").symlink_to(".")
+    subprocess.run(["git", "add", "-A"], cwd=code_dir, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "fixture code"], cwd=code_dir, check=True)
+
+    git_tree = code_tree_from_git(code_dir, "HEAD")
+    work_tree = code_tree_from_working_directory(code_dir)
+    dir_tree = CodeDirectory("code", code_dir)
+    path_set = CodePathSet(
+        label="code-paths",
+        paths=git_tree.paths,
+        blobs=git_tree.blobs,
+        repository=code_dir,
+    )
+    source_files = QualitySourceFiles(code_dir)
+
+    assert not dir_tree.has_file("mcp/src/linked_dir/fresh.py")
+    assert not work_tree.has_file("mcp/src/linked_dir/fresh.py")
+
+    link_sidecar = f"onboarding/{link_source}.json"
+    link_files = {
+        **base_files,
+        f"onboarding/{link_source}.md": b"# link\n",
+        link_sidecar: encode(
+            {
+                "schema": "ar-onboarding-file/v1",
+                "path": link_source,
+                "references": {},
+                "realizes": [],
+            }
+        ),
+    }
+    cardless_link_files = {
+        **base_files,
+        link_sidecar: encode(
+            {
+                "schema": "ar-onboarding-file/v1",
+                "path": link_source,
+                "references": {},
+                "realizes": [
+                    {
+                        "id": "RLZ-A1NK01",
+                        "invariant": "INV-7K3F9Q",
+                        "anchor": {
+                            "locator": {"kind": "file"},
+                            "blob": "0" * 40,
+                            "content": "sha256:" + "0" * 64,
+                        },
+                        "role": "support",
+                        "rationale": "Synthetic file-locator link entry.",
+                    }
+                ],
+            }
+        ),
+    }
+    fresh_sidecar = f"onboarding/{fresh_source}.json"
+    fresh_files = {
+        **base_files,
+        f"onboarding/{fresh_source}.md": b"# fresh\n",
+        fresh_sidecar: encode(
+            {
+                "schema": "ar-onboarding-file/v1",
+                "path": fresh_source,
+                "references": {},
+                "realizes": [],
+            }
+        ),
+    }
+    for label, code_tree in (
+        ("CodeDirectory", dir_tree),
+        ("code_tree_from_working_directory", work_tree),
+        ("code_tree_from_git", git_tree),
+        ("CodePathSet", path_set),
+        ("QualitySourceFiles", source_files),
+    ):
+        assert code_tree.has_file(DIRECT_LANDING), label
+        assert code_tree.has_file(fresh_source), label
+        assert not code_tree.has_file(link_source), label
+        for variant, candidate in (
+            ("card", link_files),
+            ("cardless_file_locator", cardless_link_files),
+        ):
+            link_report = _validate(candidate, bases=[tree(base_files, "K_B")], code=code_tree)
+            link_findings = [
+                v
+                for v in link_report.refusals
+                if v.rule == "R22.6-anchor-path" and v.path == link_sidecar and v.field == "path"
+            ]
+            assert len(link_findings) == 1, f"{label}/{variant}: {link_report.render()}"
+            assert link_source in link_findings[0].message, f"{label}/{variant}"
+        fresh_report = _validate(fresh_files, bases=[tree(base_files, "K_B")], code=code_tree)
+        assert not [
+            v
+            for v in fresh_report.refusals
+            if v.rule == "R22.6-anchor-path" and v.path == fresh_sidecar
+        ], f"{label}: {fresh_report.render()}"
+
+
+def test_an_added_anchor_must_name_an_existing_path(
+    tmp_path: Path, subtests: pytest.Subtests
+) -> None:
     target = {"kind": "code", "anchor": _code_anchor("mcp/src/gone.py")}
     files = edit_json(fixture_tree_files(), DIRECT_LANDING_SIDECAR, _add_reference("8", target))
     files[DIRECT_LANDING_CARD] += b"\nAlso [8].\n"
@@ -37,6 +168,42 @@ def test_an_added_anchor_must_name_an_existing_path() -> None:
     ]
 
     assert "references.8.targets.0.anchor.path" in line and "mcp/src/gone.py" in line
+
+    base_files = fixture_tree_files()
+    ghost_source = "mcp/src/ghost.py"
+    ghost_sidecar = f"onboarding/{ghost_source}.json"
+    ghost_files = {
+        **base_files,
+        f"onboarding/{ghost_source}.md": b"# ghost\n",
+        ghost_sidecar: encode(
+            {
+                "schema": "ar-onboarding-file/v1",
+                "path": ghost_source,
+                "references": {},
+                "realizes": [],
+            }
+        ),
+    }
+    with subtests.test("new_missing_source_card_zero_references_refused"):
+        missing_report = _validate(ghost_files, bases=[tree(base_files, "K_B")])
+        path_findings = [
+            v
+            for v in missing_report.refusals
+            if v.rule == "R22.6-anchor-path" and v.path == ghost_sidecar and v.field == "path"
+        ]
+        assert len(path_findings) == 1, missing_report.render()
+        assert ghost_source in path_findings[0].message
+
+    with subtests.test("new_symlink_source_card_refused_by_all_code_trees_with_regular_control"):
+        _assert_symlink_and_regular_code_tree_parity(tmp_path, base_files)
+
+    with subtests.test("existing_deleted_source_card_allowed"):
+        existing_report = _validate(ghost_files, bases=[tree(ghost_files, "K_B")])
+        assert not [v for v in existing_report.refusals if v.rule == "R22.6-anchor-path"]
+
+    with subtests.test("empty_bases_allows_without_path_finding"):
+        no_base_report = _validate(ghost_files, bases=())
+        assert not [v for v in no_base_report.refusals if v.rule == "R22.6-anchor-path"]
 
 
 def test_a_carried_anchor_at_a_deleted_path_refuses_off_merge() -> None:

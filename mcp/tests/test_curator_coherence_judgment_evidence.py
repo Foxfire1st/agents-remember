@@ -186,7 +186,12 @@ def test_damaged_custody_is_refused_on_read_back(tmp_path: Path, damage: str, st
 def test_custody_that_names_another_artifact_is_refused(tmp_path: Path) -> None:
     contract = _contract(tmp_path)
     _cite(contract)
-    (stamped,) = retain_judgment_evidence(contract, [_judgment()])
+    first_written: list[str] = []
+    (stamped,) = retain_judgment_evidence(contract, [_judgment()], written=first_written)
+    assert first_written == [_address(contract).as_posix()]
+    replay_written: list[str] = []
+    retain_judgment_evidence(contract, [_judgment()], written=replay_written)
+    assert replay_written == []
     other = b"Other retained bytes.\n"
     elsewhere = _address(contract, other)
     elsewhere.write_bytes(other)

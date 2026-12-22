@@ -16,7 +16,7 @@ from agents_remember.application.curation_pipeline.config import (
     PipelineARSettings,
     PipelineConfig,
 )
-from agents_remember.application.curation_pipeline.stage0_prep import (
+from agents_remember.application.curation_pipeline.stage0.prep import (
     Stage0State,
 )
 from agents_remember.application.knowledge_worklist.code import CodeTrees
@@ -114,9 +114,23 @@ class _StubBridge:
             }
         ]
     )
+    kic_replies: list[dict[str, Any]] = field(
+        default_factory=lambda: [
+            {
+                "ok": True,
+                "state": "reported",
+                "refusalCount": 0,
+                "reportCount": 0,
+                "violations": [],
+            }
+        ]
+    )
     coherence_replies: list[dict[str, Any]] = field(default_factory=list)
     stats: BridgeStats = field(default_factory=BridgeStats)
     calls: list[tuple[str, Any]] = field(default_factory=list)
+    transaction: Any = None
+    runtime: Any = None
+    untruncated_anchors_by_sidecar: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
 
     @property
     def contract(self) -> Any:
@@ -162,9 +176,17 @@ class _StubBridge:
         self.calls.append(("memory_quality_check", None))
         return self.mqc_replies.pop(0) if len(self.mqc_replies) > 1 else self.mqc_replies[0]
 
+    def knowledge_integrity_check(self) -> dict[str, Any]:
+        self.calls.append(("knowledge_integrity_check", None))
+        return self.kic_replies.pop(0) if len(self.kic_replies) > 1 else self.kic_replies[0]
+
     def curator_coherence(self, payload: dict[str, Any]) -> dict[str, Any]:
         self.calls.append(("curator_coherence", payload))
         return self.coherence_replies.pop(0)
+
+    def untruncated_judgment_anchors(self, sidecar_path: str) -> list[dict[str, Any]]:
+        self.calls.append(("untruncated_judgment_anchors", sidecar_path))
+        return list(self.untruncated_anchors_by_sidecar.get(sidecar_path.lstrip("/"), ()))
 
 
 def _make_cfg(tmp_path: Path) -> PipelineConfig:

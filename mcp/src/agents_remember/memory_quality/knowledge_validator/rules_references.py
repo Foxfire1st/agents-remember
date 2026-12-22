@@ -44,7 +44,7 @@ from agents_remember.memory_quality.knowledge_validator.registry import (
     register_rule,
     sidecar_entries,
 )
-from agents_remember.memory_quality.knowledge_validator.trees import KnowledgeTree
+from agents_remember.memory_quality.knowledge_validator.trees import CodeTree, KnowledgeTree
 from agents_remember.models.knowledge_files.shapes import (
     ROUTE_TARGET_PREFIX,
     AnchorTarget,
@@ -305,10 +305,61 @@ def _sidecar_anchors(context: ValidationContext) -> Iterator[_SidecarAnchor]:
             )
 
 
+def _is_anchored_memory_only_doc(
+    context: ValidationContext, sidecar: SidecarFile, code: CodeTree
+) -> bool:
+    """Whether ``sidecar`` is a non-source onboarding doc (entity catalog or memory-only note).
+
+    Such documents share ``ar-onboarding-file/v1`` with file-level source cards because
+    ``ar-onboarding-route/v1`` is reserved for route overviews. They carry their paired Markdown,
+    hold no realization or proof entries (which implicitly anchor on ``sidecar.path``), and cite
+    at least one code/test anchor with every anchor naming an explicit regular repository file.
+    """
+
+    model = sidecar.sidecar
+    if not isinstance(model, FileSidecar):
+        return False
+    if sidecar.markdown_path not in context.parsed.markdown:
+        return False
+    if model.realizes or model.proves:
+        return False
+    has_explicit_anchor = False
+    for reference in model.references.values():
+        for target in reference.targets:
+            if not isinstance(target, AnchorTarget):
+                continue
+            if target.anchor.path is None or not code.has_file(target.anchor.path):
+                return False
+            has_explicit_anchor = True
+    return has_explicit_anchor
+
+
+def _new_orphan_file_sidecars(context: ValidationContext, code: CodeTree) -> Iterator[Finding]:
+    """Refuse newly added file sidecars whose declared source path is absent or non-regular."""
+
+    if not context.bases:
+        return
+    for sidecar in context.parsed.sidecars:
+        if not isinstance(sidecar.sidecar, FileSidecar):
+            continue
+        if any(sidecar.path in base.files for base in context.bases):
+            continue
+        source = sidecar.sidecar.path
+        if code.has_file(source) or _is_anchored_memory_only_doc(context, sidecar, code):
+            continue
+        yield Finding(
+            sidecar.path,
+            "path",
+            f"newly added file-level onboarding card names missing or non-regular source "
+            f"{source} in the paired code tree {code.label}",
+        )
+
+
 def check_anchor_paths(context: ValidationContext) -> Iterator[Finding]:
     code = context.code
     if context.conversion or code is None:
         return
+    yield from _new_orphan_file_sidecars(context, code)
     if context.artifacts is not None and context.artifacts.absent_sidecar_anchors is not None:
         for anchor in context.artifacts.absent_sidecar_anchors:
             if not anchor.carried:

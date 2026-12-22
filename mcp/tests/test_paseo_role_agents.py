@@ -20,12 +20,10 @@ from tempfile import TemporaryDirectory
 import pytest
 from agents_remember.cli import paseo_role_registry
 from agents_remember.cli import role_registry_recovery as recovery
+from agents_remember.cli.pipeline.process_control import read_process_identity
+from agents_remember.cli.pipeline.seat_store import GUIDED_PIPELINE_EXECUTION_KIND
 from agents_remember.cli.role_activity import publish_role_agent_for_plugin
 from agents_remember.cli.role_launch_receipts import RECEIPT_SCHEMA
-from agents_remember.cli.role_pipeline_seat import (
-    GUIDED_PIPELINE_EXECUTION_KIND,
-    read_process_identity,
-)
 from agents_remember.controlplane.held_store_discovery import EXECUTIONS_DIRECTORY
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.models.role_launcher import RoleDispatchRequest

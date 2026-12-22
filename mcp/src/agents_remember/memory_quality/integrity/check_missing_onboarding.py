@@ -28,6 +28,8 @@ from agents_remember.memory_quality.integrity.onboarding_drift_check.inline impo
 from agents_remember.worktrees.modules.contract_reader import WorktreeContractReader
 from agents_remember.worktrees.modules.git import worktree_candidate_tree
 
+_REGULAR_FILE_MODES = frozenset({"100644", "100755"})
+
 
 @dataclass(frozen=True)
 class MissingOnboarding:
@@ -78,7 +80,7 @@ def check_missing_onboarding(
 
 
 def worktree_added_sources(repo_root: Path) -> list[str]:
-    """Return additions in the full add-all candidate, not either partial index layer."""
+    """Return regular-file additions in the full add-all candidate, not partial index layers."""
 
     with TemporaryDirectory(prefix="ar-missing-onboarding-") as temporary_directory:
         candidate_tree = worktree_candidate_tree(
@@ -90,7 +92,7 @@ def worktree_added_sources(repo_root: Path) -> list[str]:
         [
             "diff-tree",
             "--no-commit-id",
-            "--name-status",
+            "--raw",
             "--find-renames",
             "--diff-filter=ACR",
             "-r",
@@ -99,7 +101,7 @@ def worktree_added_sources(repo_root: Path) -> list[str]:
             candidate_tree,
         ],
     )
-    return sorted(set(parse_name_status(result.stdout)))
+    return sorted(set(parse_raw_diff_tree(result.stdout)))
 
 
 def missing_onboarding_for_source(
@@ -167,27 +169,38 @@ def _missing_inline_onboarding(
     )
 
 
-def parse_name_status(output: str) -> list[str]:
-    values = split_z(output)
+def parse_raw_diff_tree(output: str) -> list[str]:
+    """Return normalized new-side paths for regular-file additions, copies, and renames."""
+
+    if not output:
+        return []
+    values = output.split("\0")
+    if values.pop() != "":
+        raise ValueError("git diff-tree --raw -z output is missing its terminal NUL delimiter")
     paths: list[str] = []
     index = 0
     while index < len(values):
-        status = values[index]
+        header = values[index]
         index += 1
+        if not header.startswith(":"):
+            raise ValueError(f"unexpected git diff-tree --raw header: {header!r}")
+        fields = header[1:].split()
+        if len(fields) != 5:
+            raise ValueError(f"malformed git diff-tree --raw header: {header!r}")
+        _old_mode, new_mode, _old_oid, _new_oid, status = fields
         if status.startswith(("R", "C")):
+            if index + 1 >= len(values):
+                raise ValueError(f"truncated git diff-tree --raw record: {header!r}")
+            new_path = values[index + 1]
+            index += 2
+        else:
+            if index >= len(values):
+                raise ValueError(f"truncated git diff-tree --raw record: {header!r}")
+            new_path = values[index]
             index += 1
-            if index < len(values):
-                paths.append(normalize_rel_path(values[index]))
-            index += 1
-            continue
-        if status.startswith("A") and index < len(values):
-            paths.append(normalize_rel_path(values[index]))
-        index += 1
+        if status.startswith(("A", "R", "C")) and new_mode in _REGULAR_FILE_MODES:
+            paths.append(normalize_rel_path(new_path))
     return paths
-
-
-def split_z(output: str) -> list[str]:
-    return [value for value in output.split("\0") if value]
 
 
 def require_git(repo_root: Path, args: list[str]) -> subprocess.CompletedProcess[str]:

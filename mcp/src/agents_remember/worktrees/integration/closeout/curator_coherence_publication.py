@@ -6,13 +6,18 @@ import hashlib
 import os
 import re
 import shutil
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
 from agents_remember.errors import CuratorCoherenceError
 from agents_remember.kernel.atomic_write import atomic_replace, atomic_write_text
+from agents_remember.models.curation_pipeline.contracts import (
+    CoherencePublicationOutcome,
+    ValidationProblem,
+    WriteManifest,
+)
 from agents_remember.models.declared_caller import DeclaredCaller
 from agents_remember.models.lifecycles.curator_coherence import (
     MAX_CURATOR_REVIEW_ASSESSMENTS,
@@ -51,9 +56,9 @@ from .curator_coherence import (
     curator_coherence_paths,
     current_curator_coherence_predecessor,
     load_curator_coherence_authority,
-    load_curator_coherence_generation,
     observe_curator_coherence_source,
     require_current_curator_coherence,
+    validate_candidate_curator_coherence,
 )
 from .curator_coherence_judgments import (
     exact_curator_judgments,
@@ -85,6 +90,34 @@ from .curator_judgments_file import (
 # to this module's own contract, and so a stored assessment's declared resolver version is greppable.
 ASSESSMENT_RESOLVER_VERSION = "curator-evidence-resolver/v1"
 ASSESSMENT_POLICY_VERSION = "review-assessment-policy/v1"
+
+
+@dataclass(frozen=True)
+class CoherencePublicationResult:
+    outcome: CoherencePublicationOutcome
+    manifest: WriteManifest
+    payload: dict[str, object]
+    problems: tuple[ValidationProblem, ...] = ()
+    error: CuratorCoherenceError | None = None
+
+
+def _ext_manifest(paths: Sequence[str]) -> WriteManifest:
+    return WriteManifest(external_written=tuple(dict.fromkeys(paths)))
+
+
+def _replay_result(
+    req: CuratorCoherenceRequest,
+    contract: WorktreeContract,
+    replay: ValidatedCuratorCoherenceGeneration,
+    file_sha: str | None,
+    ext: Sequence[str],
+) -> CoherencePublicationResult:
+    p = _validated_payload(
+        req, contract, replay, state="already-current", judgments_file_sha256=file_sha
+    )
+    return CoherencePublicationResult(
+        CoherencePublicationOutcome.ALREADY_CURRENT, _ext_manifest(ext), p
+    )
 
 
 @dataclass(frozen=True)
@@ -365,115 +398,142 @@ def _resolve_judgments_input(
     return updated, judgments_file_sha256
 
 
-def _publish(contract: WorktreeContract, request: CuratorCoherenceRequest) -> dict[str, object]:
-    observation = observe_curator_coherence_source(contract)
-    request = resolve_prepared_publish_request(contract, request, observation)
-    request, judgments_file_sha256 = _resolve_judgments_input(request)
-    _require_expected_observation(request, observation)
-    require_live_prepared_binding_digest(request, observation)
-    # MIK-R52 rule 12: the payload bound is checked on the submission before assessment evidence
-    # bytes are published or judgment evidence retained — a refusal past this point must find no
-    # new file. The bound counts are preserved one-to-one by the exact-coverage steps below.
-    _require_payload_bounds(list(request.judgments), list(request.review_assessments))
-    judgments = exact_curator_judgments(contract, observation.source_candidates, request.judgments)
-    caller = _authorized_publisher(contract, observation, request)
-    assessments = _exact_review_assessments(contract, request, observation, caller=caller)
-    publication_fingerprint = _publication_fingerprint(request, observation, judgments, assessments)
-    predecessor = current_curator_coherence_predecessor(contract)
-    replay = _idempotent_replay(contract, publication_fingerprint)
-    if replay is not None:
-        return _validated_payload(
-            request,
-            contract,
-            replay,
-            state="already-current",
-            judgments_file_sha256=judgments_file_sha256,
+def publish_curator_coherence(
+    contract: WorktreeContract,
+    request: CuratorCoherenceRequest,
+    *,
+    expected_evidence_digests: Mapping[str, str] | None = None,
+) -> CoherencePublicationResult:
+    """Validate a candidate coherence generation before swapping the live pointer."""
+    ext: list[str] = []
+    try:
+        return _publish_with_manifest(
+            contract, request, ext, expected_evidence_digests=expected_evidence_digests
         )
-    if predecessor != request.expected_predecessor_digest:
+    except CuratorCoherenceError as exc:
+        prob = ValidationProblem(code=exc.status, where_section="coherence", message=exc.detail)
+        return CoherencePublicationResult(
+            CoherencePublicationOutcome.VALIDATION_FAILED, _ext_manifest(ext), {}, (prob,), exc
+        )
+
+
+def _publish(contract: WorktreeContract, request: CuratorCoherenceRequest) -> dict[str, object]:
+    res = publish_curator_coherence(contract, request)
+    if res.outcome is CoherencePublicationOutcome.VALIDATION_FAILED:
+        assert res.error is not None
+        raise res.error
+    return res.payload
+
+
+def _prepare_publish_inputs(
+    contract: WorktreeContract,
+    request: CuratorCoherenceRequest,
+    ext: list[str],
+    expected_evidence_digests: Mapping[str, str] | None,
+) -> tuple[
+    CuratorCoherenceObservation,
+    CuratorCoherenceRequest,
+    str | None,
+    list[CuratorCoherenceRecordedJudgment],
+    DeclaredCaller,
+    list[ReviewAssessment],
+]:
+    obs = observe_curator_coherence_source(contract)
+    request = resolve_prepared_publish_request(contract, request, obs)
+    request, file_sha = _resolve_judgments_input(request)
+    _require_expected_observation(request, obs)
+    require_live_prepared_binding_digest(request, obs)
+    # Check payload bounds before retaining any assessment or judgment evidence.
+    _require_payload_bounds(list(request.judgments), list(request.review_assessments))
+    judgments = exact_curator_judgments(
+        contract,
+        obs.source_candidates,
+        request.judgments,
+        expected_evidence_digests=expected_evidence_digests,
+    )
+    caller = _authorized_publisher(contract, obs, request)
+    assessments = _exact_review_assessments(contract, request, obs, caller=caller, written=ext)
+    return obs, request, file_sha, judgments, caller, assessments
+
+
+def _publish_with_manifest(
+    contract: WorktreeContract,
+    request: CuratorCoherenceRequest,
+    ext: list[str],
+    *,
+    expected_evidence_digests: Mapping[str, str] | None = None,
+) -> CoherencePublicationResult:
+    obs, request, file_sha, judgments, caller, assessments = _prepare_publish_inputs(
+        contract, request, ext, expected_evidence_digests
+    )
+    fp = _publication_fingerprint(request, obs, judgments, assessments)
+    pred = current_curator_coherence_predecessor(contract)
+    if (replay := _idempotent_replay(contract, fp)) is not None:
+        return _replay_result(request, contract, replay, file_sha, ext)
+    if pred != request.expected_predecessor_digest:
         raise CuratorCoherenceError(
             "curator-coherence-predecessor-stale",
             "the live canonical predecessor changed after prepare",
             expected={"predecessorAuthorityDigest": request.expected_predecessor_digest or ""},
-            observed={"predecessorAuthorityDigest": predecessor},
+            observed={"predecessorAuthorityDigest": pred},
             next_action="prepare",
         )
-    judgments = retain_judgment_evidence(contract, judgments)
-    record, report = build_curator_coherence_record(
-        contract,
-        request,
-        observation,
-        RecordPublication(
-            judgments=judgments,
-            assessments=assessments,
-            fingerprint=publication_fingerprint,
-            predecessor=predecessor,
-            attestation_copy_path=_task_relative(
-                contract, _publish_attestation_copy(contract, observation)
-            ),
-        ),
-        caller=caller,
-    )
-    record_bytes = _json_bytes(record.model_dump(mode="json", by_alias=True))
-    report_bytes = report.encode("utf-8")
-    record_digest = _digest(record_bytes)
+    judgments = retain_judgment_evidence(contract, judgments, written=ext)
     paths = curator_coherence_paths(contract)
-    record_path = paths.generation_record(record_digest)
-    report_path = paths.generation_report(record_digest)
-    snapshot_path: Path | None = None
-    current_contract = load_contract(contract.contract_path)
-    if current_contract != contract:
+    att_existed = paths.attestation_copy(obs.attestation_sha256).exists()
+    att_copy = _publish_attestation_copy(contract, obs)
+    if not att_existed:
+        ext.append(att_copy.as_posix())
+    pub = RecordPublication(judgments, assessments, fp, pred, _task_relative(contract, att_copy))
+    record, report = build_curator_coherence_record(contract, request, obs, pub, caller=caller)
+    rec_bytes = _json_bytes(record.model_dump(mode="json", by_alias=True))
+    rec_dig = _digest(rec_bytes)
+    rec_path, rep_path = paths.generation_record(rec_dig), paths.generation_report(rec_dig)
+    cur = load_contract(contract.contract_path)
+    if cur != contract:
         raise CuratorCoherenceError(
             "curator-coherence-contract-stale",
             "the leaf contract changed during coherence publication",
             next_action="prepare",
         )
-    replay = _idempotent_replay(current_contract, publication_fingerprint)
-    if replay is not None:
-        return _validated_payload(
-            request,
-            current_contract,
-            replay,
-            state="already-current",
-            judgments_file_sha256=judgments_file_sha256,
-        )
-    _require_predecessor(current_contract, request)
-    _require_observation_unchanged(observation, observe_curator_coherence_source(current_contract))
-    require_recorded_judgments_current(current_contract, judgments)
-    _publish_generation(record_path, report_path, record_bytes, report_bytes)
-    if request.freeze_snapshot:
-        snapshot_path = _publish_snapshot(
-            current_contract,
-            record,
-            record_digest,
-            record_path,
-            report_path,
-        )
-    _require_observation_unchanged(observation, observe_curator_coherence_source(current_contract))
-    require_recorded_judgments_current(current_contract, judgments)
-    load_curator_coherence_generation(current_contract, record_digest)
+    if (replay := _idempotent_replay(cur, fp)) is not None:
+        return _replay_result(request, cur, replay, file_sha, ext)
+    _require_predecessor(cur, request)
+    _require_observation_unchanged(obs, observe_curator_coherence_source(cur))
+    require_recorded_judgments_current(cur, judgments)
+    if _publish_generation(rec_path, rep_path, rec_bytes, report.encode("utf-8")):
+        ext.extend([rec_path.as_posix(), rep_path.as_posix()])
     authority = CuratorCoherenceAuthority(
-        leafId=current_contract.leaf_id,
-        contractPath=current_contract.contract_path.as_posix(),
-        currentRecordDigest=record_digest,
-        recordPath=_task_relative(current_contract, record_path),
-        reportPath=_task_relative(current_contract, report_path),
+        leafId=cur.leaf_id,
+        contractPath=cur.contract_path.as_posix(),
+        currentRecordDigest=rec_dig,
+        recordPath=_task_relative(cur, rec_path),
+        reportPath=_task_relative(cur, rep_path),
         reportSha256=record.reportSha256,
     )
+    fresh = observe_curator_coherence_source(cur)
+    _require_observation_unchanged(obs, fresh)
+    validated_gen = validate_candidate_curator_coherence(cur, authority, observation=fresh)
+    _require_predecessor(cur, request)
+    snap, snap_new = (
+        _publish_snapshot(cur, record, rec_dig, rec_path, rep_path)
+        if request.freeze_snapshot
+        else (None, False)
+    )
+    if snap and snap_new:
+        ext.append(snap.as_posix())
     atomic_write_text(
-        paths.canonical,
-        _json_bytes(authority.model_dump(mode="json")).decode("utf-8"),
+        paths.canonical, _json_bytes(authority.model_dump(mode="json")).decode("utf-8")
     )
-    validated = require_current_curator_coherence(contract)
+    ext.append(paths.canonical.as_posix())
     payload = _validated_payload(
-        request,
-        contract,
-        validated,
-        state="published",
-        judgments_file_sha256=judgments_file_sha256,
+        request, cur, validated_gen, state="published", judgments_file_sha256=file_sha
     )
-    if snapshot_path is not None:
-        payload["snapshotPath"] = snapshot_path.as_posix()
-    return payload
+    if snap is not None:
+        payload["snapshotPath"] = snap.as_posix()
+    return CoherencePublicationResult(
+        CoherencePublicationOutcome.PUBLISHED, _ext_manifest(ext), payload
+    )
 
 
 def _read_judgments_file(
@@ -509,6 +569,7 @@ def _exact_review_assessments(
     observation: CuratorCoherenceObservation,
     *,
     caller: DeclaredCaller,
+    written: list[str] | None = None,
 ) -> list[ReviewAssessment]:
     """Bind each submitted assessment to the authenticated caller and the exact examined inputs.
 
@@ -540,7 +601,10 @@ def _exact_review_assessments(
     for authorized in assessments:
         inputs = _assessment_inputs(contract, observation)
         if authorized.evidenceRefs:
-            inputs = replace(inputs, evidenceBytes=_published_evidence_bytes(contract, authorized))
+            inputs = replace(
+                inputs,
+                evidenceBytes=_published_evidence_bytes(contract, authorized, written=written),
+            )
         try:
             bound.append(
                 bind_assessment(
@@ -563,6 +627,8 @@ def _exact_review_assessments(
 def _published_evidence_bytes(
     contract: WorktreeContract,
     authorized: ReviewAssessmentRevision,
+    *,
+    written: list[str] | None = None,
 ) -> tuple[AssessmentEvidenceByte, ...]:
     """Publish one assessment's cited bytes to the 6.6 destination and return their recorded facts.
 
@@ -575,7 +641,7 @@ def _published_evidence_bytes(
 
     try:
         publication = publish_assessment_evidence_bytes(
-            contract, authorized.assessmentId, authorized.evidenceRefs
+            contract, authorized.assessmentId, authorized.evidenceRefs, written_sink=written
         )
     except AssessmentEvidenceBlockedError as error:
         raise CuratorCoherenceError(
@@ -887,7 +953,7 @@ def _publish_generation(
     report_path: Path,
     record_bytes: bytes,
     report_bytes: bytes,
-) -> None:
+) -> bool:
     destination = record_path.parent
     if destination.exists():
         try:
@@ -907,7 +973,7 @@ def _publish_generation(
                 "an immutable coherence generation path contains different bytes",
                 next_action="developer-decision",
             )
-        return
+        return False
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.parent / f".{destination.name}.{os.getpid()}.{uuid4().hex}.tmp"
     try:
@@ -918,6 +984,7 @@ def _publish_generation(
     except BaseException:
         shutil.rmtree(temporary, ignore_errors=True)
         raise
+    return True
 
 
 def _publish_snapshot(
@@ -926,7 +993,7 @@ def _publish_snapshot(
     record_digest: str,
     record_path: Path,
     report_path: Path,
-) -> Path:
+) -> tuple[Path, bool]:
     paths = curator_coherence_paths(contract)
     attempt = re.sub(r"[^A-Za-z0-9._-]+", "-", record.deliveryAttempt).strip("-")
     if not attempt:
@@ -951,9 +1018,9 @@ def _publish_snapshot(
                 "an immutable attempt snapshot path contains different bytes",
                 next_action="developer-decision",
             )
-        return path
+        return path, False
     atomic_write_text(path, content)
-    return path
+    return path, True
 
 
 def _observation_payload(
@@ -1065,4 +1132,9 @@ def _digest(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-__all__ = ["curator_coherence_action"]
+__all__ = [
+    "CoherencePublicationOutcome",
+    "CoherencePublicationResult",
+    "curator_coherence_action",
+    "publish_curator_coherence",
+]

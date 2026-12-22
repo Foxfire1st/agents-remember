@@ -13,6 +13,11 @@ from typing import Any, Literal
 
 from agents_remember.application.knowledge_writer.handoff import Problem
 from agents_remember.memory_quality.knowledge_validator.report import Violation
+from agents_remember.models.curation_pipeline.contracts import (
+    ValidationProblem,
+    ValidationSection,
+    WriteManifest,
+)
 
 Action = Literal["created", "updated", "unchanged", "removed"]
 WriteState = Literal["written", "planned", "refused"]
@@ -103,13 +108,18 @@ class WriteReport:
     violations: tuple[Violation, ...] = ()
     written: tuple[str, ...] = ()
     removed: tuple[str, ...] = ()
+    briefs_written: tuple[str, ...] = ()
+    briefs_removed: tuple[str, ...] = ()
+    external_written: tuple[str, ...] = ()
     notes: tuple[str, ...] = field(default=())
     authorization: str = ""
     carried: tuple[str, ...] = ()
+    carried_history_subjects: tuple[str, ...] = ()
     requirements: tuple[EndpointOutcome, ...] = ()
 
     planned_count: int = 0
     questions_published: tuple[str, ...] = ()
+    questions_staged: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.state == "refused":
@@ -117,7 +127,16 @@ class WriteReport:
                 len(items) for items in (self.records, self.entries, self.rows, self.carried)
             )
             object.__setattr__(self, "planned_count", self.planned_count or count)
-            for name in ("records", "entries", "rows", "carried", "evidence", "rulings"):
+            for name in (
+                "records",
+                "entries",
+                "rows",
+                "carried",
+                "carried_history_subjects",
+                "evidence",
+                "rulings",
+                "questions_staged",
+            ):
                 object.__setattr__(self, name, ())
 
     @property
@@ -137,6 +156,21 @@ class WriteReport:
             or bool(self.rows)
         )
 
+    @property
+    def write_manifest(self) -> WriteManifest:
+        if self.state != "written":
+            return WriteManifest(external_written=self.external_written)
+        w = tuple(dict.fromkeys((*self.written, *self.briefs_written)))
+        r = tuple(dict.fromkeys((*self.removed, *self.briefs_removed)))
+        return WriteManifest(written=w, removed=r, external_written=self.external_written)
+
+    @property
+    def validation_problems(self) -> tuple[ValidationProblem, ...]:
+        return (
+            *(one.to_validation_problem() for one in self.problems),
+            *(_violation_problem(v) for v in self.violations),
+        )
+
     def to_document(self) -> dict[str, Any]:
         return {
             "operation": "knowledge-write",
@@ -150,16 +184,22 @@ class WriteReport:
             "evidence": [_evidence(one) for one in self.evidence],
             "rulings": list(self.rulings),
             "problems": [{"where": one.where, "message": one.message} for one in self.problems],
+            "validationProblems": [
+                one.model_dump(mode="json", exclude_none=True) for one in self.validation_problems
+            ],
             "violations": [one.to_document() for one in self.violations],
             "written": list(self.written),
             "removed": list(self.removed),
+            "writeManifest": self.write_manifest.to_dict(),
             "notes": list(self.notes),
             "authorization": self.authorization,
             "carried": list(self.carried),
+            "carriedHistorySubjects": list(self.carried_history_subjects),
             "requirementEndpoints": [_endpoint(one) for one in self.requirements],
             "provisionalIds": self.provisional_ids,
             "plannedBeforeRefusal": self.planned_count,
             "questionsPublished": list(self.questions_published),
+            "questionsStaged": list(self.questions_staged),
         }
 
     def render(self) -> str:
@@ -258,6 +298,21 @@ def _endpoint(one: EndpointOutcome) -> dict[str, Any]:
         "changed": one.changed,
         "archived": one.archived,
     }
+
+
+def _violation_problem(v: Violation) -> ValidationProblem:
+    p = v.path
+    sec: ValidationSection = (
+        "card"
+        if p.startswith("onboarding/")
+        else "history"
+        if p.startswith("knowledge/history/")
+        else "records"
+        if p.startswith("knowledge/")
+        else "other"
+    )
+    row = {"code": v.rule, "where_section": sec, "where_field": v.field or None}
+    return ValidationProblem.model_validate({**row, "target_id": p or None, "message": v.message})
 
 
 def _endpoint_line(one: EndpointOutcome) -> str:

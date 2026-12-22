@@ -123,21 +123,25 @@ def worklist_problems(
 def _subject_problems(
     operation: Authoring, document: HandoffDocument, subjects: set[str]
 ) -> list[Problem]:
+    # Hoisted ahead of both checks so repair passes re-emitting a subject this leaf already wrote
+    # (for instance a superseded reconsideration row) remain admitted when recomputation drops it.
+    prior_subjects = _prior_own_subjects(operation)
     problems: list[Problem] = []
     for request in document.rows:
         subject = operation.handles.get(request.subject.removeprefix("handoff:"), request.subject)
         if request.disposition == "raise":
             continue
         if (
-            request.disposition == "still_rejected" or subject.startswith(("planned:", "hunk:"))
-        ) and subject not in subjects:
+            (request.disposition == "still_rejected" or subject.startswith(("planned:", "hunk:")))
+            and subject not in subjects
+            and subject not in prior_subjects
+        ):
             problems.append(
                 Problem(
                     f"history[{request.position}]",
                     f"{subject}: it answers no item of the leaf's worklist; {RECOMPUTE}",
                 )
             )
-    prior_subjects = _prior_own_subjects(operation)
     for row in operation.rows:
         subject = row.subject
         if row.disposition == "raise":

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from agents_remember.cli import role_receipt_files
 from agents_remember.cli.role_held_store import HostClosure, held_seat_ref, settle_held_store
@@ -17,6 +20,9 @@ from agents_remember.worktrees.role_reports import (
     RoleReportCollectionError,
     close_execution_role_folders,
 )
+
+if TYPE_CHECKING:
+    from agents_remember.cli.pipeline.seat_store import SeatIdentityGuard
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,17 +48,127 @@ class Retirement:
 @dataclass(frozen=True, slots=True)
 class RetirementUpdate:
     state: Literal[
-        "held", "recorded", "cleared", "already-retired", "pending-conflict", "receipt-changed"
+        "held",
+        "recorded",
+        "cleared",
+        "already-retired",
+        "pending-conflict",
+        "receipt-changed",
+        "refused",
     ]
     receipt: dict[str, Any]
+    refusal_status: str = ""
+    refusal_detail: str = ""
 
 
-def hold_retirement(path: Path, receipt: dict[str, Any], intent: Retirement) -> RetirementUpdate:
+_RETIRE_INTENT_WRITE_OWNER: ContextVar[bool] = ContextVar(
+    "_RETIRE_INTENT_WRITE_OWNER", default=False
+)
+
+
+@contextmanager
+def _authorizing_retire_intent_write() -> Generator[None]:
+    token = _RETIRE_INTENT_WRITE_OWNER.set(True)
+    try:
+        yield
+    finally:
+        _RETIRE_INTENT_WRITE_OWNER.reset(token)
+
+
+def _guided_hold_guard(
+    receipt: dict[str, Any], guided_guard: SeatIdentityGuard | None
+) -> SeatIdentityGuard:
+    from agents_remember.cli.pipeline.seat_store import SeatIdentityGuard  # noqa: PLC0415
+
+    return guided_guard or SeatIdentityGuard.from_receipt(
+        receipt,
+        allow_closing=True,
+        allow_retired=False,
+        allow_retire_intent=False,
+        check_repair_round=True,
+        require_guided_pipeline=True,
+    )
+
+
+def _guided_hold_outcome(
+    receipt: dict[str, Any],
+    current: dict[str, Any],
+    outcome: RetirementUpdate | None,
+    guard: SeatIdentityGuard,
+) -> RetirementUpdate | None:
+    identity = replace(guard, allow_retired=True, allow_retire_intent=True)
+    if not identity.matches(current)[0]:
+        return RetirementUpdate("receipt-changed", receipt)
+    if outcome is not None:
+        return outcome
+    return RetirementUpdate("held", current) if "retireIntent" in current else None
+
+
+def _check_hold_refusal(
+    path: Path,
+    current: dict[str, Any],
+    before_hold: Callable[[dict[str, Any]], tuple[str, str] | None] | None,
+    *,
+    refresh: bool = False,
+) -> RetirementUpdate | None:
+    if before_hold is None:
+        return None
+    refusal = before_hold(current)
+    if refusal is None:
+        return None
+    latest = _read_receipt(path) if refresh else None
+    return RetirementUpdate(
+        "refused",
+        latest if latest is not None else current,
+        refusal_status=refusal[0],
+        refusal_detail=refusal[1],
+    )
+
+
+def hold_retirement(
+    path: Path,
+    receipt: dict[str, Any],
+    intent: Retirement,
+    *,
+    guided_guard: SeatIdentityGuard | None = None,
+    before_hold: Callable[[dict[str, Any]], tuple[str, str] | None] | None = None,
+) -> RetirementUpdate:
     """Record the archive's owner before asking the host to change the agent."""
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
+        PipelineSeatStore,
+        is_guided_pipeline_receipt,
+    )
+
     with exclusive_file_lock(path, "role execution receipt"):
         current, outcome = _retirement_state(path, receipt, intent)
-        if outcome is not None:
+        if outcome is not None and outcome.state == "receipt-changed":
             return outcome
+        if is_guided_pipeline_receipt(current):
+            guard = _guided_hold_guard(receipt, guided_guard)
+            early = _guided_hold_outcome(receipt, current, outcome, guard) or _check_hold_refusal(
+                path, current, before_hold, refresh=True
+            )
+            if early is not None:
+                return early
+            with _authorizing_retire_intent_write():
+                tx = PipelineSeatStore.transition(
+                    path,
+                    guard,
+                    lambda live: {**live, "retireIntent": {**intent.fields(), "at": _now_iso()}},
+                    touch_updated_at=False,
+                )
+            return (
+                RetirementUpdate("held", tx.receipt)
+                if tx.committed and tx.receipt is not None
+                else RetirementUpdate("receipt-changed", receipt)
+            )
+        early = outcome or (
+            _check_hold_refusal(path, current, before_hold)
+            if "retireIntent" not in current
+            else None
+        )
+        if early is not None:
+            return early
         if "retireIntent" not in current:
             current["retireIntent"] = {**intent.fields(), "at": _now_iso()}
             role_receipt_files._replace_receipt_bytes(path, current)
@@ -61,11 +177,37 @@ def hold_retirement(path: Path, receipt: dict[str, Any], intent: Retirement) -> 
 
 def clear_retirement(path: Path, receipt: dict[str, Any], intent: Retirement) -> RetirementUpdate:
     """Withdraw a matching intent after the host definitively refused the archive."""
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
+        PipelineSeatStore,
+        SeatIdentityGuard,
+        is_guided_pipeline_receipt,
+    )
+
     with exclusive_file_lock(path, "role execution receipt"):
         current, outcome = _retirement_state(path, receipt, intent)
         if outcome is not None:
             return outcome
         if "retireIntent" in current:
+            if is_guided_pipeline_receipt(current):
+                guard = SeatIdentityGuard.from_receipt(
+                    current,
+                    allow_closing=True,
+                    allow_retired=False,
+                    allow_retire_intent=True,
+                    require_guided_pipeline=True,
+                )
+
+                def _clear_hold(live: dict[str, Any]) -> dict[str, Any]:
+                    live.pop("retireIntent", None)
+                    return live
+
+                with _authorizing_retire_intent_write():
+                    tx = PipelineSeatStore.transition(
+                        path, guard, _clear_hold, touch_updated_at=False
+                    )
+                if not tx.committed or tx.receipt is None:
+                    return RetirementUpdate("receipt-changed", receipt)
+                return RetirementUpdate("cleared", tx.receipt)
             del current["retireIntent"]
             role_receipt_files._replace_receipt_bytes(path, current)
         return RetirementUpdate("cleared", current)
@@ -200,7 +342,7 @@ def preserve_retirement(current: dict[str, Any], receipt: dict[str, Any]) -> Non
                 _copy_field(current, receipt, key)
         _merge_held_lines(current, receipt)
         return
-    if not isinstance(receipt.get("retiredBy"), dict):
+    if not isinstance(receipt.get("retiredBy"), dict) and not _RETIRE_INTENT_WRITE_OWNER.get():
         _copy_field(current, receipt, "retireIntent")
 
 

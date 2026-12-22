@@ -213,6 +213,11 @@ def open_held_store(ref: HeldSeatRef) -> Iterator[HeldStoreTransaction]:
 
 def refresh_waiting_count(ref: HeldSeatRef) -> None:
     """Record the current count, including zero when the workspace is already absent."""
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
+        PipelineSeatStore,
+        SeatIdentityGuard,
+        is_guided_pipeline_receipt,
+    )
     from agents_remember.cli.role_launch_receipts import _write_receipt  # noqa: PLC0415
 
     with (
@@ -221,6 +226,24 @@ def refresh_waiting_count(ref: HeldSeatRef) -> None:
     ):
         receipt = _current(ref)
         if not receipt_is_closed(receipt):
+            if is_guided_pipeline_receipt(receipt):
+                guard = SeatIdentityGuard.from_receipt(
+                    receipt,
+                    allow_closing=False,
+                    allow_retired=False,
+                    allow_retire_intent=True,
+                    require_guided_pipeline=True,
+                )
+
+                def _recount(live: dict[str, Any]) -> dict[str, Any]:
+                    recount_waiting_for(live)
+                    return live
+
+                with suppress(ValueError):
+                    PipelineSeatStore.transition(
+                        ref.receipt_path, guard, _recount, touch_updated_at=False
+                    )
+                return
             recount_waiting_for(receipt)
             _write_receipt(ref.receipt_path, receipt)
 
@@ -402,12 +425,50 @@ def _validate_store_parent(ref: HeldSeatRef) -> None:
             raise AuthorityError(f"The held-message directory {directory} is a symbolic link.")
 
 
+@dataclass(frozen=True, slots=True)
+class _SettlementPayload:
+    generation: str
+    store: Mapping[str, Any] | None
+    waiting: list[Any]
+    pending: list[Any]
+    updates: Mapping[str, Any]
+    remove_fields: tuple[str, ...]
+
+
+def _apply_settlement_fields(receipt: dict[str, Any], payload: _SettlementPayload) -> int:
+    closures = dict(receipt.get(CLOSURES, {}))
+    before = closures.get(payload.generation, {})
+    _merge_pending_lines(receipt, payload.pending)
+    closed_rows = _closed_messages(receipt, payload.store, payload.waiting, before)
+    closures[payload.generation] = {
+        "closedAt": before.get("closedAt") or _now_iso(),
+        "waitingMessages": closed_rows,
+    }
+    receipt.update(
+        {
+            key: value
+            for key, value in payload.updates.items()
+            if key not in (CLOSURES, GENERATION, "heldWaiting", "heldMessageLines")
+        }
+    )
+    for field in payload.remove_fields:
+        receipt.pop(field, None)
+    receipt.pop(MIGRATION, None)
+    receipt.update({CLOSURES: closures, "heldWaiting": 0})
+    return len(closed_rows)
+
+
 def _settle(
     ref: HeldSeatRef,
     receipt: dict[str, Any],
     updates: Mapping[str, Any],
     remove_fields: tuple[str, ...] = (),
 ) -> HeldStoreSettlement:
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
+        PipelineSeatStore,
+        SeatIdentityGuard,
+        is_guided_pipeline_receipt,
+    )
     from agents_remember.cli.role_held_migration import (  # noqa: PLC0415
         has_pending_migration,
         settle_pending_migration_locked,
@@ -429,30 +490,48 @@ def _settle(
     ):
         return HeldStoreSettlement(ref.agent_id, 0, False, False)
 
-    before = closures.get(generation, {})
-    waiting = list(store.get("messages", ())) if store is not None else []
-    pending = list(store.get("pendingLines", ())) if store is not None else []
-    _merge_pending_lines(receipt, pending)
-    waiting = _closed_messages(receipt, store, waiting, before)
-    closures[generation] = {
-        "closedAt": before.get("closedAt") or _now_iso(),
-        "waitingMessages": waiting,
-    }
-    receipt.update(
-        {
-            key: value
-            for key, value in updates.items()
-            if key not in (CLOSURES, GENERATION, "heldWaiting", "heldMessageLines")
-        }
+    payload = _SettlementPayload(
+        generation=generation,
+        store=store,
+        waiting=list(store.get("messages", ())) if store is not None else [],
+        pending=list(store.get("pendingLines", ())) if store is not None else [],
+        updates=updates,
+        remove_fields=remove_fields,
     )
-    for field in remove_fields:
-        receipt.pop(field, None)
-    receipt.pop(MIGRATION, None)
-    receipt.update({CLOSURES: closures, "heldWaiting": 0})
+    if is_guided_pipeline_receipt(receipt):
+        guard = SeatIdentityGuard.from_receipt(
+            receipt,
+            allow_closing=True,
+            allow_retired=True,
+            allow_retire_intent=True,
+            require_guided_pipeline=True,
+        )
+        count_box = [0]
+
+        def _reduce(live: dict[str, Any]) -> dict[str, Any]:
+            count_box[0] = _apply_settlement_fields(live, payload)
+            return live
+
+        tx = PipelineSeatStore.transition(
+            ref.receipt_path,
+            guard,
+            _reduce,
+            archive_update="leafArchive" in updates,
+            touch_updated_at=False,
+        )
+        if not tx.committed or tx.receipt is None:
+            raise HeldSeatClosed(ref.agent_id, "receipt-moved")
+        receipt.clear()
+        receipt.update(tx.receipt)
+        if store is not None and path is not None:
+            path.unlink()
+        return HeldStoreSettlement(ref.agent_id, count_box[0], store is not None, False)
+
+    count = _apply_settlement_fields(receipt, payload)
     _write_receipt(ref.receipt_path, receipt, archive_update="leafArchive" in updates)
     if store is not None and path is not None:
         path.unlink()
-    return HeldStoreSettlement(ref.agent_id, len(waiting), store is not None, False)
+    return HeldStoreSettlement(ref.agent_id, count, store is not None, False)
 
 
 def _merge_pending_lines(receipt: dict[str, Any], pending: list[Any]) -> None:
@@ -574,6 +653,11 @@ def begin_held_generation(
     host_state: HostClosure | None = None,
 ) -> HeldSeatRef:
     """Settle the prior generation and reserve the next generation for an admitted restart."""
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
+        PipelineSeatStore,
+        SeatIdentityGuard,
+        is_guided_pipeline_receipt,
+    )
     from agents_remember.cli.role_launch_receipts import (  # noqa: PLC0415
         _leaf_is_closing,
         _write_receipt,
@@ -589,6 +673,34 @@ def begin_held_generation(
             raise HeldSeatClosed(ref.agent_id, "closed")
         updates = _reconciliation_updates(ref, receipt, host_state)
         _settle(ref, receipt, updates)
+        if is_guided_pipeline_receipt(receipt):
+            guard = SeatIdentityGuard.from_receipt(
+                receipt,
+                allow_closing=False,
+                allow_retired=True,
+                allow_retire_intent=True,
+                require_guided_pipeline=True,
+            )
+
+            def _advance(live: dict[str, Any]) -> dict[str, Any]:
+                live.update(receipt_updates)
+                live[GENERATION] = ref.generation + 1
+                for field in (
+                    "leafCreateEntered",
+                    "retiredBy",
+                    "retireReason",
+                    PENDING_RETRY_AGENT_ID,
+                    PENDING_RETRY,
+                ):
+                    live.pop(field, None)
+                return live
+
+            tx = PipelineSeatStore.advance_generation(
+                ref.receipt_path, guard, _advance, prior_generation=ref.generation
+            )
+            if not tx.committed or tx.receipt is None:
+                raise HeldSeatClosed(ref.agent_id, "receipt-moved")
+            return held_seat_ref(ref.receipt_path, tx.receipt)
         receipt.update(receipt_updates)
         receipt[GENERATION] = ref.generation + 1
         receipt.pop("leafCreateEntered", None)

@@ -38,7 +38,7 @@ the document's own shape and collects every problem, so one refusal names them a
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Final
 
 from agents_remember.application.curator_realization_authoring import (
@@ -62,6 +62,10 @@ from agents_remember.application.knowledge_writer.rule_titles import (
     record_title_problems,
 )
 from agents_remember.application.knowledge_writer.typed_state import typed_state_refusal
+from agents_remember.models.curation_pipeline.contracts import (
+    ValidationProblem,
+    ValidationSection,
+)
 from agents_remember.models.knowledge_files.ids import RECORD_PREFIXES, RecordKind
 from agents_remember.models.knowledge_files.shapes import require_repository_path
 
@@ -100,9 +104,72 @@ class Problem:
 
     where: str
     message: str
+    code: str = "handoff-validation-problem"
+    where_section: ValidationSection | None = None
+    where_index: int | None = None
+    where_field: str | None = None
+    target_id: str | None = None
+    expected_kind: str | None = None
+    observed_kind: str | None = None
 
     def render(self) -> str:
         return f"{self.where}: {self.message}"
+
+    def to_validation_problem(self) -> ValidationProblem:
+        d = {k: v for k, v in asdict(self).items() if k != "where"}
+        d["where_section"] = d["where_section"] or "other"
+        return ValidationProblem.model_validate(d)
+
+
+_UNSET: Final = object()
+
+
+@dataclass(frozen=True, slots=True)
+class _Site:
+    where: str
+    section: ValidationSection
+    problems: list[Problem]
+    index: int | None = None
+    target: str | None = None
+    field: str | None = None
+
+    def sub(self, suffix: str, f: str | None = None) -> _Site:
+        fld = f"{self.field}.{f}" if self.field and f else (f or self.field)
+        return _Site(
+            f"{self.where}{suffix}", self.section, self.problems, self.index, self.target, fld
+        )
+
+    def err(
+        self,
+        msg: str,
+        f: str | None = None,
+        exp: str | None = None,
+        obs: Any = _UNSET,
+        code: str = "handoff-validation-problem",
+    ) -> None:
+        fld = f"{self.field}.{f}" if self.field and f else (f or self.field)
+        obs_k = None if obs is _UNSET else type(obs).__name__
+        self.problems.append(
+            Problem(self.where, msg, code, self.section, self.index, fld, self.target, exp, obs_k)
+        )
+
+    def add_detailed(
+        self, issues: Sequence[tuple[str, str, str | None, str | None, str | None]]
+    ) -> None:
+        self.problems.extend(
+            Problem(
+                w,
+                msg,
+                "handoff-validation-problem",
+                self.section,
+                self.index,
+                fld or self.field,
+                self.target,
+                exp,
+                obs_k,
+            )
+            for w, msg, fld, exp, obs_k in issues
+        )
 
 
 @dataclass(frozen=True)
@@ -291,36 +358,32 @@ def _read_document(raw: Any, *, producer_shapes: bool) -> tuple[HandoffDocument,
     if isinstance(raw, list):
         raw = {"entries": raw}
     if not isinstance(raw, Mapping):
-        return HandoffDocument(), [Problem("document", "the hand-off is a JSON list or object")]
-    unknown = sorted(set(raw) - set(SECTIONS))
-    if unknown:
-        problems.append(Problem("document", f"unknown section(s) {unknown}; known: {SECTIONS}"))
+        _Site("document", "other", problems).err(
+            "the hand-off is a JSON list or object",
+            None,
+            "list|object",
+            raw,
+            "invalid-document-type",
+        )
+        return HandoffDocument(), problems
+    if unknown := sorted(set(raw) - set(SECTIONS)):
+        _Site("document", "other", problems).err(
+            f"unknown section(s) {unknown}; known: {SECTIONS}", code="unknown-section"
+        )
     sections = {name: _section(raw, name, problems) for name in SECTIONS}
-    entry_reader = read_producer_entry if producer_shapes else _entry
-    entries = [
-        entry
-        for position, one in enumerate(sections["entries"], start=1)
-        if (entry := entry_reader(position, one, problems)) is not None
-    ]
-    records = [
-        record
-        for position, one in enumerate(sections["records"], start=1)
-        if (record := _record(position, one, problems)) is not None
-    ]
-    rows = [
-        row
-        for position, one in enumerate(sections["history"], start=1)
-        if (row := _row(position, one, problems)) is not None
-    ]
+    e_read = read_producer_entry if producer_shapes else _entry
+    entries = [e for i, o in enumerate(sections["entries"], 1) if (e := e_read(i, o, problems))]
+    records = [r for i, o in enumerate(sections["records"], 1) if (r := _record(i, o, problems))]
+    rows = [r for i, o in enumerate(sections["history"], 1) if (r := _row(i, o, problems))]
     _require_distinct_handles(entries, records, problems)
     if not producer_shapes:
         _require_attached_rulings(entries, records, problems)
     return (
         HandoffDocument(
-            entries=tuple(entry for entry in entries if not entry.ruling),
+            entries=tuple(e for e in entries if not e.ruling),
             records=tuple(records),
             rows=tuple(rows),
-            rulings=tuple(entry for entry in entries if entry.ruling),
+            rulings=tuple(e for e in entries if e.ruling),
         ),
         problems,
     )
@@ -339,31 +402,30 @@ def _require_attached_rulings(
     for entry in entries:
         if not entry.ruling:
             continue
-        where = f"entry {entry.entry_id}"
+        site = _Site(f"entry {entry.entry_id}", "entries", problems, target=entry.entry_id)
         if entry.entry_id not in attached:
-            problems.append(
-                Problem(
-                    where,
-                    "the entry names no record (no target, admission or invariant_id, and no "
-                    "records[] item names it in 'entry'), so it cannot be written to the "
-                    "knowledge files: attach it to a record, or keep it task-local and leave it "
-                    "out of this list",
-                )
+            site.err(
+                "the entry names no record (no target, admission or invariant_id, and no "
+                "records[] item names it in 'entry'), so it cannot be written to the "
+                "knowledge files: attach it to a record, or keep it task-local and leave it "
+                "out of this list"
             )
         if entry.proofs:
-            problems.append(
-                Problem(
-                    where,
-                    "'proofs' prove an invariant, and this entry authors none: add 'scope' and "
-                    "'admission', or name the stored invariant in 'invariant_id'",
-                )
+            site.err(
+                "'proofs' prove an invariant, and this entry authors none: add 'scope' and "
+                "'admission', or name the stored invariant in 'invariant_id'",
+                "proofs",
             )
 
 
-def _section(raw: Mapping[str, Any], name: str, problems: list[Problem]) -> Sequence[Any]:
+def _section(
+    raw: Mapping[str, Any], name: ValidationSection, problems: list[Problem]
+) -> Sequence[Any]:
     value = raw.get(name, [])
     if not isinstance(value, list):
-        problems.append(Problem(name, "a section is a JSON list"))
+        _Site(name, name, problems).err(
+            "a section is a JSON list", None, "list", value, "invalid-section-type"
+        )
         return []
     return value
 
@@ -372,9 +434,15 @@ def _require_distinct_handles(
     entries: Sequence[EntryRequest], records: Sequence[RecordRequest], problems: list[Problem]
 ) -> None:
     seen: set[str] = set()
-    for handle in [entry.entry_id for entry in entries] + [record.key for record in records]:
+    tagged: list[tuple[ValidationSection, str]] = [
+        *[("entries", e.entry_id) for e in entries],
+        *[("records", r.key) for r in records],
+    ]
+    for section, handle in tagged:
         if handle in seen:
-            problems.append(Problem(f"{HANDLE_PREFIX}{handle}", "two items share this handle"))
+            _Site(f"{HANDLE_PREFIX}{handle}", section, problems, target=handle).err(
+                "two items share this handle"
+            )
         seen.add(handle)
 
 
@@ -382,20 +450,19 @@ def _text(value: Any) -> str | None:
     return value if isinstance(value, str) and value.strip() else None
 
 
-def _evidence(value: Any, where: str, problems: list[Problem]) -> tuple[str, ...]:
+def _evidence(value: Any, site: _Site) -> tuple[str, ...]:
     if value is None:
         return ()
     if isinstance(value, str):
         return (value,) if value.strip() else ()
     if isinstance(value, list) and all(isinstance(one, str) for one in value):
         return tuple(one for one in value if one.strip())
-    problems.append(Problem(where, "'evidence' is text or a list of text"))
+    site.err("'evidence' is text or a list of text", "evidence", "str|list[str]", value)
     return ()
 
 
 def read_locator(value: Any) -> LocatorRequest | str:
     """Read a hand-off locator into the file form, or say why it is not one."""
-
     if not isinstance(value, Mapping):
         return "a locator is required: {kind: symbol, value} | {kind: line_range, start, end} | {kind: file}"
     kind = value.get("kind")
@@ -407,443 +474,343 @@ def read_locator(value: Any) -> LocatorRequest | str:
             else "a symbol locator names its symbol in 'value'"
         )
     if kind == "line_range":
-        start, end = value.get("start"), value.get("end")
-        if (
-            isinstance(start, int)
-            and isinstance(end, int)
-            and not isinstance(start, bool)
-            and 1 <= start <= end
-        ):
-            return LocatorRequest({"kind": "line_range", "start": start, "end": end})
-        return "a line range is one-based and inclusive: 1 <= start <= end"
-    if kind == "file":
-        return LocatorRequest({"kind": "file"})
-    return f"unknown locator kind {kind!r}"
+        s, e = value.get("start"), value.get("end")
+        ok = isinstance(s, int) and isinstance(e, int) and not isinstance(s, bool) and 1 <= s <= e
+        return (
+            LocatorRequest({"kind": "line_range", "start": s, "end": e})
+            if ok
+            else "a line range is one-based and inclusive: 1 <= start <= end"
+        )
+    return LocatorRequest({"kind": "file"}) if kind == "file" else f"unknown locator kind {kind!r}"
 
 
-def _targets(
-    entry_id: str, raw: Mapping[str, Any], where: str, problems: list[Problem]
-) -> tuple[TargetRequest, ...]:
+def _targets(entry_id: str, raw: Mapping[str, Any], site: _Site) -> tuple[TargetRequest, ...]:
     targets = raw.get("target") or []
     if not isinstance(targets, list):
-        problems.append(Problem(where, "'target' is a list"))
+        site.err("'target' is a list", "target", "list", targets)
         return ()
     realization = EntryRealization.read(raw)
-    refused = realization_refusal(entry_id, realization, targets)
-    if refused is not None:
-        problems.append(Problem(where, f"[{refused[0]}] {refused[1]}"))
+    if (refused := realization_refusal(entry_id, realization, targets)) is not None:
+        site.err(f"[{refused[0]}] {refused[1]}", "target", code=refused[0])
         return ()
     planned: list[TargetRequest] = []
-    for position, target in enumerate(targets, start=1):
-        at = f"{where}.target[{position}]"
-        path = _text(target.get("path")) if isinstance(target, Mapping) else None
-        if path is None or not isinstance(target, Mapping):
-            problems.append(Problem(at, "a target names its repository-relative 'path'"))
-            continue
-        locator = read_locator(target.get("locator"))
-        if isinstance(locator, str):
-            problems.append(Problem(at, locator))
-            continue
-        authored = realization.for_target(target)
-        planned.append(
-            TargetRequest(
-                position=position,
-                path=path,
-                locator=locator,
-                role=ROLE_SPELLINGS.get(authored.role, authored.role),
-                rationale=authored.rationale,
+    for pos, tgt in enumerate(targets, 1):
+        at = site.sub(f".target[{pos}]", f"target[{pos}]")
+        if not isinstance(tgt, Mapping) or (path := _text(tgt.get("path"))) is None:
+            at.err("a target names its repository-relative 'path'", "path")
+        elif isinstance(loc := read_locator(tgt.get("locator")), str):
+            at.err(loc, "locator")
+        else:
+            auth = realization.for_target(tgt)
+            planned.append(
+                TargetRequest(
+                    pos, path, loc, ROLE_SPELLINGS.get(auth.role, auth.role), auth.rationale
+                )
             )
-        )
     return tuple(planned)
 
 
 def read_test_reference(value: Any) -> TestReference | TestRangeReference | str:
     """Read ``path::name``, ``{path, symbol}`` or ``{path, locator: {kind: line_range, …}}``."""
-
     if isinstance(value, Mapping):
-        return _mapping_test_reference(value)
-    if isinstance(value, str):
-        return _written_test_reference(value)
+        path, name = _text(value.get("path")), _text(value.get("symbol"))
+        if path and name:
+            return TestReference(path, name)
+        if path and "locator" in value:
+            if isinstance(read := read_locator(value.get("locator")), str):
+                return read
+            return (
+                TestRangeReference(path, read)
+                if read.kind == "line_range"
+                else "a test's 'locator' names the case's lines: {path, locator: {kind: line_range, start, end}}"
+            )
+    elif isinstance(value, str):
+        if case := CASE_PROOF.fullmatch(s := value.strip()):
+            return TestReference(case["path"], case["name"])
+        if match := TEST_ID.fullmatch(s):
+            return TestReference(match["path"], match["name"].replace("::", "."))
     return not_a_test_reference(value)
 
 
-def _mapping_test_reference(value: Mapping[str, Any]) -> TestReference | TestRangeReference | str:
-    """A test written as an object: by its symbol, or by the lines of a case no name reaches."""
-
-    path, name = _text(value.get("path")), _text(value.get("symbol"))
-    if path and name:
-        return TestReference(path, name)
-    if path and "locator" in value:
-        return _range_test_reference(path, value.get("locator"))
-    return not_a_test_reference(value)
-
-
-def _range_test_reference(path: str, locator: Any) -> TestRangeReference | str:
-    """A test named by its lines; only a line-range locator says where a case sits."""
-
-    read = read_locator(locator)
-    if isinstance(read, str):
-        return read
-    if read.kind != "line_range":
-        return (
-            "a test's 'locator' names the case's lines: {path, locator: "
-            "{kind: line_range, start, end}}"
-        )
-    return TestRangeReference(path, read)
-
-
-def _written_test_reference(value: str) -> TestReference | str:
-    """A test written as ``path::name`` or as a pytest test ID."""
-
-    case = CASE_PROOF.fullmatch(value.strip())
-    if case is not None:
-        return TestReference(case["path"], case["name"])
-    match = TEST_ID.fullmatch(value.strip())
-    if match is not None:
-        return TestReference(match["path"], match["name"].replace("::", "."))
-    return not_a_test_reference(value)
-
-
-def _proofs(
-    raw: Mapping[str, Any], where: str, problems: list[Problem]
-) -> tuple[ProofRequest, ...]:
+def _proofs(raw: Mapping[str, Any], site: _Site) -> tuple[ProofRequest, ...]:
     proofs = raw.get("proofs") or []
     if not isinstance(proofs, list):
-        problems.append(Problem(where, "'proofs' is a list of {test, facet}"))
+        site.err("'proofs' is a list of {test, facet}", "proofs", "list", proofs)
         return ()
     planned: list[ProofRequest] = []
-    for position, proof in enumerate(proofs, start=1):
-        at = f"{where}.proofs[{position}]"
+    for pos, proof in enumerate(proofs, 1):
+        at = site.sub(f".proofs[{pos}]", f"proofs[{pos}]")
         if not isinstance(proof, Mapping):
-            problems.append(Problem(at, "a proof is {test, facet}"))
-            continue
-        test = read_test_reference(proof.get("test"))
-        facet = _text(proof.get("facet"))
-        if isinstance(test, str):
-            problems.append(Problem(at, test))
-        elif facet is None:
-            problems.append(
-                Problem(at, "the curator authors the proof's 'facet': what this test demonstrates")
-            )
+            at.err("a proof is {test, facet}", None, "object", proof)
+        elif isinstance(test := read_test_reference(proof.get("test")), str):
+            at.err(test, "test")
+        elif (facet := _text(proof.get("facet"))) is None:
+            at.err("the curator authors the proof's 'facet': what this test demonstrates", "facet")
         else:
-            planned.append(ProofRequest(position=position, test=test, facet=facet))
+            planned.append(ProofRequest(pos, test, facet))
     return tuple(planned)
 
 
-def _repoints(value: Any, where: str, problems: list[Problem]) -> tuple[RepointRequest, ...]:
-    """Read a row's ``repoint`` items: the link each re-points, and where its code now lives.
-
-    A link is named at most once: a second item for the same link is a shape problem, not a
-    sequence of re-points, so nothing here depends on which one came first (MIK-R194 rule 4).
-    """
-
+def _repoints(value: Any, site: _Site) -> tuple[RepointRequest, ...]:
     if value is None:
         return ()
     if not isinstance(value, list):
-        problems.append(Problem(where, "'repoint' is a list of {link, path, locator}"))
+        site.err("'repoint' is a list of {link, path, locator}", "repoint", "list", value)
         return ()
     found: list[RepointRequest] = []
-    for position, item in enumerate(value, start=1):
-        at = f"{where}.repoint[{position}]"
+    for pos, item in enumerate(value, 1):
+        at = site.sub(f".repoint[{pos}]", f"repoint[{pos}]")
         if not isinstance(item, Mapping):
-            problems.append(Problem(at, "a repoint is {link, path, locator}"))
-            continue
-        unknown = sorted(set(item) - {"link", "path", "locator"})
-        if unknown:
-            problems.append(Problem(at, f"unknown repoint key(s) {unknown}"))
-            continue
-        link = item.get("link")
-        if not isinstance(link, int) or isinstance(link, bool) or link < 0:
-            problems.append(
-                Problem(
-                    at, "'link' is the 0-based position of the decision's fired reconsider_on link"
-                )
+            at.err("a repoint is {link, path, locator}", None, "object", item)
+        elif unknown := sorted(set(item) - {"link", "path", "locator"}):
+            at.err(f"unknown repoint key(s) {unknown}")
+        elif not isinstance(link := item.get("link"), int) or isinstance(link, bool) or link < 0:
+            at.err(
+                "'link' is the 0-based position of the decision's fired reconsider_on link", "link"
             )
-            continue
-        path = _text(item.get("path"))
-        if path is None:
-            problems.append(Problem(at, "a repoint names the 'path' the code now lives at"))
-            continue
-        locator = read_locator(item.get("locator"))
-        if isinstance(locator, str):
-            problems.append(Problem(at, locator))
-            continue
-        found.append(RepointRequest(position=position, link=link, path=path, locator=locator))
+        elif (path := _text(item.get("path"))) is None:
+            at.err("a repoint names the 'path' the code now lives at", "path")
+        elif isinstance(loc := read_locator(item.get("locator")), str):
+            at.err(loc, "locator")
+        else:
+            found.append(RepointRequest(pos, link, path, loc))
     named = [one.link for one in found]
-    twice = sorted({link for link in named if named.count(link) > 1})
-    if twice:
-        problems.append(Problem(where, f"'repoint' names link(s) {twice} more than once"))
+    if twice := sorted({link for link in named if named.count(link) > 1}):
+        site.err(f"'repoint' names link(s) {twice} more than once", "repoint")
         return ()
     return tuple(found)
 
 
 def _identifiers(value: Any) -> tuple[str, ...]:
-    if value is None:
-        return ()
     if isinstance(value, str):
         return (value,) if value.strip() else ()
     if isinstance(value, list):
-        return tuple(str(one) for one in value if isinstance(one, str) and one.strip())
+        return tuple(one for one in value if isinstance(one, str) and one.strip())
     return ()
 
 
 def read_producer_entry(position: int, raw: Any, problems: list[Problem]) -> EntryRequest | None:
     """Decode one entry's shared fields without inventing its Curator-owned keys."""
-
-    where = f"entries[{position}]"
     if not isinstance(raw, Mapping):
-        problems.append(Problem(where, "an entry is a JSON object"))
+        _Site(f"entries[{position}]", "entries", problems, position).err(
+            "an entry is a JSON object", None, "object", raw
+        )
         return None
-    entry_id = _text(raw.get("id"))
-    if entry_id is None:
-        problems.append(Problem(where, "every entry carries its own 'id'"))
+    if (entry_id := _text(raw.get("id"))) is None:
+        _Site(f"entries[{position}]", "entries", problems, position).err(
+            "every entry carries its own 'id'", "id"
+        )
         return None
-    where = f"entries[{position}] ({entry_id})"
-    invariant_id = _text(raw.get("invariant_id"))
-    admission = raw.get("admission")
-    targets = _targets(entry_id, raw, where, problems)
-    replacement = raw.get("replace_evidence", False)
-    if not isinstance(replacement, bool):
-        problems.append(Problem(where, "replace_evidence is a boolean"))
+    site = _Site(f"entries[{position}] ({entry_id})", "entries", problems, position, entry_id)
+    inv_id, adm = _text(raw.get("invariant_id")), raw.get("admission")
+    targets, repl = _targets(entry_id, raw, site), raw.get("replace_evidence", False)
+    if not isinstance(repl, bool):
+        site.err("replace_evidence is a boolean", "replace_evidence", "bool", repl)
     if refusal := typed_state_refusal(raw.get("status")):
-        problems.append(Problem(f"{where}.status", refusal))
-    entry = EntryRequest(
-        ruling=not raw.get("target") and invariant_id is None and admission is None,
-        entry_id=entry_id,
-        kind=str(raw.get("kind", "")),
-        statement="" if raw.get("statement") is None else str(raw.get("statement")),
-        evidence=_evidence(raw.get("evidence"), where, problems),
-        targets=targets,
-        proofs=_proofs(raw, where, problems),
-        admission=admission,
+        site.sub(".status", "status").err(refusal)
+    stmt = "" if raw.get("statement") is None else str(raw.get("statement"))
+    return EntryRequest(
+        entry_id,
+        str(raw.get("kind", "")),
+        stmt,
+        _evidence(raw.get("evidence"), site),
+        targets,
+        _proofs(raw, site),
+        admission=adm,
         status=_text(raw.get("status")),
-        invariant_id=invariant_id,
+        invariant_id=inv_id,
         supersedes=_identifiers(raw.get("supersedes")),
-        replace_evidence=replacement is True,
+        replace_evidence=repl is True,
+        ruling=not raw.get("target") and inv_id is None and adm is None,
     )
-    return entry
-
-
-def _add_problems(problems: list[Problem], issues: Sequence[tuple[str, str]]) -> None:
-    problems.extend(Problem(where, message) for where, message in issues)
 
 
 def _entry(position: int, raw: Any, problems: list[Problem]) -> EntryRequest | None:
-    entry = read_producer_entry(position, raw, problems)
-    if entry is None:
+    if (entry := read_producer_entry(position, raw, problems)) is None:
         return None
-    where = f"entries[{position}] ({entry.entry_id})"
-    keep, scope, scope_updates, issues = record_keep.read_entry_keep_and_scope(raw, entry, where)
-    _add_problems(problems, issues)
+    site = _Site(
+        f"entries[{position}] ({entry.entry_id})", "entries", problems, position, entry.entry_id
+    )
+    keep, scope, upd, issues = record_keep.read_entry_keep_and_scope_detailed(
+        raw, entry, site.where
+    )
+    site.add_detailed(issues)
     if entry.ruling:
         return entry
     if entry.invariant_id is None and entry.admission is None:
         msg = "a new invariant carries the curator's 'admission' {criteria, justification}"
-        problems.append(Problem(where, msg))
+        site.err(msg, "admission")
     title, title_problem = read_title(raw, new_rule=entry.invariant_id is None)
     if title_problem is not None:
-        problems.append(Problem(where, title_problem))
-    return replace(entry, scope=scope, scope_updates=scope_updates, keep=keep, title=title)
-
-
-def _record_kind(value: Any) -> RecordKind | None:
-    return next((kind for kind in RECORD_PREFIXES if kind == value), None)
+        site.err(title_problem, "title")
+    return replace(entry, scope=scope, scope_updates=upd, keep=keep, title=title)
 
 
 def _misplaced_dependent_deferral_keys(
-    kind: RecordKind | None, raw: Mapping[str, Any], where: str, problems: list[Problem]
+    kind: RecordKind | None, raw: Mapping[str, Any], site: _Site
 ) -> set[str]:
     if kind != "dependent":
         return set()
     misplaced = sorted(DEPENDENT_DEFERRAL_OP_KEYS & set(raw))
     for bad_key in misplaced:
-        problems.append(
-            Problem(
-                f"{where}.{bad_key}",
-                f"move '{bad_key}' inside 'fields' (never top-level on the record); "
-                "confirmation writes on an edited document may combine 'confirmed' + "
-                "'stands_on' with 'redefer', 'resolveDeferrals', or 'defer' in one write",
-            )
+        site.sub(f".{bad_key}", bad_key).err(
+            f"move '{bad_key}' inside 'fields' (never top-level on the record); "
+            "confirmation writes on an edited document may combine 'confirmed' + "
+            "'stands_on' with 'redefer', 'resolveDeferrals', or 'defer' in one write"
         )
     return set(misplaced)
 
 
 def _check_record_fields(
-    spec: record_keep.RecordKeepInput, misplaced: set[str], problems: list[Problem]
+    spec: record_keep.RecordKeepInput, site: _Site, misplaced: set[str]
 ) -> tuple[bool, tuple[str, ...]]:
     owned = sorted(WRITER_OWNED_FIELDS & set(spec.fields))
     if owned:
-        problems.append(Problem(spec.where, f"the writer owns {owned}; remove them from 'fields'"))
+        site.err(f"the writer owns {owned}; remove them from 'fields'", "fields")
     if refusal := typed_state_refusal(spec.fields.get("status")):
-        problems.append(Problem(f"{spec.where}.fields.status", refusal))
+        site.sub(".fields.status", "fields.status").err(refusal)
     if unknown := sorted(set(spec.raw) - _RECORD_KEYS - misplaced):
-        problems.append(Problem(spec.where, f"unknown record key(s) {unknown}"))
+        site.err(f"unknown record key(s) {unknown}")
     if spec.record_id is None and _text(spec.raw.get("slug")) is None:
-        problems.append(Problem(spec.where, "a new record names its display 'slug'"))
+        site.err("a new record names its display 'slug'", "slug")
     keep, issues = record_keep.read_record_keep_and_scope(spec)
     patch_issues = stands_on_patch.stands_on_patch_problems(
         spec.raw, spec.kind, spec.record_id, spec.where, read_locator
     )
-    _add_problems(problems, (*issues, *patch_issues))
+    site.add_detailed((*issues, *patch_issues))
     return bool(owned), keep
 
 
 def _record(position: int, raw: Any, problems: list[Problem]) -> RecordRequest | None:
     where = f"records[{position}]"
     if not isinstance(raw, Mapping):
-        problems.append(Problem(where, "a record is a JSON object"))
+        _Site(where, "records", problems, position).err(
+            "a record is a JSON object", None, "object", raw
+        )
         return None
-    key, kind = _text(raw.get("key")), _record_kind(raw.get("kind"))
-    misplaced = _misplaced_dependent_deferral_keys(kind, raw, where, problems)
+    key, record_id = _text(raw.get("key")), _text(raw.get("id"))
+    kind = next((k for k in RECORD_PREFIXES if k == raw.get("kind")), None)
+    site = _Site(where, "records", problems, position, record_id or key)
+    misplaced = _misplaced_dependent_deferral_keys(kind, raw, site)
     fields = raw.get("fields")
     if key is None:
-        problems.append(Problem(where, "a record carries its local 'key'"))
+        site.err("a record carries its local 'key'", "key")
     if kind is None:
-        problems.append(Problem(where, f"'kind' is one of {sorted(RECORD_PREFIXES)}"))
+        site.err(f"'kind' is one of {sorted(RECORD_PREFIXES)}", "kind")
     if not isinstance(fields, Mapping):
-        problems.append(Problem(where, "'fields' holds the record's own fields"))
+        site.err("'fields' holds the record's own fields", "fields", "object", fields)
         return None
-    spec = record_keep.RecordKeepInput(raw, kind, _text(raw.get("id")), fields, where)
-    has_owned, keep = _check_record_fields(spec, misplaced, problems)
+    spec = record_keep.RecordKeepInput(raw, kind, record_id, fields, where)
+    has_owned, keep = _check_record_fields(spec, site, misplaced)
     if key is None or kind is None or has_owned:
         return None
-    title_issues = [
-        (f"{where}.fields", one) for one in record_title_problems(kind, spec.record_id, fields)
-    ]
-    _add_problems(problems, title_issues)
+    for one in record_title_problems(kind, spec.record_id, fields):
+        site.sub(".fields", "fields.title").err(one, exp="str", obs=fields.get("title", _UNSET))
     return RecordRequest(
-        key=key,
-        kind=kind,
-        fields=dict(fields),
-        entry=_text(raw.get("entry")),
-        record_id=spec.record_id,
-        slug=_text(raw.get("slug")),
-        remove=bool(raw.get("remove")),
-        keep=keep,
+        key,
+        kind,
+        dict(fields),
+        _text(raw.get("entry")),
+        spec.record_id,
+        _text(raw.get("slug")),
+        bool(raw.get("remove")),
+        keep,
     )
 
 
-def _cover(value: Any, where: str, problems: list[Problem]) -> CoverRequest | None:
+def _cover(value: Any, site: _Site) -> CoverRequest | None:
     if isinstance(value, str) and value.strip():
         return CoverRequest(entry_id=value)
     if not isinstance(value, Mapping):
-        problems.append(
-            Problem(
-                where,
-                "a cover is an entry ID or {id, path?, locator?, rationale?, remove?} or {handoff}",
-            )
-        )
+        msg = "a cover is an entry ID or {id, path?, locator?, rationale?, remove?} or {handoff}"
+        site.err(msg, None, "str|object", value)
         return None
-    handoff = _text(value.get("handoff"))
-    if handoff is not None:
+    if (handoff := _text(value.get("handoff"))) is not None:
         return CoverRequest(handoff=handoff)
-    entry_id = _text(value.get("id"))
-    if entry_id is None:
-        problems.append(Problem(where, "a cover names the entry 'id' it covers"))
+    if (entry_id := _text(value.get("id"))) is None:
+        site.err("a cover names the entry 'id' it covers", "id")
         return None
-    remove = value.get("remove") is True
-    valid, locator = _cover_locator(value, where, problems)
-    valid_path, path = _cover_path(value, remove, where, problems)
-    valid_rationale, rationale = _cover_rationale(value, remove, where, problems)
-    if not (valid and valid_path and valid_rationale):
+    rem = value.get("remove") is True
+    ok_l, loc = _cover_locator(value, site)
+    ok_p, path = _cover_path(value, rem, site)
+    ok_r, rat = _cover_rationale(value, rem, site)
+    if not (ok_l and ok_p and ok_r):
         return None
-    return CoverRequest(
-        entry_id=entry_id, locator=locator, remove=remove, path=path, rationale=rationale
-    )
+    return CoverRequest(entry_id=entry_id, locator=loc, remove=rem, path=path, rationale=rat)
 
 
-def _cover_locator(
-    value: Mapping[str, Any], where: str, problems: list[Problem]
-) -> tuple[bool, LocatorRequest | None]:
-    """A cover's optional ``locator``: whether it reads, and the locator when named."""
-
+def _cover_locator(value: Mapping[str, Any], site: _Site) -> tuple[bool, LocatorRequest | None]:
     if value.get("locator") is None:
         return True, None
-    read = read_locator(value.get("locator"))
-    if isinstance(read, str):
-        problems.append(Problem(where, read))
+    if isinstance(read := read_locator(value.get("locator")), str):
+        site.err(read, "locator")
         return False, None
     return True, read
 
 
-def _cover_path(
-    value: Mapping[str, Any], remove: bool, where: str, problems: list[Problem]
-) -> tuple[bool, str | None]:
-    """A cover's ``path`` (review F1, N7): whether it is acceptable, and the path when named.
-
-    A path is a plain repository-relative path; one that is empty, absolute or escapes the
-    repository is a named problem, and so is a path on a cover that also removes its entry.
-    """
-
+def _cover_path(value: Mapping[str, Any], remove: bool, site: _Site) -> tuple[bool, str | None]:
     if "path" not in value:
         return True, None
     if remove:
-        problems.append(Problem(where, "a cover either removes its entry or moves it to a path"))
+        site.err("a cover either removes its entry or moves it to a path", "path")
         return False, None
-    raw = value["path"]
     try:
+        raw = value["path"]
         return True, require_repository_path(raw if isinstance(raw, str) else "")
     except ValueError as error:
-        problems.append(Problem(where, f"a cover's path is not a repository path: {error}"))
+        site.err(f"a cover's path is not a repository path: {error}", "path")
         return False, None
 
 
 def _cover_rationale(
-    value: Mapping[str, Any], remove: bool, where: str, problems: list[Problem]
+    value: Mapping[str, Any], remove: bool, site: _Site
 ) -> tuple[bool, str | None]:
-    """A cover's ``rationale``: whether it is acceptable, and the text when named.
-
-    The entry's rationale is revised in place under the invariant's row, so a re-anchored entry
-    whose old rationale no longer describes the code keeps its ID. A blank rationale, or one on a
-    cover that removes its entry, is a named problem.
-    """
-
     if "rationale" not in value:
         return True, None
-    rationale = _text(value["rationale"])
-    if rationale is None:
-        problems.append(Problem(where, "a cover's rationale is a non-empty text"))
+    if (rationale := _text(value["rationale"])) is None:
+        site.err("a cover's rationale is a non-empty text", "rationale")
         return False, None
     if remove:
-        problems.append(Problem(where, "a cover either removes its entry or revises its rationale"))
+        site.err("a cover either removes its entry or revises its rationale", "rationale")
         return False, None
     return True, rationale
+
+
+def _row_deferral_ids(raw: Mapping[str, Any], site: _Site) -> list[str] | None:
+    if (ids := raw.get("deferralIds")) is None:
+        return None
+    if isinstance(ids, list) and ids and all(isinstance(x, str) and x.strip() for x in ids):
+        return list(ids)
+    msg = "'deferralIds' is a non-empty list of deferral IDs (DFR-...)"
+    site.err(msg, "deferralIds", "list[str]", ids)
+    return None
+
+
+def _row_shape_ok(raw: Mapping[str, Any], site: _Site) -> bool:
+    if owned := sorted({"id", "revision", "sources"} & set(raw)):
+        site.err(f"the writer owns {owned}; remove them from the row")
+    if unknown := sorted(set(raw) - _ROW_KEYS - {"id", "revision", "sources"}):
+        site.err(f"unknown row key(s) {unknown}; known: {sorted(_ROW_KEYS)}")
+    if (bc := raw.get("because")) is not None and not isinstance(bc, list):
+        msg = "'because' is a list of decision IDs or requirement objects (e.g. [\"DEC-...\"]), never a bare string"
+        site.err(msg, "because", "list", bc)
+    if (ref := raw.get("ref")) is not None and not isinstance(ref, Mapping):
+        site.err("'ref' is an object naming one row, invariant, ...", "ref", "object", ref)
+    cons = raw.get("considered")
+    if cons is not None and (
+        not isinstance(cons, list) or not all(isinstance(x, str) and x.strip() for x in cons)
+    ):
+        msg = f"'considered' is a list of family IDs, not {cons!r}; name every examined family as a non-blank string"
+        site.err(msg, "considered", "list[str]", cons)
+        return False
+    return True
 
 
 def _row(position: int, raw: Any, problems: list[Problem]) -> RowRequest | None:
     where = f"history[{position}]"
     if not isinstance(raw, Mapping):
-        problems.append(Problem(where, "a row is a JSON object"))
-        return None
-    owned = sorted({"id", "revision", "sources"} & set(raw))
-    if owned:
-        problems.append(Problem(where, f"the writer owns {owned}; remove them from the row"))
-    unknown = sorted(set(raw) - _ROW_KEYS - {"id", "revision", "sources"})
-    if unknown:
-        problems.append(Problem(where, f"unknown row key(s) {unknown}; known: {sorted(_ROW_KEYS)}"))
-    if raw.get("because") is not None and not isinstance(raw.get("because"), list):
-        problems.append(
-            Problem(
-                where,
-                "'because' is a list of decision IDs or requirement objects "
-                '(e.g. ["DEC-..."]), never a bare string',
-            )
-        )
-    if raw.get("ref") is not None and not isinstance(raw.get("ref"), Mapping):
-        problems.append(Problem(where, "'ref' is an object naming one row, invariant, ..."))
-    considered_raw = raw.get("considered")
-    if considered_raw is not None and (
-        not isinstance(considered_raw, list)
-        or not all(isinstance(one, str) and one.strip() for one in considered_raw)
-    ):
-        # Malformed members are named and refused here, never laundered into a different
-        # examination: an intentional empty list stays the only empty form (MIK-R53 rule 6).
-        problems.append(
-            Problem(
-                where,
-                f"'considered' is a list of family IDs, not {considered_raw!r}; "
-                "name every examined family as a non-blank string",
-            )
+        _Site(where, "history", problems, position).err(
+            "a row is a JSON object", None, "object", raw
         )
         return None
     subject, disposition, reason = (
@@ -851,32 +818,32 @@ def _row(position: int, raw: Any, problems: list[Problem]) -> RowRequest | None:
         _text(raw.get("disposition")),
         _text(raw.get("reason")),
     )
-    if subject is None or disposition is None or reason is None:
-        problems.append(Problem(where, "a row carries 'subject', 'disposition' and 'reason'"))
+    site = _Site(where, "history", problems, position, subject)
+    if not _row_shape_ok(raw, site):
         return None
+    if subject is None or disposition is None or reason is None:
+        site.err("a row carries 'subject', 'disposition' and 'reason'")
+        return None
+    raw_covers = raw.get("covers")
+    if raw_covers is not None and not isinstance(raw_covers, list):
+        site.err(
+            "'covers' is a list of entry IDs or {id|handoff} objects",
+            "covers",
+            "list",
+            raw_covers,
+        )
+        raw_covers = []
     covers = [
-        cover
-        for index, one in enumerate(raw.get("covers") or [], start=1)
-        if (cover := _cover(one, f"{where}.covers[{index}]", problems)) is not None
+        c
+        for i, o in enumerate(raw_covers or [], 1)
+        if (c := _cover(o, site.sub(f".covers[{i}]", f"covers[{i}]"))) is not None
     ]
-    because = raw.get("because") or []
-    deferral_ids_raw = raw.get("deferralIds")
-    deferral_ids: list[str] | None = None
-    if deferral_ids_raw is not None:
-        if (
-            not isinstance(deferral_ids_raw, list)
-            or not deferral_ids_raw
-            or not all(isinstance(one, str) and one.strip() for one in deferral_ids_raw)
-        ):
-            problems.append(
-                Problem(where, "'deferralIds' is a non-empty list of deferral IDs (DFR-...)")
-            )
-        else:
-            deferral_ids = list(deferral_ids_raw)
-    items, refusals = read_row_items(raw.get("items"))
-    tests, test_refusals = read_row_tests(raw)
-    problems.extend(
-        Problem(f"{where} ({subject})", refusal) for refusal in (*refusals, *test_refusals)
+    because, deferral_ids = raw.get("because") or [], _row_deferral_ids(raw, site)
+    items, item_issues = read_row_items(raw.get("items"))
+    tests, test_issues = read_row_tests(raw)
+    named_site = _Site(f"{where} ({subject})", "history", problems, position, subject)
+    named_site.add_detailed(
+        [(named_site.where, m, f, e, o) for m, f, e, o in (*item_issues, *test_issues)]
     )
     return RowRequest(
         position=position,
@@ -891,7 +858,7 @@ def _row(position: int, raw: Any, problems: list[Problem]) -> RowRequest | None:
         examined=_identifiers(raw.get("examined")),
         considered=_identifiers(raw.get("considered")),
         ref=raw["ref"] if isinstance(raw.get("ref"), Mapping) else None,
-        repoint=_repoints(raw.get("repoint"), f"{where} ({subject})", problems),
+        repoint=_repoints(raw.get("repoint"), named_site),
         deferral_ids=deferral_ids,
         tests=tests,
     )

@@ -67,7 +67,6 @@ from agents_remember.worktrees.worktree_contract import (
 
 from . import task_doc_steps, task_sprint_linkage
 from .alignment_sweep import alignment_sweep
-from .review_round_stamp import memory_round_stamp
 from .task_doc_content_edits import (
     _apply_set_field,
     _apply_set_status,
@@ -98,16 +97,11 @@ from .task_doc_route_review import (
     DEFAULT_TASK_DOC_CALL,
     TaskDocCall,
     TaskDocError,
-    _begin_task_review_bound,
     _enforce_branch_addressed_policy,
     _enforce_route_review_authority,
     _record_route_review,  # noqa: F401  # facade re-export (moved to task_doc_route_review.py)
-    _record_route_review_bound,
-    _record_task_review_bound,
-    _RouteReviewBinding,
     _validate,
-    candidate_identity_for_review,
-    review_settings_limit,
+    apply_review_operation,
     with_review_lane_result,
 )
 from .task_doc_section_scaffolding import scaffold_register_sections
@@ -587,44 +581,17 @@ def _prepare_task_doc_edit(
             json_path,
             original=original,
         )
-    elif request.operation == "begin_review":
-        doc = _begin_task_review_bound(
+    elif request.operation in {"begin_review", "record_review", "record_route_review"}:
+        doc = apply_review_operation(
+            request.operation,
             original,
             request.edit.review,
-            limit=review_settings_limit(request.config.coordination_root),
-        )
-    elif request.operation == "record_review":
-        doc = _record_task_review_bound(
-            original,
-            request.edit.review,
-            _RouteReviewBinding(request.contract, request.task_root, json_path),
-            settings_limit=review_settings_limit(request.config.coordination_root),
-            actual_candidate=candidate_identity_for_review(
-                request.config, request.contract, request.repo_id, request.edit.review
-            ),
-            recorded_by=memory_round_stamp(
-                request.config.coordination_root,
-                request.task_root,
-                original,
-                request.edit.review,
-                repository=request.repo_id,
-            ),
-        )
-    elif request.operation == "record_route_review":
-        binding = _RouteReviewBinding(
+            config=request.config,
             contract=request.contract,
+            repo_id=request.repo_id,
             task_root=request.task_root,
-            selected_path=json_path,
+            json_path=json_path,
             branch_addressed=request.branch_addressed,
-        )
-        doc = _record_route_review_bound(
-            original,
-            request.edit.review,
-            binding,
-            settings_limit=review_settings_limit(request.config.coordination_root),
-            actual_candidate=candidate_identity_for_review(
-                request.config, binding.contract, request.repo_id, request.edit.review
-            ),
         )
     else:
         doc = _apply(

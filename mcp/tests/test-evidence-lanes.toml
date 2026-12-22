@@ -914,6 +914,7 @@ integration = [
 
 architecture-fitness = [
   "mcp/tests/test_atomic_write.py",
+  "mcp/tests/test_curation_pipeline_rails.py",
   "mcp/tests/test_dependency_facts_store.py",
   "mcp/tests/test_dependency_ownership_ast_helpers.py",
   "mcp/tests/test_dependency_refresh_automation.py",

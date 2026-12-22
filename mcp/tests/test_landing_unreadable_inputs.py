@@ -201,7 +201,7 @@ def test_gate_finding_reports_an_unreadable_history_ownership_check(
     )
     with mock.patch.object(
         landing_module,
-        "_master_history_ownership",
+        "_master_history_ownership_check",
         side_effect=RuntimeError("the history owner check cannot read probe-commit"),
     ):
         refusal = landing_module.landing_refusal(request)

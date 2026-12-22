@@ -15,7 +15,11 @@ from agents_remember.application.citation_fix_converted import (
     citation_fix_status,
     converted_citation_fix,
 )
-from agents_remember.application.file_briefs.triggers import after_citation_fix
+from agents_remember.application.file_briefs.folder import WriteReport as BriefWriteReport
+from agents_remember.application.file_briefs.triggers import (
+    after_citation_fix,
+    after_memory_files_written,
+)
 from agents_remember.application.memory_quality.converted_base import converted_check_base
 from agents_remember.application.memory_scope import (
     MemoryScope,
@@ -39,6 +43,8 @@ from agents_remember.memory_quality.integrity.onboarding_drift_check.summary imp
     DriftSummaryOutput,
     run_drift_summary,
 )
+from agents_remember.models.curation_pipeline.contracts import WriteManifest
+from agents_remember.models.knowledge_files.documents import ONBOARDING_ROOT
 from agents_remember.models.lifecycles.curator_coherence import MAX_CURATOR_SOURCE_CANDIDATES
 from agents_remember.worktrees.cutover_lock import (
     LEGACY_FORMAT_CODE,
@@ -224,6 +230,22 @@ def _leaf_memory_writer_scope(
     _refuse_official_memory(config, require_repo(config, repo_id), scope)
     require_ordinary_worktree(contract, operation=operation)
     return scope
+
+
+def require_leaf_memory_writer_scope(
+    config: McpRuntimeConfig,
+    *,
+    repo_id: str,
+    contract_path: str,
+    operation: str,
+) -> MemoryScope:
+    """Enforce configured leaf-memory writer authority before opening a write transaction."""
+    return _leaf_memory_writer_scope(
+        config,
+        repo_id=repo_id,
+        contract_path=contract_path,
+        operation=operation,
+    )
 
 
 #: The admission a pre-baseline fixer call carries (MIK-R45 rule 2): the existing fixer
@@ -481,12 +503,31 @@ def citation_note_revision_tool(  # noqa: PLR0913 -- a tool entry point: every a
             "nextAction": "citation_note_revision",
             **measuring_build_stamp(),
         }
+    briefs_problem: dict[str, str] = {}
+    if not dry_run and revision.get("changed"):
+        sidecar = revision.get("sidecar")
+        changed_files = (sidecar,) if isinstance(sidecar, str) else ()
+        writing = after_memory_files_written(
+            memory_root, scope.code_root, config.coordination_root, changed_files
+        )
+        if isinstance(writing, str):
+            briefs_problem["briefsProblem"] = writing
+        elif isinstance(writing, BriefWriteReport):
+            if writing.problem is not None:
+                briefs_problem["briefsProblem"] = writing.problem
+            if not writing.write_manifest.is_empty:
+                prior = WriteManifest.model_validate(revision.get("writeManifest") or {})
+                revision = {
+                    **revision,
+                    "writeManifest": prior.merge(writing.write_manifest).to_dict(),
+                }
     return {
         "repoId": scope.repo_id,
         "ok": True,
         "operation": "citation_note_revision",
         "onboardingRoot": scope.onboarding_root.as_posix(),
         **revision,
+        **briefs_problem,
         **measuring_build_stamp(),
     }
 
@@ -502,13 +543,32 @@ def _repairing_leaf(scope: MemoryScope) -> str:
     return "" if contract is None else contract.leaf_id
 
 
-def citation_fix_tool(
+def _citation_fix_write_manifest(
+    full: dict[str, Any], *, dry_run: bool, briefs: BriefWriteReport | str | None = None
+) -> WriteManifest:
+    if dry_run:
+        return WriteManifest()
+    am = auth.get("writeManifest") if isinstance(auth := full.get("authoring"), dict) else None
+    bw = briefs.written_paths if isinstance(briefs, BriefWriteReport) else ()
+    br = briefs.removed_paths if isinstance(briefs, BriefWriteReport) else ()
+    src = (
+        *(am.get("written", ()) if isinstance(am, dict) else ()),
+        *full.get("rewrittenSidecars", ()),
+        *bw,
+    )
+    return WriteManifest(
+        written=tuple(dict.fromkeys(p for p in src if isinstance(p, str))), removed=br
+    )
+
+
+def citation_fix_tool(  # noqa: PLR0913 -- refresh_briefs opt-out preserves INV-T50898 default
     config: McpRuntimeConfig,
     *,
     repo_id: str,
     contract_path: str | None = None,
     dry_run: bool = False,
     operation_scope: CitationOperationScope = DEFAULT_CITATION_OPERATION_SCOPE,
+    refresh_briefs: bool = True,
 ) -> dict[str, Any]:
     """Regenerate converted references in one leaf's memory worktree.
 
@@ -527,10 +587,12 @@ def citation_fix_tool(
         memory_root = scope.onboarding_root.parent
         # The admission requires a converted root, so this always holds here.
         assert reference_state.is_converted_memory(memory_root)
+        full = _converted_citation_fix(memory_root, scope.code_root, operation_scope, dry_run)
         return {
             "repoId": scope.repo_id,
             "admission": PRE_BASELINE_ADMISSION,
-            **_converted_citation_fix(memory_root, scope.code_root, operation_scope, dry_run),
+            **full,
+            "writeManifest": _citation_fix_write_manifest(full, dry_run=dry_run).to_dict(),
             **measuring_build_stamp(),
         }
     scope = _leaf_memory_writer_scope(
@@ -542,14 +604,20 @@ def citation_fix_tool(
     memory_root = scope.onboarding_root.parent
     if reference_state.is_converted_memory(memory_root):
         full = _converted_citation_fix(memory_root, scope.code_root, operation_scope, dry_run)
-        if not dry_run:
+        briefs = (
             after_citation_fix(memory_root, scope.code_root, config.coordination_root, full)
+            if not dry_run and refresh_briefs
+            else None
+        )
         return citation_fix_result(
             {
                 "repoId": scope.repo_id,
                 # MIK-R110 rule 1: the answer's locations name where the call wrote.
                 "onboardingRoot": scope.onboarding_root.as_posix(),
                 **full,
+                "writeManifest": _citation_fix_write_manifest(
+                    full, dry_run=dry_run, briefs=briefs
+                ).to_dict(),
                 **citation_fix_status(
                     full,
                     document_count=citation_fix_document_count(
@@ -590,6 +658,10 @@ def _converted_citation_fix(
     )
 
 
+def _route_index_manifest(written_indexes: list[str]) -> dict[str, list[str]]:
+    return WriteManifest(written=tuple(f"{ONBOARDING_ROOT}/{r}" for r in written_indexes)).to_dict()
+
+
 def route_index_refresh_tool(
     config: McpRuntimeConfig,
     *,
@@ -616,6 +688,8 @@ def route_index_refresh_tool(
             "onboardingRoot": scope.onboarding_root.as_posix(),
             "dryRun": dry_run,
             **result.to_dict(),
+            "writtenIndexes": result.written_indexes,
+            "writeManifest": _route_index_manifest(result.written_indexes),
         }
     scope = (
         _leaf_memory_writer_scope(
@@ -662,6 +736,8 @@ def route_index_refresh_tool(
         "onboardingRoot": scope.onboarding_root.as_posix(),
         "dryRun": dry_run,
         **result.to_dict(),
+        "writtenIndexes": result.written_indexes,
+        "writeManifest": _route_index_manifest(result.written_indexes),
     }
 
 

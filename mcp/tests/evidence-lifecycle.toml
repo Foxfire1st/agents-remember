@@ -244,6 +244,7 @@ consumers = [
   "mcp/tests/test_crossing_merge_writer_stamp.py",
   "mcp/tests/test_curation_pipeline_backends.py",
   "mcp/tests/test_curation_pipeline_core.py",
+  "mcp/tests/test_curation_pipeline_rails.py",
   "mcp/tests/test_curation_pipeline_regressions.py",
   "mcp/tests/test_curation_pipeline_review_repair.py",
   "mcp/tests/test_curation_pipeline_scoped_repair.py",
@@ -1344,6 +1345,7 @@ permanence_rationale = "Split curation pipeline unit test modules share one dete
 replacement_contract = "node:mcp/tests/test_curation_pipeline_core.py::test_orchestrator_end_to_end_and_always_flush_provenance_on_abort"
 consumer_scope = "exact"
 consumers = [
+  "mcp/tests/test_curation_pipeline_backends.py",
   "mcp/tests/test_curation_pipeline_core.py",
   "mcp/tests/test_curation_pipeline_regressions.py",
   "mcp/tests/test_curation_pipeline_stage1_cards.py",
@@ -1428,6 +1430,7 @@ consumers = [
   "mcp/tests/test_converted_onboarding_drift.py",
   "mcp/tests/test_converted_onboarding_drift_leaf_route.py",
   "mcp/tests/test_cross_master_concurrency.py",
+  "mcp/tests/test_curation_pipeline_scoped_repair.py",
   "mcp/tests/test_curator_coherence_closed_out.py",
   "mcp/tests/test_curator_coherence_file_transport.py",
   "mcp/tests/test_curator_coherence_measured_quality.py",
@@ -3031,6 +3034,7 @@ consumers = [
   "mcp/tests/test_crossing_merge_writer_stamp.py",
   "mcp/tests/test_curation_pipeline_backends.py",
   "mcp/tests/test_curation_pipeline_core.py",
+  "mcp/tests/test_curation_pipeline_rails.py",
   "mcp/tests/test_curation_pipeline_regressions.py",
   "mcp/tests/test_curation_pipeline_review_repair.py",
   "mcp/tests/test_curation_pipeline_scoped_repair.py",
@@ -5481,6 +5485,7 @@ consumers = [
   "mcp/tests/test_mcp_build_staleness.py",
   "mcp/tests/test_mcp_cancelled_tool_log.py",
   "mcp/tests/test_mcp_dispatch_concurrency.py",
+  "mcp/tests/test_reference_note_revision.py",
   "mcp/tests/test_route_index_memory_scope.py",
   "mcp/tests/test_tool_answer_guard.py",
   "mcp/tests/test_tool_answer_log.py",

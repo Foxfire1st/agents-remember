@@ -42,7 +42,7 @@ def _register_identity_tools(
         )
     )
     def server_info() -> dict[str, Any]:
-        """Report resolved server config: build, roots, allowed repos, unused settings keys, and (when role-launched) tool server name and agent binding. Read-only snapshot of startup state. Docs: docs/tool-details.md."""
+        """Report startup config: build, roots, repos, unused settings keys, and role binding. Docs: docs/tool-details.md."""
         return server_info_payload(config, serving_build)
 
 
@@ -58,7 +58,7 @@ def _register_orientation_tools(
         include_freshness: bool = False,
         task_context: TaskScopedReaderContext | None = None,
     ) -> dict[str, Any]:
-        """Orient repo/leaf (pass task_context). include_drift checks reference anchors of onboarding cards and validity of the tree (omit: nothing is measured; never blocks by itself). Currentness: knowledge_read, knowledge_integrity_check. MIK-R30: update card or note why not; citation_fix fixes moved anchors, curator re-authors stale ones (repairs nothing). include_freshness fetches remotes (writes FETCH_HEAD). Docs: docs/tool-details.md."""
+        """Orient repo/leaf (pass task_context). include_drift checks reference anchors of onboarding cards and validity of the tree (omit: nothing is measured; never blocks by itself). Currentness: knowledge_read, knowledge_integrity_check. MIK-R30: citation_fix fixes moved anchors, curator re-authors stale ones. include_freshness fetches remotes (writes FETCH_HEAD). Docs: docs/tool-details.md."""
         return tools.context_packet_payload(
             config,
             import_module("agents_remember.application.context_packet").ContextPacketRequest(
@@ -78,7 +78,7 @@ def _register_orientation_tools(
         refresh: SkipJsonSchema[Any] = _REMOVED_ARGUMENT,
         task_context: TaskScopedReaderContext | None = None,
     ) -> dict[str, Any]:
-        """Name up to 20 paths: compact rows give path, existence, cardStatus, and brief path with saved freshness; fuller rows may give rule text. Open saved briefs before edits (records may lack briefs; open source/cards yourself). Covering writes renew missing or older briefs when supported, else report briefsProblem and leave the brief unchanged. Leaf calls pass task_context (task_document_ref, contract_path). Docs: docs/reference/mcp-tools.md."""
+        """Name up to 20 paths: compact rows return path, existence, cardStatus, and brief path/freshness; fuller rows add rule text. Open saved briefs before edits. Writes refresh briefs or report briefsProblem. Leaf calls pass task_context (task_document_ref, contract_path). Docs: docs/reference/mcp-tools.md."""
         return tools.read_ar_files_payload(
             config,
             repo_id,

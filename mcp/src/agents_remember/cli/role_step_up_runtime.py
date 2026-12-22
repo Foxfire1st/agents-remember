@@ -18,13 +18,13 @@ from agents_remember.application.role_launch_context import (
     RoleLaunchContext,
     selection_binding,
 )
+from agents_remember.cli.pipeline.seat_store import is_guided_pipeline_receipt
 from agents_remember.cli.role_handover_artifacts import (
     takeover_artifact_line,
     write_step_up_artifact,
 )
 from agents_remember.cli.role_instructions import launch_choice_metadata
 from agents_remember.cli.role_launch_receipts import _read_receipt, _receipt_path
-from agents_remember.cli.role_pipeline_seat import is_guided_pipeline_receipt
 from agents_remember.cli.role_step_up import LAUNCH_FIELDS, select_step_up
 from agents_remember.cli.role_step_up_decisions import recorded_step_up
 from agents_remember.kernel._agentic_settings_core import (

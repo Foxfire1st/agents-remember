@@ -292,8 +292,16 @@ def _knowledge_read_instruction_arguments(text: str) -> set[str]:
     """Read request keywords from their owning section, not unrelated tools or result rows."""
 
     bindings = text.split("## Bind and complete the knowledge read\n", 1)[1].split("\n## ", 1)[0]
-    # This clause selects a returned row; it does not pass a request argument.
-    bindings = bindings.replace('`role="chain"`', "a chain result role", 1)
+    # Contextual non-argument occurrences (default values and returned fields, not request keys).
+    for occurrence, replacement in (
+        ('`role="chain"`', "a chain result role"),
+        ("defaults to `true`", "defaults to true"),
+        ("out-of-scope `familySiblings`", "out-of-scope family siblings"),
+        ("Open the returned `markdownReport`", "Open the returned Markdown report"),
+        ("exact `recordPath` locations", "exact record-path locations"),
+        ("open `report` (lossless JSON)", "open the JSON report (lossless JSON)"),
+    ):
+        bindings = bindings.replace(occurrence, replacement, 1)
     words = set(re.findall(r"`([^`]+)`", bindings))
     # A bare view name in backticks names a view value, not a request keyword.
     views = set(re.findall(r'view="([a-z_]+)"', bindings))
@@ -301,6 +309,32 @@ def _knowledge_read_instruction_arguments(text: str) -> set[str]:
     arguments = {word for word in words - nonarguments if word.isidentifier()}
     arguments.update(re.findall(r"\b([A-Za-z]\w*)=", bindings))
     return arguments
+
+
+async def _assert_curation_bundle_refusals(
+    server: MCPServer, tmp_path: Path, missing_contract_payload: dict[str, Any]
+) -> None:
+    """Verify contract-scoped invalid-input refusals for missing and absent contractPath."""
+
+    assert (missing_contract_payload["state"], missing_contract_payload["refusalCode"]) == (
+        "refused",
+        "invalid-input",
+    ), ("curation_bundle", missing_contract_payload)
+    assert "contractPath" in missing_contract_payload["refusalDetail"], missing_contract_payload
+    absent_result = await server.call_tool(
+        "knowledge_read",
+        {
+            "contractPath": str(tmp_path / "absent-contract.md"),
+            "view": "curation_bundle",
+        },
+    )
+    assert isinstance(absent_result, CallToolResult)
+    absent_payload = cast(dict[str, Any], absent_result.structured_content)
+    assert (absent_payload["state"], absent_payload["refusalCode"]) == (
+        "refused",
+        "invalid-input",
+    ), ("curation_bundle", absent_payload)
+    assert "worktree contract does not exist" in absent_payload["refusalDetail"], absent_payload
 
 
 @pytest.mark.anyio
@@ -337,14 +371,17 @@ async def test_knowledge_detail_views_and_keywords_match_the_registered_tool(
         )
         assert isinstance(result, CallToolResult)
         payload = cast(dict[str, Any], result.structured_content)
-        assert (payload["state"], payload["refusalCode"]) == (
-            "refused",
-            "selected_input_unavailable",
-        ), (view, payload)
+        if view == "curation_bundle":
+            await _assert_curation_bundle_refusals(server, tmp_path, payload)
+        else:
+            assert (payload["state"], payload["refusalCode"]) == (
+                "refused",
+                "selected_input_unavailable",
+            ), (view, payload)
     assert not (tmp_path / "coordination").exists()
     arguments = _knowledge_read_instruction_arguments(text)
     assert arguments <= properties, arguments - properties
-    for wrong in ("sourcePth", "role", "server_info"):
+    for wrong in ("sourcePth", "role", "server_info", "report"):
         damaged = text.replace(
             'view="source_context"` (`sourcePath`', f'view="source_context"` (`{wrong}`', 1
         )

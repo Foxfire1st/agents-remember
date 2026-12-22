@@ -24,11 +24,13 @@ from agents_remember.application.task_docs.task_review_step_up import with_revie
 from agents_remember.cli import role_launch_preparation
 from agents_remember.cli.role_step_up import select_step_up
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.curation_pipeline.contracts import RepairDirective
 from agents_remember.models.task_doc import TaskDocResponse
 from agents_remember.tasks import TaskDocument, write_task_doc
 from agents_remember.tasks.document_refs import ResolvedTaskDocument, TaskDocumentTopology
 from agents_remember.tasks.launch_review_read import tolerate_unreadable_review
-from agents_remember.tasks.route_review import RouteReviewRecord, RouteReviewUnit
+from agents_remember.tasks.route_review import ReviewFinding, RouteReviewRecord, RouteReviewUnit
+from agents_remember.worktrees.review import directives as directives_mod
 from agents_remember.worktrees.review_fact_source import _review_fact
 from agents_remember.worktrees.review_handover import NO_REGISTERED_HANDOVER
 from agents_remember.worktrees.review_history import (
@@ -123,8 +125,56 @@ def test_memory_record_answer_uses_curator_lane_without_reopening_passed_code(la
     assert reread.memoryReviewState == document.memoryReviewState
 
 
+def _tree_oid(repo: Path) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
 def test_memory_baseline_after_code_pass_is_independent_and_persisted(tmp_path: Path) -> None:
-    config = _config(tmp_path)
+    bare_dir = tmp_path / "bare"
+    bare_dir.mkdir()
+    bare_config = _config(bare_dir)
+    _create(bare_config)
+    _call(bare_config, "record_review", review={"verdict": "pass", "findings": []})
+    _call(bare_config, "begin_review", review={"reviewKind": "memory"})
+    # Without a memory repo / candidateTree, blocking memory findings are refused fail-closed.
+    with pytest.raises(TaskDocError, match="review-directives-invalid"):
+        _call(
+            bare_config,
+            "record_review",
+            review={
+                "reviewKind": "memory",
+                "verdict": "block",
+                "findings": [
+                    {
+                        "findingId": "M1",
+                        "description": "Memory obligation missing.",
+                        "directives": [{"action": "edit_card", "target": "onboarding/app.py.md"}],
+                    }
+                ],
+            },
+        )
+    # Passing memory round without memory_root records candidateIdentity=None and blocks recheck.
+    bare_pass = _call(
+        bare_config,
+        "record_review",
+        review={"reviewKind": "memory", "verdict": "pass", "findings": []},
+    )
+    assert bare_pass["memoryReviewState"]["candidateIdentity"] is None
+    with pytest.raises(TaskDocError, match="review-candidate-changed"):
+        _call(
+            bare_config,
+            "record_review",
+            review={"reviewKind": "memory", "verdict": "pass", "remainingFindingIds": []},
+        )
+
+    bound_dir = tmp_path / "bound"
+    bound_dir.mkdir()
+    config, memory = _memory_config(bound_dir)
     _create(config)
     code = _call(config, "record_review", review={"verdict": "pass", "findings": []})["reviewState"]
     begun = _call(config, "begin_review", review={"reviewKind": "memory"})
@@ -137,26 +187,27 @@ def test_memory_baseline_after_code_pass_is_independent_and_persisted(tmp_path: 
     )
     verdict_file.parent.mkdir(parents=True, exist_ok=True)
     verdict_file.write_text("# Memory verdict\n", encoding="utf-8")
+    tree = _tree_oid(memory)
     recorded = _call(
         config,
         "record_review",
         review={
             "reviewKind": "memory",
             "verdict": "block",
-            "findings": [{"findingId": "M1", "description": "Memory obligation missing."}],
+            "candidateTree": tree,
+            "findings": [
+                {
+                    "findingId": "M1",
+                    "description": "Memory obligation missing.",
+                    "directives": [{"action": "edit_card", "target": "onboarding/app.py.md"}],
+                }
+            ],
             "verdictRef": "notes/reports/memory-first.md",
         },
     )
     assert recorded["reviewState"] == code
     assert recorded["reviewKind"] == "memory"
     state = recorded["memoryReviewState"]
-    assert state["candidateIdentity"] is None
-    with pytest.raises(TaskDocError, match="review-candidate-changed"):
-        _call(
-            config,
-            "record_review",
-            review={"reviewKind": "memory", "verdict": "pass", "remainingFindingIds": []},
-        )
     assert state["remainingFindingIds"] == ["M1"]
     # The round also stores the recorder's and the hand-over's stamps; this server has
     # no binding and no Curator or Consolidator is registered on the leaf.
@@ -168,6 +219,7 @@ def test_memory_baseline_after_code_pass_is_independent_and_persisted(tmp_path: 
             "kind": "memory",
             "findingsRemain": True,
             "verdictRef": "notes/reports/memory-first.md",
+            "memoryTree": tree,
             "verdict": "block",
         }
     ]
@@ -217,20 +269,33 @@ def test_memory_record_only_binds_memory_bytes_not_code_bytes(
     config, memory = _memory_config(tmp_path)
     _create(config)
     code = _call(config, "record_review", review={"verdict": "pass"})["reviewState"]
+    mem_tree = _tree_oid(memory)
     first = _call(
         config,
         "record_review",
         review={
             "reviewKind": "memory",
             "verdict": "block",
-            "findings": [{"findingId": "M1", "description": "Memory repair needed."}],
+            "candidateTree": mem_tree,
+            "findings": [
+                {
+                    "findingId": "M1",
+                    "description": "Memory repair needed.",
+                    "directives": [{"action": "edit_card", "target": "onboarding/app.py.md"}],
+                }
+            ],
         },
     )
     (config.repositories["agents-remember"].path / "base.txt").write_text("code changed\n")
     checked = _call(
         config,
         "record_review",
-        review={"reviewKind": "memory", "verdict": "block", "remainingFindingIds": ["M1"]},
+        review={
+            "reviewKind": "memory",
+            "verdict": "block",
+            "candidateTree": mem_tree,
+            "remainingFindingIds": ["M1"],
+        },
     )
     assert checked["memoryReviewState"] == first["memoryReviewState"]
     (memory / "memory.json").write_text('{"candidate": "changed"}\n')
@@ -489,6 +554,319 @@ def test_memory_candidate_authority_uses_contract_or_configured_fallback_only(
         == fallback
     )
     assert candidate_root_for_review(None, code, review_kind="memory") is None
+    _assert_typed_directives_and_producer_checks(tmp_path)
+
+
+def _git_memory_candidate(root: Path) -> tuple[Path, str]:
+    mem = root / "directive-memory"
+    (mem / "onboarding" / "pkg").mkdir(parents=True)
+    (mem / "knowledge" / "history").mkdir(parents=True)
+    (mem / "onboarding" / "pkg" / "app.py.md").write_text("# App\n", encoding="utf-8")
+    (mem / "onboarding" / "pkg" / "app.py.json").write_text(
+        json.dumps(
+            {
+                "schema": "ar-onboarding-file/v1",
+                "path": "pkg/app.py",
+                "references": {
+                    "1": {"note": "one", "targets": []},
+                    "2": {"note": "two", "targets": []},
+                },
+                "realizes": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (mem / "knowledge" / "history" / "261112-BUG-L107.json").write_text(
+        json.dumps({"rows": [{"id": "ROW-01JABC"}]}),
+        encoding="utf-8",
+    )
+    for args in (
+        ["init", "-q"],
+        ["config", "user.email", "test@example.invalid"],
+        ["config", "user.name", "Test"],
+        ["add", "-A"],
+        ["commit", "-q", "-m", "fixture"],
+    ):
+        subprocess.run(["git", "-C", str(mem), *args], check=True)
+    tree = subprocess.run(
+        ["git", "-C", str(mem), "rev-parse", "HEAD^{tree}"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    return mem, tree
+
+
+def _assert_typed_directives_and_producer_checks(tmp_path: Path) -> None:
+    mem, tree = _git_memory_candidate(tmp_path)
+    started = begin_task_review(_document(), {"reviewKind": "memory"})
+
+    def _record_block(directives: Any) -> Any:
+        finding: dict[str, Any] = {
+            "findingId": "M1",
+            "description": "Fix card onboarding/pkg/app.py.md",
+        }
+        if directives is not None:
+            finding["directives"] = directives
+        return record_task_review(
+            started,
+            {
+                "reviewKind": "memory",
+                "verdict": "block",
+                "candidateTree": tree,
+                "verdictRef": "notes/reports/mem-r1.md",
+                "findings": [finding],
+            },
+            memory_root=mem,
+        )
+
+    for bad in (
+        None,
+        [],
+        [{"action": "edit_card", "target": "app.py.md"}],
+        [{"action": "edit_card", "target": "onboarding/../app.py.md"}],
+        [{"action": "delete_card", "target": "onboarding/pkg/missing.py.md"}],
+        [{"action": "revise_note", "target": "onboarding/pkg/app.py.md"}],
+        [{"action": "revise_note", "target": "onboarding/pkg/app.py.md", "refNumbers": [99]}],
+        [{"action": "edit_card", "target": "onboarding/pkg/app.py.md", "refNumbers": [1]}],
+        [{"action": "update_record", "target": "BAD-01JABC"}],
+        [{"action": "rejudge_invariant", "target": "DEC-01JABC"}],
+        [{"action": "update_history", "target": "ROW-999999"}],
+        [{"action": "update_history", "target": "unknown:pkg/app.py"}],
+        [{"action": "refresh_route_index", "target": "overview.index.json"}],
+    ):
+        with pytest.raises(ReviewHistoryError):
+            _record_block(bad)
+
+    all_seven = [
+        {"action": "edit_card", "target": "onboarding/pkg/app.py.md", "reason": "sync body"},
+        {"action": "delete_card", "target": "onboarding/pkg/app.py.md"},
+        {"action": "revise_note", "target": "onboarding/pkg/app.py.md", "refNumbers": [1, 2]},
+        {"action": "update_record", "target": "DEC-01JABC"},
+        {"action": "rejudge_invariant", "target": "INV-01JABC"},
+        {"action": "update_history", "target": "ROW-01JABC"},
+        {"action": "update_history", "target": "onboarding:pkg/app.py"},
+        {"action": "refresh_route_index", "target": "*"},
+        {"action": "refresh_route_index", "target": "onboarding/pkg/overview.index.json"},
+    ]
+    blocked = _record_block(all_seven)
+    assert blocked.memoryReviewState is not None
+    saved = blocked.memoryReviewState.baselineFindings[0].directives
+    assert saved is not None and len(saved) == len(all_seven)
+    assert isinstance(saved[0], RepairDirective)
+
+    _assert_directive_tree_binding_and_scaling(tmp_path, mem, tree, started, blocked)
+
+    # Historical persisted task JSON with omitted directives remains readable without mutating shape.
+    historical_raw = blocked.model_dump(mode="json", exclude_none=True)
+    historical_raw["memoryReviewState"]["baselineFindings"][0].pop("directives")
+    restored = TaskDocument.model_validate(historical_raw)
+    assert restored.memoryReviewState is not None
+    assert restored.memoryReviewState.baselineFindings[0].directives is None
+    assert (
+        "directives"
+        not in restored.model_dump(mode="json", exclude_none=True)["memoryReviewState"][
+            "baselineFindings"
+        ][0]
+    )
+
+    # producerChecksConfirmed is accepted on code rounds and refused on memory rounds.
+    code_started = begin_task_review(_document(), {"reviewKind": "code"})
+    code_passed = record_task_review(
+        code_started,
+        {
+            "reviewKind": "code",
+            "verdict": "pass",
+            "verdictRef": "notes/reports/code-pass.md",
+            "producerChecksConfirmed": True,
+        },
+    )
+    assert code_passed.reviewState is not None
+    assert code_passed.reviewState.recordedRounds[-1].producerChecksConfirmed is True
+    with pytest.raises(ReviewHistoryError, match="producerChecksConfirmed"):
+        record_task_review(
+            started,
+            {
+                "reviewKind": "memory",
+                "verdict": "pass",
+                "candidateTree": tree,
+                "verdictRef": "notes/reports/mem-pass.md",
+                "producerChecksConfirmed": True,
+            },
+            memory_root=mem,
+        )
+
+
+def _assert_directive_tree_binding_and_scaling(
+    tmp_path: Path,
+    mem: Path,
+    tree: str,
+    started: TaskDocument,
+    blocked: TaskDocument,
+) -> None:
+    def record_block(directives: Any) -> Any:
+        return record_task_review(
+            started,
+            {
+                "reviewKind": "memory",
+                "verdict": "block",
+                "candidateTree": tree,
+                "verdictRef": "notes/reports/mem-r1.md",
+                "findings": [
+                    {
+                        "findingId": "M1",
+                        "description": "Fix card onboarding/pkg/app.py.md",
+                        "directives": directives,
+                    }
+                ],
+            },
+            memory_root=mem,
+        )
+
+    grammar_only = [
+        {"action": "edit_card", "target": "onboarding/pkg/app.py.md"},
+        {"action": "refresh_route_index", "target": "*"},
+    ]
+    for bad_tree, bad_root in ((None, mem), ("a" * 40, mem), (tree, None)):
+        for one in grammar_only:
+            payload: dict[str, Any] = {
+                "reviewKind": "memory",
+                "verdict": "block",
+                "verdictRef": "notes/reports/mem-r1.md",
+                "findings": [
+                    {"findingId": "M1", "description": "Bound tree check", "directives": [one]}
+                ],
+            }
+            if bad_tree is not None:
+                payload["candidateTree"] = bad_tree
+            with pytest.raises(ReviewHistoryError) as err:
+                record_task_review(started, payload, memory_root=bad_root)
+            assert err.value.status == "review-directives-invalid"
+
+    for bad_dir in (
+        [{"action": "revise_note", "target": "onboarding/pkg/app.py.md", "refNumbers": ["1"]}],
+        [{"action": "revise_note", "target": "onboarding/pkg/app.py.md", "refNumbers": [1.0]}],
+        [{"action": "revise_note", "target": "onboarding/pkg/app.py.md", "refNumbers": [True]}],
+        [{"action": "edit_card", "target": " onboarding/pkg/app.py.md "}],
+    ):
+        with pytest.raises(ReviewHistoryError):
+            record_block(bad_dir)
+
+    for reason in ("", "   ", "x" * 5000):
+        res = record_block(
+            [{"action": "edit_card", "target": "onboarding/pkg/app.py.md", "reason": reason}]
+        )
+        assert res.memoryReviewState is not None
+        got = res.memoryReviewState.baselineFindings[0].directives
+        assert got is not None and got[0].reason == reason
+
+    commit_oid = subprocess.run(
+        ["git", "-C", str(mem), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert commit_oid != tree
+    with pytest.raises(ReviewHistoryError, match="must be a git tree object") as commit_err:
+        record_task_review(
+            started,
+            {
+                "reviewKind": "memory",
+                "verdict": "block",
+                "candidateTree": commit_oid,
+                "verdictRef": "notes/reports/mem-commit-oid.md",
+                "findings": [
+                    {
+                        "findingId": "M1",
+                        "description": "Commit OID must not be accepted as tree.",
+                        "directives": [
+                            {"action": "edit_card", "target": "onboarding/pkg/app.py.md"}
+                        ],
+                    }
+                ],
+            },
+            memory_root=mem,
+        )
+    assert commit_err.value.status == "review-directives-invalid"
+
+    amend_base: dict[str, Any] = {
+        "reviewKind": "memory",
+        "verdict": "block",
+        "verdictRef": "notes/reports/mem-amend.md",
+        "addedFindings": [
+            {
+                "findingId": "M2",
+                "description": "Amendment needs explicit tree.",
+                "route": "curator",
+                "directives": [{"action": "edit_card", "target": "onboarding/pkg/app.py.md"}],
+            }
+        ],
+    }
+    for bad_amend in (amend_base, {**amend_base, "candidateTree": commit_oid}):
+        with pytest.raises(ReviewHistoryError) as amend_err:
+            record_task_review(blocked, bad_amend, memory_root=mem)
+        assert amend_err.value.status == "review-directives-invalid"
+    amended = record_task_review(blocked, {**amend_base, "candidateTree": tree}, memory_root=mem)
+    assert amended.memoryReviewState is not None
+    assert "M2" in amended.memoryReviewState.remainingFindingIds
+    _assert_sidecar_decode_scaling(tmp_path)
+
+
+def _assert_sidecar_decode_scaling(tmp_path: Path) -> None:
+    big_mem = tmp_path / "directive-scaling-memory"
+    (big_mem / "onboarding" / "pkg").mkdir(parents=True)
+    (big_mem / "onboarding" / "pkg" / "big.py.md").write_text("# Big\n", encoding="utf-8")
+    (big_mem / "onboarding" / "pkg" / "big.py.json").write_text(
+        json.dumps(
+            {
+                "schema": "ar-onboarding-file/v1",
+                "path": "pkg/big.py",
+                "references": {str(i): {"note": f"ref {i}", "targets": []} for i in range(1, 101)},
+                "realizes": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    for args in (
+        ["init", "-q"],
+        ["config", "user.email", "test@example.invalid"],
+        ["config", "user.name", "Test"],
+        ["add", "-A"],
+        ["commit", "-q", "-m", "fixture"],
+    ):
+        subprocess.run(["git", "-C", str(big_mem), *args], check=True)
+    big_tree = _tree_oid(big_mem)
+    real_parse = directives_mod.parse_json
+    for n in (10, 100):
+        decode_calls = 0
+
+        def _counting_parse(text: str) -> Any:
+            nonlocal decode_calls
+            decode_calls += 1
+            return real_parse(text)
+
+        findings = [
+            ReviewFinding(
+                findingId=f"S{i}",
+                description=f"Revise ref {i}",
+                directives=(
+                    RepairDirective(
+                        action="revise_note",
+                        target="onboarding/pkg/big.py.md",
+                        refNumbers=(i,),
+                    ),
+                ),
+            )
+            for i in range(1, n + 1)
+        ]
+        directives_mod.parse_json = _counting_parse
+        try:
+            directives_mod.validate_memory_block_directives(
+                findings, candidate_tree=big_tree, memory_root=big_mem
+            )
+        finally:
+            directives_mod.parse_json = real_parse
+        assert decode_calls == 1, f"expected 1 sidecar decode for n={n}, got {decode_calls}"
 
 
 def test_memory_kind_cannot_publish_code_route_evidence() -> None:
@@ -518,7 +896,7 @@ def test_product_memory_threshold_own_limits_approval_and_shrinking_list(tmp_pat
             }
         )
     )
-    config, _ = _memory_config(tmp_path)
+    config, memory = _memory_config(tmp_path)
     _create(config)
     _call(config, "record_review", review={"verdict": "pass"})
     _call(config, "begin_review", review={})
@@ -532,9 +910,18 @@ def test_product_memory_threshold_own_limits_approval_and_shrinking_list(tmp_pat
         review={
             "reviewKind": "memory",
             "verdict": "block",
+            "candidateTree": _tree_oid(memory),
             "findings": [
-                {"findingId": "M1", "description": "First memory issue."},
-                {"findingId": "M2", "description": "Second memory issue."},
+                {
+                    "findingId": "M1",
+                    "description": "First memory issue.",
+                    "directives": [{"action": "edit_card", "target": "onboarding/app.py.md"}],
+                },
+                {
+                    "findingId": "M2",
+                    "description": "Second memory issue.",
+                    "directives": [{"action": "refresh_route_index", "target": "*"}],
+                },
             ],
         },
     )

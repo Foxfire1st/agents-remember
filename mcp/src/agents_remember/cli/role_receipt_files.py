@@ -20,6 +20,7 @@ from agents_remember.cli.role_held_store import (
     receipt_is_closed,
     settle_held_store,
 )
+from agents_remember.kernel.atomic_write import atomic_write_text
 from agents_remember.kernel.file_lock import exclusive_file_lock
 from agents_remember.models.role_identity import LEAF_ROLES
 from agents_remember.worktrees.role_reports import close_execution_role_folders
@@ -95,13 +96,8 @@ def _names_another_document(path: Path) -> bool:
 
 
 def _replace_receipt_bytes(path: Path, receipt: dict[str, Any]) -> None:
-    """Replace the current record atomically while its receipt lock is held."""
-    temporary = _write_receipt_aside(path, receipt)
-    try:
-        temporary.replace(path)
-    except BaseException:
-        temporary.unlink(missing_ok=True)
-        raise
+    """Replace the current record atomically with private 0o600 mode while its lock is held."""
+    atomic_write_text(path, json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", mode=0o600)
 
 
 def _create_receipt(path: Path, receipt: dict[str, Any]) -> bool:
@@ -158,6 +154,8 @@ def _write_receipt_aside(path: Path, receipt: dict[str, Any]) -> Path:
     fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent, text=True)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            if hasattr(os, "fchmod"):
+                os.fchmod(stream.fileno(), 0o600)
             stream.write(body)
             stream.flush()
             os.fsync(stream.fileno())

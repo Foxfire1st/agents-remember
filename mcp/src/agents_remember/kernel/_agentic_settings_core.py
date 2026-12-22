@@ -38,12 +38,29 @@ class AgenticSettingsError(AgentsRememberError):
 # the served profile shapes all read these constants, so a change lands in one place; the served
 # models import them from here because the settings family must never import models back.
 DEFAULT_HARNESS_OVERHEAD_TOKENS = 32_768
-DEFAULT_MAX_TOKENS = 16_384
+DEFAULT_MAX_TOKENS = 65_536
+DEFAULT_SMALL_CONTEXT_MAX_TOKENS = 16_384
+_MIN_CONTEXT_ROOM_FOR_DEFAULT_MAX_TOKENS = 12_288
+_MIN_HOST_SEAT_ROOM_FOR_DEFAULT_MAX_TOKENS = 32_768
+STRUCTURED_OUTPUT_MODES = ("json_schema", "json_object", "none")
+DEFAULT_STRUCTURED_OUTPUT = "json_schema"
 DEFAULT_TIMEOUT_SECONDS = 300.0
 DEFAULT_MAX_ITEMS_PER_BATCH_OPENAI = 4
 DEFAULT_MAX_ITEMS_PER_BATCH_HOST_SEAT = 16
 # Synthetic user-layer-only Curator harness selector; never added to global HARNESS_IDS.
 CURATOR_PIPELINE_HARNESS = "curator-pipeline"
+
+
+def default_max_tokens_for_context(max_context: int, *, overhead_tokens: int = 0) -> int:
+    """Select the 64k default output cap when ``max_context`` permits, else 16k."""
+    required_room = (
+        _MIN_HOST_SEAT_ROOM_FOR_DEFAULT_MAX_TOKENS
+        if overhead_tokens > 0
+        else _MIN_CONTEXT_ROOM_FOR_DEFAULT_MAX_TOKENS
+    )
+    if max_context - DEFAULT_MAX_TOKENS - overhead_tokens >= required_room:
+        return DEFAULT_MAX_TOKENS
+    return DEFAULT_SMALL_CONTEXT_MAX_TOKENS
 
 
 # The fail-loud key families. Every set names the complete schema of its level;
@@ -95,6 +112,7 @@ KNOWN_CURATOR_PROFILE_FIELDS = {
             "maxItemsPerBatch",
             "apiKeyEnv",
             "extraBody",
+            "structuredOutput",
             "timeoutSeconds",
         }
     ),
@@ -500,10 +518,20 @@ class CuratorProfileSettings:
     max_message_chars: int | None = None
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     base_url: str | None = None
-    max_tokens: int = DEFAULT_MAX_TOKENS
+    max_tokens: int | None = None
     max_items_per_batch: int | None = None
     api_key_env: str | None = None
     extra_body: dict[str, Any] = field(default_factory=dict)
+    structured_output: str = DEFAULT_STRUCTURED_OUTPUT
+
+    @property
+    def effective_max_tokens(self) -> int:
+        if self.max_tokens is not None:
+            return self.max_tokens
+        if self.max_context is None:
+            return DEFAULT_SMALL_CONTEXT_MAX_TOKENS
+        overhead = self.harness_overhead_tokens if self.kind == "host_seat" else 0
+        return default_max_tokens_for_context(self.max_context, overhead_tokens=overhead)
 
 
 @dataclass(frozen=True)

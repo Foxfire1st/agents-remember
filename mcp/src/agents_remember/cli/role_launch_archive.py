@@ -114,6 +114,11 @@ def _target_pending_creation(receipt: dict[str, Any], agent_id: str) -> bool:
 
 def _is_uncreated_deferred_held(receipt: dict[str, Any], agent_id: str) -> bool:
     """Whether ``agent_id`` belongs to a deferred held seat that never entered host creation."""
+    if (
+        receipt.get("hostAgentUncertain") is True
+        or receipt.get("observerState") == "create_uncertain"
+    ):
+        return False
     return (
         agent_id == receipt.get("agentId")
         and is_deferred_held_receipt(receipt)
@@ -251,6 +256,80 @@ def _apply_refused_outcomes(
     return own_owed
 
 
+def _owner_intent_from_pending(pending: object) -> Retirement | None:
+    if not isinstance(pending, dict):
+        return None
+    caller, reason, detail = pending.get("caller"), pending.get("reason"), pending.get("detail")
+    caller_id, repl_id = pending.get("callerAgentId"), pending.get("replacementRequestId")
+    if (
+        not isinstance(caller, str)
+        or not caller.strip()
+        or not isinstance(reason, str)
+        or not reason.strip()
+        or not isinstance(detail, str)
+        or not detail.strip()
+    ):
+        return None
+    if caller_id is not None and not isinstance(caller_id, str):
+        return None
+    if repl_id is not None and not isinstance(repl_id, str):
+        return None
+    return Retirement(caller, caller_id, reason, detail, repl_id)
+
+
+def _forget_pipeline_recovery(
+    config: McpRuntimeConfig, path: Path, receipt: dict[str, Any]
+) -> None:
+    from agents_remember.cli.pipeline.recovery_index import (  # noqa: PLC0415
+        forget_pipeline_recovery_path,
+        recovery_generation_key,
+    )
+
+    forget_pipeline_recovery_path(
+        config.coordination_root, path, expected_generation=recovery_generation_key(receipt)
+    )
+
+
+def _persist_archive_receipt(
+    path: Path,
+    receipt: dict[str, Any],
+    reducer: Callable[[dict[str, Any]], dict[str, Any] | None],
+    *,
+    allow_aborted: bool = False,
+    settle_store: bool = False,
+) -> dict[str, Any]:
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
+        PipelineSeatStore,
+        SeatIdentityGuard,
+        is_guided_pipeline_receipt,
+    )
+
+    if is_guided_pipeline_receipt(receipt):
+        guard = SeatIdentityGuard.from_receipt(
+            receipt, allow_closing=True, allow_retired=True, allow_retire_intent=True
+        )
+        res = PipelineSeatStore.transition(
+            path, guard, reducer, archive_update=True, touch_updated_at=False
+        )
+        if not res.committed and not (allow_aborted and res.reason == "aborted"):
+            raise AuthorityError(
+                f"The launch receipt changed during archive update ({res.reason})."
+            )
+        saved = res.receipt if res.receipt is not None else receipt
+        if settle_store:
+            settle_held_store(held_seat_ref(path, saved))
+        return saved
+    with exclusive_file_lock(path, "role execution receipt"):
+        current = _same_request_receipt(path, receipt)
+        updated = reducer(current)
+        if updated is not None:
+            _write_receipt(path, updated, archive_update=True)
+            current = updated
+        if settle_store:
+            settle_held_store(held_seat_ref(path, current))
+        return current
+
+
 def refuse_retired_start(
     config: McpRuntimeConfig,
     path: Path,
@@ -260,8 +339,9 @@ def refuse_retired_start(
     retried_agent_id: str | None = None,
 ) -> dict[str, Any]:
     """Refuse the saved start, settling its own minted target and any retried agent ID."""
-    with exclusive_file_lock(path, "role execution receipt"):
-        current = _same_request_receipt(path, receipt)
+    captured: list[tuple[bool, dict[str, Any]]] = []
+
+    def _mark_closing(current: dict[str, Any]) -> dict[str, Any]:
         if not _leaf_is_closing(current):
             raise AuthorityError("The refused start lost its leaf closing mark.")
         archive = dict(current["leafArchive"])
@@ -276,19 +356,25 @@ def refuse_retired_start(
         )
         archive.update(startRefused=True, creationPending=pending)
         current["leafArchive"] = archive
-        _write_receipt(path, current, archive_update=True)
-        saved_outcomes = dict(archive.get("outcomes", {}))
+        captured.append((pending, dict(archive.get("outcomes", {}))))
+        return current
+
+    current = _persist_archive_receipt(path, receipt, _mark_closing)
+    pending, saved_outcomes = captured[0]
     targets = _refusal_targets(current, retried_agent_id)
     settled_outcomes = _settle_refused_targets(
         config, current, saved_outcomes, targets, pending=pending
     )
-    with exclusive_file_lock(path, "role execution receipt"):
-        current = _same_request_receipt(path, receipt)
-        own_owed = _apply_refused_outcomes(current, targets, settled_outcomes)
-        _write_receipt(path, current, archive_update=True)
-        if not own_owed:
-            return settle_retirement(path, current, _TASK_FINISHED_RETIREMENT).receipt
-        return current
+    owed_flags: list[bool] = []
+
+    def _apply_outcomes(latest: dict[str, Any]) -> dict[str, Any]:
+        owed_flags.append(_apply_refused_outcomes(latest, targets, settled_outcomes))
+        return latest
+
+    saved = _persist_archive_receipt(path, receipt, _apply_outcomes)
+    if not owed_flags[0]:
+        return settle_retirement(path, saved, _TASK_FINISHED_RETIREMENT).receipt
+    return saved
 
 
 @dataclass
@@ -365,11 +451,13 @@ class ArchiveAttempt:
                 self._preview_debt(path, receipt, agent_id, pending_creation=pending_creation)
 
     def _preview_pipeline_target(self, path: Path, receipt: dict[str, Any], agent_id: str) -> bool:
-        from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+        from agents_remember.cli.pipeline.process_control import (  # noqa: PLC0415
+            pipeline_process_liveness,
+        )
+        from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
             is_guided_pipeline_receipt,
             is_stranded_starting_receipt,
             pipeline_inner_seat_ids,
-            pipeline_process_liveness,
         )
 
         if not is_guided_pipeline_receipt(receipt) or agent_id != receipt.get("agentId"):
@@ -378,7 +466,7 @@ class ArchiveAttempt:
             "dead" if is_stranded_starting_receipt(receipt) else pipeline_process_liveness(receipt)
         )
         inner_seats = pipeline_inner_seat_ids(receipt)
-        from agents_remember.cli.role_pipeline_chat import (  # noqa: PLC0415
+        from agents_remember.cli.pipeline.observer_settlement import (  # noqa: PLC0415
             preview_outer_observer_debt,
         )
 
@@ -537,20 +625,17 @@ class ArchiveAttempt:
         if prior.get("state") == "archived" or (
             prior.get("state") == "gone" and not pending_creation
         ):
+            handled_replay, replay_debt = self._settle_pipeline_replay(
+                (path, receipt, agent_id), outcomes, debt_head, str(prior["state"])
+            )
+            if handled_replay:
+                return replay_debt
             self._record_retired_target(path, receipt, agent_id)
             key = "alreadyArchived" if prior["state"] == "archived" else "gone"
             self.report[key].append(row)
             return debt_head
         if _is_uncreated_deferred_held(receipt, agent_id):
-            outcome = {
-                "state": "gone",
-                "reason": "The deferred held seat was never created on the host.",
-            }
-            outcomes[agent_id] = {**outcome, "at": _now_iso()}
-            self._save(path, receipt, outcomes, pending=debt_head)
-            self._record_retired_target(path, receipt, agent_id)
-            self.report["gone"].append({**row, **outcome})
-            return debt_head
+            return self._settle_uncreated_held_target(path, receipt, agent_id, outcomes, debt_head)
         handled, updated_debt = self._settle_pipeline_target(
             path, receipt, agent_id, outcomes, debt_head
         )
@@ -572,6 +657,106 @@ class ArchiveAttempt:
         self.report[key].append({**row, **outcome})
         return debt_head
 
+    def _settle_pipeline_retirement(
+        self, path: Path, receipt: dict[str, Any], agent_id: str
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        try:
+            settled = settle_retirement(path, receipt, _TASK_FINISHED_RETIREMENT)
+            if settled.state == "pending-conflict":
+                owner_intent = _owner_intent_from_pending(settled.receipt.get("retireIntent"))
+                if owner_intent is not None:
+                    settled = settle_retirement(path, settled.receipt, owner_intent)
+        except (OSError, ValueError, HTTPException) as error:
+            reason = error.detail if isinstance(error, HTTPException) else str(error)
+            return None, f"Retirement could not be recorded: {reason}."
+        if settled.state not in {"recorded", "already-retired"}:
+            return None, f"Retirement could not be recorded ({settled.state})."
+        if settled.receipt.get("agentId") != agent_id or settled.receipt.get(
+            "requestId"
+        ) != receipt.get("requestId"):
+            return None, "Retirement receipt identity changed during archive settlement."
+        return settled.receipt, None
+
+    def _record_pipeline_owed(
+        self,
+        target: tuple[Path, dict[str, Any], str],
+        outcomes: dict[str, Any],
+        debt_head: str | None,
+        reason: str,
+    ) -> str:
+        path, receipt, agent_id = target
+        row = self._target_row(path, receipt, agent_id)
+        outcome = {"state": "owed", "reason": reason}
+        new_debt = debt_head or agent_id
+        outcomes[agent_id] = {**outcome, "at": _now_iso()}
+        self._save(path, receipt, outcomes, pending=new_debt)
+        self.report["owed"].append({**row, **outcome})
+        return new_debt
+
+    def _settle_pipeline_replay(
+        self,
+        target: tuple[Path, dict[str, Any], str],
+        outcomes: dict[str, Any],
+        debt_head: str | None,
+        prior_state: str,
+    ) -> tuple[bool, str | None]:
+        from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
+            is_guided_pipeline_receipt,
+        )
+
+        path, receipt, agent_id = target
+        if not is_guided_pipeline_receipt(receipt) or agent_id != receipt.get("agentId"):
+            return False, debt_head
+        settled_receipt, err = self._settle_pipeline_retirement(path, receipt, agent_id)
+        if err is not None or settled_receipt is None:
+            new_debt = self._record_pipeline_owed(
+                target, outcomes, debt_head, err or "Retirement could not be recorded."
+            )
+            return True, new_debt
+        unpublish_receipt_role_agent(self.config, agent_id)
+        _forget_pipeline_recovery(self.config, path, settled_receipt)
+        key = "alreadyArchived" if prior_state == "archived" else "gone"
+        self.report[key].append(self._target_row(path, receipt, agent_id))
+        return True, debt_head
+
+    def _settle_uncreated_held_target(
+        self,
+        path: Path,
+        receipt: dict[str, Any],
+        agent_id: str,
+        outcomes: dict[str, Any],
+        debt_head: str | None,
+    ) -> str | None:
+        from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
+            is_guided_pipeline_receipt,
+        )
+
+        row = self._target_row(path, receipt, agent_id)
+        outcome = {
+            "state": "gone",
+            "reason": "The deferred held seat was never created on the host.",
+        }
+        if is_guided_pipeline_receipt(receipt) and agent_id == receipt.get("agentId"):
+            settled_receipt, err = self._settle_pipeline_retirement(path, receipt, agent_id)
+            if err is not None or settled_receipt is None:
+                return self._record_pipeline_owed(
+                    (path, receipt, agent_id),
+                    outcomes,
+                    debt_head,
+                    err or "Retirement could not be recorded.",
+                )
+            outcomes[agent_id] = {**outcome, "at": _now_iso()}
+            self._save(path, settled_receipt, outcomes, pending=debt_head)
+            unpublish_receipt_role_agent(self.config, agent_id)
+            _forget_pipeline_recovery(self.config, path, settled_receipt)
+            self.report["gone"].append({**row, **outcome})
+            return debt_head
+        outcomes[agent_id] = {**outcome, "at": _now_iso()}
+        self._save(path, receipt, outcomes, pending=debt_head)
+        self._record_retired_target(path, receipt, agent_id)
+        self.report["gone"].append({**row, **outcome})
+        return debt_head
+
     def _settle_pipeline_target(
         self,
         path: Path,
@@ -580,73 +765,57 @@ class ArchiveAttempt:
         outcomes: dict[str, Any],
         debt_head: str | None,
     ) -> tuple[bool, str | None]:
-        from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+        from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
             is_guided_pipeline_receipt,
-            is_stranded_starting_receipt,
-            pipeline_process_liveness,
-            settle_pipeline_inner_seats,
-            stop_pipeline_process,
+        )
+        from agents_remember.cli.pipeline.worker_lifecycle import (  # noqa: PLC0415
+            PipelineTeardownOptions,
+            teardown_pipeline_seat,
         )
 
         if not is_guided_pipeline_receipt(receipt) or agent_id != receipt.get("agentId"):
             return False, debt_head
         row = self._target_row(path, receipt, agent_id)
-        if is_stranded_starting_receipt(receipt):
-            with exclusive_file_lock(path, "role execution receipt"):
-                current = _same_request_receipt(path, receipt)
-                if is_stranded_starting_receipt(current):
-                    now = _now_iso()
-                    current["status"] = "failed"
-                    current["stopReason"] = "spawn_abandoned"
-                    current["detail"] = (
-                        "Guided curation pipeline never published process identity after starting."
-                    )
-                    current["updatedAt"] = now
-                    current["terminalObservedAt"] = now
-                    _write_receipt(path, current, archive_update=True)
-                    receipt = current
-            stop_result = "exited"
-        else:
-            liveness = pipeline_process_liveness(receipt)
-            stop_result = (
-                "exited"
-                if liveness == "dead"
-                else stop_pipeline_process(receipt.get("pipelineProcess"))
+        had_outer_observer = receipt.get("hostAgentExists") is True
+        result = teardown_pipeline_seat(
+            self.config,
+            path,
+            receipt,
+            PipelineTeardownOptions(reason="leaf_archive"),
+        )
+        final_receipt = result.receipt or receipt
+        if not result.ok:
+            new_debt = self._record_pipeline_owed(
+                (path, final_receipt, agent_id),
+                outcomes,
+                debt_head,
+                result.detail or "The guided curation process could not be settled.",
             )
-        inner = settle_pipeline_inner_seats(self.config, path)
-        outer_owed: str | None = None
-        if stop_result == "exited" and not inner.owed:
-            from agents_remember.cli.role_pipeline_chat import (  # noqa: PLC0415
-                settle_outer_observer_seat,
-            )
-
-            outer_owed = settle_outer_observer_seat(self.config, path, receipt)
-        if stop_result != "exited" or inner.owed or outer_owed is not None:
-            parts: list[str] = []
-            if stop_result != "exited":
-                parts.append("The guided curation process could not be confirmed dead.")
-            if inner.owed:
-                owed_desc = "; ".join(f"{item['agentId']}: {item['reason']}" for item in inner.owed)
-                parts.append(f"Owed inner Cloud seats remain: {owed_desc}")
-            if outer_owed is not None:
-                parts.append(outer_owed)
-            outcome = {"state": "owed", "reason": " ".join(parts)}
-            new_debt = debt_head or agent_id
-            outcomes[agent_id] = {**outcome, "at": _now_iso()}
-            self._save(path, receipt, outcomes, pending=new_debt)
-            self.report["owed"].append({**row, **outcome})
             return True, new_debt
+        settled_receipt, err = self._settle_pipeline_retirement(path, final_receipt, agent_id)
+        if err is not None or settled_receipt is None:
+            new_debt = self._record_pipeline_owed(
+                (path, final_receipt, agent_id),
+                outcomes,
+                debt_head,
+                err or "Retirement could not be recorded.",
+            )
+            return True, new_debt
+        observer_archived = had_outer_observer or (
+            result.observer_result is not None and result.observer_result.status == "archived"
+        )
         outcome = {
-            "state": "archived" if receipt.get("hostAgentExists") is True else "gone",
+            "state": "archived" if observer_archived else "gone",
             "reason": (
                 "The guided curation pipeline process exited and outer/inner Paseo seats are archived."
-                if receipt.get("hostAgentExists") is True
+                if observer_archived
                 else "The guided curation pipeline process exited with zero owed inner seats."
             ),
         }
         outcomes[agent_id] = {**outcome, "at": _now_iso()}
-        self._save(path, receipt, outcomes, pending=debt_head)
-        self._record_retired_target(path, receipt, agent_id)
+        self._save(path, settled_receipt, outcomes, pending=debt_head)
+        unpublish_receipt_role_agent(self.config, agent_id)
+        _forget_pipeline_recovery(self.config, path, settled_receipt)
         self.report[outcome["state"]].append({**row, **outcome})
         return True, debt_head
 
@@ -699,7 +868,7 @@ class ArchiveAttempt:
                 receipt = predecessor_receipt
             if receipt["agentId"] == agent_id:
                 settled = settle_retirement(path, receipt, _TASK_FINISHED_RETIREMENT)
-                from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+                from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
                     is_guided_pipeline_receipt,
                 )
 
@@ -710,57 +879,81 @@ class ArchiveAttempt:
                 ):
                     unpublish_receipt_role_agent(self.config, agent_id)
         except (OSError, ValueError, HTTPException) as error:
-            reason = str(error.detail) if isinstance(error, HTTPException) else str(error)
+            reason = error.detail if isinstance(error, HTTPException) else str(error)
             self.report["leftAlone"].append(
                 {"recordPath": str(path), "reason": f"Retirement could not be recorded: {reason}."}
             )
 
+    def _apply_archive_fields(
+        self,
+        current: dict[str, Any],
+        outcomes: dict[str, Any],
+        pending: str | None,
+        *,
+        is_pipeline: bool,
+    ) -> dict[str, Any] | None:
+        saved = current.get("leafArchive", {})
+        merged = {**saved.get("outcomes", {}), **outcomes}
+        for target, row in saved.get("outcomes", {}).items():
+            keep_settled = row.get("state") == "archived" or (
+                row.get("state") == "gone"
+                and saved.get("creationPending") is False
+                and merged.get(target, {}).get("state") != "archived"
+            )
+            if keep_settled and not (
+                is_pipeline
+                and merged.get(target, {}).get("state") == "owed"
+                and not isinstance(current.get("retiredBy"), dict)
+            ):
+                merged[target] = row
+        archive = {
+            "taskDocumentRef": self.task_ref,
+            "contractPath": str(self.contract.contract_path),
+            **saved,
+            "closing": True,
+            # Native creation may have entered since the receipt was enumerated.
+            "creationPending": _pending_creation(current),
+            "outcomes": merged,
+        }
+        owed = [target for target, row in merged.items() if row.get("state") == "owed"]
+        head = current.get("pendingArchiveAgentId")
+        if head in owed:
+            pending = head
+        elif owed:
+            pending = owed[0]
+        elif pending in merged:
+            pending = None
+        if (
+            current.get("leafArchive") == archive
+            and current.get("pendingArchiveAgentId") == pending
+        ):
+            return None
+        updated = dict(current)
+        updated["leafArchive"] = archive
+        if pending is None:
+            updated.pop("pendingArchiveAgentId", None)
+        else:
+            updated["pendingArchiveAgentId"] = pending
+        return updated
+
     def _save(
         self, path: Path, receipt: dict[str, Any], outcomes: dict[str, Any], *, pending: str | None
     ) -> None:
+        from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
+            is_guided_pipeline_receipt,
+        )
+
+        is_pipe = is_guided_pipeline_receipt(receipt)
         try:
-            with exclusive_file_lock(path, "role execution receipt"):
-                current = _same_request_receipt(path, receipt)
-                saved = current.get("leafArchive", {})
-                outcomes = {**saved.get("outcomes", {}), **outcomes}
-                for target, row in saved.get("outcomes", {}).items():
-                    if row.get("state") == "archived" or (
-                        row.get("state") == "gone"
-                        and saved.get("creationPending") is False
-                        and outcomes.get(target, {}).get("state") != "archived"
-                    ):
-                        outcomes[target] = row
-                archive = {
-                    "taskDocumentRef": self.task_ref,
-                    "contractPath": str(self.contract.contract_path),
-                    **saved,
-                    "closing": True,
-                    # Native creation may have entered since the receipt was enumerated.
-                    "creationPending": _pending_creation(current),
-                    "outcomes": outcomes,
-                }
-                owed = [target for target, row in outcomes.items() if row.get("state") == "owed"]
-                head = current.get("pendingArchiveAgentId")
-                if head in owed:
-                    pending = head
-                elif owed:
-                    pending = owed[0]
-                elif pending in outcomes:
-                    pending = None
-                unchanged = (
-                    current.get("leafArchive") == archive
-                    and current.get("pendingArchiveAgentId") == pending
-                )
-                if not unchanged:
-                    current["leafArchive"] = archive
-                    if pending is None:
-                        current.pop("pendingArchiveAgentId", None)
-                    else:
-                        current["pendingArchiveAgentId"] = pending
-                    _write_receipt(path, current, archive_update=True)
-                settle_held_store(held_seat_ref(path, current))
+            _persist_archive_receipt(
+                path,
+                receipt,
+                lambda cur: self._apply_archive_fields(cur, outcomes, pending, is_pipeline=is_pipe),
+                allow_aborted=True,
+                settle_store=True,
+            )
         except (OSError, ValueError, HTTPException) as error:
-            reason = str(error.detail) if isinstance(error, HTTPException) else str(error)
+            reason = error.detail if isinstance(error, HTTPException) else str(error)
             self.report["leftAlone"].append(
                 {
                     "recordPath": str(path),
@@ -900,7 +1093,7 @@ def _owns_seat(
 def _record_blocker(
     report: dict[str, Any], path: Path, error: Exception, agent_id: Any = None
 ) -> None:
-    reason = str(error.detail) if isinstance(error, HTTPException) else str(error)
+    reason = error.detail if isinstance(error, HTTPException) else str(error)
     report["leftAlone"].append(
         {
             "recordPath": str(path),

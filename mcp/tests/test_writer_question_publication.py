@@ -256,6 +256,10 @@ def test_failed_memory_write_reports_published_question_and_retry_is_keyed(
     assert refused.refused, refused.render()
     assert tree_bytes(world.memory) == before
     assert str(task_path) in refused.render()
+    assert refused.write_manifest.written == ()
+    assert refused.write_manifest.removed == ()
+    assert str(task_path) in refused.write_manifest.external_written
+    assert str(task_path) in refused.to_document()["writeManifest"]["external_written"]
     assert "question was appended before" in refused.render()
     assert "same command, run again" in refused.render()
     assert "appends nothing twice" in refused.render()
@@ -263,6 +267,7 @@ def test_failed_memory_write_reports_published_question_and_retry_is_keyed(
     assert len(questions) == 2
     written = raised("Reworded reason.")
     assert written.state == "written", written.render()
+    assert str(task_path) in written.write_manifest.external_written
     after = json.loads(task_path.read_text())["openQuestions"]
     assert len(after) == 2 and "Reworded reason." in after[1]
     assert str(task_path) in written.render()

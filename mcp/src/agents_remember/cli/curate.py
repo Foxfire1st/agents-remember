@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from dataclasses import replace
 from pathlib import Path
 
 from agents_remember.application.curation_pipeline.backends.factory import build_backend
@@ -33,13 +34,16 @@ from agents_remember.application.curation_pipeline.config import (
     PipelineConfig,
 )
 from agents_remember.application.curation_pipeline.lease import (
+    TerminationRequested,
     acquire_curation_writer_lease,
     curation_lease_path,
+    sigterm_guard,
 )
 from agents_remember.application.curation_pipeline.orchestrator import run_curation_pipeline
+from agents_remember.application.memory_tools import require_leaf_memory_writer_scope
 from agents_remember.application.worktree_services import build_default_worktree_services
 from agents_remember.cli.discovery import ConfigDiscoveryError, discover_config
-from agents_remember.errors import CurationBackendError, LockCapabilityError
+from agents_remember.errors import AgentsRememberError, CurationBackendError, LockCapabilityError
 from agents_remember.kernel.agentic_settings import (
     AgenticSettingsError,
     load_agentic_settings,
@@ -137,6 +141,12 @@ def run(args: argparse.Namespace) -> int:
                 f"does not match active runtime coordination root {runtime.coordination_root.resolve()}"
             )
         memory_root = _memory_worktree(contract)
+        require_leaf_memory_writer_scope(
+            runtime,
+            repo_id=contract.repo_name,
+            contract_path=str(args.contract.resolve()),
+            operation="curate",
+        )
         backend = build_backend(
             load_agentic_settings(runtime.coordination_root, contract.code_worktree),
             runtime,
@@ -151,6 +161,7 @@ def run(args: argparse.Namespace) -> int:
                 f"another guided curation writer already holds the lease for {memory_root.resolve()} "
                 f"({lease_file}); wait for that run to finish before retrying"
             )
+        cfg = replace(cfg, writer_lease_held=True)
     except (
         ConfigDiscoveryError,
         ConfigError,
@@ -158,6 +169,8 @@ def run(args: argparse.Namespace) -> int:
         AgenticSettingsError,
         CurationBackendError,
         LockCapabilityError,
+        AgentsRememberError,
+        RuntimeError,
         ValueError,
     ) as error:
         if backend is not None:
@@ -166,7 +179,14 @@ def run(args: argparse.Namespace) -> int:
         return EXIT_REFUSED
     try:
         bind_worktree_services(build_default_worktree_services())
-        result = run_curation_pipeline(cfg, backend=backend)
+        with sigterm_guard():
+            result = run_curation_pipeline(cfg, backend=backend)
+    except TerminationRequested as exc:
+        if exc.run_result is not None:
+            print(json.dumps(exc.run_result.to_document(), indent=2, sort_keys=True))
+        else:
+            print(str(exc))
+        return 1
     finally:
         lease.close()
     print(json.dumps(result.to_document(), indent=2, sort_keys=True))

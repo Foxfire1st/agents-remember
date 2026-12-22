@@ -233,6 +233,10 @@ class LeafQuestions:
     def destination(self) -> str:
         return str(getattr(self._resolved(), "destination", self.contract.task_root))
 
+    @property
+    def written_paths(self) -> tuple[str, ...]:
+        return tuple(getattr(self._resolved(), "written_paths", ()))
+
     def _resolved(self) -> OpenQuestions:
         if self._port is None:
             self._port = self._open()
@@ -362,11 +366,14 @@ def _handoff_refusal(
     )
 
 
-def leaf_write_report(
+def leaf_write_report(  # noqa: PLR0913 -- optional OpenQuestions port preserves LeafQuestions default
     contract: WorktreeContract,
     submission: WriteSubmission,
     config: McpRuntimeConfig | None = None,
     command: CommandRoute | None = None,
+    *,
+    refresh_briefs: bool = True,
+    questions: OpenQuestions | None = None,
 ) -> WriteReport | str:
     """One leaf write's report, or why the invocation itself is refused (MIK-R73 rule 1).
 
@@ -392,7 +399,7 @@ def leaf_write_report(
         return resolved
     before = (
         index_before_write(contract.memory_worktree, contract.coordination_root)
-        if submission.commit
+        if submission.commit and refresh_briefs
         else None
     )
     preparsed = (
@@ -412,7 +419,11 @@ def leaf_write_report(
             decisions=leaf_decisions(contract),
             coordination_root=contract.coordination_root,
             repo_name=contract.repo_name,
-            questions=LeafQuestions(contract, config=config, command=command),
+            questions=(
+                questions
+                if questions is not None
+                else LeafQuestions(contract, config=config, command=command)
+            ),
             worklist=resolved.document,
             code_base=contract.code_base_commit or None,
             memory_base=_leaf_memory_base(contract),
@@ -421,7 +432,7 @@ def leaf_write_report(
         ),
         code=resolved.code,
     )
-    return _with_briefs(contract, report, before)
+    return _with_briefs(contract, report, before) if refresh_briefs else report
 
 
 def _with_briefs(
@@ -444,12 +455,15 @@ def _with_briefs(
     )
     if writing is None:
         return report
-    note = (
-        writing
-        if isinstance(writing, str)
-        else f"briefs written again for the changed files: {writing.briefs}"
+    if isinstance(writing, str):
+        return replace(report, notes=(*report.notes, writing))
+    note = writing.problem or f"briefs written again for the changed files: {writing.briefs}"
+    return replace(
+        report,
+        briefs_written=writing.written_paths,
+        briefs_removed=writing.removed_paths,
+        notes=(*report.notes, note),
     )
-    return replace(report, notes=(*report.notes, note))
 
 
 def _crossing_contract_refusal(contract: WorktreeContract | str, crossing: str) -> str | None:

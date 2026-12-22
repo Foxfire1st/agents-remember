@@ -635,13 +635,17 @@ refused `review-budget-exhausted`; a further round then needs, in the review obj
 `approval={by, text}` with `by` `architect` or `developer`, and a positive `additionalRounds`.
 An approval before the bound is refused `review-admission-invalid`. `reviewKind: "memory"`
 selects the separate sequence of memory reviews; the default is `code`.
-`record_review` takes `{verdict, findings:[{findingId, description}]}` first,
-then `remainingFindingIds:[...]`; successors only shrink the sealed set. For
+`record_review` takes `{verdict, findings:[{findingId, description, directives?}], producerChecksConfirmed?}` first,
+then `remainingFindingIds:[...]`; successors only shrink the sealed set. Code rounds may record
+optional boolean `producerChecksConfirmed` on the round fact. For
 `reviewKind: "memory"`, pass `candidateTree` (the 40-character hex Git tree of the
 checked memory candidate) and `verdictRef` (task-relative verdict path) so closeout
-can match the memory tree and record the review fact in `knowledge/history/`. A finding that a
+can match the memory tree and record the review fact in `knowledge/history/`. Every newly
+submitted blocking memory finding in `findings` or `addedFindings` must also supply a non-empty
+`directives` list (`{action, target, refNumbers?, reason?}`) validated fail-closed against
+the named `candidateTree` (refusal `review-directives-invalid`). A finding that a
 sanctioned route adds after sealing is recorded instead as
-`{verdict:"block", addedFindings:[{findingId, description, route}]}`, `route` being one of
+`{verdict:"block", addedFindings:[{findingId, description, route, directives?}]}`, `route` being one of
 `curator`, `advisory` and `final-check`: that round adds the finding to the sealed list and
 reopens that point only, without a counted round; where the document carries a route review,
 both operations require the addition's own `verdictRef`. The new blocking route record binds

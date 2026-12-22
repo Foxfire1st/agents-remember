@@ -255,6 +255,7 @@ class CitationProductionTests(unittest.TestCase):
             package = contract.code_worktree / "pkg"
             package.mkdir(parents=True, exist_ok=True)
             (package / "real.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+            (contract.code_worktree / "good").write_text("good\n", encoding="utf-8")
             memory = contract.memory_worktree
             (memory / "knowledge").mkdir(parents=True, exist_ok=True)
             (memory / "knowledge" / "layout.json").write_text(LAYOUT_MARKER, encoding="utf-8")

@@ -737,7 +737,7 @@ def _receipt_address_matches(
 
 
 def _public_execution_flags(receipt: dict[str, Any], status: Any) -> dict[str, bool]:
-    from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
         is_guided_pipeline_receipt,
     )
 

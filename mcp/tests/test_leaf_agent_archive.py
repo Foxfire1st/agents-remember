@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
+import stat
 import threading
 import uuid
 from dataclasses import replace
@@ -21,28 +23,33 @@ from agents_remember.cli import paseo_bridge, paseo_launch, role_launch_receipts
 from agents_remember.cli import role_launch_archive as archive
 from agents_remember.cli import role_launch_archive_recovery as recovery
 from agents_remember.cli.paseo_bridge import PaseoBridgeFailure
+from agents_remember.cli.pipeline import observer_journal as oj
+from agents_remember.cli.pipeline import recovery_index as pipe_idx
+from agents_remember.cli.pipeline import seat_store as ss
+from agents_remember.cli.pipeline import worker_lifecycle as wl
+from agents_remember.cli.pipeline.delivery_intents import drain_pipeline_delivery_intents
+from agents_remember.cli.pipeline.delivery_ledger import attach_candidate_handoff_intent as _handoff
+from agents_remember.cli.pipeline.observer_settlement import settle_outer_observer_seat
+from agents_remember.cli.role_deferred_held import is_deferred_held_receipt
 from agents_remember.cli.role_launch_liveness import (
     _reconcile_prior_execution,
     apply_execution_reading,
 )
 from agents_remember.cli.role_launch_receipts import RECEIPT_SCHEMA
-from agents_remember.cli.role_pipeline_seat import GUIDED_PIPELINE_EXECUTION_KIND
+from agents_remember.cli.role_retirement_receipt import Retirement
 from agents_remember.controlplane.held_store_discovery import EXECUTIONS_DIRECTORY
 from agents_remember.controlplane.held_store_layout import HeldMessage, hold_message, store_path_for
-from agents_remember.kernel.file_lock import lock_held
+from agents_remember.kernel.file_lock import exclusive_file_lock, lock_held, try_file_lease
 from agents_remember.kernel.primitives.control_vocabulary import DAEMON_UNREACHABLE
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.models import role_launch
-from agents_remember.models.host.port import AgentReading
+from agents_remember.models.host.port import AgentReading, SeatArchiveReply
 from agents_remember.models.role_launcher import RoleDispatchRequest
 from agents_remember.models.task_document_ref import TaskDocumentRef
 from agents_remember.serving import _app_lifespan as lifespan
 from agents_remember.serving._app_common import _ServingRuntime
 from agents_remember.serving.background_accounting import BackgroundLedger
-from agents_remember.serving.paseo.paseo_plugin_files import (
-    publish_role_agent,
-    read_role_agents,
-)
+from agents_remember.serving.paseo.paseo_plugin_files import publish_role_agent, read_role_agents
 from agents_remember.serving.paseo.paseo_settings import PaseoRuntimeSettings
 from agents_remember.serving.stream_shutdown import StreamShutdown
 from agents_remember.tasks import read_task_doc
@@ -880,90 +887,248 @@ class LeafAgentArchiveTests(_FinalizeFixtures):
         remove.assert_not_called()
         port.archive.assert_not_called()
         self._assert_detached_pipeline_archive_unpublish()
+        _assert_close_lock_and_receipt_mode(self)
+        _assert_uncertain_held_and_observer_settlement(self)
 
-    def _assert_detached_pipeline_archive_unpublish(self) -> None:
-        home = self.tmp / "paseo-home-detached"
-        write_runtime_block(
-            self.config.config_path,
-            PaseoRuntimeSettings(
-                install_prefix=self.tmp / "prefix",
-                home=home,
-                listen="127.0.0.1:6820",
-                providers={},
-                embed=(),
-            ),
-        )
-        old_id, repl_id = str(uuid.uuid4()), str(uuid.uuid4())
-        req_id, repl_req = str(uuid.uuid4()), str(uuid.uuid4())
-        row = {"role": "curator", "task": "repo/leaf.json", "reportPath": "/r.md"}
-        publish_role_agent(home, old_id, row)
-        publish_role_agent(home, repl_id, row)
-
-        path = self.directory / f"{req_id}.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        base_pipe = {
+    def _pipe_receipt(self, req_id: str, agent_id: str, **extra: Any) -> dict[str, Any]:
+        cpath, lid = str(self.contract.contract_path), self.contract.lifecycle_id
+        return {
             "schema": RECEIPT_SCHEMA,
             "requestId": req_id,
             "role": "curator",
-            "agentId": old_id,
+            "agentId": agent_id,
             "status": "completed",
             "hostAgentExists": False,
-            "executionKind": GUIDED_PIPELINE_EXECUTION_KIND,
+            "heldStoreGeneration": 0,
+            "executionKind": ss.GUIDED_PIPELINE_EXECUTION_KIND,
             "selection": {"role": "curator", "taskDocumentRef": self.ref},
-            "workspace": {
-                "contractPath": str(self.contract.contract_path),
-                "lifecycleId": self.contract.lifecycle_id,
-            },
-            "innerSeatIds": ["inner-owed-1"],
+            "workspace": {"contractPath": cpath, "lifecycleId": lid},
+            **extra,
         }
-        path.write_text(json.dumps(base_pipe))
-        repl_path = self.directory / f"{repl_req}.json"
-        repl_path.write_text(
-            json.dumps(
-                {
-                    **base_pipe,
-                    "requestId": repl_req,
-                    "agentId": repl_id,
-                    "innerSeatIds": [],
-                    "workspace": {
-                        "contractPath": str(self.contract.contract_path),
-                        "lifecycleId": "other-generation",
-                    },
-                }
-            )
-        )
+
+    def _assert_detached_pipeline_archive_unpublish(self) -> None:
+        home = self.tmp / "paseo-home-detached"
+        cfg = PaseoRuntimeSettings(self.tmp / "prefix", home, "127.0.0.1:6820", {}, ())
+        write_runtime_block(self.config.config_path, cfg)
+        old_id, repl_id, req_id, repl_req = (str(uuid.uuid4()) for _ in range(4))
+        row = {"role": "curator", "task": "repo/leaf.json", "reportPath": "/r.md"}
+        for aid in (old_id, repl_id):
+            publish_role_agent(home, aid, row)
+        path = self.directory / f"{req_id}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        base = self._pipe_receipt(req_id, old_id, innerSeatIds=["inner-owed-1"])
+        path.write_text(json.dumps(base))
+        other = {"contractPath": str(self.contract.contract_path), "lifecycleId": "other-gen"}
+        repl_rec = self._pipe_receipt(repl_req, repl_id, innerSeatIds=[], workspace=other)
+        (self.directory / f"{repl_req}.json").write_text(json.dumps(repl_rec))
         svc = archive.LeafAgentArchive(self.config)
-        # 1. Dry-run preview never unpublishes.
         svc.archive(self.contract, dry_run=True)
         self.assertEqual(set(read_role_agents(home)), {old_id, repl_id})
-        # 2. Owed inner seat blocks settlement and never unpublishes.
-        with patch(
-            "agents_remember.cli.role_pipeline_seat.settle_pipeline_inner_seats",
-            return_value=SimpleNamespace(
-                archived=(),
-                gone=(),
-                owed=({"agentId": "inner-owed-1", "reason": "down"},),
-                host_calls=1,
-            ),
-        ):
-            owed_rep = svc.archive(self.contract, dry_run=False)
-        self.assertEqual(len(owed_rep["owed"]), 1)
+        owed = SimpleNamespace(
+            archived=(), gone=(), owed=({"agentId": "i1", "reason": "d"},), host_calls=1
+        )
+        p_in = "agents_remember.cli.pipeline.worker_lifecycle.settle_pipeline_inner_seats"
+        run = partial(svc.archive, self.contract, dry_run=False)
+        with patch(p_in, return_value=owed):
+            self.assertEqual(len(run()["owed"]), 1)
         self.assertEqual(set(read_role_agents(home)), {old_id, repl_id})
-        # 3. Failed settle_retirement never unpublishes.
-        base_pipe["innerSeatIds"] = []
-        path.write_text(json.dumps(base_pipe))
+        base["innerSeatIds"] = []
+        path.write_text(json.dumps(base))
         with patch.object(archive, "settle_retirement", side_effect=OSError("disk full")):
-            svc.archive(self.contract, dry_run=False)
+            run()
         self.assertEqual(set(read_role_agents(home)), {old_id, repl_id})
-        # 4. Confirmed settlement unpublishes ONLY old_id and preserves replacement generation repl_id.
-        path.write_text(json.dumps(base_pipe))
-        settled_rep = svc.archive(self.contract, dry_run=False)
-        self.assertEqual(len(settled_rep["gone"]), 1)
+        path.write_text(json.dumps(base))
+        self.assertEqual(len(run()["gone"]), 1)
         self.assertEqual(set(read_role_agents(home)), {repl_id})
-        # 5. Replay on already-settled receipt still unpublishes a stale row.
         publish_role_agent(home, old_id, row)
-        svc.archive(self.contract, dry_run=False)
+        run()
         self.assertEqual(set(read_role_agents(home)), {repl_id})
+        _assert_retire_owed_recovery(self, home, row, svc)
+
+
+def _assert_retire_owed_recovery(case: Any, home: Path, row: dict[str, Any], svc: Any) -> None:
+    with case.subTest("Ordinary retire owed -> archive -> due tick -> host recovery replay"):
+        rid, aid, coord = str(uuid.uuid4()), str(uuid.uuid4()), case.config.coordination_root
+        rp, run = case.directory / f"{rid}.json", partial(svc.archive, case.contract, dry_run=False)
+        rec = case._pipe_receipt(rid, aid, innerSeatIds=["i1"], intakeMode="reviewer-checked")
+        rec["selection"]["masterDocumentRef"] = {**case.ref, "path": "d.json"}
+        _handoff(rec, code_tree="a" * 40, memory_tree="b" * 40, report_path="r.md")
+        case.assertTrue(ss.PipelineSeatStore.create_new(rp, rec))
+        publish_role_agent(home, aid, row)
+        case.assertTrue(pipe_idx.register_pipeline_recovery_path(coord, rp, rec))
+        idx_p, key = pipe_idx.recovery_index_path(coord), str(rp.resolve())
+        wl_hp, sa = "agents_remember.cli.pipeline.worker_lifecycle.host_port", SeatArchiveReply
+
+        def _idx() -> bool:
+            return key in pipe_idx._read_recovery_index(idx_p)
+
+        def _pub() -> bool:
+            return aid in read_role_agents(home)
+
+        def _host(ok: bool) -> Any:
+            r = None if ok else "d"
+            return SimpleNamespace(archive_seat=lambda _c, i: sa(i, True, ok, False, r, "ok"))
+
+        fail_h, ok_h = _host(False), _host(True)
+        opts = wl.PipelineTeardownOptions(
+            "retire", intent=Retirement("manager", "mgr-1", "retire", "retire"), host=fail_h
+        )
+        td = wl.teardown_pipeline_seat(case.config, rp, rec, opts)
+        case.assertEqual((td.ok, td.status, _pub()), (False, "inner-seats-owed", True))
+        with patch(wl_hp, return_value=fail_h):
+            case.assertEqual((len(run()["owed"]), _idx()), (1, True))
+        with patch("agents_remember.cli.paseo_role_tools.send_role_message") as send_spy:
+            ticks = pipe_idx.recover_pipeline_seats_tick(case.config)
+            case.assertIsNone(drain_pipeline_delivery_intents(case.config, rp))
+        send_spy.assert_not_called()
+        live = ss.PipelineSeatStore.read_locked(rp)
+        assert live is not None
+        case.assertIsInstance(live.get("retireIntent"), dict)
+        case.assertEqual(
+            (ticks, _idx(), live.get("retiredBy"), live["innerSeatIds"]), (1, True, None, ["i1"])
+        )
+        with patch(wl_hp, return_value=ok_h):
+            case.assertEqual(run()["owed"], [])
+        settled = ss.PipelineSeatStore.read_locked(rp)
+        assert settled is not None
+        done = (settled["retiredBy"]["caller"], "retireIntent" in settled, _pub(), _idx())
+        case.assertEqual(done, ("manager", False, False, False))
+        publish_role_agent(home, aid, row)
+        case.assertEqual((run()["owed"], _pub(), _idx()), ([], False, False))
+
+
+def _probe_binding_locked(target: Path) -> tuple[bool, bool]:
+    free: list[bool] = []
+
+    def _try() -> None:
+        lease = try_file_lease(target, "probe")
+        free.append(lease is not None)
+        if lease is not None:
+            lease.close()
+
+    pt = threading.Thread(target=_try)
+    pt.start()
+    pt.join(HANG_GUARD_SECONDS)
+    return lock_held(target), free == [False]
+
+
+def _assert_close_lock_and_receipt_mode(case: Any) -> None:
+    with case.subTest("Close lock serializes binding RMW and excludes concurrent leases"):
+        sh, aid, rid = case.tmp / "obs-locks", str(uuid.uuid4()), str(uuid.uuid4())
+        with patch.dict(os.environ, {"XDG_STATE_HOME": sh.as_posix()}):
+            jp = oj.pipeline_journal_path(aid, rid)
+            oj.PipelineJournalWriter(jp, rid, agent_id=aid).append("observer_opening")
+            spec = oj.ObserverBindingSpec(aid, rid, jp, case.tmp / "r.json", "l1", "d")
+            bp, close = oj.write_observer_binding(spec), oj.mark_observer_binding_closed
+            active, overlap, proofs, out, entered = [True], [], [], [], threading.Event()
+            o_res, o_cls = oj._resolve_contained_binding_path, oj._close_binding_under_lock
+            o_wr, ref = (
+                oj._atomic_write_private_json,
+                {"observerBindingPath": str(bp), "agentId": aid},
+            )
+
+            def _s1(rec: Any) -> Path | None:
+                entered.set()
+                return o_res(rec)
+
+            def _s2(p: Path) -> bool:
+                overlap.append(active[0])
+                proofs.append(_probe_binding_locked(p))
+                return o_cls(p)
+
+            def _s3(p: Path, pl: Any) -> None:
+                proofs.append(_probe_binding_locked(p))
+                o_wr(p, pl)
+
+            with (
+                patch.object(oj, "_resolve_contained_binding_path", side_effect=_s1),
+                patch.object(oj, "_close_binding_under_lock", side_effect=_s2),
+                patch.object(oj, "_atomic_write_private_json", side_effect=_s3),
+            ):
+                with exclusive_file_lock(bp, "pipeline observer binding"):
+                    t = threading.Thread(target=lambda: out.append(close(ref)))
+                    t.start()
+                    case.assertTrue(entered.wait(HANG_GUARD_SECONDS))
+                    o_wr(bp, {**json.loads(bp.read_text(encoding="utf-8")), "marker": "holder"})
+                    active[0] = False
+                t.join(HANG_GUARD_SECONDS)
+            final = json.loads(bp.read_text(encoding="utf-8"))
+            want = (False, [True], [False], [(True, True), (True, True)])
+            case.assertEqual((t.is_alive(), out, overlap, proofs), want)
+            case.assertEqual((final["closed"], final["marker"]), (True, "holder"))
+            out_p = case.tmp / "outside-binding.json"
+            out_p.write_text('{"closed": false}\n', encoding="utf-8")
+            case.assertFalse(close({"observerBindingPath": str(out_p), "agentId": aid}))
+            case.assertEqual(list(sh.rglob("*.lock.lock")), [])
+
+    with case.subTest("0o600 receipt mode preserved under umask 000"):
+        r_id, a_id, prev = str(uuid.uuid4()), str(uuid.uuid4()), os.umask(0o000)
+        rp, store = case.tmp / f"mode-{r_id}.json", ss.PipelineSeatStore
+        try:
+            case.assertTrue(store.create_new(rp, case._pipe_receipt(r_id, a_id)))
+            m1 = stat.S_IMODE(rp.stat().st_mode)
+            ok = store.transition(rp, None, lambda c: {**c, "detail": "ok"}).committed
+            case.assertEqual((m1, ok, stat.S_IMODE(rp.stat().st_mode)), (0o600, True, 0o600))
+        finally:
+            os.umask(prev)
+
+
+def _assert_uncertain_held_and_observer_settlement(case: Any) -> None:
+    obs, store = ss.ObserverState, ss.PipelineSeatStore
+    with case.subTest("ObserverState rejects conflict and makes it unrepresentable"):
+        with case.assertRaises(ValueError):
+            obs.from_receipt({"hostAgentExists": True, "hostAgentUncertain": True})
+        for st in (
+            obs("unattached"),
+            obs("attached", "a1", "/tmp/j.jsonl", "/tmp/b.json"),
+            obs("create_uncertain", "a2", "/tmp/j.jsonl", "/tmp/b.json"),
+            obs("archived", "a3", archived_at="2026-12-20T00:00:00Z"),
+        ):
+            rec: dict[str, Any] = {"hostAgentExists": True, "hostAgentUncertain": True}
+            st.apply_to_receipt(rec)
+            both = bool(rec["hostAgentExists"] and rec["hostAgentUncertain"])
+            case.assertEqual((both, obs.from_receipt(rec).status), (False, st.status))
+
+    with case.subTest("Exact-ID settlement on create_uncertain held rollback vs unopened held"):
+        aid, rid, u_aid, u_rid = (str(uuid.uuid4()) for _ in range(4))
+        rp = case.directory / f"uncertain-{rid}.json"
+        rp.parent.mkdir(parents=True, exist_ok=True)
+        rec = case._pipe_receipt(rid, aid, status="held")
+        obs("create_uncertain", "att-u").apply_to_receipt(rec)
+        case.assertFalse(is_deferred_held_receipt(rec))
+        store.create_new(rp, rec)
+        replies = [
+            SeatArchiveReply(aid, False, False, False, None, "not-found"),
+            SeatArchiveReply(str(uuid.uuid4()), True, True, False, None, "wrong-id"),
+            SeatArchiveReply(aid, True, True, False, None, "archived"),
+        ]
+        fh = SimpleNamespace(
+            archive_seat=lambda _c, _i: replies.pop(0),
+            probe_seat=lambda _c, _i, _t: AgentReading(True, None, False, False),
+        )
+        svc = archive.LeafAgentArchive(case.config)
+        run = partial(svc.archive, case.contract, dry_run=False)
+        ps = "agents_remember.cli.pipeline.observer_settlement.host_port"
+        pa = "agents_remember.cli.role_launch_archive.host_port"
+        with patch(ps, return_value=fh), patch(pa, return_value=fh):
+            case.assertEqual(len(svc.archive(case.contract, dry_run=True)["owed"]), 1)
+            case.assertEqual(len(run()["owed"]), 1)
+            w = settle_outer_observer_seat(case.config, rp, rec)
+            case.assertEqual((w.settled, w.uncertain, w.status), (False, True, "create_uncertain"))
+            rep = run()
+            arch = any(r["agentId"] == aid for r in rep["archived"])
+            case.assertEqual((rep["owed"], arch), ([], True))
+        saved = store.read_locked(rp)
+        assert saved is not None
+        ex, un = saved["hostAgentExists"], saved["hostAgentUncertain"]
+        case.assertEqual((obs.from_receipt(saved).status, ex, un), ("archived", False, False))
+        unopened = case._pipe_receipt(u_rid, u_aid, status="held", hostAgentUncertain=False)
+        case.assertTrue(is_deferred_held_receipt(unopened))
+        store.create_new(case.directory / f"unopened-{u_rid}.json", unopened)
+        no_h = Mock()
+        with patch(ps, return_value=no_h), patch(pa, return_value=no_h):
+            case.assertTrue(any(r["agentId"] == u_aid for r in run()["gone"]))
+        no_h.archive_seat.assert_not_called()
 
 
 def test_the_recovery_loop_is_a_background_task_of_the_serving_lifespan_and_keeps_its_interval(

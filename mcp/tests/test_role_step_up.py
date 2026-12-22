@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
 from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
@@ -99,7 +100,9 @@ def test_invalid_step_ups_name_file_and_exact_key(tmp_path: Path) -> None:
         assert key in str(refusal.value)
 
 
-def test_failed_tries_are_review_kind_rounds_not_record_checks(launch_world) -> None:
+def test_failed_tries_are_review_kind_rounds_not_record_checks(
+    launch_world, tmp_path: Path
+) -> None:
 
     doc = begin_task_review(_document())
     doc = record_task_review(
@@ -145,15 +148,41 @@ def test_failed_tries_are_review_kind_rounds_not_record_checks(launch_world) -> 
     assert material["lastVerdict"] == "reports/fixed-record.md"
     assert material["remainingFindingIds"] == ["A"]
     code_before_memory = doc.reviewState.model_dump(mode="json")
+    mem_repo = tmp_path / "step-up-memory"
+    mem_repo.mkdir()
+    (mem_repo / "onboarding").mkdir()
+    (mem_repo / "onboarding" / "app.py.md").write_text("# App\n", encoding="utf-8")
+    for args in (
+        ["init", "-q"],
+        ["config", "user.email", "test@example.invalid"],
+        ["config", "user.name", "Test"],
+        ["add", "-A"],
+        ["commit", "-q", "-m", "fixture"],
+    ):
+        subprocess.run(["git", "-C", str(mem_repo), *args], check=True)
+    mem_tree = subprocess.run(
+        ["git", "-C", str(mem_repo), "rev-parse", "HEAD^{tree}"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
     doc = begin_task_review(doc, {"reviewKind": "memory"})
     doc = record_task_review(
         doc,
         {
             "verdict": "block",
             "reviewKind": "memory",
-            "findings": [{"findingId": "M1", "description": "memory is incomplete"}],
+            "candidateTree": mem_tree,
+            "findings": [
+                {
+                    "findingId": "M1",
+                    "description": "memory is incomplete",
+                    "directives": [{"action": "edit_card", "target": "onboarding/app.py.md"}],
+                }
+            ],
         },
         actual_candidate="two",
+        memory_root=mem_repo,
     )
     assert failed_role_tries(doc, "worker") == 1
     assert failed_role_tries(doc, "curator") == 1

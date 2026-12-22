@@ -416,7 +416,7 @@ def serving_collaborators(config: McpRuntimeConfig) -> ServingCollaborators:
         )
 
     from agents_remember.cli.held_reset_delivery import reset_delivery_ports  # noqa: PLC0415
-    from agents_remember.cli.role_pipeline_notifications import (  # noqa: PLC0415
+    from agents_remember.cli.pipeline.recovery_index import (  # noqa: PLC0415
         pipeline_recovery_ports,
     )
 

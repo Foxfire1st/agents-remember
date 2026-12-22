@@ -42,10 +42,29 @@ OTHER_PRODUCT_TOOL_SERVER = "agents-remember"
 # as a prefix of the whole tool name and would take the task server's tools with it.
 CLAUDE_OTHER_SERVER_RULE = f"mcp__{OTHER_PRODUCT_TOOL_SERVER}"
 EXCLUSION_MODE_CLAUDE = "claude-disallowed-tools"
+EXCLUSION_SUPPORTED_HARNESS = "claude"
 # The mode an earlier build recorded. The host was handed nothing under it; the launch call of
 # such a record had the other server's entry taken out of the map of servers it supplied, and
 # a repeat of a saved call of that build still has (``cli/paseo_launch.py``).
 EXCLUSION_MODE_SUPPLIED_MAP = "task-server-only"
+
+
+def exclusion_supported_harness() -> str:
+    """Return the single harness with verified per-launch ambient-server exclusion."""
+    return EXCLUSION_SUPPORTED_HARNESS
+
+
+def unsupported_host_seat_exclusion_reason(
+    profile_name: str, harness: str, *, paseo_version: str
+) -> str:
+    """Actionable refusal naming the Claude-only exclusion boundary on the pinned Paseo host."""
+    return (
+        f"host_seat curation profile {profile_name!r} uses harness {harness!r}, which is "
+        f"unsupported on pinned Paseo {paseo_version}: per-launch MCP serverExclusion is "
+        f"verified for harness {EXCLUSION_SUPPORTED_HARNESS!r} only (Codex, ACP harnesses, "
+        f"and Pi stay fail-closed). Configure harness {EXCLUSION_SUPPORTED_HARNESS!r} or an "
+        f"openai_compatible profile in user settings."
+    )
 
 
 def launch_server_exclusion(

@@ -6,6 +6,7 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -167,7 +168,11 @@ class PaseoCatalogTestCase(unittest.TestCase):
 
         request.setdefault("role", "architect")
         with (
-            patch.object(role_launch_routes, "resolve_role_launch_context", return_value=object()),
+            patch.object(
+                role_launch_routes,
+                "resolve_role_launch_context",
+                return_value=SimpleNamespace(role=request["role"]),
+            ),
             patch.object(
                 role_launch_preparation,
                 "_role_defaults",
@@ -237,7 +242,11 @@ class LauncherOptionsTests(PaseoCatalogTestCase):
         )
         request = RoleLauncherOptionsRequest(role="architect", agentId="codex", modelId="gpt-b")
         with (
-            patch.object(role_launch_routes, "resolve_role_launch_context", return_value=object()),
+            patch.object(
+                role_launch_routes,
+                "resolve_role_launch_context",
+                return_value=SimpleNamespace(role="architect"),
+            ),
             patch.object(paseo_catalog_reader, "bridge_call", selected_read),
         ):
             answer = role_launch_routes._role_launch_options_endpoint(self.config, request)

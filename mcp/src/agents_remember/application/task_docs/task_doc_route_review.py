@@ -18,6 +18,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from agents_remember.application.task_docs.review_round_stamp import memory_round_stamp
 from agents_remember.errors import AgentsRememberError
 from agents_remember.kernel.agentic_settings import (
     AgenticSettingsError,
@@ -132,6 +133,7 @@ class _RouteReviewBinding:
     task_root: Path
     selected_path: Path
     branch_addressed: bool = False
+    memory_root: Path | None = None
 
 
 def _record_route_review(
@@ -329,6 +331,9 @@ def _record_task_review_bound(  # noqa: PLR0913 -- the route binding and memory 
     """Record review state and publish a route block for a sanctioned code addition."""
     if payload is None:
         raise TaskDocError("record_review requires a review object")
+    c = binding.contract if binding else None
+    mem = (c.memory_worktree or c.memory_repo_path) if c else None
+    memory_root = mem or (binding.memory_root if binding else None)
     try:
         updated = record_task_review(
             doc,
@@ -336,6 +341,7 @@ def _record_task_review_bound(  # noqa: PLR0913 -- the route binding and memory 
             settings_limit=settings_limit,
             actual_candidate=actual_candidate,
             stamps=recorded_by,
+            memory_root=memory_root,
         )
         if payload.get("reviewKind") == "memory":
             require_bound_memory_verdict_ref(
@@ -446,6 +452,7 @@ def _state_payload(payload: dict[str, Any], review: RouteReviewRecord) -> dict[s
             "remainingFindingIds",
             "addedFindings",
             "reviewKind",
+            "producerChecksConfirmed",
         )
         if key in payload
     }
@@ -456,11 +463,14 @@ def _state_payload(payload: dict[str, Any], review: RouteReviewRecord) -> dict[s
 def _route_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Keep fixed-list state fields out of the existing route-review schema."""
 
-    return {
-        key: value
-        for key, value in payload.items()
-        if key not in {"findings", "remainingFindingIds", "addedFindings", "reviewKind"}
+    excluded = {
+        "findings",
+        "remainingFindingIds",
+        "addedFindings",
+        "reviewKind",
+        "producerChecksConfirmed",
     }
+    return {key: value for key, value in payload.items() if key not in excluded}
 
 
 def _require_reopened_route_verdict(payload: dict[str, Any]) -> None:
@@ -603,6 +613,37 @@ def _enforce_memory_review_authority(
         raise TaskDocError(
             "replace cannot change or erase memory-review state; use begin_review/record_review with reviewKind=memory"
         )
+
+
+def apply_review_operation(  # noqa: PLR0913 -- binds independent contract and config inputs
+    operation: str,
+    original: TaskDocument,
+    payload: dict[str, Any] | None,
+    *,
+    config: McpRuntimeConfig,
+    contract: WorktreeContract | None,
+    repo_id: str,
+    task_root: Path,
+    json_path: Path,
+    branch_addressed: bool = False,
+) -> TaskDocument:
+    limit = review_settings_limit(config.coordination_root)
+    if operation == "begin_review":
+        return _begin_task_review_bound(original, payload, limit=limit)
+    actual = candidate_identity_for_review(config, contract, repo_id, payload)
+    repo = config.repositories.get(repo_id)
+    mem = repo.memory_root if repo and operation == "record_review" else None
+    b = _RouteReviewBinding(contract, task_root, json_path, branch_addressed, mem)
+    if operation == "record_review":
+        st = memory_round_stamp(
+            config.coordination_root, task_root, original, payload, repository=repo_id
+        )
+        return _record_task_review_bound(
+            original, payload, b, settings_limit=limit, actual_candidate=actual, recorded_by=st
+        )
+    return _record_route_review_bound(
+        original, payload, b, settings_limit=limit, actual_candidate=actual
+    )
 
 
 def _validate(data: dict[str, Any]) -> TaskDocument:

@@ -63,7 +63,7 @@ class CuratorInstructionWordingTests(unittest.TestCase):
     def test_producer_checks_and_review_truth_criteria_keep_their_own_homes(self) -> None:
         operation = " ".join(read(LIFECYCLE / "operations/review.md").split())
         self.assertIn(
-            "Once Curator exists, run `handoff-check` (`server_info`) and send Curator freeze, code-PASS verdict, list + result directly.",
+            "Once Curator exists (including a held guided-pipeline seat), run `handoff-check` (`server_info`) and send Curator freeze, code-PASS verdict, list + result directly.",
             operation,
         )
         commands = " ".join(read(LIFECYCLE / "reference/knowledge/commands.md").split())

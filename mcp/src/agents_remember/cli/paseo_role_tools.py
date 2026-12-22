@@ -189,11 +189,11 @@ def _maybe_handle_pipeline_message(
     sender: StartingAgent,
     recipient: _Recipient,
 ) -> dict[str, Any] | None:
-    from agents_remember.cli.role_pipeline_intake import (  # noqa: PLC0415
+    from agents_remember.cli.pipeline.intake import (  # noqa: PLC0415
         handle_pipeline_role_message,
         preflight_held_pipeline_intake,
     )
-    from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
         is_guided_pipeline_receipt,
     )
 
@@ -337,6 +337,36 @@ def _own_receipt(
     return own_path, _read_receipt(own_path)
 
 
+def _persist_guided_report_collection(
+    own_path: Path, own_receipt: Mapping[str, Any], working: Mapping[str, Any]
+) -> None:
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
+        PipelineSeatStore,
+        SeatIdentityGuard,
+    )
+
+    guard = SeatIdentityGuard.from_receipt(
+        own_receipt,
+        allow_closing=True,
+        allow_retired=True,
+        allow_retire_intent=True,
+        require_guided_pipeline=True,
+    )
+
+    def _merge_reports(current: dict[str, Any]) -> dict[str, Any]:
+        if "reportCollection" in working:
+            current["reportCollection"] = working["reportCollection"]
+        if "reportCollectionFiles" in working:
+            current["reportCollectionFiles"] = working["reportCollectionFiles"]
+        else:
+            current.pop("reportCollectionFiles", None)
+        if "report" in working and working.get("report") != own_receipt.get("report"):
+            current["report"] = working["report"]
+        return current
+
+    PipelineSeatStore.transition(own_path, guard, _merge_reports, touch_updated_at=False)
+
+
 def _collect_own_reports(
     config: McpRuntimeConfig,
     binding: AgentBinding,
@@ -345,9 +375,25 @@ def _collect_own_reports(
 ) -> dict[str, Any] | None:
     """Collect the sender's execution reports; failures ride along, never abort."""
 
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
+        is_guided_pipeline_receipt,
+    )
+
     _ = config
     if own_path is None or not own_receipt or own_receipt.get("agentId") != binding.agent_id:
         return None
+    if is_guided_pipeline_receipt(own_receipt):
+        working = dict(own_receipt)
+        try:
+            collection = collect_execution_reports(working)
+        except RoleReportCollectionError as error:
+            collection = {"state": "failed", "detail": str(error), "sourcesPreserved": True}
+            working["reportCollection"] = collection
+        try:
+            _persist_guided_report_collection(own_path, own_receipt, working)
+        except (OSError, ValueError) as error:
+            collection = {**collection, "recordError": str(error)}
+        return collection
     try:
         collection = collect_execution_reports(own_receipt)
     except RoleReportCollectionError as error:
@@ -428,11 +474,33 @@ def _record_held_lines(
 ) -> None:
     """Write terminal lines for messages ended outside a drain (withdrawal)."""
 
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
+        PipelineSeatStore,
+        SeatIdentityGuard,
+        is_guided_pipeline_receipt,
+    )
     from agents_remember.cli.role_held_messages import (  # noqa: PLC0415
         record_lines,
         recount_waiting_for,
     )
 
+    if is_guided_pipeline_receipt(current):
+        guard = SeatIdentityGuard.from_receipt(
+            current,
+            allow_closing=True,
+            allow_retired=True,
+            allow_retire_intent=True,
+            require_guided_pipeline=True,
+        )
+
+        def _apply(live: dict[str, Any]) -> dict[str, Any]:
+            record_lines(live, ended, how)
+            recount_waiting_for(live)
+            return live
+
+        with suppress(OSError, ValueError):
+            PipelineSeatStore.transition(path, guard, _apply, touch_updated_at=False)
+        return
     record_lines(current, ended, how)
     recount_waiting_for(current)
     with suppress(OSError):
@@ -445,7 +513,7 @@ def _deliver_or_hold(send: _MessageSend) -> dict[str, Any]:
     located = send.located
     if isinstance(send.recipient.receipt.get("retiredBy"), dict):
         raise _archived(send.recipient.agent_id)
-    from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
         is_guided_pipeline_receipt,
     )
 
@@ -672,7 +740,31 @@ def _refusal_receipt_path(
 
 def _note_waiting(ref: HeldSeatRef, total: int) -> None:
     """Record the waiting count on its own live launch generation."""
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
+        PipelineSeatStore,
+        SeatIdentityGuard,
+        is_guided_pipeline_receipt,
+    )
+
     with suppress(OSError, HeldSeatClosed), open_held_store(ref) as transaction:
+        if is_guided_pipeline_receipt(transaction.receipt):
+            guard = SeatIdentityGuard.from_receipt(
+                transaction.receipt,
+                allow_closing=False,
+                allow_retired=False,
+                allow_retire_intent=True,
+                require_guided_pipeline=True,
+            )
+
+            def _set_waiting(live: dict[str, Any]) -> dict[str, Any]:
+                live["heldWaiting"] = total
+                return live
+
+            with suppress(ValueError):
+                PipelineSeatStore.transition(
+                    ref.receipt_path, guard, _set_waiting, touch_updated_at=False
+                )
+            return
         transaction.receipt["heldWaiting"] = total
         _write_receipt(ref.receipt_path, transaction.receipt)
 

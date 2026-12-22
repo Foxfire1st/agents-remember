@@ -15,18 +15,25 @@ from agents_remember.cli import (
     role_held_messages,
     role_held_reconcile,
     role_launch_liveness,
+    role_launch_receipts,
     role_launch_routes,
     role_retirement_receipt,
 )
 from agents_remember.cli.paseo_launch import StartingAgent
 from agents_remember.cli.paseo_role_tools import start_leaf_set
+from agents_remember.cli.pipeline.seat_store import (
+    GUIDED_PIPELINE_EXECUTION_KIND,
+    PipelineSeatStore,
+    SeatTransitionResult,
+)
 from agents_remember.cli.role_held_store import HeldSeatRef, held_seat_ref, open_held_store
 from agents_remember.cli.role_launch_receipts import _read_receipt, _receipt_path
 from agents_remember.cli.role_message_delivery import _Recipient, _Refused
-from agents_remember.cli.role_pipeline_seat import GUIDED_PIPELINE_EXECUTION_KIND
 from agents_remember.cli.role_retire import retire_native_seat
 from agents_remember.controlplane.held_store_layout import (
     HeldMessage,
+    _read_store_file,
+    _stage_pending_lines,
     hold_message,
     recount_waiting,
 )
@@ -581,6 +588,84 @@ class TestGuidedPipelineHeldGuards(RoleToolsTestCase):
             )
         )
 
+    def _assert_flush_pending_lines_routes_through_seat_store(self, workspace: Path) -> None:
+        aid, rid, mid, sender_id = (str(uuid.uuid4()) for _ in range(4))
+        flush_path = workspace / f"flush-{rid}.json"
+        guided = {
+            **self._guided_receipt(
+                workspace,
+                agent_id=aid,
+                status="completed",
+                requestId=rid,
+                heldStoreGeneration=0,
+                repairRound=1,
+            ),
+            "workspace": {"path": str(workspace)},
+        }
+        self.assertTrue(PipelineSeatStore.create_new(flush_path, guided))
+        staged = [{"id": mid, "senderLine": "Reviewer", "senderAgentId": sender_id}]
+        self.assertTrue(_stage_pending_lines(workspace, aid, staged, "delivered-as-trigger"))
+        ref = held_seat_ref(flush_path, guided)
+        assert ref.store_path is not None
+
+        # Refused transition keeps pendingLines staged without writing directly.
+        with (
+            patch.object(
+                PipelineSeatStore,
+                "transition",
+                return_value=SeatTransitionResult(False, None, "refused"),
+            ) as refused_tx,
+            patch.object(
+                role_launch_receipts, "_write_receipt", wraps=role_launch_receipts._write_receipt
+            ) as refused_write,
+        ):
+            self.assertFalse(role_held_reconcile.flush_pending_lines(ref))
+        self.assertEqual((refused_tx.call_count, refused_write.call_count), (1, 0))
+        self.assertEqual(len(_read_store_file(ref.store_path, aid)["pendingLines"]), 1)
+        before_saved = _read_receipt(flush_path)
+        assert before_saved is not None
+        self.assertEqual(before_saved.get("heldMessageLines", []), [])
+
+        # Committed drain flush routes solely through PipelineSeatStore.transition, then clears.
+        in_store = False
+        non_store_writes = 0
+        orig_transition = PipelineSeatStore.transition
+        orig_write = role_launch_receipts._write_receipt
+
+        def _wrapped_transition(*args: Any, **kwargs: Any) -> SeatTransitionResult:
+            nonlocal in_store
+            in_store = True
+            try:
+                return orig_transition(*args, **kwargs)
+            finally:
+                in_store = False
+
+        def _wrapped_write(*args: Any, **kwargs: Any) -> None:
+            nonlocal non_store_writes
+            if not in_store:
+                non_store_writes += 1
+            orig_write(*args, **kwargs)
+
+        with (
+            patch.object(
+                PipelineSeatStore, "transition", side_effect=_wrapped_transition
+            ) as tx_mock,
+            patch.object(
+                role_launch_receipts, "_write_receipt", side_effect=_wrapped_write
+            ) as write_mock,
+            self.assertRaises(role_held_messages._DrainPause) as paused,
+        ):
+            role_held_messages._claimed_batch(self.config, ref)
+        self.assertEqual(paused.exception.outcome, {"outcome": "nothing-waiting"})
+        self.assertGreaterEqual(tx_mock.call_count, 1)
+        self.assertEqual((tx_mock.call_count, write_mock.call_count, non_store_writes), (1, 1, 0))
+        after_saved = _read_receipt(flush_path)
+        assert after_saved is not None
+        lines = after_saved.get("heldMessageLines", [])
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0]["messageId"], mid)
+        self.assertEqual(_read_store_file(ref.store_path, aid)["pendingLines"], [])
+
     def test_guided_pipeline_held_guards(self) -> None:
         workspace = self.config.coordination_root / "guided-guards-workspace"
         workspace.mkdir(parents=True, exist_ok=True)
@@ -595,3 +680,7 @@ class TestGuidedPipelineHeldGuards(RoleToolsTestCase):
             "_refuse_pipeline_open_failed refuses guided and holds missing/unreadable"
         ):
             self._assert_refuse_pipeline_open_failed(workspace, receipt_path)
+        with self.subTest(
+            "flush_pending_lines routes guided receipt through PipelineSeatStore and clears only after commit"
+        ):
+            self._assert_flush_pending_lines_routes_through_seat_store(workspace)

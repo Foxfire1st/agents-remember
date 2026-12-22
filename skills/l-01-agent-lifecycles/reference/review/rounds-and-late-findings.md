@@ -56,6 +56,54 @@ Close an omission finding by listing and checking every behavior introduced by t
 
 During memory review, inspect the quality result's reports of cards with substantial text removed (`cutCards`) and files added outside the knowledge (`addedFiles`), reporting a finding when text was removed without a named change or when a file was added outside the knowledge without a place in the task's requirement. Also inspect `memory_quality_check` report-only findings for pre-base-stale dependent confirmations and every `deferral_lifted` row, reading each whole document against current code per `OM-6` in [onboarding-memory](../../criteria/onboarding-memory.md). In memory verdicts, sign each flagged pre-base-stale dependent confirmation and `deferral_lifted` row per `OM-6`, attach base and candidate `knowledge_read` (`view="dependent"`, `staleOnly=true`) receipts from `agents-remember-task`, and block if any lacks a holding whole-document check or confirms a deferred document unedited. When recording a memory review result via `task_doc(record_review, reviewKind="memory")`, pass `candidateTree` (the exact 40-character lowercase hex Git tree of the checked memory candidate) and `verdictRef` (task-relative verdict report path), so closeout can verify the passed memory tree and write the review fact into `knowledge/history/`.
 
+### Memory directives
+
+When `reviewKind="memory"` and `verdict="block"`, every newly submitted `ReviewFinding` in `findings` (baseline) or `AddedFinding` in `addedFindings` (sanctioned amendment) must supply a non-empty `directives` list of immutable `RepairDirective` objects (`extra="forbid"`), together with an explicit, readable `candidateTree` for that submission. `task_doc(record_review)` enforces every directive fail-closed via `validate_memory_block_directives` against `candidateTree` before persisting the task document. `directive.reason` is a display and prompt hint only and is never parsed for control flow; current downstream pipeline repair consumers read finding `description` alongside the sealed list. Code review findings do not require `directives`, and persisted task documents with `directives` omitted remain readable.
+
+| Field | Type | Rules |
+| --- | --- | --- |
+| `action` | `RepairAction` | Closed enum: `edit_card`, `delete_card`, `revise_note`, `update_record`, `rejudge_invariant`, `update_history`, `refresh_route_index`. |
+| `target` | `string` | Exact target (no leading/trailing whitespace) validated against `candidateTree` per action below. |
+| `refNumbers` | `int[]` | Strict positive integers `>= 1` (no booleans, strings, or floats); required non-empty unique list for `revise_note` (every number must exist in `<card>.json["references"]` in `candidateTree`), forbidden/empty for every other action. |
+| `reason` | `string \| null` | Optional display/prompt hint preserved verbatim; never parsed for control flow. |
+
+Action target rules enforced at `record_review`:
+
+- `edit_card`: repo-normalized `onboarding/**/*.md` path (no `..`, no bare basename).
+- `delete_card`: repo-normalized `onboarding/**/*.md` path that exists in `candidateTree`.
+- `revise_note`: repo-normalized `onboarding/**/*.md` path in `candidateTree` whose sidecar `<card>.json` exists in `candidateTree` and defines every listed `refNumbers` key.
+- `update_record`: canonical record ID (`INV-*`, `FAM-*`, `DPD-*`, `DEC-*`, `WKN-*`, `ASM-*`, or `CST-*`).
+- `rejudge_invariant`: canonical `INV-*` ID.
+- `update_history`: existing `ROW-*` ID in `candidateTree` history (`knowledge/history/*.json`) or a history subject starting with `onboarding:`, `hunk:`, `file:`, `reconsider:`, or `planned:`.
+- `refresh_route_index`: `"*"` or a repo-normalized `onboarding/**/overview.index.json` path.
+
+Example blocking memory finding payload:
+
+```json
+{
+  "reviewKind": "memory",
+  "verdict": "block",
+  "candidateTree": "<40-char memory tree>",
+  "verdictRef": "notes/reports/reviewer/<request>/memory-verdict.md",
+  "findings": [
+    {
+      "findingId": "M-1",
+      "description": "Reference [2] note in app.py card misstates the refusal code.",
+      "directives": [
+        {
+          "action": "revise_note",
+          "target": "onboarding/mcp/src/app.py.md",
+          "refNumbers": [2],
+          "reason": "State the actual refusal code returned on invalid input."
+        }
+      ]
+    }
+  ]
+}
+```
+
+On code review rounds (`reviewKind="code"`), `record_review` also accepts optional boolean `producerChecksConfirmed` persisted on `ReviewRound`.
+
 ## Review stops, unfinished turns, and step marking
 
 Stop for an open permission prompt, a standing refusal outside covered-write recovery, a question about what the requirement means, or an effect outside the assigned worktree, scratch folder, and task. If you have a parent and remain unfinished at turn end, tell that parent what and whom you await via `role_message`. Mark only your own completed step; if no step names your part, report that and mark nothing. Incomplete, blocked, progress and escalation reports never mark unfinished work done.

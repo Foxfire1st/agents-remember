@@ -208,6 +208,12 @@
 //            reconciled with this record before it is sent again, so the delivery is at most
 //            once even on a host that does not deduplicate (MIK-R171 rule 3).
 //
+//   agent-has-event  {agentId: string, eventId: string}
+//            -> {serverId, present: boolean, status: string}
+//            Reads bounded backward timeline pages for a live agent with an open session and
+//            reports whether a provider-emitted observer event carrying `eventId` is present.
+//            Missing, archived, and closed sessions return `present: false` without resuming.
+//
 //   agent-wait  {agentId: string, messageId?: string, turnId?: string, steered?: boolean,
 //                waitMs?: number}
 //            -> {serverId, wait: {state: 'running', turnId: string | null}

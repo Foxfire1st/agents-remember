@@ -15,6 +15,7 @@ import apsw
 from agents_remember.application.file_briefs.facts import BriefSource, CodeSide
 from agents_remember.application.file_briefs.folder import (
     BriefFolder,
+    PartialBriefWriteError,
     WriteReport,
 )
 from agents_remember.application.knowledge_currentness import CodeTree
@@ -98,7 +99,8 @@ def refresh_written_memory_folder(
         with KnowledgeIndex(selected.database_path, expected_key=tree.tree_key) as index:
             return BriefFolder(memory_root).write_all(BriefSource(index, memory_root, code))
     except WRITING_FAILURES as error:
-        return _problem("the briefs could not be written", error)
+        cause = error.cause if isinstance(error, PartialBriefWriteError) else error
+        return _problem("the briefs could not be written", cause)
 
 
 @dataclass(frozen=True)
@@ -129,6 +131,14 @@ def index_before_write(memory_root: Path, coordination_root: Path) -> IndexBefor
     if tree is None:
         return None
     return IndexBefore(selected.database_path, tree.tree_key)
+
+
+def _after_write_error(error: Exception) -> BriefWriting:
+    if isinstance(error, PartialBriefWriteError):
+        msg = _problem("the briefs of the written files could not be written", error.cause)
+        w, r = error.written_paths, error.removed_paths
+        return WriteReport(len(w), 0, len(r), 0, 0.0, w, r, problem=msg)
+    return _problem("the briefs of the written files could not be written", error)
 
 
 def after_memory_files_written(
@@ -172,12 +182,12 @@ def after_memory_files_written(
             with brief_source(memory_root, index, code_root) as source:
                 return BriefFolder(memory_root).write_some(source, paths)
     except WRITING_FAILURES as error:
-        return _problem("the briefs of the written files could not be written", error)
+        return _after_write_error(error)
 
 
 def after_citation_fix(
     memory_root: Path, code_root: Path, coordination_root: str | Path, result: dict[str, Any]
-) -> None:
+) -> WriteReport | str | None:
     """Write the briefs of the cards a leaf's ``citation_fix`` changed; a failure joins its result.
 
     A fix that changed no card writes nothing and reads no coordination root.
@@ -195,10 +205,13 @@ def after_citation_fix(
         if isinstance(one, str)
     ]
     if not changed:
-        return
+        return None
     writing = after_memory_files_written(memory_root, code_root, Path(coordination_root), changed)
     if isinstance(writing, str):
         result["briefsProblem"] = writing
+    elif isinstance(writing, WriteReport) and writing.problem is not None:
+        result["briefsProblem"] = writing.problem
+    return writing
 
 
 def source_paths_of(index: KnowledgeIndex, memory_files: Iterable[str]) -> set[str]:

@@ -339,6 +339,8 @@ def test_a_full_writing_replaces_the_folder_and_keeps_the_task_folder(
     source = _source(memory, tmp_path / "cache")
     report = folder.write_all(source)
     assert report.removed == 1 and not stale.exists() and not stale.parent.exists()
+    assert report.write_manifest.removed == ("briefs/gone/renamed.py.md",)
+    assert f"briefs/{REVIEW_PATH}.md" in report.write_manifest.written
     assert task_file.read_text(encoding="utf-8") == "kept\n"
     assert not (memory / BRIEFS / TASK_FOLDER / INDEX_FILE).exists()
     assert (memory / BRIEFS / TREE_FILE).read_text(encoding="utf-8").strip() == source.memory_tree
@@ -347,7 +349,8 @@ def test_a_full_writing_replaces_the_folder_and_keeps_the_task_folder(
     index = (review.parent / INDEX_FILE).read_text(encoding="utf-8")
     assert "`review.ts` — 3 rules, 3 weaknesses, 1 document —" in index
     # A second writing of the same tree changes no file.
-    assert folder.write_all(_source(memory, tmp_path / "cache")).written == 0
+    second = folder.write_all(_source(memory, tmp_path / "cache"))
+    assert second.written == 0 and second.write_manifest.written == ()
 
 
 def test_a_folder_gets_its_briefs_whoever_built_the_shared_index(

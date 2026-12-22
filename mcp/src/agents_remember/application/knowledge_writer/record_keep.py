@@ -42,6 +42,7 @@ UNKEEPABLE_FIELDS: Final[frozenset[str]] = frozenset(
 )
 
 Issue = tuple[str, str]
+DetailedIssue = tuple[str, str, str | None, str | None, str | None]
 
 
 @dataclass(frozen=True)
@@ -77,110 +78,98 @@ def _validate_keep_item(
     return None
 
 
-def _parse_keep_list(raw_keep: Any, kind: str, where: str) -> tuple[tuple[str, ...], list[Issue]]:
+def _d(
+    where: str, msg: str, fld: str | None = None, exp: str | None = None, obs: str | None = None
+) -> DetailedIssue:
+    return (where, msg, fld, exp, obs)
+
+
+def _parse_keep_list(
+    raw_keep: Any, kind: str, where: str
+) -> tuple[tuple[str, ...], list[DetailedIssue]]:
     at = f"{where}.keep"
     if not isinstance(raw_keep, list) or not raw_keep:
-        return (
-            (),
-            [
-                (
-                    at,
-                    "'keep' must be a non-empty list of keepable field names; "
-                    "omit 'keep' when keeping nothing",
-                )
-            ],
+        msg = (
+            "'keep' must be a non-empty list of keepable field names; "
+            "omit 'keep' when keeping nothing"
         )
+        return (), [_d(at, msg, "keep", "list[str]", type(raw_keep).__name__)]
     allowed = KEEPABLE_FIELDS[kind]
     kept: list[str] = []
     seen: set[str] = set()
-    issues: list[Issue] = []
+    issues: list[DetailedIssue] = []
     for pos, item in enumerate(raw_keep, start=1):
         err = _validate_keep_item(item, allowed, kind, seen)
         if err is not None:
-            issues.append((f"{at}[{pos}]", err))
+            issues.append(_d(f"{at}[{pos}]", err, f"keep[{pos}]", "str", type(item).__name__))
         else:
             seen.add(item)
             kept.append(item)
     return tuple(kept), issues
 
 
-def _record_keep_target_issues(spec: RecordKeepInput, at: str) -> list[Issue]:
-    issues: list[Issue] = []
+def _record_keep_target_issues(spec: RecordKeepInput, at: str) -> list[DetailedIssue]:
+    issues: list[DetailedIssue] = []
     if spec.record_id is None or spec.record_id.startswith(HANDLE_PREFIX):
-        issues.append(
-            (at, "'keep' applies only to updates of an existing stored record ('id' is required)")
-        )
+        msg = "'keep' applies only to updates of an existing stored record ('id' is required)"
+        issues.append(_d(at, msg, "keep"))
     if spec.raw.get("remove") is True:
-        issues.append((at, "'keep' cannot be combined with 'remove': true"))
+        issues.append(_d(at, "'keep' cannot be combined with 'remove': true", "keep"))
     return issues
 
 
-def read_record_keep(spec: RecordKeepInput) -> tuple[tuple[str, ...], list[Issue]]:
+def read_record_keep(spec: RecordKeepInput) -> tuple[tuple[str, ...], list[DetailedIssue]]:
     """Read and validate top-level ``keep`` on a ``records[]`` item."""
-
-    issues: list[Issue] = []
+    issues: list[DetailedIssue] = []
     if spec.kind in KEEPABLE_FIELDS and "keep" in spec.fields:
-        issues.append(
-            (
-                f"{spec.where}.fields.keep",
-                "move 'keep' beside 'fields' on the record object (not inside 'fields')",
-            )
-        )
+        msg = "move 'keep' beside 'fields' on the record object (not inside 'fields')"
+        issues.append(_d(f"{spec.where}.fields.keep", msg, "fields.keep"))
     if "keep" not in spec.raw or spec.kind is None:
         return (), issues
     at = f"{spec.where}.keep"
     if spec.kind not in KEEPABLE_FIELDS:
-        issues.append(
-            (at, f"'keep' is supported only on 'invariant' and 'family' records, not {spec.kind!r}")
-        )
-        return (), issues
+        msg = f"'keep' is supported only on 'invariant' and 'family' records, not {spec.kind!r}"
+        return (), [*issues, _d(at, msg, "keep")]
     issues.extend(_record_keep_target_issues(spec, at))
     kept, list_issues = _parse_keep_list(spec.raw["keep"], spec.kind, spec.where)
     issues.extend(list_issues)
     if overlap := sorted(set(kept) & set(spec.fields)):
-        issues.append(
-            (
-                at,
-                f"field(s) {overlap} cannot appear in both 'keep' and 'fields'; "
-                "either keep the base value or supply a new one",
-            )
+        msg = (
+            f"field(s) {overlap} cannot appear in both 'keep' and 'fields'; "
+            "either keep the base value or supply a new one"
         )
+        issues.append(_d(at, msg, "keep"))
     return kept, issues
 
 
-def record_scope_problems(spec: RecordKeepInput, keep: Sequence[str]) -> list[Issue]:
+def record_scope_problems(spec: RecordKeepInput, keep: Sequence[str]) -> list[DetailedIssue]:
     """Require complete semantic scope on new invariants, kept updates, and partial scope updates."""
-
     if spec.kind != "invariant":
         return []
-    supplied_scope = set(spec.fields) & SCOPE_FIELDS
-    kept_scope = set(keep) & SCOPE_FIELDS
+    supplied_scope, kept_scope = set(spec.fields) & SCOPE_FIELDS, set(keep) & SCOPE_FIELDS
     if keep:
-        missing = sorted(SCOPE_FIELDS - (supplied_scope | kept_scope))
-        if missing:
-            return [
-                (
-                    spec.where,
-                    "[unfilled_curation_scope] author or explicitly list omitted scope field(s) "
-                    f"{missing} in 'keep' before recording the invariant",
-                )
-            ]
+        if missing := sorted(SCOPE_FIELDS - (supplied_scope | kept_scope)):
+            msg = (
+                "[unfilled_curation_scope] author or explicitly list omitted scope field(s) "
+                f"{missing} in 'keep' before recording the invariant"
+            )
+            return [_d(spec.where, msg, "fields")]
         return []
-    if spec.record_id is None or supplied_scope:
-        missing = sorted(SCOPE_FIELDS - supplied_scope)
-        if missing:
-            return [
-                (
-                    spec.where,
-                    "[unfilled_curation_scope] author applicability, conditions and exclusions "
-                    f"before recording the invariant (missing {missing})",
-                )
-            ]
+    if (spec.record_id is None or supplied_scope) and (
+        missing := sorted(SCOPE_FIELDS - supplied_scope)
+    ):
+        msg = (
+            "[unfilled_curation_scope] author applicability, conditions and exclusions "
+            f"before recording the invariant (missing {missing})"
+        )
+        return [_d(spec.where, msg, "fields")]
     return []
 
 
-def read_record_keep_and_scope(spec: RecordKeepInput) -> tuple[tuple[str, ...], list[Issue]]:
-    """Run parse-time ``keep`` and scope completeness checks for a ``records[]`` item."""
+def read_record_keep_and_scope(
+    spec: RecordKeepInput,
+) -> tuple[tuple[str, ...], list[DetailedIssue]]:
+    """Run parse-time ``keep`` and scope completeness checks with structured field metadata."""
 
     keep, issues = read_record_keep(spec)
     issues.extend(record_scope_problems(spec, keep))
@@ -209,43 +198,34 @@ def _entry_keep_collisions(raw: Mapping[str, Any], kept: Sequence[str]) -> list[
 
 def read_entry_keep(
     raw: Mapping[str, Any], invariant_id: str | None, where: str
-) -> tuple[tuple[str, ...], list[Issue]]:
+) -> tuple[tuple[str, ...], list[DetailedIssue]]:
     """Read and validate top-level ``keep`` on an ``entries[]`` item."""
-
     if "keep" not in raw:
         return (), []
-    at = f"{where}.keep"
-    issues: list[Issue] = []
+    at, issues = f"{where}.keep", []
     if invariant_id is None or invariant_id.startswith(HANDLE_PREFIX):
-        issues.append(
-            (
-                at,
-                "'keep' applies only to updates of an existing stored invariant "
-                "('invariant_id' is required)",
-            )
-        )
+        msg = "'keep' applies only to updates of an existing stored invariant ('invariant_id' is required)"
+        issues.append(_d(at, msg, "keep"))
     kept, list_issues = _parse_keep_list(raw["keep"], "invariant", where)
     issues.extend(list_issues)
     if collisions := _entry_keep_collisions(raw, kept):
-        issues.append(
-            (
-                at,
-                f"field(s) {collisions} cannot appear in both 'keep' and explicit entry fields; "
-                "either keep the base value or supply a new one",
-            )
+        msg = (
+            f"field(s) {collisions} cannot appear in both 'keep' and explicit entry fields; "
+            "either keep the base value or supply a new one"
         )
+        issues.append(_d(at, msg, "keep"))
     return kept, issues
 
 
 def _scope_refusal(
-    where: str, message: str
-) -> tuple[CuratorScope | None, dict[str, Any], list[Issue]]:
-    return None, {}, [(where, f"[unfilled_curation_scope] {message}")]
+    where: str, message: str, *, exp: str | None = None, obs: str | None = None
+) -> tuple[CuratorScope | None, dict[str, Any], list[DetailedIssue]]:
+    return None, {}, [(where, f"[unfilled_curation_scope] {message}", "scope", exp, obs)]
 
 
 def _read_partial_entry_scope(
     scope: Mapping[str, Any], kept_scope: set[str], where: str
-) -> tuple[CuratorScope | None, dict[str, Any], list[Issue]]:
+) -> tuple[CuratorScope | None, dict[str, Any], list[DetailedIssue]]:
     if unknown := sorted(set(scope) - SCOPE_FIELDS):
         return _scope_refusal(
             where,
@@ -272,16 +252,18 @@ def _read_partial_entry_scope(
 
 def _read_full_entry_scope(
     scope: Any, where: str
-) -> tuple[CuratorScope | None, dict[str, Any], list[Issue]]:
+) -> tuple[CuratorScope | None, dict[str, Any], list[DetailedIssue]]:
     read = read_curator_scope(scope)
     if isinstance(read, str):
-        return _scope_refusal(where, read)
+        obs = type(scope).__name__ if scope is not None and not isinstance(scope, Mapping) else None
+        exp = "object" if obs is not None else None
+        return _scope_refusal(where, read, exp=exp, obs=obs)
     return read, {}, []
 
 
 def read_entry_scope(
     scope: Any, invariant_id: str | None, keep: Sequence[str], where: str
-) -> tuple[CuratorScope | None, dict[str, Any], list[Issue]]:
+) -> tuple[CuratorScope | None, dict[str, Any], list[DetailedIssue]]:
     """Validate an entry's ``scope`` alongside any scope fields explicitly named in ``keep``."""
 
     kept_scope = set(keep) & SCOPE_FIELDS
@@ -299,16 +281,18 @@ def read_entry_scope(
         return _scope_refusal(
             where,
             "author scope with applicability, conditions and exclusions before recording the entry",
+            exp="object",
+            obs=type(scope).__name__,
         )
     if not kept_scope:
         return _read_full_entry_scope(scope, where)
     return _read_partial_entry_scope(scope, kept_scope, where)
 
 
-def read_entry_keep_and_scope(
+def read_entry_keep_and_scope_detailed(
     raw: Mapping[str, Any], entry: EntryRequest, where: str
-) -> tuple[tuple[str, ...], CuratorScope | None, dict[str, Any], list[Issue]]:
-    """Validate an entry's ``keep``, ``scope``, and ``statement`` requirements together."""
+) -> tuple[tuple[str, ...], CuratorScope | None, dict[str, Any], list[DetailedIssue]]:
+    """Validate an entry's ``keep``, ``scope``, and ``statement`` with structured field metadata."""
 
     keep, issues = read_entry_keep(raw, entry.invariant_id, where)
     if entry.ruling:
@@ -318,8 +302,26 @@ def read_entry_keep_and_scope(
     )
     issues.extend(scope_issues)
     if "statement" not in keep and not entry.statement.strip():
-        issues.append((where, "an invariant's 'statement' is the producer's verbatim text"))
+        obs = type(raw["statement"]).__name__ if "statement" in raw else None
+        issues.append(
+            (
+                where,
+                "an invariant's 'statement' is the producer's verbatim text",
+                "statement",
+                "str",
+                obs,
+            )
+        )
     return keep, scope, scope_updates, issues
+
+
+def read_entry_keep_and_scope(
+    raw: Mapping[str, Any], entry: EntryRequest, where: str
+) -> tuple[tuple[str, ...], CuratorScope | None, dict[str, Any], list[Issue]]:
+    """Validate an entry's ``keep``, ``scope``, and ``statement`` requirements together."""
+
+    keep, scope, upd, details = read_entry_keep_and_scope_detailed(raw, entry, where)
+    return keep, scope, upd, [(w, m) for w, m, *_ in details]
 
 
 # -- authoring expansion --------------------------------------------------------------------------

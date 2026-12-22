@@ -220,7 +220,7 @@ def _try_resolve_pipeline_selection(
         raw_call.get("agentId") is None and defaults.get("agent") == "curator-pipeline"
     ):
         return None
-    from agents_remember.cli.role_pipeline_dispatch import (  # noqa: PLC0415
+    from agents_remember.cli.pipeline.options import (  # noqa: PLC0415
         resolve_pipeline_choice,
     )
 

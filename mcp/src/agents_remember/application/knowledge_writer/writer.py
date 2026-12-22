@@ -179,7 +179,7 @@ def write_knowledge(request: WriteRequest, *, code: CodeSnapshot | None = None) 
         stamp=request.stamp,
     )
     authoring.run(document)
-    carried = carry_entries(state, snapshot, request.owner)
+    carried_result = carry_entries(state, snapshot, request.owner)
     history_problems = owner_history_problems(state, request.owner)
     rendered, render_problems = _render(state.changed_documents())
     touched_problems, touched_notes = touched_record_history_problems(
@@ -203,7 +203,8 @@ def write_knowledge(request: WriteRequest, *, code: CodeSnapshot | None = None) 
         evidence=tuple(authoring.evidence),
         rulings=tuple(entry.entry_id for entry in document.rulings),
         notes=(*authoring.notes, *touched_notes),
-        carried=carried,
+        carried=carried_result.entry_ids,
+        carried_history_subjects=carried_result.history_subjects,
         requirements=requirement_endpoints(
             state, authoring.records, request.coordination_root, previous_links
         ),
@@ -236,7 +237,7 @@ def write_knowledge(request: WriteRequest, *, code: CodeSnapshot | None = None) 
         bases=state.validation_bases,
         code=CodePathSet(
             label=f"code candidate {snapshot.tree}",
-            paths=frozenset(snapshot.blobs),
+            paths=frozenset(snapshot.blobs) - snapshot.symlinks,
             blobs=dict(snapshot.blobs),
             repository=snapshot.root,
         ),
@@ -247,16 +248,7 @@ def write_knowledge(request: WriteRequest, *, code: CodeSnapshot | None = None) 
         return replace(report, state="refused", violations=(*refusals, *reports))
     report = replace(report, violations=reports)
     appended, refused = _append_raised(request, authoring.raised)
-    if appended:
-        destination = getattr(request.questions, "destination", "the leaf's task document")
-        report = replace(
-            report,
-            questions_published=appended,
-            notes=(
-                *report.notes,
-                f"raise questions published to {destination}: {', '.join(appended)}",
-            ),
-        )
+    report = _record_raised_questions(report, request.questions, appended)
     if refused:
         return replace(report, state="refused", problems=refused)
     return _finish(report, state, files, request)
@@ -448,6 +440,37 @@ def _onboarding_counted(worklist: Mapping[str, Any] | None) -> dict[str, bool]:
         if isinstance(subject, str) and isinstance(counted, bool):
             found[subject] = counted
     return found
+
+
+def _published_question_paths(questions: Any, destination: object) -> tuple[str, ...]:
+    paths = tuple(getattr(questions, "written_paths", ()))
+    if paths:
+        return paths
+    return (str(destination),) if hasattr(questions, "destination") else ()
+
+
+def _record_raised_questions(
+    report: WriteReport, questions: OpenQuestions | None, appended: tuple[str, ...]
+) -> WriteReport:
+    if not appended:
+        return report
+    if bool(getattr(questions, "staged_only", False)):
+        return replace(
+            report,
+            questions_staged=appended,
+            notes=(
+                *report.notes,
+                f"raise questions staged (deferred until promotion): {', '.join(appended)}",
+            ),
+        )
+    destination = getattr(questions, "destination", "the leaf's task document")
+    ext_written = _published_question_paths(questions, destination)
+    return replace(
+        report,
+        questions_published=appended,
+        external_written=tuple(dict.fromkeys((*report.external_written, *ext_written))),
+        notes=(*report.notes, f"raise questions published to {destination}: {', '.join(appended)}"),
+    )
 
 
 def _append_raised(

@@ -105,7 +105,15 @@ def test_reviewer_binding_opens_repairs_and_preserves_sealed_round_limits(
                 )
                 await refused(
                     "record_review",
-                    {"verdict": "block", "findings": [{"findingId": "R99-CHANGED"}]},
+                    {
+                        "verdict": "block",
+                        "findings": [
+                            {
+                                "findingId": "R99-CHANGED",
+                                "description": "unexpected successor finding",
+                            }
+                        ],
+                    },
                     "review-successor-new-findings",
                 )
                 for expected_round in (2, 3, 4, 5):

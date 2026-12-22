@@ -10,6 +10,7 @@ from typing import Any, get_args
 from pydantic import BaseModel
 
 from agents_remember.errors import AgentsRememberError
+from agents_remember.models.curation_pipeline.contracts import RepairDirective
 from agents_remember.models.lifecycles.evidence_dependencies import (
     EvidenceDependencies,
     EvidenceDependency,
@@ -230,9 +231,16 @@ TASK_DOCUMENT_FIELD_EFFECTS: dict[type[BaseModel], dict[str, FieldEffects]] = {
         "evidenceRef": EVIDENCE,
         "evidenceSha256": EVIDENCE,
     },
+    RepairDirective: {
+        "action": EVIDENCE,
+        "target": EVIDENCE,
+        "refNumbers": EVIDENCE,
+        "reason": EVIDENCE,
+    },
     ReviewFinding: {
         "findingId": EVIDENCE,
         "description": EVIDENCE,
+        "directives": EVIDENCE,
     },
     AddedFindingRef: {
         "findingId": EVIDENCE,
@@ -271,6 +279,7 @@ TASK_DOCUMENT_FIELD_EFFECTS: dict[type[BaseModel], dict[str, FieldEffects]] = {
         "recordedBy": EVIDENCE,
         "handedOverBy": EVIDENCE,
         "verdict": EVIDENCE,
+        "producerChecksConfirmed": EVIDENCE,
     },
     RouteReviewRecord: {
         "candidateTree": EVIDENCE,

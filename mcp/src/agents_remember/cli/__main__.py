@@ -20,7 +20,6 @@ import sys
 
 from agents_remember.cli import (
     curate,
-    curate_execution,
     dashboard,
     explainer_browser,
     handoff_check,
@@ -45,6 +44,7 @@ from agents_remember.cli import (
     upgrade_user_settings,
 )
 from agents_remember.cli.paseo_host import PaseoHost
+from agents_remember.cli.pipeline import curate_execution
 from agents_remember.memory_quality.style.citations.extents import definition_scope
 from agents_remember.models.host.port import bind_host_port, host_port
 

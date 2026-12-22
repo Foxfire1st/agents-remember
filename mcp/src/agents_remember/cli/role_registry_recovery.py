@@ -10,12 +10,12 @@ from typing import Any
 from pydantic import ValidationError
 
 from agents_remember.cli.paseo_role_recipients import _line_receipts, is_minted_agent_id
-from agents_remember.cli.role_activity import _role_agent_facts, receipt_role_agent
-from agents_remember.cli.role_pipeline_seat import (
-    check_process_liveness,
+from agents_remember.cli.pipeline.process_control import check_process_liveness
+from agents_remember.cli.pipeline.seat_store import (
     is_guided_pipeline_receipt,
     is_stranded_starting_receipt,
 )
+from agents_remember.cli.role_activity import _role_agent_facts, receipt_role_agent
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.models.host.port import RegistrationFacts, SeatRegistration
 from agents_remember.models.role_launcher import RoleSelection

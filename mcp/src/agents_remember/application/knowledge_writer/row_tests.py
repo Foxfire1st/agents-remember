@@ -37,9 +37,20 @@ TEST_KEYS: Final = ("testsRun", "testsNotRun", "noProofRecorded")
 _TEST_ROW_KINDS: Final = frozenset({"invariant", "family"})
 
 
-def read_row_tests(raw: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
-    """The row's test fields as written, checked by the row model's own shape; the refusals."""
+def _test_expected_kind(err_type: str, loc: tuple[int | str, ...]) -> str | None:
+    if not loc or not (err_type.endswith("_type") or err_type in {"literal_error", "missing"}):
+        return None
+    if isinstance(tail := loc[-1], int):
+        return "object"
+    kinds = {"testsRun": "list", "testsNotRun": "list", "test": "str", "reason": "str"}
+    lits = {"result": "literal['passed','failed']", "noProofRecorded": "literal[true]"}
+    return kinds.get(tail) or lits.get(tail)
 
+
+def read_row_tests(
+    raw: Mapping[str, Any],
+) -> tuple[dict[str, Any], list[tuple[str, str, str | None, str | None]]]:
+    """The row's test fields as written plus structured (msg, field, expected, observed) refusals."""
     named = {key: raw[key] for key in TEST_KEYS if key in raw}
     if not named:
         return {}, []
@@ -47,7 +58,12 @@ def read_row_tests(raw: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
         ConsolidationEvidence.model_validate(named)
     except ValidationError as error:
         return {}, [
-            f"{'.'.join(str(part) for part in one['loc']) or 'tests'}: {one['msg']}"
+            (
+                f"{(fld := '.'.join(str(p) for p in one['loc']) or 'tests')}: {one['msg']}",
+                fld,
+                _test_expected_kind(t := str(one["type"]), one["loc"]),
+                type(one["input"]).__name__ if "input" in one and t != "missing" else None,
+            )
             for one in error.errors()
         ]
     return named, []

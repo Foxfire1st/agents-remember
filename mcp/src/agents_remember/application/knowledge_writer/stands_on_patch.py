@@ -480,66 +480,75 @@ def _parse_base_links(
 # -- parse-time checks ----------------------------------------------------------------------------
 
 
+DetailedIssue = tuple[str, str, str | None, str | None, str | None]
+_FieldErr = tuple[str, str, str | None, str | None]
+
+
+def _e(fld: str, msg: str, exp: str | None = None, obs: str | None = None) -> _FieldErr:
+    return (fld, msg, exp, obs)
+
+
 def _patch_target_list_problems(
-    raw_list: Any, at: str, key: str, locator_reader: LocatorReader
-) -> list[Issue]:
-    """Validate an ``add`` or ``remove`` list of dependent link targets."""
+    raw_list: Any, fld: str, key: str, locator_reader: LocatorReader
+) -> list[_FieldErr]:
     if not isinstance(raw_list, list):
-        return [(at, f"'{key}' must be a list of dependent link targets")]
+        msg = f"'{key}' must be a list of dependent link targets"
+        return [_e(fld, msg, "list", type(raw_list).__name__)]
     return [
-        (f"{at}[{pos}]", err)
+        _e(f"{fld}[{pos}]", err)
         for pos, item in enumerate(raw_list, start=1)
         if (err := parse_patch_target(item, locator_reader)[1]) is not None
     ]
 
 
-def _patch_one_update_problems(item: Any, at: str, locator_reader: LocatorReader) -> list[Issue]:
-    """Validate one ``{old, new}`` entry inside ``stands_on_patch.update``."""
+def _patch_one_update_problems(
+    item: Any, fld: str, locator_reader: LocatorReader
+) -> list[_FieldErr]:
     if not isinstance(item, Mapping):
-        return [(at, "each 'update' item must be a JSON object {old, new}")]
-    issues: list[Issue] = []
+        msg = "each 'update' item must be a JSON object {old, new}"
+        return [_e(fld, msg, "object", type(item).__name__)]
+    issues: list[_FieldErr] = []
     if unknown := sorted(set(item) - _PATCH_UPDATE_KEYS):
-        issues.append((at, f"unknown update key(s) {unknown}; allowed: ['new', 'old']"))
+        issues.append(_e(fld, f"unknown update key(s) {unknown}; allowed: ['new', 'old']"))
     for side in ("old", "new"):
         if side not in item:
-            issues.append((f"{at}.{side}", f"an update item requires '{side}' naming the target"))
+            issues.append(
+                _e(f"{fld}.{side}", f"an update item requires '{side}' naming the target")
+            )
         elif (err := parse_patch_target(item[side], locator_reader)[1]) is not None:
-            issues.append((f"{at}.{side}", err))
+            issues.append(_e(f"{fld}.{side}", err))
     return issues
 
 
-def _patch_updates_problems(
-    raw_updates: Any, at: str, locator_reader: LocatorReader
-) -> list[Issue]:
-    if not isinstance(raw_updates, list):
-        return [(at, "'update' must be a list of {old, new} target objects")]
-    issues: list[Issue] = []
-    for pos, item in enumerate(raw_updates, start=1):
-        issues.extend(_patch_one_update_problems(item, f"{at}[{pos}]", locator_reader))
-    return issues
-
-
-def _patch_body_problems(patch: Any, at: str, locator_reader: LocatorReader) -> list[Issue]:
-    """Validate the body of ``fields.stands_on_patch`` at handoff parse time."""
+def _patch_body_problems(patch: Any, fld: str, locator_reader: LocatorReader) -> list[_FieldErr]:
     if not isinstance(patch, Mapping):
         msg = (
             "'stands_on_patch' must be a JSON object {keep_unchanged: true, add?, remove?, update?}"
         )
-        return [(at, msg)]
-    issues: list[Issue] = []
-    if unknown := sorted(set(patch) - STANDS_ON_PATCH_KEYS):
-        allowed = sorted(STANDS_ON_PATCH_KEYS)
-        issues.append((at, f"unknown stands_on_patch key(s) {unknown}; allowed: {allowed}"))
+        return [_e(fld, msg, "object", type(patch).__name__)]
+    issues: list[_FieldErr] = []
+    if u := sorted(set(patch) - STANDS_ON_PATCH_KEYS):
+        msg = f"unknown stands_on_patch key(s) {u}; allowed: {sorted(STANDS_ON_PATCH_KEYS)}"
+        issues.append(_e(fld, msg))
     if patch.get("keep_unchanged") is not True:
+        obs = type(patch["keep_unchanged"]).__name__ if "keep_unchanged" in patch else None
         msg = "'keep_unchanged' must be explicitly true; use full 'stands_on' to replace all links"
-        issues.append((f"{at}.keep_unchanged", msg))
+        issues.append(_e(f"{fld}.keep_unchanged", msg, "bool", obs))
     for key in ("add", "remove"):
         if key in patch:
             issues.extend(
-                _patch_target_list_problems(patch[key], f"{at}.{key}", key, locator_reader)
+                _patch_target_list_problems(patch[key], f"{fld}.{key}", key, locator_reader)
             )
     if "update" in patch:
-        issues.extend(_patch_updates_problems(patch["update"], f"{at}.update", locator_reader))
+        upd = patch["update"]
+        if not isinstance(upd, list):
+            msg = "'update' must be a list of {old, new} target objects"
+            issues.append(_e(f"{fld}.update", msg, "list", type(upd).__name__))
+        else:
+            for pos, item in enumerate(upd, 1):
+                issues.extend(
+                    _patch_one_update_problems(item, f"{fld}.update[{pos}]", locator_reader)
+                )
     return issues
 
 
@@ -549,29 +558,28 @@ def stands_on_patch_problems(
     record_id: str | None,
     where: str,
     locator_reader: LocatorReader,
-) -> list[Issue]:
-    """Fail-closed shape checks for ``stands_on_patch`` inside a record's ``fields``."""
+) -> list[DetailedIssue]:
     fields = raw.get("fields")
     if not isinstance(fields, Mapping) or "stands_on_patch" not in fields or kind is None:
         return []
-    at = f"{where}.fields.stands_on_patch"
+    fld = "fields.stands_on_patch"
     if kind != "dependent":
-        return [(at, f"'stands_on_patch' applies only to 'dependent' records, not {kind!r}")]
-    issues: list[Issue] = []
+        msg = f"'stands_on_patch' applies only to 'dependent' records, not {kind!r}"
+        return [(f"{where}.{fld}", msg, fld, None, None)]
+    issues: list[_FieldErr] = []
     if record_id is None:
         msg = (
             "'stands_on_patch' updates an existing dependent record ('id' is required); "
             "use full 'stands_on' for a new dependent"
         )
-        issues.append((at, msg))
+        issues.append(_e(fld, msg))
     if raw.get("remove") is True:
-        issues.append((at, "'stands_on_patch' cannot be combined with 'remove': true"))
+        issues.append(_e(fld, "'stands_on_patch' cannot be combined with 'remove': true"))
     if "stands_on" in fields:
-        issues.append(
-            (at, "supply either 'stands_on' or 'stands_on_patch' on a dependent, never both")
-        )
-    issues.extend(_patch_body_problems(fields["stands_on_patch"], at, locator_reader))
-    return issues
+        msg = "supply either 'stands_on' or 'stands_on_patch' on a dependent, never both"
+        issues.append(_e(fld, msg))
+    issues.extend(_patch_body_problems(fields["stands_on_patch"], fld, locator_reader))
+    return [(f"{where}.{f}", m, f, e, o) for f, m, e, o in issues]
 
 
 # -- authoring expansion --------------------------------------------------------------------------

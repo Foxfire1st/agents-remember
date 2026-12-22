@@ -6,38 +6,17 @@ import json
 from pathlib import Path
 from typing import Any, cast, get_args
 
+import httpx
 import pytest
 from agents_remember.application.citation_fix_converted import converted_citation_fix
 from agents_remember.application.curation_pipeline import (
     ar_bridge,
-    stage0_prep,
-    stage1_cards,
-    stage2_knowledge,
-    stage2_relations,
-)
-from agents_remember.application.curation_pipeline.alignments import (
-    align_kb_revision_kept_rows,
-    align_unreanchored_moved_rows,
-    cleanup_superseded_same_file_hunks,
-    sanitize_dependent_record,
-    sanitize_keep_row,
-    sanitize_new_record_admission_criteria,
-    sync_attached_invariant_covers,
-    sync_family_member_routes,
 )
 from agents_remember.application.curation_pipeline.ar_bridge import (
     InProcessARBridge,
-    extract_structured_mqc_findings,
 )
-from agents_remember.application.curation_pipeline.assembler import (
-    CallOrigin,
-    EmittedBatch,
-    HandoffDraft,
-    ProvenanceLedger,
-    apply_repair_patch_guarded,
-    namespace_call_entries,
-    register_emitted,
-    write_strict_handoff,
+from agents_remember.application.curation_pipeline.backends.openai_compat import (
+    OpenAICompatBackend,
 )
 from agents_remember.application.curation_pipeline.backends.token_gate import count_tokens
 from agents_remember.application.curation_pipeline.batching import (
@@ -46,22 +25,35 @@ from agents_remember.application.curation_pipeline.batching import (
     BatchExecutionConfig,
     BatchModelClient,
     DualBoundSpec,
+    _is_diff_header,
     execute_batched_items,
     max_items_by_output_budget,
+    normalize_quote_line,
     pack_batches,
     validate_quote_grounding,
 )
-from agents_remember.application.curation_pipeline.card_editor import (
-    TargetedEditHunk,
-    apply_targeted_hunks,
-    check_overview_citations_at_end,
-    relocate_overview_r80_7_citations,
-)
 from agents_remember.application.curation_pipeline.config import (
     HarnessAbort,
+    PipelineARSettings,
+    PipelineConfig,
     StopReason,
+    merge_strip_roots,
+)
+from agents_remember.application.curation_pipeline.draft import (
+    CallOrigin,
+    EmittedBatch,
+    HandoffDraft,
+    ProvenanceLedger,
+    apply_repair_patch_guarded,
+    register_emitted,
+    write_strict_handoff,
 )
 from agents_remember.application.curation_pipeline.orchestrator import run_curation_pipeline
+from agents_remember.application.curation_pipeline.post_mqc_checkpoint import (
+    CheckpointBuildInputs,
+    build_post_mqc_checkpoint,
+    write_post_mqc_checkpoint,
+)
 from agents_remember.application.curation_pipeline.prompts import (
     CANONICAL_VOCABULARIES,
     StagePromptContext,
@@ -72,19 +64,61 @@ from agents_remember.application.curation_pipeline.prompts import (
     build_stage3_repair_prompt,
     build_system_contract,
     contract_sha256,
+    sanitize_prompt_value,
 )
-from agents_remember.application.curation_pipeline.stage0_prep import (
+from agents_remember.application.curation_pipeline.stage0 import prep as stage0_prep
+from agents_remember.application.curation_pipeline.stage0.prep import (
     SharedPrefixInputs,
+    Stage0State,
     build_shared_prefix_if_fits,
     scan_test_files,
     validate_bundle_worklist_kinds,
     verify_registry_kinds,
+)
+from agents_remember.application.curation_pipeline.stage1 import cards as stage1_cards
+from agents_remember.application.curation_pipeline.stage1.cards import Stage1Result
+from agents_remember.application.curation_pipeline.stage1.renderer import (
+    check_overview_citations_at_end,
+    relocate_overview_r80_7_citations,
+)
+from agents_remember.application.curation_pipeline.stage2 import knowledge as stage2_knowledge
+from agents_remember.application.curation_pipeline.stage2 import relations as stage2_relations
+from agents_remember.application.curation_pipeline.stage2.candidate_briefs import (
+    MAX_CANDIDATE_BRIEF_CHARS,
+    build_invariant_candidate_briefs,
+)
+from agents_remember.application.curation_pipeline.stage2.closure import (
+    align_unreanchored_moved_rows,
+    cleanup_superseded_same_file_hunks,
+    sanitize_dependent_record,
+    sanitize_keep_row,
+    sync_attached_invariant_covers,
+    sync_family_member_routes,
+)
+from agents_remember.application.curation_pipeline.stage2.dtos import (
+    EvidenceRef,
+    LocalHandleAllocator,
+    ProposalRef,
+    StoredId,
+)
+from agents_remember.application.curation_pipeline.stage2.knowledge import (
+    Stage2Inputs,
+    Stage2Result,
+)
+from agents_remember.application.curation_pipeline.stage3.mqc import (
+    extract_structured_mqc_findings,
 )
 from agents_remember.application.knowledge_curation_bundle.view import (
     BundleRequest,
     build_for_request,
 )
 from agents_remember.application.knowledge_writer.handoff import WRITER_OWNED_FIELDS
+from agents_remember.models.curation_pipeline import (
+    DEFAULT_MAX_ITEMS_PER_BATCH_HOST_SEAT,
+    DEFAULT_MAX_ITEMS_PER_BATCH_OPENAI,
+    LLMCallResult,
+    OpenAICompatProfileConfig,
+)
 from agents_remember.models.knowledge.effect import ADMITTED_EFFECT_LABELS
 from agents_remember.models.knowledge_files.history import (
     FAMILY_DISPOSITIONS,
@@ -139,56 +173,153 @@ def test_system_contract_vocabularies_match_ar_literals_and_token_budget() -> No
     assert len(contract_sha256()) == 64
 
 
+def _build_all_prompts_for_root(root: Path, ts: str, digest: str) -> tuple[str, str, str, str, str]:
+    strip = (str(root),)
+    p1 = build_stage1_cards_prompt(
+        [{"id": "onboarding/a.md", "path": f"{root}/onboarding/a.md", "ts": ts}],
+        strip_roots=strip,
+    )
+    ctx = StagePromptContext(
+        leaf_id="261210-GCP-L3",
+        task_doc_ref="leaf.json",
+        strip_roots=strip,
+        verified_tests={"tests/t.py": ["tests/t.py::test_a"]},
+    )
+    p2a = build_stage2a_knowledge_prompt(
+        "invariants",
+        [{"id": "INV-1", "loc": f"{root}/src/a.py", "sha": digest}],
+        ctx,
+    )
+    p2b = build_stage2b_prompt(
+        "dependents",
+        [{"id": "DPD-1", "doc": f"{root}/docs/a.md", "at": ts}],
+        ctx,
+    )
+    p3r = build_stage3_repair_prompt(
+        stage_label="MQC",
+        round_num=1,
+        payload={
+            "problems": [f"err at {root}/x.json"],
+            "affected": {},
+            "context": {"digest": digest, "at": ts},
+        },
+        strip_roots=strip,
+    )
+    p3c = build_stage3_coherence_prompt(
+        [{"sourceFile": "src/a.py", "onboardingFile": f"{root}/onboarding/a.md"}],
+        changed_memory_files=[f"{root}/onboarding/a.md"],
+        summaries={"digest": digest, "at": ts},
+        strip_roots=strip,
+    )
+    return p1, p2a, p2b, p3r, p3c
+
+
+def _kv_cache_prompt_cases() -> list[tuple[str, str, str, str]]:
+    kv_ctx = StagePromptContext(
+        leaf_id="261210-GCP-L3",
+        task_doc_ref="leaf.json",
+        verified_tests={"tests/t.py": ["tests/t.py::test_a"]},
+        invariant_briefs=[{"id": "INV-1", "statement": "Keep invariants grounded."}],
+    )
+    shared = {"leaf_id": "SHARED", "verified_tests": {"tests/t.py": ["tests/t.py::test_a"]}}
+    return [
+        (
+            "stage1_clean",
+            build_stage1_cards_prompt([{"card": "onboarding/a.md", "body": "alpha"}]),
+            build_stage1_cards_prompt([{"card": "onboarding/b.md", "body": "beta"}]),
+            "Expected cards:",
+        ),
+        (
+            "stage1_stale",
+            build_stage1_cards_prompt([{"card": "onboarding/a.md", "judgment_anchors": ["1"]}]),
+            build_stage1_cards_prompt([{"card": "onboarding/b.md", "judgment_anchors": ["2"]}]),
+            "Expected cards:",
+        ),
+        *[
+            (
+                f"stage2a_{kind}",
+                build_stage2a_knowledge_prompt(kind, [{"id": f"{kind}-1", "body": "a"}], kv_ctx),
+                build_stage2a_knowledge_prompt(kind, [{"id": f"{kind}-2", "body": "b"}], kv_ctx),
+                "Expected IDs:",
+            )
+            for kind in ("invariants", "same_file", "unexplained")
+        ],
+        *[
+            (
+                f"stage2b_{kind}",
+                build_stage2b_prompt(kind, [{"id": f"{kind}-1", "body": "a"}], kv_ctx),
+                build_stage2b_prompt(kind, [{"id": f"{kind}-2", "body": "b"}], kv_ctx),
+                "Expected IDs:",
+            )
+            for kind in ("families", "dependents", "misc")
+        ],
+        (
+            "stage3_repair",
+            build_stage3_repair_prompt(
+                stage_label="MQC",
+                round_num=1,
+                payload={
+                    "problems": ["missing cover"],
+                    "affected": {"id": "VAR_A"},
+                    "context": shared,
+                },
+            ),
+            build_stage3_repair_prompt(
+                stage_label="MQC",
+                round_num=2,
+                payload={
+                    "problems": ["stale family"],
+                    "affected": {"id": "VAR_B"},
+                    "context": shared,
+                },
+            ),
+            "Round:",
+        ),
+    ]
+
+
+def _assert_kv_cache_static_prefixes() -> None:
+    for label, prompt_1, prompt_2, boundary in _kv_cache_prompt_cases():
+        prefix_1, sep_1, tail_1 = prompt_1.partition(boundary)
+        prefix_2, sep_2, tail_2 = prompt_2.partition(boundary)
+        assert sep_1 == boundary and sep_2 == boundary, f"{label}: missing boundary {boundary!r}"
+        assert len(prefix_1) > 80, f"{label}: static prefix unexpectedly short"
+        assert prefix_1.encode("utf-8") == prefix_2.encode("utf-8"), (
+            f"{label}: static prefix bytes diverged across batches"
+        )
+        assert tail_1 != tail_2, f"{label}: variable tails should differ across batches"
+        if label.startswith("stage2a_"):
+            assert "--- SHARED CONTEXT ---" in prefix_1 and "--- INPUTS ---" in tail_1
+        elif label.startswith("stage2b_"):
+            assert "--- INPUTS ---" in tail_1
+        elif label == "stage3_repair":
+            assert "--- SHARED CONTEXT ---" in prefix_1 and "SHARED" in prefix_1
+            assert "--- PROBLEMS & AFFECTED ---" in tail_1 and "Round: 1" in f"{sep_1}{tail_1}"
+            assert prompt_1.find("SHARED") < prompt_1.find("VAR_A")
+
+
 def test_prompt_determinism_across_two_temp_roots(tmp_path: Path) -> None:
     root_a = tmp_path / "run-alpha-1111"
     root_b = tmp_path / "run-beta-9999"
-
-    def _build_all(root: Path, ts: str, digest: str) -> tuple[str, str, str, str, str]:
-        strip = (str(root),)
-        p1 = build_stage1_cards_prompt(
-            [{"id": "onboarding/a.md", "path": f"{root}/onboarding/a.md", "ts": ts}],
-            strip_roots=strip,
-        )
-        ctx = StagePromptContext(
-            leaf_id="261210-GCP-L3",
-            task_doc_ref="leaf.json",
-            strip_roots=strip,
-            verified_tests={"tests/t.py": ["tests/t.py::test_a"]},
-        )
-        p2a = build_stage2a_knowledge_prompt(
-            "invariants",
-            [{"id": "INV-1", "loc": f"{root}/src/a.py", "sha": digest}],
-            ctx,
-        )
-        p2b = build_stage2b_prompt(
-            "dependents",
-            [{"id": "DPD-1", "doc": f"{root}/docs/a.md", "at": ts}],
-            ctx,
-        )
-        p3r = build_stage3_repair_prompt(
-            stage_label="MQC",
-            round_num=1,
-            payload={
-                "problems": [f"err at {root}/x.json ({digest})"],
-                "affected": {},
-                "context": {},
-            },
-            strip_roots=strip,
-        )
-        p3c = build_stage3_coherence_prompt(
-            [{"sourceFile": "src/a.py", "onboardingFile": f"{root}/onboarding/a.md"}],
-            changed_memory_files=[f"{root}/onboarding/a.md"],
-            summaries={"digest": digest, "at": ts},
-            strip_roots=strip,
-        )
-        return p1, p2a, p2b, p3r, p3c
-
-    prompts_a = _build_all(root_a, "2026-12-11T10:00:00Z", "a" * 64)
-    prompts_b = _build_all(root_b, "2026-12-11T15:30:45Z", "f" * 64)
+    prompts_a = _build_all_prompts_for_root(root_a, "2026-12-11T10:00:00Z", "a" * 64)
+    prompts_b = _build_all_prompts_for_root(root_b, "2026-12-11T15:30:45Z", "f" * 64)
     assert prompts_a == prompts_b
     for prompt in prompts_a:
         assert str(root_a) not in prompt
         assert str(root_b) not in prompt
+    # Source evidence and diffs (including Stage 1 source_diffs) remain verbatim even when strip_roots matches.
+    preserved = sanitize_prompt_value(
+        {
+            "diffs": {"a.py": '+ROOT = "/tmp/work"'},
+            "source_diffs": {"a.py": '+ROOT = "/tmp/work"'},
+        },
+        strip_roots=("/tmp/work",),
+    )
+    assert preserved == {
+        "diffs": {"a.py": '+ROOT = "/tmp/work"'},
+        "source_diffs": {"a.py": '+ROOT = "/tmp/work"'},
+    }
+    _assert_kv_cache_static_prefixes()
 
 
 def test_dual_bound_packing_output_cap_and_overbudget_fail_closed() -> None:
@@ -233,6 +364,76 @@ def test_dual_bound_packing_output_cap_and_overbudget_fail_closed() -> None:
     assert call_exc.value.stop_reason is StopReason.SLICE_OVERFLOW
     assert client.telemetry.slice_overflows == 1
     assert backend.requests == []
+    _assert_strict_max_items_per_batch_enforcement()
+
+
+def _assert_strict_max_items_per_batch_enforcement() -> None:
+    """Strict max_items_per_batch holds across same_file & unexplained with/without/overflow prefix."""
+    assert not hasattr(BatchExecutionConfig, "max_items_multiplier")
+    pctx = StagePromptContext(leaf_id="261210-GCP-L3", task_doc_ref="leaf.json")
+    dummy_cfg = PipelineConfig(
+        contract_path=Path("/tmp/c.md"),
+        code_root=Path("/tmp/code"),
+        memory_root=Path("/tmp/mem"),
+        out_dir=Path("/tmp/out"),
+        config_path=Path("/tmp/cfg.json"),
+        ar=PipelineARSettings(repo_id="agents-remember"),
+    )
+    cases = (
+        (1, 3, [1, 1, 1], False),
+        (1, 3, [1, 1, 1], True),
+        (DEFAULT_MAX_ITEMS_PER_BATCH_OPENAI, 9, [4, 4, 1], False),
+        (DEFAULT_MAX_ITEMS_PER_BATCH_OPENAI, 9, [4, 4, 1], True),
+        (DEFAULT_MAX_ITEMS_PER_BATCH_HOST_SEAT, 18, [16, 2], False),
+        (DEFAULT_MAX_ITEMS_PER_BATCH_HOST_SEAT, 18, [16, 2], True),
+    )
+    for kind in ("same_file", "unexplained"):
+        for cap, n_items, expected_sizes, use_shared in cases:
+            items = [{"id": f"{kind}-{i}", "body": "x"} for i in range(n_items)]
+            replies: list[LLMCallResult | dict[str, Any]] = []
+            offset = 0
+            for sz in expected_sizes:
+                replies.append({"items": [{"id": f"{kind}-{offset + j}"} for j in range(sz)]})
+                offset += sz
+            be = _ScriptedBackend(replies=replies, budget=128_000, max_output=32_768, max_batch=cap)
+            sh = "SHARED PREFIX CONTEXT" if use_shared else ""
+            cl = BatchModelClient(backend=be, system_prompt="sys", shared_prefix=sh)
+            s0 = Stage0State("L3", "leaf.json", "abc", {}, {}, {}, [], {}, shared_prefix=sh)
+            inp = Stage2Inputs(dummy_cfg, s0, {}, cl, HandoffDraft(), ProvenanceLedger())
+            stage2_knowledge.exec_stage2_batch(inp, kind, items, pctx, (lambda _i, _a: None,))
+            assert len(be.requests) == len(expected_sizes)
+            for req, exp_sz in zip(be.requests, expected_sizes, strict=True):
+                payload_ids = json.loads(
+                    req.user_prompt.split("Expected IDs: ", 1)[1].split(".\n", 1)[0]
+                )
+                assert len(payload_ids) == exp_sz <= cap
+        # Prefix-overflow fallback path ALSO enforces strict max_items_per_batch (never multiplies).
+        for cap, n_items, expected_sizes in (
+            (1, 3, [1, 1, 1]),
+            (DEFAULT_MAX_ITEMS_PER_BATCH_OPENAI, 6, [4, 2]),
+        ):
+            items = [
+                {"id": f"ovf-{kind}-{i}", "diff": "+x\n", "_raw_diff": "+x\n"}
+                for i in range(n_items)
+            ]
+            replies = []
+            offset = 0
+            for sz in expected_sizes:
+                replies.append({"items": [{"id": f"ovf-{kind}-{offset + j}"} for j in range(sz)]})
+                offset += sz
+            be = _ScriptedBackend(replies=replies, budget=4_000, max_output=32_768, max_batch=cap)
+            big_sh = "prefix " * 5_000
+            cl = BatchModelClient(backend=be, system_prompt="sys", shared_prefix=big_sh)
+            s0 = Stage0State("L3", "leaf.json", "abc", {}, {}, {}, [], {}, shared_prefix=big_sh)
+            inp = Stage2Inputs(dummy_cfg, s0, {}, cl, HandoffDraft(), ProvenanceLedger())
+            stage2_knowledge.exec_stage2_batch(inp, kind, items, pctx, (lambda _i, _a: None,))
+            assert len(be.requests) == len(expected_sizes)
+            for req, exp_sz in zip(be.requests, expected_sizes, strict=True):
+                assert req.shared_prefix == ""
+                payload_ids = json.loads(
+                    req.user_prompt.split("Expected IDs: ", 1)[1].split(".\n", 1)[0]
+                )
+                assert len(payload_ids) == exp_sz <= cap
 
 
 def test_execute_batched_items_omitted_id_single_reask_and_exhaustion() -> None:
@@ -273,34 +474,251 @@ def test_execute_batched_items_omitted_id_single_reask_and_exhaustion() -> None:
     assert exc.value.stop_reason is StopReason.LLM_SCHEMA_INVALID
 
 
+def _assert_diff_header_classification(multi_file: dict[str, str]) -> None:
+    genuine_headers = [
+        "diff --git a/gate.py b/gate.py",
+        "index 1234567..abcdef0 100644",
+        "index 1234567890..abcdef0123",
+        "new file mode 100644",
+        "deleted file mode 100644",
+        "old mode 100644",
+        "new mode 100755",
+        "similarity index 95%",
+        "dissimilarity index 12%",
+        "rename from old.py",
+        "rename to new.py",
+        "copy from src.py",
+        "copy to dst.py",
+        "--- a/gate.py",
+        "--- /dev/null",
+        "+++ b/gate.py",
+        "+++ /dev/null",
+        "@@ -1,3 +1,5 @@ def compute_prompt_budget():",
+        "@@ -20 +22,2 @@",
+        r"\ No newline at end of file",
+    ]
+    for hdr in genuine_headers:
+        assert _is_diff_header(hdr), f"expected diff header: {hdr!r}"
+        assert not validate_quote_grounding(hdr, multi_file), f"header grounded: {hdr!r}"
+
+    non_headers = [
+        "--- custom divider line",
+        "+++ custom banner line",
+        "index = first..second",
+        "index 123..456",
+        "index ABCDEF0..1234567",
+        "index 1234567..abcdef0 notamode",
+        "diff --git onlyone",
+        "diff --git  extra_space b",
+        "@@ -1,2 +3,4",
+        "@@ not a hunk @@",
+        "new file mode abc",
+        "similarity index high%",
+        "rename from ",
+    ]
+    for line in non_headers:
+        assert not _is_diff_header(line), f"code line misclassified as header: {line!r}"
+
+
+def _assert_quote_grounding_boundaries(multi_file: dict[str, str]) -> None:
+    assert not validate_quote_grounding("hallucinated_symbol_name()", multi_file)
+    assert not validate_quote_grounding("abc", multi_file)
+    assert not validate_quote_grounding("", multi_file)
+    assert not validate_quote_grounding("   \n", multi_file)
+    assert not validate_quote_grounding("def compute_prompt_budget(max_context: int) -> int:", "")
+    assert not validate_quote_grounding(
+        "index = first..second\ndef legacy_helper(value: int) -> int:",
+        multi_file,
+    )
+    assert not validate_quote_grounding(
+        "def modern_helper(value: int) -> int:\ndef second_file_fn(flag: bool) -> bool:",
+        multi_file,
+    )
+
+    record_corpus = {
+        "statement": "Gate checks require positive input.\nReject negative values immediately.",
+    }
+    assert validate_quote_grounding("require positive input", record_corpus, is_diff=False)
+    assert validate_quote_grounding(
+        "Gate checks require positive input.\nReject negative values immediately.",
+        record_corpus,
+        is_diff=False,
+    )
+    assert not validate_quote_grounding("equire positive", record_corpus, is_diff=False)
+    assert not validate_quote_grounding("require positiv", record_corpus, is_diff=False)
+    assert not validate_quote_grounding("positive", record_corpus, is_diff=False)
+
+
 def test_quote_grounding_substring_exact_and_diff_prefixes() -> None:
     diff_corpus = (
-        "+def compute_prompt_budget(max_context: int) -> int:\n+    return max_context - 4096\n"
+        "diff --git a/gate.py b/gate.py\n"
+        "old mode 100644\n"
+        "new mode 100755\n"
+        "index 1234567..abcdef0 100644\n"
+        "--- a/gate.py\n"
+        "+++ b/gate.py\n"
+        "@@ -1,3 +1,5 @@ def compute_prompt_budget():\n"
+        "+def compute_prompt_budget(max_context: int) -> int:\n"
+        "+    return max_context - 4096\n"
+        "+--- custom divider line\n"
+        "+index = first..second\n"
+        "@@ -20 +22,2 @@\n"
+        "-def legacy_helper(value: int) -> int:\n"
+        "+def modern_helper(value: int) -> int:\n"
+        r"\ No newline at end of file" + "\n"
     )
+    second_file_diff = (
+        "diff --git a/other.py b/other.py\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/other.py\n"
+        "@@ -0,0 +1,2 @@\n"
+        "+def second_file_fn(flag: bool) -> bool:\n"
+        "+    return not flag\n"
+    )
+    multi_file = {"gate.py": diff_corpus, "other.py": second_file_diff}
+
     assert validate_quote_grounding(
         "def compute_prompt_budget(max_context: int) -> int:", diff_corpus
     )
     assert validate_quote_grounding(
         "+def compute_prompt_budget(max_context: int) -> int:", diff_corpus
     )
-    assert not validate_quote_grounding("hallucinated_symbol_name()", diff_corpus)
-    assert not validate_quote_grounding("abc", diff_corpus)
+    assert validate_quote_grounding(
+        "\n+def compute_prompt_budget(max_context: int) -> int:\n+    return max_context - 4096\n",
+        multi_file,
+    )
+    assert validate_quote_grounding("--- custom divider line", multi_file)
+    assert validate_quote_grounding("index = first..second", multi_file)
+    assert normalize_quote_line("+--- custom divider line", is_diff_body=True) == (
+        "--- custom divider line"
+    )
+    assert normalize_quote_line("--- custom divider line", is_diff_body=False) == (
+        "--- custom divider line"
+    )
+    _assert_diff_header_classification(multi_file)
+    _assert_quote_grounding_boundaries(multi_file)
+
+
+def _assert_provider_reasoning_telemetry_only(tmp_path: Path) -> None:
+    profile = OpenAICompatProfileConfig(
+        base_url="http://127.0.0.1:8080/v1", model="qwen3", max_context=32_768
+    )
+    for alias in ("reasoning_content", "reasoning"):
+        marker = f"TELEMETRY_MARKER_{alias}"
+        chat_resp = {
+            "choices": [
+                {
+                    "message": {
+                        "content": '{"items":[{"id":"INV-1"}],"reasoning":"authored"}',
+                        alias: marker,
+                    },
+                    "finish_reason": "stop",
+                }
+            ]
+        }
+        with OpenAICompatBackend(
+            profile,
+            transport=httpx.MockTransport(lambda _r, b=chat_resp: httpx.Response(200, json=b)),
+            sleep=lambda _s: None,
+        ) as backend:
+            client = BatchModelClient(backend=backend, system_prompt="sys")
+            rec = client.call_json(
+                phase="stage2a_invariants", slice_label=alias, user_prompt="items"
+            )
+        assert rec.reasoning_text == "authored" and rec.reasoning_chars == len(marker)
+        assert marker not in rec.reasoning_text
+        tel_draft, tel_prov = HandoffDraft(), ProvenanceLedger()
+        register_emitted(
+            tel_draft,
+            tel_prov,
+            EmittedBatch(history_rows=[{"subject": "INV-1", "disposition": "no_impact"}]),
+            CallOrigin(rec.call_id, rec.phase, rec.prompt_sha256, rec.reasoning_text),
+        )
+        assert tel_prov.items[0].model_reasoning == "authored"
+        sub_out = tmp_path / f"tel_{alias}"
+        sub_out.mkdir()
+        h_path = sub_out / "handoff.json"
+        write_strict_handoff(h_path, tel_draft, tel_prov, {rec.call_id})
+        ckpt = build_post_mqc_checkpoint(
+            CheckpointBuildInputs(
+                round_num=1,
+                run_id=f"run-{alias}",
+                contract_path=tmp_path / "contract.md",
+                code_root=tmp_path,
+                memory_root=tmp_path,
+                stage0=Stage0State("L108", "leaf.json", "abc", {}, {}, {}, [], {}),
+                stage1=Stage1Result(),
+                stage2=Stage2Result(),
+                draft=tel_draft,
+                provenance=tel_prov,
+                logged_call_ids=[rec.call_id],
+                code_tree_id="code-tree",
+                memory_tree_id="mem-tree",
+            )
+        )
+        ckpt_path = write_post_mqc_checkpoint(sub_out, ckpt)
+        assert marker not in h_path.read_text(encoding="utf-8")
+        assert marker not in ckpt_path.read_text(encoding="utf-8")
+        assert '"authored"' in ckpt_path.read_text(encoding="utf-8")
 
 
 def test_assembler_strict_handoff_namespacing_and_flip_ban(tmp_path: Path) -> None:
-    ns_e, ns_r, ns_h, id_map = namespace_call_entries(
+    # Typed identifier DTOs & LocalHandleAllocator collision-freedom / stability across retries.
+    assert StoredId(id="INV-123456").prefix == "INV"
+    assert ProposalRef(handle="s2a-0001").as_handoff_ref() == "handoff:s2a-0001"
+    assert EvidenceRef.parse("code:src/a.py").render() == "code:src/a.py"
+    alloc = LocalHandleAllocator(run_tag="s2a")
+    ns_e, ns_r, ns_h, id_map = alloc.bind_item_handles(
+        "inv:INV-1",
         entries=[{"id": "e1", "kind": "clause"}],
         records=[{"key": "r1", "kind": "family", "fields": {"members": ["handoff:e1"]}}],
         history_rows=[
             {"subject": "INV-1", "disposition": "extended", "covers": [{"handoff": "e1"}]}
         ],
-        call_id="call-0001",
-        existing_entry_ids={"e1"},
     )
-    assert id_map["e1"] == "call-0001-e1"
-    assert ns_e[0]["id"] == "call-0001-e1"
-    assert ns_r[0]["fields"]["members"] == ["handoff:call-0001-e1"]
-    assert ns_h[0]["covers"][0]["handoff"] == "call-0001-e1"
+    assert id_map["e1"] == "s2a-0001"
+    assert ns_e[0]["id"] == "s2a-0001"
+    assert ns_r[0]["fields"]["members"] == ["handoff:s2a-0001"]
+    assert ns_h[0]["covers"][0]["handoff"] == "s2a-0001"
+    # Same logical key stays stable across retry; distinct scope gets fresh handle without collision.
+    assert alloc.allocate("inv:INV-1::entry::e1").handle == "s2a-0001"
+    assert alloc.allocate("inv:INV-2::entry::e1").handle == "s2a-0003"
+    # Two independent stored records using identical local key 'fam' BOTH survive.
+    rec_draft = HandoffDraft()
+    for fam_id in ("FAM-111111", "FAM-222222"):
+        _, bound_r, _, _ = alloc.bind_item_handles(
+            fam_id, [], [{"key": "fam", "id": fam_id, "kind": "family"}], []
+        )
+        rec_draft.upsert_record(bound_r[0])
+    assert [r["id"] for r in rec_draft.records] == ["FAM-111111", "FAM-222222"]
+    # Duplicate raw entry ID in same call is rejected; invalid StoredId is rejected.
+    with pytest.raises(ValueError, match="duplicate raw entry id"):
+        alloc.bind_item_handles("dup", [{"id": "e1"}, {"id": "e1"}], [], [])
+    with pytest.raises(ValueError, match="invalid StoredId"):
+        alloc.bind_item_handles("bad-id", [], [{"id": "not-a-valid-id", "kind": "family"}], [])
+    # Restored Stage 3 allocator continues counter from draft + persisted state without restarting.
+    resumed = LocalHandleAllocator.from_draft(rec_draft, run_tag="s2a", state=alloc.to_state())
+    next_h = resumed.allocate("r2:new").handle
+    assert next_h not in {"s2a-0001", "s2a-0002", "s2a-0003", "s2a-0004"}
+    assert next_h == "s2a-0005"
+
+    # Bounded <=24k Tier-1/Tier-2 candidate brief cap on large catalog.
+    big_cat = [
+        {
+            "id": f"INV-{i:06d}",
+            "title": f"Rule {i}",
+            "statement": ("Detail sentence for catalog item " * 12) + str(i),
+            "paths": ["src/touched.py"] if i == 0 else [f"other/mod_{i}.py"],
+        }
+        for i in range(250)
+    ]
+    briefs = build_invariant_candidate_briefs(
+        big_cat, touched_files=["src/touched.py"], flagged_ids=["INV-000000"]
+    )
+    assert briefs[0]["id"] == "INV-000000" and briefs[0]["tier"] == 1
+    assert briefs[-1].get("_truncated") is True and briefs[-1]["omitted_count"] > 0
+    assert len(json.dumps(briefs, separators=(",", ":")).encode()) <= MAX_CANDIDATE_BRIEF_CHARS
 
     draft = HandoffDraft()
     prov = ProvenanceLedger()
@@ -311,10 +729,11 @@ def test_assembler_strict_handoff_namespacing_and_flip_ban(tmp_path: Path) -> No
             entries=[
                 {"id": "e2", "kind": "clause", "invariant_id": "INV-1", "source_call_id": "x"}
             ],
-            history_rows=[{"subject": "INV-1", "disposition": "changed", "because": "updated"}],
+            history_rows=[{"subject": "INV-1", "disposition": "changed", "because": ["DEC-1"]}],
         ),
         CallOrigin("call-0002", "stage2a_invariants", "sha"),
     )
+    prov.snapshot_baseline_dispositions(draft.to_strict_dict())
     # Round 1: direct flip blocked.
     r1 = apply_repair_patch_guarded(
         draft,
@@ -324,38 +743,42 @@ def test_assembler_strict_handoff_namespacing_and_flip_ban(tmp_path: Path) -> No
     )
     assert not r1.applied
     assert r1.unauthorized_flips == [("INV-1", "changed", "no_impact")]
-    assert r1.requested_rejudgments[0]["subject"] == "INV-1"
 
-    # Round 2 + 3: remove-then-reupsert flip blocked against baseline_dispositions.
+    # Round 2 + 3: removal and remove-then-reupsert flip are BOTH blocked against baseline_dispositions.
     r2 = apply_repair_patch_guarded(
         draft,
         {"remove_history_subjects": ["INV-1"]},
         prov,
         CallOrigin("call-0004", "stage3_writer_repair", "sha3"),
     )
-    assert r2.applied
+    assert not r2.applied
+    assert r2.unauthorized_flips == [("INV-1", "changed", "<removed>")]
     r3 = apply_repair_patch_guarded(
         draft,
-        {"upsert_history": [{"subject": "INV-1", "disposition": "moved"}]},
+        {
+            "remove_history_subjects": ["INV-1"],
+            "upsert_history": [{"subject": "INV-1", "disposition": "moved"}],
+        },
         prov,
         CallOrigin("call-0005", "stage3_writer_repair", "sha4"),
     )
     assert not r3.applied
     assert r3.unauthorized_flips == [("INV-1", "changed", "moved")]
 
-    # Strict 3-key handoff output strips metadata and normalizes `because` -> list.
-    draft.upsert_history({"subject": "INV-1", "disposition": "changed", "because": "updated"})
+    # Strict 3-key handoff output strips metadata.
+    draft.upsert_history({"subject": "INV-1", "disposition": "changed", "because": ["DEC-1"]})
     handoff_path = tmp_path / "handoff.json"
     handoff = write_strict_handoff(
         handoff_path, draft, prov, {"call-0002", "call-0003", "call-0004", "call-0005"}
     )
     assert set(handoff) == {"entries", "records", "history"}
     assert "source_call_id" not in handoff["entries"][0]
-    assert handoff["history"][0]["because"] == ["updated"]
+    assert handoff["history"][0]["because"] == ["DEC-1"]
+    _assert_provider_reasoning_telemetry_only(tmp_path)
 
 
-def test_alignments_keep_covers_kb_revision_and_family_routes(tmp_path: Path) -> None:
-    # sanitize_keep_row respects `scope` dict keys as supplied.
+def test_alignments_keep_covers_and_family_routes(tmp_path: Path) -> None:
+    # sanitize_keep_row respects `fields` keys as supplied.
     base = {
         "title": "T",
         "statement": "S",
@@ -365,8 +788,9 @@ def test_alignments_keep_covers_kb_revision_and_family_routes(tmp_path: Path) ->
     }
     sanitized = sanitize_keep_row(
         {
-            "invariant_id": "INV-1",
-            "scope": {"conditions": ["c2"]},
+            "id": "INV-1",
+            "kind": "invariant",
+            "fields": {"conditions": ["c2"]},
             "keep": ["conditions", "exclusions"],
         },
         base,
@@ -375,10 +799,7 @@ def test_alignments_keep_covers_kb_revision_and_family_routes(tmp_path: Path) ->
     assert "conditions" not in sanitized["keep"]
     assert "exclusions" in sanitized["keep"]
 
-    # sync_attached_invariant_covers + align_kb_revision_kept_rows + sync_family_member_routes
     memory_root = tmp_path / "memory"
-    code_root = tmp_path / "code"
-    (code_root / "src" / "newpkg").mkdir(parents=True)
     fam_dir = memory_root / "knowledge" / "families"
     fam_dir.mkdir(parents=True)
     (fam_dir / "FAM-001.json").write_text(
@@ -400,15 +821,16 @@ def test_alignments_keep_covers_kb_revision_and_family_routes(tmp_path: Path) ->
                 "id": "ent-1",
                 "kind": "clause",
                 "invariant_id": "INV-1",
-                "statement": "restated",
+                "keep": ["statement"],
                 "target": [{"path": "src/newpkg/a.py"}],
-            },
+            }
+        ],
+        records=[
             {
-                "id": "ent-new",
-                "kind": "clause",
-                "target": [{"path": "src/newpkg/b.py"}],
-                "admission": {"criteria": ["spans_locations", "guarded_by_test"]},
-            },
+                "id": "FAM-001",
+                "kind": "family",
+                "fields": {"members": ["handoff:ent-1"]},
+            }
         ],
         history=[
             {"subject": "INV-1", "disposition": "moved", "reason": "shifted"},
@@ -420,21 +842,10 @@ def test_alignments_keep_covers_kb_revision_and_family_routes(tmp_path: Path) ->
     assert len(sync_attached_invariant_covers(draft, prov)) == 1
     assert {"handoff": "ent-1"} in draft.history[0]["covers"]
 
-    assert align_kb_revision_kept_rows(draft, [], prov, stored_base_by_id={"INV-1": base}) == [
-        "INV-1"
-    ]
-    assert "statement" not in draft.entries[0]
-    assert "statement" in draft.entries[0]["keep"]
-
-    events = sync_family_member_routes(
-        draft, memory_root=memory_root, code_root=code_root, provenance=prov
-    )
-    assert any(ev["kind"] == "family_member_routes_sync" for ev in events)
+    events = sync_family_member_routes(draft, memory_root=memory_root, provenance=prov)
+    assert any(ev["kind"] == "sync_family_routes" for ev in events)
     assert draft.history[1]["examined"] == ["INV-1"]
     assert draft.history[1]["disposition"] == "rerouted"
-
-    assert sanitize_new_record_admission_criteria(draft, provenance=prov) == 1
-    assert draft.entries[1]["admission"]["criteria"] == ["prevents_costly_mistake"]
 
     draft.upsert_history({"subject": "INV-UNMOVED", "disposition": "moved", "reason": "shifted"})
     assert align_unreanchored_moved_rows(
@@ -447,18 +858,22 @@ def test_alignments_keep_covers_kb_revision_and_family_routes(tmp_path: Path) ->
     )
 
     dep = sanitize_dependent_record(
-        {"fields": {"stands_on_patch": {"keep_unchanged": True, "add": []}}},
+        {"fields": {"confirmed": {}, "stands_on_patch": {"keep_unchanged": True, "add": []}}},
         "DPD-1",
         "docs/a.md",
         leaf_id="261210-GCP-L3",
-        unresolvable_links=["INV-OLD"],
+        unresolvable_links=[{"kind": "record", "id": "INV-OLD"}],
     )
     assert dep["fields"]["confirmed"]["task"] == "261210-GCP-L3"
     assert {"kind": "record", "id": "INV-OLD"} in dep["fields"]["stands_on_patch"]["remove"]
 
     dropped = cleanup_superseded_same_file_hunks(
         draft,
-        {"problems": [{"message": "hunk:src/newpkg/a.py:1 already covered by ent-1"}]},
+        {
+            "validationProblems": [
+                {"target_id": "hunk:src/newpkg/a.py:1", "message": "already covered"}
+            ]
+        },
         {"ent-1"},
         prov,
     )
@@ -541,7 +956,11 @@ def test_stage0_registry_kinds_shared_prefix_and_test_scanners(tmp_path: Path) -
     # Python AST + TS/JS test scanning.
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests" / "test_py.py").write_text(
-        "def test_top():\n    pass\n\nclass TestSuite:\n    def test_inner(self):\n        pass\n",
+        "import unittest\n\ndef test_top():\n    pass\n\n"
+        "class _Base(unittest.TestCase):\n    def test_skip(self):\n        pass\n\n"
+        "class TestSuite:\n    def test_inner(self):\n        pass\n\n"
+        "class RangeTests(unittest.TestCase):\n    def test_range(self):\n        pass\n\n"
+        "class SubRange(_Base):\n    def test_sub(self):\n        pass\n",
         encoding="utf-8",
     )
     (tmp_path / "tests" / "app.test.ts").write_text(
@@ -552,6 +971,8 @@ def test_stage0_registry_kinds_shared_prefix_and_test_scanners(tmp_path: Path) -
     assert [c.nodeid for c in scanned["tests/test_py.py"]] == [
         "tests/test_py.py::test_top",
         "tests/test_py.py::TestSuite::test_inner",
+        "tests/test_py.py::RangeTests::test_range",
+        "tests/test_py.py::SubRange::test_sub",
     ]
     assert [c.nodeid for c in scanned["tests/app.test.ts"]] == [
         "tests/app.test.ts::Outer > handles ok",
@@ -585,11 +1006,11 @@ def test_orchestrator_end_to_end_and_always_flush_provenance_on_abort(
         lambda _cfg: stub_bridge,
     )
     monkeypatch.setattr(
-        "agents_remember.application.curation_pipeline.stage0_prep.capture_file_diffs",
+        "agents_remember.application.curation_pipeline.stage0.prep.capture_file_diffs",
         lambda _root, _base: ([], {}),
     )
     monkeypatch.setattr(
-        "agents_remember.application.curation_pipeline.stage0_prep.leaf_document_ref",
+        "agents_remember.application.curation_pipeline.stage0.prep.leaf_document_ref",
         lambda _contract: "leaf.json",
     )
     backend = _ScriptedBackend(replies=[])
@@ -622,10 +1043,7 @@ def test_orchestrator_end_to_end_and_always_flush_provenance_on_abort(
     assert abort_prov["profileFingerprint"]["kind"] == "scripted"
 
 
-def test_edge_helpers_bridge_card_editor_stage0_and_alignments(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # ar_bridge check findings fallback, _normalize_citation_fix, and leaf_document_ref
+def _assert_bridge_and_card_edge_helpers(tmp_path: Path) -> Path:
     findings = extract_structured_mqc_findings(
         {"checks": {"links": {"findings": [{"document": "a.md", "reason": "broken"}]}}}
     )
@@ -651,15 +1069,11 @@ def test_edge_helpers_bridge_card_editor_stage0_and_alignments(
     )()
     assert ar_bridge.leaf_document_ref(cast(Any, fake_contract)) == "task/03_leaf.json"
 
-    # card_editor missing hunk diagnostics & trailing-break lifting
-    missing = apply_targeted_hunks("alpha line\nbeta line\n", [TargetedEditHunk("alpha linx", "z")])
-    assert not missing.ok and "not found verbatim" in (missing.error or "")
     lifted, moved = relocate_overview_r80_7_citations(
         "# Overview\n\n## Tail\n\n- Citation [1]\n\nTrailing prose breaking citations.\n"
     )
     assert moved >= 1 and not check_overview_citations_at_end(lifted)
 
-    # stage1_cards sidecar loader & hunk validation errors
     mem = tmp_path / "mem"
     sc = mem / "onboarding" / "src" / "a.py.json"
     sc.parent.mkdir(parents=True)
@@ -667,35 +1081,27 @@ def test_edge_helpers_bridge_card_editor_stage0_and_alignments(
     assert stage1_cards._load_sidecar_refs(mem, "onboarding/src/a.py.md", ["1"]) == {
         "1": {"locator": "fn"}
     }
-    bad_val = stage1_cards.validate_card_decision(
-        "# Card\n", {"action": "update", "targeted_hunks": [{"find": ""}]}
+    big_sc = mem / "onboarding" / "src" / "big.py.json"
+    big_sc.write_text(
+        json.dumps({"references": {str(i): {"locator": "fn"} for i in range(1, 30)}}),
+        encoding="utf-8",
     )
-    assert not bad_val.ok
-    assert not stage1_cards.validate_card_decision(
-        "# Card\n", {"action": "update", "targeted_hunks": ["not-a-dict"]}
-    ).ok
-    assert not stage1_cards.validate_card_decision(
-        "# Card\n", {"action": "update", "targeted_hunks": []}
-    ).ok
-    ok_hunk = stage1_cards.validate_card_decision(
-        "# Card\n\nBody.\n",
-        {
-            "action": "update",
-            "targeted_hunks": [{"find": "Body.", "replace": "| [1] | fn | a.py |"}],
-        },
-        wrap_headerless_on_retry=True,
-    )
-    assert ok_hunk.ok and ok_hunk.changed
+    assert stage1_cards._load_sidecar_refs(mem, "onboarding/src/big.py.md", []) == {}
+    assert set(stage1_cards._load_sidecar_refs(mem, "onboarding/src/big.py.md", ["2"])) == {"2"}
+    return mem
 
-    # stage0_prep capture_file_diffs (mocked git) & _relocate_bundle_overviews
+
+def _assert_stage0_stage2_and_alignment_edge_helpers(
+    tmp_path: Path, mem: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     (tmp_path / "code").mkdir()
     (tmp_path / "code" / "new.py").write_text("a = 1\n", encoding="utf-8")
-    outputs = iter(["tracked.py\n", "new.py\n", "+diff line\n"])
+    outputs = iter([b"tracked.py\n", b"new.py\n", b"+diff line\n"])
     monkeypatch.setattr(
-        stage0_prep.subprocess,
-        "run",
+        stage0_prep._d,
+        "git_run",
         lambda *_a, **_kw: type(
-            "_P", (), {"returncode": 0, "stderr": "", "stdout": next(outputs)}
+            "_P", (), {"returncode": 0, "stderr": b"", "stdout": next(outputs)}
         )(),
     )
     changed, diffs = stage0_prep.capture_file_diffs(tmp_path / "code", "abc123")
@@ -718,35 +1124,56 @@ def test_edge_helpers_bridge_card_editor_stage0_and_alignments(
     )
     assert reloc == ["onboarding/overview.md"]
 
-    # stage2_knowledge _collect_invariant_items merges linkedItems + stale_invariant
-    merged_invs = stage2_knowledge._collect_invariant_items(
-        {
-            "linkedItems": [
-                {"invariantId": "INV-1", "worklistItemKind": "touched_invariant", "anchors": []}
-            ],
-            "obligations": {
-                "worklistItems": [
-                    {"kind": "stale_invariant", "subject": "INV-2"},
-                    {"kind": "touched_invariant", "subject": "INV-1"},
-                ]
-            },
-        }
+    cfg = _make_cfg(tmp_path / "s2collect")
+    s0 = Stage0State("L3", "leaf.json", "abc", {}, {}, {}, [], {})
+    bundle_mix = {
+        "linkedItems": [
+            {"invariantId": "INV-1", "worklistItemKind": "touched_invariant", "anchors": []}
+        ],
+        "obligations": {
+            "worklistItems": [
+                {"kind": "stale_invariant", "subject": "INV-2"},
+                {"kind": "touched_invariant", "subject": "INV-1"},
+            ]
+        },
+    }
+    s2_in = Stage2Inputs(
+        cfg, s0, bundle_mix, cast(Any, object()), HandoffDraft(), ProvenanceLedger()
     )
-    assert len(merged_invs) == 2
+    raw_by_id, _ = stage2_knowledge._collect_invariant_rows(s2_in, Stage2Result())
+    assert set(raw_by_id) == {"INV-1", "INV-2"}
 
-    # alignments dict unresolvable links
     dep = sanitize_dependent_record(
         {"fields": {}},
         "DPD-2",
         "docs/b.md",
         leaf_id="L3",
         unresolvable_links=[
-            {"target": {"kind": "record", "id": "INV-9"}},
+            {"kind": "record", "id": "INV-9"},
             {"kind": "anchor", "anchor": {"path": "a.py"}},
             {"kind": "file", "path": "docs/old.md"},
         ],
     )
     assert len(dep["fields"]["stands_on_patch"]["remove"]) == 3
+
+    root_cfg = _make_cfg(tmp_path / "roots")
+    merged = merge_strip_roots(
+        type("_Client", (), {"strip_roots": ("/extra", str(root_cfg.memory_root))})(),
+        root_cfg,
+    )
+    assert merged == (
+        "/extra",
+        str(root_cfg.memory_root),
+        str(root_cfg.code_root),
+        str(root_cfg.out_dir),
+    )
+
+
+def test_edge_helpers_bridge_card_editor_stage0_and_alignments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mem = _assert_bridge_and_card_edge_helpers(tmp_path)
+    _assert_stage0_stage2_and_alignment_edge_helpers(tmp_path, mem, monkeypatch)
 
 
 def test_in_process_ar_bridge_write_and_coherence_routes(
@@ -770,23 +1197,25 @@ def test_in_process_ar_bridge_write_and_coherence_routes(
     bridge_cfg = _make_cfg(tmp_path / "br")
     monkeypatch.setattr(ar_bridge, "load_config", lambda _p: object())
     monkeypatch.setattr(ar_bridge, "load_contract", lambda _p: fake_contract)
-    monkeypatch.setattr(ar_bridge, "is_converted", lambda _p: True)
+    monkeypatch.setattr(ar_bridge._kwr, "is_converted", lambda _p: True)
     real_bridge = InProcessARBridge(bridge_cfg)
     handoff_file = bridge_cfg.out_dir / "h.json"
     handoff_file.write_text(
         json.dumps({"entries": [], "records": [], "history": []}), encoding="utf-8"
     )
     monkeypatch.setattr(
-        ar_bridge,
+        ar_bridge._kwr,
         "leaf_write_report",
         lambda *_a, **_kw: type(
             "_R", (), {"state": "written", "to_document": lambda self: {"state": "written"}}
         )(),
     )
     assert real_bridge.write_handoff(handoff_file, commit=True)["ok"] is True
-    monkeypatch.setattr(ar_bridge, "leaf_write_report", lambda *_a, **_kw: "bad invocation")
+    monkeypatch.setattr(ar_bridge._kwr, "leaf_write_report", lambda *_a, **_kw: "bad invocation")
     assert real_bridge.write_handoff(handoff_file, commit=False)["ok"] is False
-    monkeypatch.setattr(ar_bridge, "curator_coherence_tool", lambda _rt, _req: {"ok": True})
+    monkeypatch.setattr(
+        ar_bridge._cc_tool, "curator_coherence_tool", lambda _rt, _req: {"ok": True}
+    )
     assert (
         real_bridge.curator_coherence(
             {"action": "prepare", "contract_path": str(bridge_cfg.contract_path)}
@@ -806,7 +1235,7 @@ def test_in_process_ar_bridge_write_and_coherence_routes(
         seen_scopes.append(scope.documents)
         return {"ok": True, "authoring": {"refused": []}}
 
-    monkeypatch.setattr(ar_bridge, "citation_fix_tool", _fake_cf)
+    monkeypatch.setattr(ar_bridge._mt, "citation_fix_tool", _fake_cf)
     cf_reply = real_bridge.citation_fix(documents=["onboarding/pkg/gate.py.md"], dry_run=True)
     assert cf_reply["ok"] is True and seen_scopes == [("pkg/gate.py.md",)]
 
@@ -848,14 +1277,22 @@ def test_real_ar_bundle_parity_and_dry_run_citation_fix(tmp_path: Path) -> None:
     )
 
     # Stage 2A: real linkedItems + anchors[].entryId collector matches summary.
-    inv_items = stage2_knowledge._collect_invariant_items(bundle)
+    cfg_r = _make_cfg(tmp_path / "real_s2")
+    s0_r = Stage0State("L3", "leaf.json", code_base, bundle, {}, file_diffs, changed_files, {})
+    s2_in = Stage2Inputs(
+        cfg_r, s0_r, bundle, cast(Any, object()), HandoffDraft(), ProvenanceLedger()
+    )
+    s2_res = Stage2Result()
+    raw_invs, owned_invs = stage2_knowledge._collect_invariant_rows(s2_in, s2_res)
     expected_invs = summary["touchedInvariants"] + summary["staleInvariants"]
-    assert len(inv_items) == expected_invs == 1
-    assert inv_items[0]["invariantId"] == "INV-AAAAAA"
-    assert stage2_knowledge._required_cover_ids(inv_items[0]) == ["RLZ-A00001"]
+    assert len(raw_invs) == expected_invs == 1
+    assert "INV-AAAAAA" in raw_invs
+    assert owned_invs["INV-AAAAAA"] == frozenset({"RLZ-A00001"})
 
     # Stage 2B: real familyCatalog collector matches summary.
-    reached = stage2_relations._reached_families(bundle)
+    wl_r = list(bundle["obligations"]["worklistItems"])
+    fam_items = stage2_relations._collect_family_items(s2_in, s2_res, wl_r)
+    reached = {it["id"] for it in fam_items if it["id"].startswith("FAM-")}
     assert len(reached) == summary["reachedFamilies"] == 1
     assert "FAM-AAAAAA" in reached
 

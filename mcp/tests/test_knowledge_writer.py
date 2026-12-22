@@ -284,7 +284,7 @@ def _ingest(world: World, listed: Path, *extra: str) -> int:
 
 
 def test_the_command_line_round_trips_every_kind(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], subtests: pytest.Subtests
 ) -> None:
     """``knowledge-ingest`` on converted memory writes all ten record kinds, entries and rows."""
 
@@ -294,6 +294,7 @@ def test_the_command_line_round_trips_every_kind(
     assert _ingest(world, listed, "--commit") == 0
     printed = json.loads(capsys.readouterr().out)
     assert printed["state"] == "written", printed
+    assert printed["writeManifest"]["written"]
     kinds = {record["kind"] for record in printed["records"]}
     assert kinds == {
         "invariant",
@@ -336,6 +337,7 @@ def test_the_command_line_round_trips_every_kind(
         and index_cache not in path.parents
     ]
     assert datasets == []
+    _assert_writer_contracts_and_refresh_opt_out(tmp_path, subtests)
     assert not list(tmp_path.rglob("provider-runtime"))
 
 
@@ -1129,3 +1131,408 @@ def test_a_master_line_crossing_records_its_rows_through_the_writer(tmp_path: Pa
         {history.relative_to(parked.memory).as_posix(): json.dumps({**recorded, "closed": True})},
     )
     assert run(series, crossing) == refused  # frozen at the crossing sync's commit
+
+
+def _assert_writer_contracts_and_refresh_opt_out(tmp_path: Path, subtests: pytest.Subtests) -> None:
+    # 1. Refused WriteReport exposes structured ValidationProblem and empty WriteManifest
+    #    without changing existing refusal text.
+    bad_world = build_world(tmp_path / "bad-writer")
+    refused = write_knowledge(
+        WriteRequest(
+            memory_root=bad_world.memory,
+            code_root=bad_world.code,
+            owner=Owner(task=TASK_ID, kind="leaf", id=LEAF_ID),
+            handoff_path="bad.json",
+            document={"entries": "not-a-list"},
+        )
+    )
+    assert refused.state == "refused"
+    assert refused.write_manifest.written == ()
+    assert refused.write_manifest.removed == ()
+    assert len(refused.validation_problems) == 1
+    problem = refused.validation_problems[0]
+    assert problem.code == "invalid-section-type"
+    assert problem.where_section == "entries"
+    assert problem.expected_kind == "list"
+    assert problem.observed_kind == "str"
+    assert "a section is a JSON list" in problem.message
+    doc = refused.to_document()
+    assert doc["writeManifest"] == {"written": [], "removed": [], "external_written": []}
+    assert doc["validationProblems"][0]["where_section"] == "entries"
+
+    # 1b. Structured problem attribution preserves dotted entry IDs, record IDs, and history fields.
+    dotted_entry = entry("BUG-R107@v1 §2.1")
+    bad_entry_field = entry("BUG-R107@v1 §2.2")
+    bad_entry_field["evidence"] = 42
+    bad_record = _decision("D-BAD", status="accepted")
+    bad_record["id"] = "DEC-01JABC"
+    bad_keep_record = {
+        "key": "R-KEEP",
+        "kind": "invariant",
+        "id": BASE_INVARIANT,
+        "keep": "title",
+        "fields": {"status": "active", "title": 123},
+    }
+    bad_patch_record = {
+        "key": "R-PATCH",
+        "kind": "dependent",
+        "id": "DPD-01JABC",
+        "fields": {"stands_on_patch": {"keep_unchanged": "yes", "add": "not-a-list"}},
+    }
+    multi_refused = write_knowledge(
+        WriteRequest(
+            memory_root=bad_world.memory,
+            code_root=bad_world.code,
+            owner=Owner(task=TASK_ID, kind="leaf", id=LEAF_ID),
+            handoff_path="bad-structured.json",
+            document={
+                "entries": [dotted_entry, bad_entry_field],
+                "records": [_decision("D-OK"), bad_record, bad_keep_record, bad_patch_record],
+                "history": [
+                    {
+                        "subject": BASE_INVARIANT,
+                        "disposition": "stands",
+                        "reason": "Bad items & tests.",
+                        "items": 42,
+                        "testsRun": "bad",
+                    },
+                    {
+                        "subject": BASE_INVARIANT,
+                        "disposition": "stands",
+                        "reason": "Bad because field.",
+                        "because": "DEC-01JABC",
+                        "items": [123],
+                    },
+                ],
+            },
+        )
+    )
+    assert multi_refused.state == "refused"
+    entry_probs = [p for p in multi_refused.validation_problems if p.where_section == "entries"]
+    assert any(p.target_id == "BUG-R107@v1 §2.1" and p.where_field is None for p in entry_probs), (
+        entry_probs
+    )
+    assert any(
+        p.target_id == "BUG-R107@v1 §2.2"
+        and p.where_index == 2
+        and p.where_field == "evidence"
+        and p.expected_kind == "str|list[str]"
+        and p.observed_kind == "int"
+        for p in entry_probs
+    ), entry_probs
+    assert not any(p.where_field in {"1", "2"} for p in entry_probs), entry_probs
+    rec_probs = [p for p in multi_refused.validation_problems if p.where_section == "records"]
+    assert any(
+        p.target_id == "DEC-01JABC" and p.where_index == 2 and p.where_field == "fields.status"
+        for p in rec_probs
+    ), rec_probs
+    assert any(
+        p.where_index == 3
+        and p.where_field == "keep"
+        and p.expected_kind == "list[str]"
+        and p.observed_kind == "str"
+        for p in rec_probs
+    ), rec_probs
+    assert any(
+        p.where_index == 3
+        and p.where_field == "fields.title"
+        and p.expected_kind == "str"
+        and p.observed_kind == "int"
+        for p in rec_probs
+    ), rec_probs
+    assert any(
+        p.where_index == 4
+        and p.where_field == "fields.stands_on_patch.keep_unchanged"
+        and p.expected_kind == "bool"
+        and p.observed_kind == "str"
+        for p in rec_probs
+    ), rec_probs
+    assert any(
+        p.where_index == 4
+        and p.where_field == "fields.stands_on_patch.add"
+        and p.expected_kind == "list"
+        and p.observed_kind == "str"
+        for p in rec_probs
+    ), rec_probs
+    hist_probs = [p for p in multi_refused.validation_problems if p.where_section == "history"]
+    assert any(
+        p.where_index == 1
+        and p.where_field == "items"
+        and p.expected_kind == "list[str]"
+        and p.observed_kind == "int"
+        for p in hist_probs
+    ), hist_probs
+    assert any(
+        p.where_index == 1
+        and p.where_field == "testsRun"
+        and p.expected_kind == "list"
+        and p.observed_kind == "str"
+        for p in hist_probs
+    ), hist_probs
+    assert any(
+        p.where_index == 2
+        and p.where_field == "because"
+        and p.expected_kind == "list"
+        and p.observed_kind == "str"
+        for p in hist_probs
+    ), hist_probs
+    assert any(
+        p.where_index == 2
+        and p.where_field == "items"
+        and p.expected_kind == "str"
+        and p.observed_kind == "int"
+        for p in hist_probs
+    ), hist_probs
+    _assert_history_test_validation_kinds()
+    _assert_writer_brief_refresh_and_partial_failure(tmp_path)
+    _assert_tracked_symlink_refusal_and_regular_control(tmp_path, subtests)
+
+
+def _assert_tracked_symlink_refusal_and_regular_control(
+    tmp_path: Path, subtests: pytest.Subtests
+) -> None:
+    from agents_remember.application.knowledge_writer.code_anchors import (  # noqa: PLC0415
+        CodeSnapshot,
+    )
+
+    with subtests.test("writer_refuses_new_file_locator_on_tracked_symlink_regular_control_ok"):
+        sym_world = build_world(tmp_path / "tracked-symlink")
+        (sym_world.code / "pkg/link.py").symlink_to("landing.py")
+        write(sym_world.code, {"pkg/regular.py": "def regular() -> int:\n    return 1\n"})
+        commit_all(sym_world.code, "add tracked symlink and regular file")
+        snap = CodeSnapshot.capture(sym_world.code)
+        assert "pkg/link.py" in snap.symlinks and "pkg/link.py" in snap.blobs
+        assert "pkg/regular.py" not in snap.symlinks
+
+        symlink_doc = {
+            "entries": [
+                entry(
+                    "SYM-1",
+                    scope=SCOPE,
+                    admission=ADMISSION,
+                    target=[
+                        {
+                            "path": "pkg/link.py",
+                            "locator": {"kind": "file"},
+                            "role": "primary-authority",
+                            "rationale": "Targets tracked symlink.",
+                        }
+                    ],
+                )
+            ]
+        }
+        refused = write_knowledge(
+            WriteRequest(
+                memory_root=sym_world.memory,
+                code_root=sym_world.code,
+                owner=OWNER,
+                handoff_path="notes/symlink.json",
+                document=symlink_doc,
+                commit=True,
+                worklist={"items": []},
+            )
+        )
+        assert refused.state == "refused", refused.render()
+        assert any(v.path == "onboarding/pkg/link.py.json" for v in refused.violations), (
+            refused.violations
+        )
+        assert not (sym_world.memory / "onboarding/pkg/link.py.json").exists()
+
+        regular_doc = {
+            "entries": [
+                entry(
+                    "REG-1",
+                    scope=SCOPE,
+                    admission=ADMISSION,
+                    target=[
+                        {
+                            "path": "pkg/regular.py",
+                            "locator": {"kind": "file"},
+                            "role": "primary-authority",
+                            "rationale": "Targets tracked regular file.",
+                        }
+                    ],
+                )
+            ]
+        }
+        accepted = write_knowledge(
+            WriteRequest(
+                memory_root=sym_world.memory,
+                code_root=sym_world.code,
+                owner=OWNER,
+                handoff_path="notes/regular.json",
+                document=regular_doc,
+                commit=True,
+                worklist={"items": []},
+            )
+        )
+        assert accepted.state == "written", accepted.render()
+        assert (sym_world.memory / "onboarding/pkg/regular.py.json").is_file()
+
+
+def _assert_history_test_validation_kinds() -> None:
+    from agents_remember.application.knowledge_writer import WriteReport  # noqa: PLC0415
+    from agents_remember.application.knowledge_writer.handoff import read_handoff  # noqa: PLC0415
+
+    forbidden_codes = {
+        "literal_error",
+        "too_short",
+        "missing",
+        "value_error",
+        "extra_forbidden",
+        "string_too_short",
+    }
+
+    def serialized(fields: dict[str, Any]) -> list[dict[str, Any]]:
+        row = {"subject": "INV-123ABC", "disposition": "stands", "reason": "Revision", **fields}
+        _, probs = read_handoff({"history": [row]})
+        rep = WriteReport(
+            state="refused", owner="probe", memory_root="", code_tree="", problems=tuple(probs)
+        )
+        out: list[dict[str, Any]] = rep.to_document()["validationProblems"]
+        for item in out:
+            assert item.get("expected_kind") not in forbidden_codes, (fields, out)
+        return out
+
+    # Positive control: valid testsRun produces no validation problems.
+    assert serialized({"testsRun": [{"test": "x", "result": "passed"}]}) == []
+
+    # Invalid literal value & sibling too_short on testsRun.
+    bad_res = serialized({"testsRun": [{"test": "x", "result": 42}]})
+    assert bad_res[0]["where_field"] == "testsRun.0.result"
+    assert bad_res[0]["expected_kind"] == "literal['passed','failed']"
+    assert bad_res[0]["observed_kind"] == "int"
+    assert "Input should be 'passed' or 'failed'" in bad_res[0]["message"]
+    assert bad_res[1]["where_field"] == "testsRun"
+    assert "expected_kind" not in bad_res[1]
+    assert bad_res[1]["observed_kind"] == "list"
+
+    # Empty testsRun (too_short constraint, not a type mismatch).
+    empty_run = serialized({"testsRun": []})
+    assert len(empty_run) == 1 and empty_run[0]["where_field"] == "testsRun"
+    assert "expected_kind" not in empty_run[0] and empty_run[0]["observed_kind"] == "list"
+
+    # Invalid literal for noProofRecorded.
+    bad_np = serialized({"noProofRecorded": "yes"})
+    assert len(bad_np) == 1 and bad_np[0]["where_field"] == "noProofRecorded"
+    assert bad_np[0]["expected_kind"] == "literal[true]"
+    assert bad_np[0]["observed_kind"] == "str"
+
+    # Missing required field in testsRun item omits observed_kind and reports declared kind.
+    miss_res = serialized({"testsRun": [{"test": "x"}]})
+    assert miss_res[0]["where_field"] == "testsRun.0.result"
+    assert miss_res[0]["expected_kind"] == "literal['passed','failed']"
+    assert "observed_kind" not in miss_res[0]
+    assert miss_res[1]["where_field"] == "testsRun" and "expected_kind" not in miss_res[1]
+
+    # Container, item-object, testsNotRun field, extra_forbidden, and model validator checks.
+    bad_item = serialized({"testsRun": [123]})
+    assert bad_item[0]["where_field"] == "testsRun.0"
+    assert bad_item[0]["expected_kind"] == "object" and bad_item[0]["observed_kind"] == "int"
+    bad_not_run = serialized({"testsNotRun": [{"test": "x", "reason": 99}]})
+    assert bad_not_run[0]["where_field"] == "testsNotRun.0.reason"
+    assert bad_not_run[0]["expected_kind"] == "str" and bad_not_run[0]["observed_kind"] == "int"
+    extra_err = serialized({"testsRun": [{"test": "x", "result": "passed", "extra": 1}]})
+    assert extra_err[0]["where_field"] == "testsRun.0.extra"
+    assert "expected_kind" not in extra_err[0] and extra_err[0]["observed_kind"] == "int"
+    dup_err = serialized(
+        {
+            "testsRun": [{"test": "a::b", "result": "passed"}],
+            "testsNotRun": [{"test": "a::b", "reason": "skipped"}],
+        }
+    )
+    assert dup_err and "expected_kind" not in dup_err[0]
+
+
+def _assert_writer_brief_refresh_and_partial_failure(tmp_path: Path) -> None:
+    from agents_remember.application.knowledge_write_route import (  # noqa: PLC0415
+        WriteSubmission,
+    )
+    from agents_remember.application.knowledge_writer import WriteReport  # noqa: PLC0415
+    from agents_remember.kernel.memory_ignore import ignore_briefs  # noqa: PLC0415
+
+    # 2. leaf_write_report(refresh_briefs=False) skips briefs while default True preserves INV-T50898
+    #    and reports all created briefs in writeManifest.written.
+    for refresh_briefs in (False, True):
+        branch = build_world(tmp_path / f"refresh-{refresh_briefs}")
+        ignore_briefs(branch.memory)
+        (branch.contract.parent / "knowledge-worklist.json").write_text(
+            json.dumps({"items": []}), encoding="utf-8"
+        )
+        contract = load_contract(branch.contract)
+        report = knowledge_write_route.leaf_write_report(
+            contract,
+            WriteSubmission(
+                document=_every_kind(branch),
+                handoff_path="notes/handoff.json",
+                authorization_ref="curator",
+                commit=True,
+            ),
+            refresh_briefs=refresh_briefs,
+        )
+        assert isinstance(report, WriteReport), report
+        assert report.state == "written", report.render()
+        assert report.write_manifest.written
+        briefs_dir = branch.memory / "briefs"
+        assert briefs_dir.exists() is refresh_briefs
+        disk_briefs = (
+            {
+                p.relative_to(branch.memory).as_posix()
+                for p in briefs_dir.rglob("*")
+                if p.is_file() and p.name != ".lock"
+            }
+            if briefs_dir.exists()
+            else set()
+        )
+        manifest_briefs = {p for p in report.write_manifest.written if p.startswith("briefs/")}
+        assert manifest_briefs == disk_briefs
+        if refresh_briefs:
+            assert disk_briefs, "expected brief files written on default refresh_briefs=True"
+
+    # 3. Mid-batch brief write OSError reports every brief already written on disk in
+    #    writeManifest.written, leaves zero stray .tmp files, and records the failure note.
+    import os  # noqa: PLC0415
+    from unittest.mock import patch  # noqa: PLC0415
+
+    partial_branch = build_world(tmp_path / "refresh-partial-fail")
+    ignore_briefs(partial_branch.memory)
+    (partial_branch.contract.parent / "knowledge-worklist.json").write_text(
+        json.dumps({"items": []}), encoding="utf-8"
+    )
+    partial_contract = load_contract(partial_branch.contract)
+    real_replace = os.replace
+    brief_replace_calls = 0
+
+    def fail_second_brief(src: Any, dst: Any) -> None:
+        nonlocal brief_replace_calls
+        if "briefs" in Path(dst).parts:
+            brief_replace_calls += 1
+            if brief_replace_calls == 2:
+                raise OSError("disk full")
+        real_replace(src, dst)
+
+    with patch("os.replace", side_effect=fail_second_brief):
+        partial_report = knowledge_write_route.leaf_write_report(
+            partial_contract,
+            WriteSubmission(
+                document=_every_kind(partial_branch),
+                handoff_path="notes/handoff-partial.json",
+                authorization_ref="curator",
+                commit=True,
+            ),
+            refresh_briefs=True,
+        )
+    assert isinstance(partial_report, WriteReport), partial_report
+    assert partial_report.state == "written"
+    assert any("disk full" in n for n in partial_report.notes), partial_report.notes
+    partial_disk_briefs = {
+        p.relative_to(partial_branch.memory).as_posix()
+        for p in (partial_branch.memory / "briefs").rglob("*")
+        if p.is_file() and p.name != ".lock"
+    }
+    assert partial_disk_briefs, "expected first brief written before simulated 2nd-brief failure"
+    assert not any(p.endswith(".tmp") for p in partial_disk_briefs), partial_disk_briefs
+    partial_manifest_briefs = {
+        p for p in partial_report.write_manifest.written if p.startswith("briefs/")
+    }
+    assert partial_manifest_briefs == partial_disk_briefs

@@ -51,10 +51,18 @@ test support refuses it. These functions enforce the boundary:
 | Lifecycle | `agents_remember.worktrees.modules.quality.gate.run_strict_code_quality_gate` | certifying only |
 | Closeout | `agents_remember.worktrees.queue.closeout_staged_quality.gate_staged_code` | certifying only |
 
-`gate_staged_code`, the owner of the row Closeout, is the only caller of
-`run_strict_code_quality_gate`, the owner of the row Lifecycle, and no closeout or landing route
-of the product calls `gate_staged_code`. A closeout and a landing therefore consume no test
-evidence. No function of the product asks for the evidence consumer `integration`.
+`run_strict_code_quality_gate`, the owner of the row Lifecycle, has two product callers:
+`gate_staged_code`, the owner of the row Closeout (which no closeout or landing route calls),
+and `agents_remember.worktrees.modules.quality.master_full_check._run_isolated_dagger_full_check`,
+which invokes it in an isolated checkout with `purpose="closeout"` and
+`invocation="master-full-check"` when `orchestration.qualityGate.masterFullCheck` is enabled —
+reached through `produce_master_full_check` from
+`mcp/src/agents_remember/cli/master_full_check.py` (whose attestation
+`mcp/src/agents_remember/cli/verify_master_push.py` verifies read-only before a series master
+push) and from `local_series_master_full_check_gate` in
+`mcp/src/agents_remember/worktrees/modules/integrate.py` during non-dry-run closed series
+integrations. Routine leaf closeouts and leaf landings therefore consume no test evidence. No
+function of the product asks for the evidence consumer `integration`.
 
 `CertifyingTestEvidence` has no public constructor. The Dagger executor mints it only after a
 successful result is published in an immutable generation whose manifest binds the exact

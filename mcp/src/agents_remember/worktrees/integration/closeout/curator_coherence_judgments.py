@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Mapping
 from pathlib import Path
 
 from agents_remember.errors import CuratorCoherenceError
@@ -24,6 +25,8 @@ def exact_curator_judgments(
     contract: WorktreeContract,
     candidates: list[CuratorSourceCandidate],
     supplied: list[CuratorCoherenceJudgment],
+    *,
+    expected_evidence_digests: Mapping[str, str] | None = None,
 ) -> list[CuratorCoherenceRecordedJudgment]:
     """Require exactly one supplied judgment per candidate and bind its evidence bytes."""
 
@@ -46,20 +49,37 @@ def exact_curator_judgments(
             next_action="publish",
         )
     by_identity = {judgment.identity: judgment for judgment in supplied}
-    return [
-        CuratorCoherenceRecordedJudgment(
-            **by_identity[identity].model_dump(mode="json"),
-            evidenceSha256=_evidence_digest(
-                resolve_curator_evidence_ref(contract, by_identity[identity].evidenceRef),
-                by_identity[identity].evidenceRef,
-            ),
+    recorded: list[CuratorCoherenceRecordedJudgment] = []
+    for identity in expected:
+        judgment = by_identity[identity]
+        digest = _evidence_digest(
+            resolve_curator_evidence_ref(contract, judgment.evidenceRef),
+            judgment.evidenceRef,
         )
-        for identity in expected
-    ]
+        if expected_evidence_digests is not None:
+            exp = expected_evidence_digests.get(judgment.evidenceRef)
+            if exp is None or exp != digest:
+                raise CuratorCoherenceError(
+                    "curator-coherence-evidence-drifted",
+                    f"cited evidence bytes changed since judgment: {judgment.evidenceRef}",
+                    expected={"evidenceSha256": exp or ""},
+                    observed={"evidenceSha256": digest},
+                    next_action="prepare",
+                )
+        recorded.append(
+            CuratorCoherenceRecordedJudgment(
+                **judgment.model_dump(mode="json"),
+                evidenceSha256=digest,
+            )
+        )
+    return recorded
 
 
 def retain_judgment_evidence(
-    contract: WorktreeContract, judgments: list[CuratorCoherenceRecordedJudgment]
+    contract: WorktreeContract,
+    judgments: list[CuratorCoherenceRecordedJudgment],
+    *,
+    written: list[str] | None = None,
 ) -> list[CuratorCoherenceRecordedJudgment]:
     """The publication owner retains admitted bytes without changing the authored citation."""
 
@@ -81,6 +101,8 @@ def retain_judgment_evidence(
                 )
         else:
             atomic_write_bytes(destination, payload)
+            if written is not None:
+                written.append(destination.as_posix())
         artifact = AssessmentEvidenceByte(
             path=destination.resolve().relative_to(contract.task_root.resolve()).as_posix(),
             sha256=digest,

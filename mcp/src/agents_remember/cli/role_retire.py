@@ -125,9 +125,13 @@ def _retire_seat(
         )
     _require_resolved_launch(seat)
     archive = receipt.get("leafArchive")
-    if isinstance(receipt.get("retiredBy"), dict) or (
-        isinstance(archive, dict) and archive.get("closing") is True
-    ):
+    has_retired_by = isinstance(receipt.get("retiredBy"), dict)
+    closing_without_pending = (
+        isinstance(archive, dict)
+        and archive.get("closing") is True
+        and not isinstance(receipt.get("retireIntent"), dict)
+    )
+    if has_retired_by or closing_without_pending:
         ref = held_seat_ref(path, receipt)
         if ref.store_path is not None and ref.store_path.exists():
             try:
@@ -136,8 +140,8 @@ def _retire_seat(
                 raise _RetireTerminal(
                     seat.answer(False, "retire-record-failed", str(error))
                 ) from error
-        if isinstance(receipt.get("retiredBy"), dict):
-            from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+        if has_retired_by:
+            from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
                 is_guided_pipeline_receipt,
             )
 
@@ -183,7 +187,7 @@ def _archive_retiree(
     caller: AgentBinding,
     request: RetireChildRequest,
 ) -> dict[str, Any]:
-    from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+    from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
         is_guided_pipeline_receipt,
     )
 
@@ -213,51 +217,6 @@ def _archive_retiree(
     return _finish_retirement(seat, intent, held.receipt)
 
 
-def _stop_pipeline_for_retire(
-    config: McpRuntimeConfig, seat: _RetireSeat, receipt: Mapping[str, Any], liveness: str
-) -> dict[str, Any] | None:
-    from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
-        settle_pipeline_inner_seats,
-        stop_pipeline_process,
-    )
-
-    if liveness == "alive" and stop_pipeline_process(receipt.get("pipelineProcess")) != "exited":
-        return seat.answer(
-            False,
-            "host-unreachable",
-            f"Could not confirm exit of guided-pipeline Curator agent {seat.agent_id}. "
-            "Retry the identical retirement to reconcile the receipt.",
-        )
-    if liveness == "unknown":
-        return seat.answer(
-            False,
-            "host-unreachable",
-            f"Process liveness for guided-pipeline Curator agent {seat.agent_id} is unreadable. "
-            "Retry once process state can be verified.",
-        )
-    inner = settle_pipeline_inner_seats(config, seat.path)
-    if inner.owed:
-        owed_desc = "; ".join(f"{item['agentId']}: {item['reason']}" for item in inner.owed)
-        return seat.answer(
-            False,
-            "host-unreachable",
-            f"Inner Cloud seats remain owed archival ({owed_desc}). "
-            "Retry the identical retirement to reconcile the receipt.",
-        )
-    from agents_remember.cli.role_pipeline_chat import (  # noqa: PLC0415
-        settle_outer_observer_seat,
-    )
-
-    outer_owed = settle_outer_observer_seat(config, seat.path, receipt)
-    if outer_owed is not None:
-        return seat.answer(
-            False,
-            "host-unreachable",
-            f"{outer_owed} Retry the identical retirement to reconcile the receipt.",
-        )
-    return None
-
-
 def _pipeline_in_turn_refusal(seat: _RetireSeat, message: str) -> dict[str, Any]:
     return seat.answer(
         False,
@@ -272,48 +231,52 @@ def _retire_pipeline_seat(
     caller: AgentBinding,
     request: RetireChildRequest,
 ) -> dict[str, Any]:
-    from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
-        pipeline_process_liveness,
+    from agents_remember.cli.pipeline.worker_lifecycle import (  # noqa: PLC0415
+        PipelineTeardownOptions,
+        teardown_pipeline_seat,
     )
 
-    if pipeline_process_liveness(seat.receipt) == "alive" and not request.interrupt_turn:
-        return _pipeline_in_turn_refusal(
-            seat,
-            f"Guided-pipeline Curator agent {seat.agent_id} is still running; pass "
-            "interrupt_turn=True to stop and retire it.",
-        )
     caller_name = f"{caller.role} agent {caller.agent_id}"
     intent = Retirement(
         caller_name, caller.agent_id, request.reason, f"Retired by {caller_name}: {request.reason}"
     )
-    try:
-        held = hold_retirement(seat.path, seat.receipt, intent)
-    except OSError as error:
+    result = teardown_pipeline_seat(
+        config,
+        seat.path,
+        seat.receipt,
+        PipelineTeardownOptions(
+            reason="retire",
+            interrupt_turn=request.interrupt_turn,
+            intent=intent,
+        ),
+    )
+    if result.status == "retired":
+        return seat.answer(True, "retired", result.detail)
+    if result.status == "already-retired":
+        return _already_retired(seat, result.receipt or seat.receipt)
+    if result.status == "agent-in-turn":
+        return _pipeline_in_turn_refusal(seat, result.detail)
+    if result.status in {"stop-failed", "inner-seats-owed", "outer-observer-owed"}:
         return seat.answer(
-            False, "retire-record-failed", f"Could not save the retirement before stop: {error}"
+            False,
+            "host-unreachable",
+            f"{result.detail} Retry the identical retirement to reconcile the receipt.",
         )
-    if held.state != "held":
-        if held.state == "already-retired":
-            unpublish_receipt_role_agent(config, seat.agent_id)
-        return (
-            _already_retired(seat, held.receipt)
-            if held.state == "already-retired"
-            else _retirement_changed(seat, held.state)
+    if result.status == "retire-record-failed":
+        pending = (result.receipt or {}).get("retireIntent")
+        extra = (
+            {
+                "retireIntent": {
+                    k: pending[k]
+                    for k in ("caller", "callerAgentId", "reason", "at")
+                    if k in pending
+                }
+            }
+            if isinstance(pending, dict)
+            else {}
         )
-    held_liveness = pipeline_process_liveness(held.receipt)
-    if held_liveness == "alive" and not request.interrupt_turn:
-        return _pipeline_in_turn_refusal(
-            seat,
-            f"Guided-pipeline Curator agent {seat.agent_id} opened and started running before "
-            "retirement; pass interrupt_turn=True to stop and retire it.",
-        )
-    blocked = _stop_pipeline_for_retire(config, seat, held.receipt, held_liveness)
-    if blocked is not None:
-        return blocked
-    answer = _finish_retirement(seat, intent, held.receipt)
-    if answer.get("ok") is True and answer.get("status") in {"retired", "already-retired"}:
-        unpublish_receipt_role_agent(config, seat.agent_id)
-    return answer
+        return seat.answer(False, "retire-record-failed", result.detail, **extra)
+    return _retirement_changed(seat, result.status)
 
 
 def _archive_on_host(config: McpRuntimeConfig, seat: _RetireSeat, intent: Retirement) -> None:
@@ -435,7 +398,7 @@ def _require_no_open_children(config: McpRuntimeConfig, seat: _RetireSeat) -> No
         if not isinstance(agent_id, str) or agent_id in checked:
             continue
         checked.add(agent_id)
-        from agents_remember.cli.role_pipeline_seat import (  # noqa: PLC0415
+        from agents_remember.cli.pipeline.seat_store import (  # noqa: PLC0415
             is_guided_pipeline_receipt,
         )
 

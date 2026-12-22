@@ -19,46 +19,71 @@ import pytest
 from agents_remember.application.curation_pipeline.lease import TerminationRequested
 from agents_remember.application.role_launch_context import resolve_role_launch_context
 from agents_remember.cli import paseo_status
-from agents_remember.cli.curate_execution import (
-    _commit_terminal_receipt,
-    execute_pipeline_receipt,
-)
 from agents_remember.cli.paseo_catalog import (
     LauncherCatalog,
     LaunchSelectionRefused,
 )
 from agents_remember.cli.paseo_launch import StartingAgent
-from agents_remember.cli.role_held_messages import sweep_held_messages
-from agents_remember.cli.role_launch_receipts import _receipt_path, _request_digest
-from agents_remember.cli.role_pipeline_dispatch import (
-    EffectiveCuratorDecision,
-    PipelineStartContext,
-    request_targets_pipeline,
-    start_pipeline_curator_execution,
-)
-from agents_remember.cli.role_pipeline_intake import (
-    INTAKE_REVIEWER_CHECKED,
-    INTAKE_STANDALONE_DASHBOARD,
+from agents_remember.cli.pipeline.curate_execution import execute_pipeline_receipt
+from agents_remember.cli.pipeline.curate_outcome import _commit_terminal_receipt
+from agents_remember.cli.pipeline.delivery_handoff import (
     CandidateArtifacts,
+    ResolvedRecipient,
     _interpret_delivery_answer,
     deliver_candidate_artifacts_to_reviewer,
 )
-from agents_remember.cli.role_pipeline_notifications import (
+from agents_remember.cli.pipeline.delivery_handoff import (
+    classify_product_answer as _classify_product_answer,
+)
+from agents_remember.cli.pipeline.delivery_intents import drain_pipeline_delivery_intents
+from agents_remember.cli.pipeline.delivery_ledger import (
     PURPOSE_CANDIDATE_HANDOFF,
     DeliveryIdentity,
     FailureIntentSpec,
-    _classify_product_answer,
     attach_candidate_handoff_intent,
     attach_terminal_failure_intents,
     deterministic_delivery_id,
-    drain_pipeline_delivery_intents,
+)
+from agents_remember.cli.pipeline.dispatch import (
+    PipelineStartContext,
+    start_pipeline_curator_execution,
+)
+from agents_remember.cli.pipeline.intake import (
+    INTAKE_REVIEWER_CHECKED,
+    INTAKE_STANDALONE_DASHBOARD,
+)
+from agents_remember.cli.pipeline.observer_journal import pipeline_journal_path
+from agents_remember.cli.pipeline.options import (
+    EffectiveCuratorDecision,
+    request_targets_pipeline,
+)
+from agents_remember.cli.pipeline.recovery_index import (
+    MAX_RECOVERY_INDEX_ENTRIES,
+    _commit_tick_index_updates,
+    _index_entry,
+    _read_recovery_index,
     forget_pipeline_recovery_path,
+    rebuild_pipeline_recovery_index,
     recover_pipeline_seats_tick,
+    recovery_generation_key,
     recovery_index_path,
     register_pipeline_recovery_path,
 )
-from agents_remember.cli.role_pipeline_recovery_index import MAX_RECOVERY_INDEX_ENTRIES
-from agents_remember.cli.role_pipeline_seat import GUIDED_PIPELINE_EXECUTION_KIND
+from agents_remember.cli.pipeline.seat_store import (
+    GUIDED_PIPELINE_EXECUTION_KIND,
+    PipelineSeatStore,
+)
+from agents_remember.cli.pipeline.worker_lifecycle import (
+    PipelineTeardownOptions,
+    teardown_pipeline_seat,
+)
+from agents_remember.cli.role_held_messages import sweep_held_messages
+from agents_remember.cli.role_launch_receipts import (
+    _archive_receipt,
+    _receipt_path,
+    _request_digest,
+)
+from agents_remember.cli.role_retirement_receipt import Retirement
 from agents_remember.cli.role_start_execution import start_execution
 from agents_remember.controlplane.held_store_layout import (
     HeldMessage,
@@ -67,8 +92,9 @@ from agents_remember.controlplane.held_store_layout import (
     record_lines,
 )
 from agents_remember.kernel._agentic_settings_core import CURATOR_PIPELINE_HARNESS
-from agents_remember.models.host.port import AgentReading, MessageDelivery
+from agents_remember.models.host.port import AgentReading, MessageDelivery, SeatArchiveReply
 from agents_remember.models.role_launcher import RoleDispatchRequest, RoleSelection
+from agents_remember_test_support.testing.waits import HANG_GUARD_SECONDS
 from curation_pipeline_repair_fixtures import (
     ScriptedBackend,
     build_leaf_world,
@@ -92,9 +118,16 @@ class _World:
 
 
 class _HostStub:
-    def __init__(self, *, reachable: bool = True, barrier: threading.Barrier | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        reachable: bool = True,
+        send_entered: threading.Event | None = None,
+        release_send: threading.Event | None = None,
+    ) -> None:
         self.reachable = reachable
-        self.barrier = barrier
+        self.send_entered = send_entered
+        self.release_send = release_send
         self.sent: list[dict[str, Any]] = []
         self.stored: dict[str, set[str]] = {}
         self.lock = threading.Lock()
@@ -116,9 +149,10 @@ class _HostStub:
         )
 
     def send_message(self, _config: Any, payload: Any) -> MessageDelivery:
-        if self.barrier is not None:
-            with contextlib.suppress(threading.BrokenBarrierError):
-                self.barrier.wait(timeout=0.3)
+        if self.send_entered is not None:
+            self.send_entered.set()
+        if self.release_send is not None and not self.release_send.wait(timeout=HANG_GUARD_SECONDS):
+            raise AssertionError("Timed out waiting for release_send signal")
         if not self.reachable:
             return MessageDelivery(readable=False, delivered=False, detail="host down")
         with self.lock:
@@ -150,6 +184,17 @@ class _HostStub:
     def turn_ended_agents(self, _config: Any, _seen: dict[str, str]) -> list[str]:
         return []
 
+    def archive_seat(self, config: Any, agent_id: str) -> SeatArchiveReply:
+        del config
+        return SeatArchiveReply(
+            agent_id=agent_id,
+            found=True,
+            archived=True,
+            already_archived=False,
+            reason="",
+            text="ok",
+        )
+
     def status_row(
         self, reading: AgentReading, previous_status: str, resume_refusal: str | None = None
     ) -> Any:
@@ -167,7 +212,7 @@ def _patch_host(host: _HostStub) -> Any:
             patch("agents_remember.cli.role_launch_routes.host_port", return_value=host),
             patch("agents_remember.cli.role_message_delivery.host_port", return_value=host),
             patch("agents_remember.cli.role_held_messages.host_port", return_value=host),
-            patch("agents_remember.cli.role_pipeline_notifications.host_port", return_value=host),
+            patch("agents_remember.cli.pipeline.delivery_intents.host_port", return_value=host),
         ):
             yield
 
@@ -407,11 +452,11 @@ def _assert_f4_cs6_cap_rotation_quiescence_and_reclamation(
     idx_path = recovery_index_path(world.config.coordination_root)
     idx_path.unlink(missing_ok=True)
 
-    dummy_rec = {"requestId": "r", "agentId": "a", "heldStoreGeneration": 0, "repairRound": 1}
     for i in range(MAX_RECOVERY_INDEX_ENTRIES + 4):
-        register_pipeline_recovery_path(
-            world.config.coordination_root, world.root / f"cap-{i:03d}.json", dummy_rec
+        cap_path, cap_rec = _write_pipeline_receipt(
+            world, path=world.root / f"cap-{i:03d}.json", status="running"
         )
+        register_pipeline_recovery_path(world.config.coordination_root, cap_path, cap_rec)
     idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
     tc.assertEqual(len(idx_data["entries"]), MAX_RECOVERY_INDEX_ENTRIES)
     for k in list(idx_data["entries"]):
@@ -433,7 +478,8 @@ def _assert_f4_cs6_cap_rotation_quiescence_and_reclamation(
         register_pipeline_recovery_path(world.config.coordination_root, p, rec)
     with (
         patch(
-            "agents_remember.cli.role_pipeline_seat.check_process_liveness", return_value="alive"
+            "agents_remember.cli.pipeline.worker_lifecycle.check_process_liveness",
+            return_value="alive",
         ),
         _patch_host(host),
     ):
@@ -548,21 +594,26 @@ def _assert_f7_race_and_f8_termination(
     tc: unittest.TestCase, world: _World, ids: tuple[str, str], host: _HostStub
 ) -> None:
     mgr_id, rev_id = ids
-    barrier_host = _HostStub(barrier=threading.Barrier(2))
+    entered, release = threading.Event(), threading.Event()
+    race_host = _HostStub(send_entered=entered, release_send=release)
     rp_race, rec_race = _write_pipeline_receipt(
         world, path=world.root / "race.json", status="failed"
     )
     rec_race["intakeMode"] = "direct"
     attach_terminal_failure_intents(rec_race, FailureIntentSpec(stop_reason="gate_failed"))
     rp_race.write_text(json.dumps(rec_race, indent=2), encoding="utf-8")
-    with _patch_host(barrier_host):
+    with _patch_host(race_host):
         t1 = threading.Thread(target=drain_pipeline_delivery_intents, args=(world.config, rp_race))
-        t2 = threading.Thread(target=drain_pipeline_delivery_intents, args=(world.config, rp_race))
         t1.start()
-        t2.start()
-        t1.join()
-        t2.join()
-    tc.assertEqual(len(barrier_host.sent), 1)
+        tc.assertTrue(entered.wait(timeout=HANG_GUARD_SECONDS))
+        try:
+            competing = drain_pipeline_delivery_intents(world.config, rp_race)
+        finally:
+            release.set()
+        t1.join(timeout=HANG_GUARD_SECONDS)
+        tc.assertFalse(t1.is_alive())
+    tc.assertEqual(len(race_host.sent), 1)
+    tc.assertIsNotNone(competing)
 
     rp_exc, rec_exc = _write_pipeline_receipt(
         world, path=world.root / "exc.json", status="completed"
@@ -598,13 +649,16 @@ def _assert_f7_race_and_f8_termination(
     base_r8["selection"] = {**world.base_sel, "role": "curator"}
     rec_p8.write_text(json.dumps(base_r8), encoding="utf-8")
     with (
-        patch("agents_remember.cli.curate_execution.load_agentic_settings", return_value=stub8),
         patch(
-            "agents_remember.cli.curate_execution.build_backend",
+            "agents_remember.cli.pipeline.curate_execution.load_agentic_settings",
+            return_value=stub8,
+        ),
+        patch(
+            "agents_remember.cli.pipeline.curate_execution.build_backend",
             return_value=ScriptedBackend([]),
         ),
         patch(
-            "agents_remember.cli.curate_execution.run_scoped_review_repair",
+            "agents_remember.cli.pipeline.curate_execution.run_scoped_review_repair",
             side_effect=TerminationRequested("SIGTERM"),
         ),
         _patch_host(host),
@@ -740,7 +794,7 @@ def _assert_f5_replay_and_f9_warnings(
         warn_path = _receipt_path(world.config, RoleSelection.model_validate(sel))
         warn_path.unlink(missing_ok=True)
         with patch(
-            "agents_remember.cli.role_pipeline_dispatch._prepare_pipeline_start_inputs",
+            "agents_remember.cli.pipeline.dispatch._prepare_pipeline_start_inputs",
             return_value=(world.contract, None, None),
         ):
             resp = start_pipeline_curator_execution(
@@ -793,7 +847,7 @@ def _assert_seam1_and_level_precedence(
                 side_effect=_fake_prep,
             ),
             patch(
-                "agents_remember.cli.role_pipeline_dispatch.start_pipeline_curator_execution",
+                "agents_remember.cli.pipeline.dispatch.start_pipeline_curator_execution",
                 side_effect=_fake_pipe,
             ),
             tc.assertRaisesRegex(RuntimeError, "hosted-reached"),
@@ -805,7 +859,7 @@ def _assert_seam1_and_level_precedence(
             {**sel, "requestId": str(uuid.uuid4()), "action": "start"}
         )
         with patch(
-            "agents_remember.cli.role_pipeline_dispatch.start_pipeline_curator_execution",
+            "agents_remember.cli.pipeline.dispatch.start_pipeline_curator_execution",
             side_effect=_fake_pipe,
         ):
             ans = start_execution(world.config, req_base, starter)
@@ -823,7 +877,7 @@ def _assert_seam1_and_level_precedence(
                 return_value=empty_cat,
             ),
             patch(
-                "agents_remember.cli.role_pipeline_dispatch.start_pipeline_curator_execution",
+                "agents_remember.cli.pipeline.dispatch.start_pipeline_curator_execution",
                 side_effect=_fake_pipe,
             ),
             tc.assertRaises((HTTPException, LaunchSelectionRefused)),
@@ -843,6 +897,230 @@ def _assert_seam1_and_level_precedence(
         tc.assertFalse(request_targets_pipeline(world.config, req_lvl))
 
 
+def _assert_cas_recovery_and_teardown_lifecycle_proofs(
+    tc: unittest.TestCase, world: _World
+) -> None:
+    idx_path = recovery_index_path(world.config.coordination_root)
+    idx_path.unlink(missing_ok=True)
+    cas_path, rec_r1 = _write_pipeline_receipt(
+        world, path=world.root / "cas-seat.json", status="running", repair_round=1
+    )
+    g1 = recovery_generation_key(rec_r1)
+    rec_r2 = {**rec_r1, "repairRound": 2}
+    g2 = recovery_generation_key(rec_r2)
+    register_pipeline_recovery_path(world.config.coordination_root, cas_path, rec_r1)
+    cas_path.write_text(json.dumps(rec_r2, indent=2), encoding="utf-8")
+    register_pipeline_recovery_path(world.config.coordination_root, cas_path, rec_r2)
+    tc.assertFalse(
+        register_pipeline_recovery_path(world.config.coordination_root, cas_path, rec_r1)
+    )
+    tc.assertFalse(
+        forget_pipeline_recovery_path(
+            world.config.coordination_root, cas_path, expected_generation=g1
+        )
+    )
+    stale_meta = _index_entry(
+        cas_path.resolve().as_posix(),
+        {**rec_r1, "status": "completed"},
+        last_checked_at="2026-12-20T00:00:00Z",
+    )
+    _commit_tick_index_updates(idx_path, {cas_path.resolve().as_posix(): (g1, stale_meta)})
+    on_disk = json.loads(idx_path.read_text(encoding="utf-8"))["entries"][
+        cas_path.resolve().as_posix()
+    ]
+    tc.assertEqual((on_disk["repairRound"], on_disk["status"]), (2, "running"))
+    tc.assertTrue(
+        forget_pipeline_recovery_path(
+            world.config.coordination_root, cas_path, expected_generation=g2
+        )
+    )
+
+    # pending-conflict halts retire/replace before signaling worker or archiving inner/outer seats.
+    td_path, td_rec = _write_pipeline_receipt(
+        world, path=world.root / "td-conflict.json", status="running"
+    )
+    td_rec["pipelineProcess"] = {"pid": os.getpid(), "startTicks": 1, "bootId": "b1"}
+    td_rec["retireIntent"] = {
+        "caller": "manager",
+        "callerAgentId": "mgr-other",
+        "reason": "existing retire",
+        "detail": "Existing retirement in flight.",
+        "replacementRequestId": "req-other",
+        "at": "2026-12-20T00:00:00Z",
+    }
+    td_path.write_text(json.dumps(td_rec, indent=2), encoding="utf-8")
+    host = _HostStub()
+    for reason in ("retire", "replace"):
+        with (
+            patch(
+                "agents_remember.cli.pipeline.worker_lifecycle.stop_pipeline_process"
+            ) as stop_mock,
+            patch(
+                "agents_remember.cli.pipeline.worker_lifecycle.settle_pipeline_inner_seats"
+            ) as inner_mock,
+            patch(
+                "agents_remember.cli.pipeline.worker_lifecycle.settle_outer_observer_seat"
+            ) as outer_mock,
+        ):
+            res = teardown_pipeline_seat(
+                world.config,
+                td_path,
+                td_rec,
+                PipelineTeardownOptions(
+                    reason=reason,  # type: ignore[arg-type]
+                    interrupt_turn=True,
+                    host=host,
+                    intent=Retirement(
+                        caller="architect",
+                        caller_agent_id="arch-1",
+                        reason="competing",
+                        detail="Competing retirement.",
+                        replacement_request_id="req-mine" if reason == "replace" else None,
+                    ),
+                ),
+            )
+        tc.assertEqual((res.ok, res.status), (False, "pending-conflict"))
+        stop_mock.assert_not_called()
+        inner_mock.assert_not_called()
+        outer_mock.assert_not_called()
+
+    # Concurrent live process without interrupt_turn clears retireIntent so no hold stays stranded.
+    td_rec.pop("retireIntent", None)
+    td_path.write_text(json.dumps(td_rec, indent=2), encoding="utf-8")
+    with patch(
+        "agents_remember.cli.pipeline.worker_lifecycle.pipeline_process_liveness",
+        return_value="alive",
+    ):
+        busy_res = teardown_pipeline_seat(
+            world.config,
+            td_path,
+            td_rec,
+            PipelineTeardownOptions(
+                reason="retire",
+                interrupt_turn=False,
+                host=host,
+                intent=Retirement(
+                    caller="manager",
+                    caller_agent_id="mgr-1",
+                    reason="cleanup",
+                    detail="Retire busy seat.",
+                ),
+            ),
+        )
+    tc.assertEqual(
+        (busy_res.ok, busy_res.status, busy_res.held_cleared), (False, "agent-in-turn", False)
+    )
+    tc.assertNotIn("retireIntent", json.loads(td_path.read_text(encoding="utf-8")))
+    _assert_delayed_cas_and_rebuild(tc, world, idx_path)
+    _assert_missing_recipient_journal_suppression(tc, world, idx_path)
+
+
+def _assert_delayed_cas_and_rebuild(tc: unittest.TestCase, world: _World, idx_path: Path) -> None:
+    # Delayed old registration and startup rebuild never overwrite a newer generation B.
+    gen_p, gen_a = _write_pipeline_receipt(
+        world, path=world.root / "gen-cas.json", status="running"
+    )
+    tc.assertTrue(register_pipeline_recovery_path(world.config.coordination_root, gen_p, gen_a))
+    _archive_receipt(gen_p, gen_a)
+    gen_b = {**gen_a, "requestId": str(uuid.uuid4()), "agentId": str(uuid.uuid4())}
+    tc.assertTrue(PipelineSeatStore.create_new(gen_p, gen_b))
+    tc.assertTrue(register_pipeline_recovery_path(world.config.coordination_root, gen_p, gen_b))
+    tc.assertFalse(register_pipeline_recovery_path(world.config.coordination_root, gen_p, gen_a))
+    tc.assertEqual(
+        _read_recovery_index(idx_path)[gen_p.resolve().as_posix()]["agentId"], gen_b["agentId"]
+    )
+    reb_p = _receipt_path(
+        world.config, RoleSelection.model_validate({**world.base_sel, "role": "curator"})
+    )
+    _, reb_a = _write_pipeline_receipt(world, path=reb_p, status="running")
+    reb_b = {**reb_a, "requestId": str(uuid.uuid4()), "agentId": str(uuid.uuid4())}
+    from agents_remember.cli.pipeline import recovery_index as ridx  # noqa: PLC0415
+
+    orig_read, swapped = ridx._read_live_receipt_safe, {"done": False}
+
+    def _race_read(path: Path) -> tuple[str, dict[str, Any] | None]:
+        res = orig_read(path)
+        if path.resolve() == reb_p.resolve() and not swapped["done"]:
+            swapped["done"] = True
+            _archive_receipt(reb_p, reb_a)
+            PipelineSeatStore.create_new(reb_p, reb_b)
+            register_pipeline_recovery_path(world.config.coordination_root, reb_p, reb_b)
+        return res
+
+    with patch.object(ridx, "_read_live_receipt_safe", side_effect=_race_read):
+        rebuild_pipeline_recovery_index(world.config)
+    tc.assertEqual(
+        _read_recovery_index(idx_path)[reb_p.resolve().as_posix()]["agentId"], reb_b["agentId"]
+    )
+
+
+def _assert_missing_recipient_journal_suppression(
+    tc: unittest.TestCase, world: _World, idx_path: Path
+) -> None:
+    # 20 due missing-recipient ticks produce exactly 1 JSONL row (constant bytes), then resume cleanly.
+    state_root = world.root / "xdg-state-f13"
+    with patch.dict(os.environ, {"XDG_STATE_HOME": state_root.as_posix()}):
+        mp, mrec = _write_pipeline_receipt(
+            world, path=world.root / "f13-missing.json", status="completed"
+        )
+        jp = pipeline_journal_path(mrec["agentId"], mrec["requestId"])
+        mrec["observerJournalPath"] = jp.as_posix()
+        attach_candidate_handoff_intent(
+            mrec, code_tree="a" * 40, memory_tree="b" * 40, report_path="report.md"
+        )
+        mp.write_text(json.dumps(mrec, indent=2), encoding="utf-8")
+        idx_path.unlink(missing_ok=True)
+        register_pipeline_recovery_path(world.config.coordination_root, mp, mrec)
+
+        class _Clock:
+            cur = datetime.now(UTC)
+
+            @classmethod
+            def now(cls, tz: Any = None) -> datetime:
+                del tz
+                return cls.cur
+
+            @classmethod
+            def fromisoformat(cls, raw: str) -> datetime:
+                return datetime.fromisoformat(raw)
+
+        with (
+            patch(
+                "agents_remember.cli.pipeline.delivery_intents.resolve_live_reviewer_recipient",
+                return_value=ResolvedRecipient("missing"),
+            ),
+            patch(
+                "agents_remember.cli.pipeline.delivery_intents.resolve_live_manager_recipient",
+                return_value=ResolvedRecipient("missing"),
+            ),
+            patch("agents_remember.cli.pipeline.delivery_intents.datetime", _Clock),
+            patch("agents_remember.cli.pipeline.recovery_index.datetime", _Clock),
+        ):
+            sizes: list[tuple[int, int]] = []
+            for tick in range(1, 21):
+                _Clock.cur += timedelta(hours=1)
+                recover_pipeline_seats_tick(world.config)
+                if tick in (1, 10, 20):
+                    sizes.append((len(jp.read_bytes().splitlines()), jp.stat().st_size))
+            tc.assertEqual([rows for rows, _ in sizes], [1, 1, 1])
+            tc.assertEqual(len({sz for _, sz in sizes}), 1)
+            mid = PipelineSeatStore.read_locked(mp)
+            assert mid is not None
+            tc.assertEqual(mid["pipelineDeliveries"][0]["backoffCount"], 20)
+        _write_seat(world, "reviewer", world.base_sel, str(uuid.uuid4()))
+        _Clock.cur += timedelta(hours=1)
+        with (
+            _patch_host(_HostStub()),
+            patch("agents_remember.cli.pipeline.delivery_intents.datetime", _Clock),
+            patch("agents_remember.cli.pipeline.recovery_index.datetime", _Clock),
+        ):
+            recover_pipeline_seats_tick(world.config)
+        resumed = PipelineSeatStore.read_locked(mp)
+        assert resumed is not None
+        tc.assertEqual(resumed["pipelineDeliveries"][0]["state"], "accepted")
+        tc.assertEqual(len(jp.read_bytes().splitlines()), 2)
+
+
 @pytest.mark.integration
 class CuratorPipelineR100EdgeIntegrationTests(unittest.TestCase):
     """End-to-end edge integration proofs for standalone, authority_mismatch, CS-6, and Seam 1."""
@@ -856,6 +1134,10 @@ class CuratorPipelineR100EdgeIntegrationTests(unittest.TestCase):
                 _assert_f1_f2_f3_standalone_authority_and_sweep(self, world)
             with self.subTest("F4 CS-6 index cap 256, rotation, backoff quiescence, reclamation"):
                 _assert_f4_cs6_cap_rotation_quiescence_and_reclamation(self, world)
+            with self.subTest(
+                "CAS recovery generation protection, pending-conflict non-stop, dangling retireIntent clear"
+            ):
+                _assert_cas_recovery_and_teardown_lifecycle_proofs(self, world)
 
     def test_f6_f7_f8_delivery_semantics_concurrency_termination_and_p1_gaps(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

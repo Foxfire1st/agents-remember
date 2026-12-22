@@ -1,633 +1,603 @@
-"""In-process facade over Agents Remember's canonical application routes.
-
-Every read, repair, write, quality run, and coherence action calls the canonical in-process
-Python application function directly. There are no fake MCP tool shims and no Markdown table
-scraping: structured findings are read straight from ``run_memory_quality_request()``'s returned
-Python dict and its referenced ``knowledgeWorklist`` JSON artifact.
-"""
+"""In-process facade over Agents Remember's canonical application routes."""
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import json
-import re
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 
 from pydantic import ValidationError
 
-from agents_remember.application.curator_coherence import curator_coherence_tool
-from agents_remember.application.knowledge_curation_bundle.view import (
-    BundleIncomplete,
-    BundleRefusal,
-    BundleRequest,
-    build_for_request,
-)
-from agents_remember.application.knowledge_gate.gate import ITEM_OPEN
+from agents_remember.application import citation_fix_converted as _cfc
+from agents_remember.application import curator_coherence as _cc_tool
+from agents_remember.application import knowledge_curation_bundle as _kcb
+from agents_remember.application import knowledge_write_route as _kwr
+from agents_remember.application import memory_tools as _mt
 from agents_remember.application.knowledge_worklist.registry import ITEM_KINDS
-from agents_remember.application.knowledge_write_route import (
-    WriteSubmission,
-    is_converted,
-    leaf_write_report,
-)
-from agents_remember.application.memory_quality.answer import (
-    project_missing_onboarding,
-    project_quality_finding,
-    project_stale_route_index,
-)
 from agents_remember.application.memory_quality.controller import run_memory_quality_request
-from agents_remember.application.memory_tools import (
-    CitationOperationScope,
-    citation_fix_tool,
-    route_index_refresh_tool,
-)
+from agents_remember.errors import AgentsRememberError
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig, load_config
-from agents_remember.memory_quality.knowledge_validator.shared_parses import CallParsePool
-from agents_remember.memory_quality.knowledge_validator.trees import (
-    CodeDirectory,
-    KnowledgeTreeReadError,
-    knowledge_tree_from_directory,
-    knowledge_tree_from_git,
-)
-from agents_remember.memory_quality.knowledge_validator.validator import validate_tree
+from agents_remember.kernel.route_index import build_route_indexes
+from agents_remember.memory.conversion import card_authoring as _ca
+from agents_remember.memory_quality.knowledge_validator import rules_overviews as _ro
+from agents_remember.memory_quality.knowledge_validator import shared_parses as _sp
+from agents_remember.memory_quality.knowledge_validator import trees as _kt
+from agents_remember.memory_quality.knowledge_validator.validator import LeafCommit, validate_tree
 from agents_remember.memory_quality.reference_anchors import REPAIR_JUDGMENT, census_for_memory
+from agents_remember.models import curation_pipeline as _cp_m
+from agents_remember.models.knowledge_files.documents import ONBOARDING_ROOT
 from agents_remember.models.lifecycles.curator_coherence import CuratorCoherenceRequest
 from agents_remember.models.memory import MemoryQualitySyncRequest
+from agents_remember.worktrees.git_worktree_manager import contract_context
+from agents_remember.worktrees.integration.closeout import curator_coherence_publication as _ccp
+from agents_remember.worktrees.knowledge_gate import closed_out_memory
 from agents_remember.worktrees.worktree_contract import WorktreeContract, load_contract
 
-from .config import HarnessAbort, PipelineConfig, StopReason
+from . import config as _cfg
+from . import draft as _d
+from . import scratch_routes as _sr
 from .lease import defer_sigterm_during_commit
+from .worktree_tx import ScratchCoherenceBinding, capture_memory_tree
+
+if TYPE_CHECKING:
+    from .worktree_tx import MemoryTransaction
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+_SR = _cfg.StopReason
+
+
+def _timed(route: str) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
+    def _wrap(fn: Callable[_P, _R]) -> Callable[_P, _R]:
+        @functools.wraps(fn)
+        def _inner(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+            t0 = time.monotonic()
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                args[0].stats.record(route, time.monotonic() - t0)  # type: ignore[attr-defined]
+
+        return _inner
+
+    return _wrap
 
 
 @dataclass
 class BridgeStats:
-    """Call counts and elapsed seconds of the in-process AR routes this run used."""
-
     call_counts: dict[str, int] = field(default_factory=dict)
     tool_seconds: dict[str, float] = field(default_factory=dict)
     total_seconds: float = 0.0
-    per_call_seconds: list[dict[str, Any]] = field(default_factory=list)
+    per_call_seconds: list[_d.Row] = field(default_factory=list)
 
     def record(self, name: str, elapsed: float) -> None:
         self.call_counts[name] = self.call_counts.get(name, 0) + 1
         self.tool_seconds[name] = self.tool_seconds.get(name, 0.0) + elapsed
         self.total_seconds += elapsed
-        self.per_call_seconds.append(
-            {"seq": len(self.per_call_seconds) + 1, "route": name, "elapsed_s": round(elapsed, 3)}
+        n = len(self.per_call_seconds) + 1
+        self.per_call_seconds.append({"seq": n, "route": name, "elapsed_s": round(elapsed, 3)})
+
+    def merge(self, other: BridgeStats) -> None:
+        for k, v in other.call_counts.items():
+            self.call_counts[k] = self.call_counts.get(k, 0) + v
+        for k, v in other.tool_seconds.items():
+            self.tool_seconds[k] = self.tool_seconds.get(k, 0.0) + v
+        self.total_seconds += other.total_seconds
+        base = len(self.per_call_seconds)
+        self.per_call_seconds.extend(
+            {**r, "seq": base + i} for i, r in enumerate(other.per_call_seconds, 1)
         )
 
-    def summary(self) -> dict[str, Any]:
-        return {
-            "total_calls": sum(self.call_counts.values()),
-            "total_seconds": round(self.total_seconds, 3),
-            "call_counts": dict(sorted(self.call_counts.items())),
-            "tool_seconds": {
-                key: round(value, 3) for key, value in sorted(self.tool_seconds.items())
-            },
+    def summary(self) -> _d.Row:
+        cc = dict(sorted(self.call_counts.items()))
+        ts = {k: round(v, 3) for k, v in sorted(self.tool_seconds.items())}
+        d: _d.Row = {"total_calls": sum(cc.values()), "total_seconds": round(self.total_seconds, 3)}
+        return d | {
+            "call_counts": cc,
+            "tool_seconds": ts,
             "per_call_seconds": list(self.per_call_seconds),
         }
 
 
 def registered_item_kinds() -> set[str]:
-    """The worklist item kinds the in-process AR registry declares."""
     return set(ITEM_KINDS)
 
 
 class InProcessARBridge:
     """One leaf's canonical AR routes, called directly in-process."""
 
-    def __init__(self, cfg: PipelineConfig) -> None:
-        self.cfg = cfg
+    def __init__(
+        self,
+        cfg: _cfg.PipelineConfig,
+        *,
+        transaction: MemoryTransaction | None = None,
+        refresh_briefs: bool | None = None,
+        admission_verified: bool = False,
+    ) -> None:
+        self.cfg, self.transaction = cfg, transaction
+        self.refresh_briefs = transaction is None if refresh_briefs is None else refresh_briefs
         self.runtime: McpRuntimeConfig = load_config(cfg.config_path)
         self.stats = BridgeStats()
-        self._contract: WorktreeContract | None = None
-        self._reference_census: dict[str, Any] | None = None
+        self._contract = transaction.scratch_contract if transaction else None
+        self._live_contract: WorktreeContract | None = None
+        self._reference_census: _d.Row | None = None
         self._bundle_path = cfg.out_dir / "knowledge-curation-bundle.json"
+        self._scratch_coherence_candidates: list[_d.Row] | None = None
+        self._scratch_coherence_binding: ScratchCoherenceBinding | None = None
+        self._admission_verified = admission_verified
+        self._active_tx: MemoryTransaction | None = None
+
+    def bind_active_transaction(self, tx: MemoryTransaction | None) -> None:
+        self._active_tx = tx
+
+    def require_leaf_writer_admission(self, operation: str = "curation_write") -> None:
+        if self._admission_verified:
+            return
+        rid, cp = self.cfg.ar.repo_id, str(self.cfg.contract_path)
+        try:
+            _mt.require_leaf_memory_writer_scope(
+                self.runtime, repo_id=rid, contract_path=cp, operation=operation
+            )
+        except (AgentsRememberError, ValueError, RuntimeError) as err:
+            _cfg.abort(_SR.SCHEMA_OR_REGISTRY_DRIFT, f"admission refused ({operation}): {err}")
+        self._admission_verified = True
+
+    def _admit(self, op: str, dry_run: bool = False) -> None:
+        if not dry_run:
+            self.require_leaf_writer_admission(op)
 
     @property
     def contract(self) -> WorktreeContract:
         if self._contract is None:
-            try:
-                loaded = load_contract(self.cfg.contract_path)
-            except Exception as error:
-                raise HarnessAbort(
-                    StopReason.SCHEMA_OR_REGISTRY_DRIFT,
-                    f"the leaf contract {self.cfg.contract_path} could not be loaded: {error}",
-                ) from error
-            if loaded is None:
-                raise HarnessAbort(
-                    StopReason.SCHEMA_OR_REGISTRY_DRIFT,
-                    f"the leaf contract {self.cfg.contract_path} could not be loaded",
-                )
-            self._contract = loaded
+            live, tx = self._load_live_contract(), self.transaction
+            self._contract = tx.bind_scratch_contract(live) if tx else live
         return self._contract
 
-    def citation_fix(
-        self,
-        *,
-        documents: list[str] | None = None,
-        dry_run: bool = False,
-    ) -> dict[str, Any]:
-        """Run canonical citation authoring for the leaf or onboarding-relative cards."""
-        started = time.monotonic()
-        rel_docs = (
-            None
-            if documents is None
-            else tuple(
-                doc.strip().lstrip("/").removeprefix("onboarding/")
-                for doc in documents
-                if doc.strip()
-            )
-        )
-        scope = (
-            CitationOperationScope()
-            if rel_docs is None
-            else CitationOperationScope(documents=rel_docs)
-        )
-        try:
-            result = citation_fix_tool(
-                self.runtime,
-                repo_id=self.cfg.ar.repo_id,
-                contract_path=str(self.cfg.contract_path),
-                dry_run=dry_run,
-                operation_scope=scope,
-            )
-        finally:
-            self.stats.record("citation_fix", time.monotonic() - started)
-        return _normalize_citation_fix(result, dry_run=dry_run)
+    def _load_live_contract(self) -> WorktreeContract:
+        if self._live_contract is None:
+            try:
+                loaded = load_contract(self.cfg.contract_path)
+            except Exception as err:
+                _cfg.abort(_SR.SCHEMA_OR_REGISTRY_DRIFT, f"contract unreadable: {err}")
+            if loaded is None:
+                _cfg.abort(
+                    _SR.SCHEMA_OR_REGISTRY_DRIFT, f"contract missing: {self.cfg.contract_path}"
+                )
+            self._live_contract = loaded
+        return self._live_contract
 
-    def untruncated_judgment_anchors(self, sidecar_path: str) -> list[dict[str, Any]]:
-        """Return every untruncated judgment-class anchor for one onboarding sidecar."""
+    @_timed("citation_fix")
+    def citation_fix(self, *, documents: list[str] | None = None, dry_run: bool = False) -> _d.Row:
+        rel: tuple[str, ...] | None = None
+        if documents is not None:
+            rel = tuple(
+                d.strip().lstrip("/").removeprefix("onboarding/") for d in documents if d.strip()
+            )
+        c, tx = self.cfg, self.transaction
+        if tx is not None:
+            self._admit("citation_fix", dry_run)
+            if rel == ():
+                return _normalize_citation_fix({"ok": True}, dry_run=dry_run)
+            res = _cfc.converted_citation_fix(
+                c.memory_root, c.code_root, documents=rel, dry_run=dry_run
+            )
+            if not dry_run:
+                _record_citation_fix_effects(tx, res, rel)
+        else:
+            sc = (
+                _mt.CitationOperationScope()
+                if rel is None
+                else _mt.CitationOperationScope(documents=rel)
+            )
+            kw: _d.Row = {"repo_id": c.ar.repo_id, "contract_path": str(c.contract_path)}
+            kw |= {"dry_run": dry_run, "operation_scope": sc, "refresh_briefs": self.refresh_briefs}
+            res = _mt.citation_fix_tool(self.runtime, **kw)
+        return _normalize_citation_fix(res, dry_run=dry_run)
+
+    @_timed("author_structured_references")
+    def author_structured_references(
+        self, card: str, citations: Sequence[_cp_m.StructuredCitation], *, dry_run: bool = False
+    ) -> _cp_m.WriteManifest:
+        self._admit("author_structured_references", dry_run)
+        c = self.cfg
+        m = _ca.author_structured_references(
+            c.memory_root, c.code_root, card, citations, dry_run=dry_run
+        )
+        if self.transaction is not None and not dry_run and not m.is_empty:
+            self.transaction.record_authorized_effects(paths=(*m.written, *m.removed))
+        return m
+
+    @_timed("citation_note_revision")
+    def revise_reference_note(
+        self, *, card: str, reference: int, note: str, base_digest: str, dry_run: bool = False
+    ) -> _d.Row:
+        c, tx = self.cfg, self.transaction
+        if tx is None:
+            kw: _d.Row = {"repo_id": c.ar.repo_id, "contract_path": str(c.contract_path)}
+            kw |= {"card": card, "reference": reference, "note": note, "base_digest": base_digest}
+            return _mt.citation_note_revision_tool(self.runtime, **kw, dry_run=dry_run)
+        self._admit("citation_note_revision", dry_run)
+        author = str(self._load_live_contract().leaf_id or "curation-pipeline")
+        rev = _ca.NoteRevision(c.memory_root, card, reference, note, base_digest, author)
+        try:
+            res = _ca.revise_reference_note(rev, dry_run=dry_run)
+        except _ca.NoteRevisionRefused as err:
+            return {"ok": False, "status": "refused", "code": err.code, "detail": err.detail}
+        res["ok"] = True
+        if not dry_run and isinstance(wm := res.get("writeManifest"), Mapping):
+            tx.record_authorized_effects(paths=wm.get("written") or ())
+        return res
+
+    def untruncated_judgment_anchors(self, sidecar_path: str) -> list[_d.Row]:
         if self._reference_census is None:
-            started = time.monotonic()
+            t0 = time.monotonic()
             try:
                 self._reference_census = census_for_memory(self.cfg.memory_root, self.cfg.code_root)
             finally:
-                self.stats.record("reference_census", time.monotonic() - started)
-        return _project_sidecar_judgment_anchors(self._reference_census, sidecar_path)
+                self.stats.record("reference_census", time.monotonic() - t0)
+        tgt, ks = sidecar_path.strip().lstrip("/"), ("field", "path", "locator", "state", "reason")
+        return [
+            {k: _d.sval(it, k) for k in ks}
+            for it in _d.as_maps(self._reference_census.get("targets"))
+            if _d.sval(it, "sidecar").lstrip("/") == tgt
+            and _d.sval(it, "repair") == REPAIR_JUDGMENT
+        ]
 
-    def route_index_refresh(self, *, dry_run: bool = False) -> dict[str, Any]:
-        """Refresh onboarding route indexes through the canonical in-process builder."""
-        started = time.monotonic()
-        try:
-            return route_index_refresh_tool(
-                self.runtime,
-                repo_id=self.cfg.ar.repo_id,
-                contract_path=str(self.cfg.contract_path),
-                dry_run=dry_run,
+    @_timed("route_index_refresh")
+    def route_index_refresh(self, *, dry_run: bool = False) -> _d.Row:
+        c, tx = self.cfg, self.transaction
+        if tx is None:
+            rid, cp = c.ar.repo_id, str(c.contract_path)
+            return _mt.route_index_refresh_tool(
+                self.runtime, repo_id=rid, contract_path=cp, dry_run=dry_run
             )
-        finally:
-            self.stats.record("route_index_refresh", time.monotonic() - started)
+        self._admit("route_index_refresh", dry_run)
+        ctx, onb = contract_context(self._load_live_contract()), c.memory_root / ONBOARDING_ROOT
+        res = build_route_indexes(
+            code_root=c.code_root,
+            onboarding_root=onb,
+            repository=ctx.code_repository_name,
+            storage=ctx.storage,
+            dry_run=dry_run,
+        )
+        m = _cp_m.WriteManifest(
+            written=tuple(f"{ONBOARDING_ROOT}/{p}" for p in res.written_indexes)
+        )
+        if not dry_run:
+            tx.record_authorized_effects(paths=m.written)
+        d: _d.Row = {
+            "ok": True,
+            "operation": "route_index_refresh",
+            "onboardingRoot": onb.as_posix(),
+        }
+        return d | {
+            "dryRun": dry_run,
+            **res.to_dict(),
+            "writtenIndexes": res.written_indexes,
+            "writeManifest": m.to_dict(),
+        }
 
-    def build_bundle(self) -> dict[str, Any]:
-        """Build the curation bundle in-process, persist under ``out_dir``, and return its dict."""
-        started = time.monotonic()
+    @_timed("build_bundle")
+    def build_bundle(self) -> _d.Row:
+        mem = self.cfg.memory_root if self.transaction is not None else None
         try:
-            try:
-                built, _meta = build_for_request(
-                    BundleRequest(contract_path=self.cfg.contract_path)
-                )
-            except (BundleRefusal, BundleIncomplete) as error:
-                raise HarnessAbort(
-                    StopReason.SCHEMA_OR_REGISTRY_DRIFT,
-                    f"the curation bundle refused: {error}",
-                ) from error
-            self._bundle_path.parent.mkdir(parents=True, exist_ok=True)
-            self._bundle_path.write_bytes(built.json_bytes)
-        finally:
-            self.stats.record("build_bundle", time.monotonic() - started)
+            req = _kcb.view.BundleRequest(self.cfg.contract_path, memory_worktree=mem)
+            built, _ = _kcb.view.build_for_request(req)
+        except (_kcb.view.BundleRefusal, _kcb.view.BundleIncomplete) as err:
+            _cfg.abort(_SR.SCHEMA_OR_REGISTRY_DRIFT, f"curation bundle refused: {err}")
+        self._bundle_path.parent.mkdir(parents=True, exist_ok=True)
+        self._bundle_path.write_bytes(built.json_bytes)
         return dict(built.document)
 
-    def write_handoff(self, handoff_path: Path, *, commit: bool = True) -> dict[str, Any]:
-        """Submit one handoff JSON file to ``leaf_write_report`` and return its structured report."""
-        if not is_converted(self.cfg.memory_root):
-            return {
-                "ok": False,
-                "state": "refused",
-                "problems": [
-                    {
-                        "where": "memory",
-                        "message": "the memory repository is not converted to the record format",
-                    }
-                ],
-            }
-        started = time.monotonic()
-        try:
-            try:
-                document = json.loads(handoff_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as error:
-                return {
-                    "ok": False,
-                    "state": "refused",
-                    "problems": [{"where": "handoff", "message": f"unreadable handoff: {error}"}],
-                }
-            try:
-                submission = WriteSubmission(
-                    document=document,
-                    handoff_path=handoff_path.name,
-                    authorization_ref=self.cfg.authorization_ref,
-                    commit=commit,
-                )
-                if commit:
-                    with defer_sigterm_during_commit():
-                        report = leaf_write_report(self.contract, submission, self.runtime)
-                else:
-                    report = leaf_write_report(self.contract, submission, self.runtime)
-            except Exception as error:
-                raise HarnessAbort(
-                    StopReason.SCHEMA_OR_REGISTRY_DRIFT,
-                    f"leaf_write_report raised unexpected {type(error).__name__}: {error}",
-                ) from error
-        finally:
-            self.stats.record("leaf_write_report", time.monotonic() - started)
-        if isinstance(report, str):
-            return {
-                "ok": False,
-                "state": "refused",
-                "problems": [{"where": "invocation", "message": report}],
-            }
-        result_doc = report.to_document()
-        result_doc["ok"] = report.state in {"written", "planned"}
-        return result_doc
+    def _scratch_questions(
+        self, tx: MemoryTransaction | None
+    ) -> tuple[_sr.StagingOpenQuestions | None, dict[str, str] | None]:
+        if tx is None:
+            return None, None
+        live_port = _kwr.LeafQuestions(contract=self._load_live_contract(), config=self.runtime)
+        tx.open_questions_port = live_port
+        staged = tx.staged_open_questions
+        return _sr.StagingOpenQuestions(live_port, staged), dict(staged)
 
-    def memory_quality_check(self) -> dict[str, Any]:
-        """Run ``run_memory_quality_request`` in-process and return the full structured dict."""
-        started = time.monotonic()
+    @_timed("leaf_write_report")
+    def write_handoff(self, handoff_path: Path, *, commit: bool = True) -> _d.Row:
+        c, tx = self.cfg, self.transaction
+        if tx is not None and commit:
+            self.require_leaf_writer_admission("knowledge_write")
+        if not _kwr.is_converted(c.memory_root):
+            return _refused_write("memory", "memory repository is not converted to record format")
         try:
-            try:
-                return run_memory_quality_request(
+            doc_in = json.loads(handoff_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as err:
+            return _refused_write("handoff", f"unreadable handoff: {err}")
+        questions, pre_staged = self._scratch_questions(tx)
+        try:
+            sub = _kwr.WriteSubmission(
+                doc_in, handoff_path.name, c.authorization_ref, commit=commit
+            )
+            guard = (
+                defer_sigterm_during_commit() if commit and tx is None else contextlib.nullcontext()
+            )
+            with guard:
+                rep = _kwr.leaf_write_report(
+                    self.contract,
+                    sub,
                     self.runtime,
-                    MemoryQualitySyncRequest(
-                        mode="sync",
-                        repo_id=self.cfg.ar.repo_id,
-                        contract_path=str(self.cfg.contract_path),
-                    ),
+                    refresh_briefs=self.refresh_briefs,
+                    questions=questions,
                 )
-            except Exception as error:
-                raise HarnessAbort(
-                    StopReason.SCHEMA_OR_REGISTRY_DRIFT,
-                    f"the memory-quality request was refused: {error}",
-                ) from error
-        finally:
-            self.stats.record("memory_quality_check", time.monotonic() - started)
-
-    def knowledge_integrity_check(self) -> dict[str, Any]:
-        """Run ``validate_tree`` in-process over the leaf memory worktree against base + code."""
-        started = time.monotonic()
-        try:
-            bases: list[Any] = []
-            if self.contract.memory_base_commit:
-                bases.append(
-                    knowledge_tree_from_git(
-                        self.cfg.memory_root,
-                        self.contract.memory_base_commit,
-                        label=f"base {self.contract.memory_base_commit}",
-                    )
-                )
-            tree = knowledge_tree_from_directory(self.cfg.memory_root)
-            pool = CallParsePool()
-            report = validate_tree(
-                tree,
-                bases=bases,
-                code=CodeDirectory(label=self.cfg.code_root.as_posix(), root=self.cfg.code_root),
-                shared_parses=pool,
+        except Exception as err:
+            _restore_staged(tx, pre_staged)
+            _cfg.abort(
+                _SR.SCHEMA_OR_REGISTRY_DRIFT,
+                f"leaf_write_report raised {type(err).__name__}: {err}",
             )
-        except (OSError, KnowledgeTreeReadError, ValueError) as error:
-            return {
-                "ok": False,
-                "state": "refused",
-                "refusalCount": 1,
-                "reportCount": 0,
-                "detail": str(error),
-                "violations": [],
-            }
-        finally:
-            self.stats.record("knowledge_integrity_check", time.monotonic() - started)
-        listed = [*report.refusals, *report.reports]
-        return {
-            "ok": report.ok and len(report.refusals) == 0,
-            "state": "reported",
-            "refusalCount": len(report.refusals),
-            "reportCount": len(report.reports),
-            "violations": [v.to_document() for v in listed],
-        }
+        if isinstance(rep, str):
+            _restore_staged(tx, pre_staged)
+            return _refused_write("invocation", rep)
+        doc = rep.to_document()
+        doc["ok"] = rep.state in {"written", "planned"}
+        if not doc["ok"]:
+            _restore_staged(tx, pre_staged)
+        elif tx is not None and commit:
+            _record_handoff_write_effects(tx, doc, doc_in)
+        return doc
 
-    def curator_coherence(self, request: dict[str, Any]) -> dict[str, Any]:
-        """Execute one coherence action (prepare / publish / validate) through the canonical route."""
-        started = time.monotonic()
-        try:
-            payload = dict(request)
-            if str(payload.get("action") or "") == "publish":
-                payload.setdefault("caller", self._declared_caller())
-            try:
-                validated = CuratorCoherenceRequest.model_validate(payload)
-            except ValidationError as error:
-                if str(payload.get("action") or "") == "publish":
-                    return {
-                        "ok": False,
-                        "state": "refused",
-                        "problems": [
-                            {"where": "coherence", "message": f"invalid publish request: {error}"}
-                        ],
-                    }
-                raise HarnessAbort(
-                    StopReason.SCHEMA_OR_REGISTRY_DRIFT,
-                    f"the coherence request could not be validated: {error}",
-                ) from error
-            return curator_coherence_tool(self.runtime, validated)
-        finally:
-            self.stats.record("curator_coherence", time.monotonic() - started)
-
-    def _declared_caller(self) -> dict[str, Any]:
-        contract = self.contract
-        leaf_ref = leaf_document_ref(contract)
-        if leaf_ref is None:
-            raise HarnessAbort(
-                StopReason.SCHEMA_OR_REGISTRY_DRIFT,
-                f"the leaf document for {contract.leaf_id!r} is not under {contract.task_root}",
+    @_timed("memory_quality_check")
+    def memory_quality_check(self) -> _d.Row:
+        c = self.cfg
+        if self.transaction is not None:
+            rid, coord, live = (
+                c.ar.repo_id,
+                self.runtime.coordination_root,
+                self._load_live_contract(),
             )
-        return {
-            "role": "curator",
-            "task_document_ref": {
-                "repository": contract.repo_name,
-                "path": leaf_ref,
-            },
-        }
-
-
-_ITEM_ID_IN_MSG_RE = re.compile(r"\(item\s+([^)]+)\)")
-
-
-def extract_structured_mqc_findings(mqc: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Read untruncated structured blocking findings directly from an MQC result dict.
-
-    Reads ``repairFindings``, ``missingOnboardingRows``, ``staleRouteIndexes``, ``checks``,
-    ``blocking``/``problems``, and ALWAYS appends deduped open items from
-    ``knowledgeWorklist`` (or its JSON ``path``). Never scrapes Markdown tables.
-    """
-    findings = _collect_primary_mqc_findings(mqc)
-    open_items = extract_open_worklist_items(mqc, primary_findings=findings)
-    if not open_items:
-        return findings
-    gate_ids = _gate_open_item_ids(findings)
-    expanded = [
-        {**item, "openWorklistItems": open_items}
-        if str(item.get("reason") or "").endswith("...")
-        else item
-        for item in findings
-    ]
-    seen_keys = {_finding_dedup_key(item) for item in expanded}
-    for open_item in open_items:
-        item_id = str(open_item.get("id") or "").strip()
-        if item_id and item_id in gate_ids:
-            continue
-        key = _finding_dedup_key(open_item)
-        if key not in seen_keys:
-            seen_keys.add(key)
-            expanded.append(open_item)
-    return expanded
-
-
-def _finding_dedup_key(item: Mapping[str, Any]) -> tuple[str, str, str, str]:
-    return (
-        str(item.get("check") or ""),
-        str(item.get("document") or item.get("path") or item.get("subject") or ""),
-        str(item.get("code") or ""),
-        str(item.get("reason") or item.get("message") or item.get("id") or ""),
-    )
-
-
-def _collect_primary_mqc_findings(mqc: Mapping[str, Any]) -> list[dict[str, Any]]:
-    raw: list[dict[str, Any]] = [
-        project_quality_finding(e) for e in (mqc.get("repairFindings") or ()) if isinstance(e, dict)
-    ]
-    raw.extend(
-        project_missing_onboarding(r)
-        for r in (mqc.get("missingOnboardingRows") or ())
-        if isinstance(r, dict)
-    )
-    raw.extend(project_stale_route_index(p) for p in (mqc.get("staleRouteIndexes") or ()))
-    if not raw:
-        _append_check_findings(mqc, raw.append)
-    if not raw:
-        raw.extend(
-            project_quality_finding(e) for e in (mqc.get("blocking") or mqc.get("problems") or ())
+            return _sr.run_scratch_mqc(
+                _sr.ScratchMqcContext(rid, coord, c.code_root, c.memory_root, live, self.contract)
+            )
+        req = MemoryQualitySyncRequest(
+            mode="sync", repo_id=c.ar.repo_id, contract_path=str(c.contract_path)
         )
-    findings: list[dict[str, Any]] = []
-    seen_keys: set[tuple[str, str, str, str]] = set()
-    for item in raw:
-        key = _finding_dedup_key(item)
-        if key not in seen_keys:
-            seen_keys.add(key)
-            findings.append(item)
-    return findings
-
-
-def _append_check_findings(mqc: Mapping[str, Any], append: Any) -> None:
-    checks = mqc.get("checks")
-    if not isinstance(checks, Mapping):
-        return
-    for check_name, check_result in checks.items():
-        if not isinstance(check_result, Mapping):
-            continue
-        for finding in check_result.get("findings") or ():
-            if isinstance(finding, dict):
-                merged = {"check": str(check_name), **finding}
-                append(project_quality_finding(merged))
-
-
-def _gate_open_item_ids(findings: list[dict[str, Any]]) -> set[str]:
-    ids: set[str] = set()
-    for item in findings:
-        if str(item.get("code") or "") != ITEM_OPEN:
-            continue
-        for key in ("item", "itemId"):
-            if item.get(key):
-                ids.add(str(item[key]).strip())
-        msg = f"{item.get('reason') or ''} {item.get('message') or ''}"
-        ids.update(m.group(1).strip() for m in _ITEM_ID_IN_MSG_RE.finditer(msg))
-    return ids
-
-
-def _gate_reports_no_open_items(mqc: Mapping[str, Any]) -> bool:
-    gate = mqc.get("knowledgeGate") or mqc.get("knowledgeGateSummary")
-    if not isinstance(gate, Mapping):
-        return False
-    if str(gate.get("state") or "").strip().lower() == "pass":
-        return True
-    return "openItemCount" in gate and int(gate.get("openItemCount") or 0) == 0
-
-
-def _gate_open_count(mqc: Mapping[str, Any]) -> int:
-    gate = mqc.get("knowledgeGate") or mqc.get("knowledgeGateSummary")
-    if not isinstance(gate, Mapping):
-        return 0
-    return int(gate.get("openItemCount") or 0)
-
-
-def _is_non_advisory_open_fallback(item: Mapping[str, Any]) -> bool:
-    spec = ITEM_KINDS.get(str(item.get("kind") or ""))
-    if spec is not None and spec.advisory:
-        return False
-    verdict = str(item.get("verdict") or item.get("state") or "").strip().lower()
-    if verdict in ("satisfied", "closed", "pass"):
-        return False
-    if verdict in ("open", "undecided"):
-        return True
-    return not item.get("satisfiedBy")
-
-
-def _load_worklist_items(mqc: Mapping[str, Any]) -> list[Any]:
-    wl = mqc.get("knowledgeWorklist")
-    if isinstance(wl, Mapping) and isinstance(wl.get("items"), list):
-        return list(wl["items"])
-    gate = mqc.get("knowledgeGate")
-    wl_path = (wl.get("path") if isinstance(wl, Mapping) else None) or (
-        gate.get("worklistPath") if isinstance(gate, Mapping) else None
-    )
-    if isinstance(wl_path, str) and wl_path.strip() and (target := Path(wl_path)).is_file():
         try:
-            loaded = json.loads(target.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return []
-        if isinstance(loaded, dict) and isinstance(loaded.get("items"), list):
-            return list(loaded["items"])
-    return []
+            return run_memory_quality_request(self.runtime, req)
+        except Exception as err:
+            _cfg.abort(_SR.SCHEMA_OR_REGISTRY_DRIFT, f"MQC request refused: {err}")
 
-
-def _select_open_worklist_items(
-    mqc: Mapping[str, Any],
-    raw_items: list[dict[str, Any]],
-    primary_findings: list[dict[str, Any]] | None,
-) -> list[dict[str, Any]]:
-    if _gate_reports_no_open_items(mqc):
-        return []
-    gate_open_ids = _gate_open_item_ids(primary_findings or [])
-    if gate_open_ids:
-        return [
-            it
-            for it in raw_items
-            if str(it.get("id") or "").strip() in gate_open_ids
-            and not (
-                (spec := ITEM_KINDS.get(str(it.get("kind") or ""))) is not None and spec.advisory
+    @_timed("knowledge_integrity_check")
+    def knowledge_integrity_check(self) -> _d.Row:
+        c, contract = self.cfg, self.contract
+        base = contract.memory_base_commit
+        try:
+            bases = (
+                [_kt.knowledge_tree_from_git(c.memory_root, base, label=f"base {base}")]
+                if base
+                else []
             )
-        ]
-    if not primary_findings and _gate_open_count(mqc) == 0:
-        return []
-    return [it for it in raw_items if _is_non_advisory_open_fallback(it)]
-
-
-def extract_open_worklist_items(
-    mqc: Mapping[str, Any],
-    *,
-    primary_findings: list[dict[str, Any]] | None = None,
-) -> list[dict[str, Any]]:
-    """Return blocking open worklist items using AR's gate verdicts."""
-    raw_items = [x for x in _load_worklist_items(mqc) if isinstance(x, dict)]
-    if not raw_items:
-        return []
-    selected = _select_open_worklist_items(mqc, raw_items, primary_findings)
-    return [
-        {
-            "check": "knowledge-worklist",
-            "code": ITEM_OPEN,
-            "kind": item.get("kind"),
-            "id": item.get("id"),
-            "subject": item.get("subject"),
-            "facts": item.get("facts"),
+            frozen = tuple(
+                _kt.history_tree_from_git(c.memory_root, commit)
+                for commit in closed_out_memory(contract)
+            )
+            cdir = _kt.CodeDirectory(label=c.code_root.as_posix(), root=c.code_root)
+            ktree = _kt.knowledge_tree_from_directory(c.memory_root)
+            rep = validate_tree(
+                ktree,
+                bases=bases,
+                code=cdir,
+                leaf_publication=LeafCommit(frozen=frozen),
+                shared_parses=_sp.CallParsePool(),
+            )
+        except (OSError, _kt.KnowledgeTreeReadError, ValueError) as err:
+            d: _d.Row = {"ok": False, "state": "refused", "refusalCount": 1, "reportCount": 0}
+            return d | {"detail": str(err), "violations": []}
+        viols = [v.to_document() for v in (*rep.refusals, *rep.reports)]
+        d = {
+            "ok": rep.ok and not rep.refusals,
+            "state": "reported",
+            "refusalCount": len(rep.refusals),
         }
-        for item in selected
+        return d | {"reportCount": len(rep.reports), "violations": viols}
+
+    @_timed("curator_coherence")
+    def curator_coherence(self, request: _d.Row) -> _d.Row:
+        if self.transaction is not None:
+            return self._scratch_curator_coherence(request)
+        pay, ev = dict(request), request.get("expected_evidence_digests")
+        pay.pop("expected_evidence_digests", None)
+        is_pub = _d.sval(pay, "action") == "publish"
+        if is_pub:
+            if (
+                isinstance(ev, Mapping)
+                and ev
+                and (drift := _sr.check_expected_evidence_digests(self.contract, ev))
+            ):
+                return {"ok": False, "state": "drift", "problems": drift}
+            pay.setdefault("caller", self._declared_caller())
+        try:
+            validated = CuratorCoherenceRequest.model_validate(pay)
+        except ValidationError as err:
+            if is_pub:
+                prob = {"where": "coherence", "message": f"invalid request: {err}"}
+                return {"ok": False, "state": "refused", "problems": [prob]}
+            _cfg.abort(_SR.SCHEMA_OR_REGISTRY_DRIFT, f"coherence request invalid: {err}")
+        return _cc_tool.curator_coherence_tool(self.runtime, validated)
+
+    @_timed("curator_coherence_live_publish")
+    def publish_coherence_live(
+        self, staged_request: Mapping[str, Any], *, binding: ScratchCoherenceBinding | None = None
+    ) -> tuple[_cp_m.CoherencePublicationOutcome, _d.Row]:
+        eff = binding or (self._active_tx.staged_coherence_binding if self._active_tx else None)
+        live_c, fail = (
+            self._load_live_contract(),
+            _cp_m.CoherencePublicationOutcome.VALIDATION_FAILED,
+        )
+        if eff is not None:
+            mtree = capture_memory_tree(self.cfg.memory_root)
+            if drift := _sr.validate_scratch_coherence_binding(
+                live_c, eff, check_memory_tree=mtree, check_memory_evidence=True
+            ):
+                return fail, {"error": f"coherence binding drift: {'; '.join(drift)}"}
+        cpath = str(self.cfg.contract_path)
+        prep = self.curator_coherence({"action": "prepare", "contract_path": cpath})
+        if not prep.get("ok") or not prep.get("preparedBindingDigest"):
+            return fail, dict(prep)
+        if eff is not None and (cerr := _sr.verify_live_coherence_candidates(prep, eff)):
+            return fail, {"error": cerr}
+        pay = {**dict(staged_request), "action": "publish", "contract_path": cpath}
+        pay["expected_prepared_binding_digest"] = str(prep["preparedBindingDigest"])
+        pay["caller"] = self._declared_caller()
+        ev = dict(eff.evidence_digests) if eff is not None else None
+        req = CuratorCoherenceRequest.model_validate(pay)
+        pub = _ccp.publish_curator_coherence(live_c, req, expected_evidence_digests=ev)
+        out = dict(pub.payload)
+        if not out and (pub.error is not None or pub.problems):
+            if pub.error is not None:
+                out.update(error=str(pub.error), status=pub.error.status)
+            if pub.problems:
+                out["problems"] = [
+                    p.model_dump(mode="json", exclude_none=True) for p in pub.problems
+                ]
+        return pub.outcome, out
+
+    def _scratch_curator_coherence(self, request: Mapping[str, Any]) -> _d.Row:
+        assert self.transaction is not None
+        act, tx = _d.sval(request, "action"), self.transaction
+        if act in {"prepare", "publish"}:
+            self.require_leaf_writer_admission("curator_coherence")
+        if act == "prepare":
+            live = self._load_live_contract()
+            rep, cands, bind = _sr.prepare_scratch_coherence(
+                live, self.contract, self.cfg.memory_root
+            )
+            self._scratch_coherence_candidates, self._scratch_coherence_binding = cands, bind
+            tx.staged_coherence_publish = tx.staged_coherence_binding = None
+            return rep
+        if act == "publish":
+            cands, bind = self._scratch_coherence_candidates, self._scratch_coherence_binding
+            rep, staged, bound = _sr.stage_scratch_coherence_publish(
+                self.contract, cands, bind, request
+            )
+            if staged is not None and bound is not None:
+                tx.staged_coherence_publish, tx.staged_coherence_binding = staged, bound
+            return rep
+        if act == "validate":
+            bind = tx.staged_coherence_binding
+            if tx.staged_coherence_publish is None or bind is None:
+                return {"ok": False, "state": "refused", "closeoutReady": False}
+            if drift := _sr.validate_scratch_coherence_binding(self.contract, bind):
+                probs = [{"where": "binding", "message": m} for m in drift]
+                return {"ok": False, "state": "refused", "closeoutReady": False, "problems": probs}
+            return {"ok": True, "state": "valid", "closeoutReady": True}
+        _cfg.abort(_SR.SCHEMA_OR_REGISTRY_DRIFT, f"unsupported scratch coherence action {act!r}")
+
+    def _declared_caller(self) -> _d.Row:
+        c = self._load_live_contract()
+        if (ref := leaf_document_ref(c)) is None:
+            _cfg.abort(
+                _SR.SCHEMA_OR_REGISTRY_DRIFT, f"leaf doc for {c.leaf_id!r} not under {c.task_root}"
+            )
+        return {"role": "curator", "task_document_ref": {"repository": c.repo_name, "path": ref}}
+
+
+def _restore_staged(tx: MemoryTransaction | None, pre_staged: dict[str, str] | None) -> None:
+    if tx is not None and pre_staged is not None:
+        tx.staged_open_questions.clear()
+        tx.staged_open_questions.update(pre_staged)
+
+
+def _refused_write(where: str, msg: str, *, vp: _cp_m.ValidationProblem | None = None) -> _d.Row:
+    p = vp or _cp_m.ValidationProblem(
+        code="write_refused", where_section="other", where_field=where, message=msg
+    )
+    d: _d.Row = {"ok": False, "state": "refused", "problems": [{"where": where, "message": msg}]}
+    d["validationProblems"] = [p.model_dump(mode="json")]
+    return d | {"writeManifest": _cp_m.WriteManifest().to_dict()}
+
+
+def _record_citation_fix_effects(
+    tx: MemoryTransaction, res: Mapping[str, Any], rel: tuple[str, ...] | None
+) -> None:
+    auth = _d.as_map(res.get("authoring"))
+    wm = _d.as_map(auth.get("writeManifest"))
+    rewritten = [str(p) for p in (res.get("rewrittenSidecars") or ())]
+    paths = list(rewritten)
+    paths += [str(p) for k in ("authoredCards", "createdSidecars") for p in (auth.get(k) or ())]
+    paths += [str(p) for p in (*(wm.get("written") or ()), *(wm.get("removed") or ()))]
+    paths += [f"{ONBOARDING_ROOT}/{d}" for d in (rel or ()) if _ro.is_overview(d)]
+    tx.record_authorized_effects(paths=paths)
+
+
+def _carried_invariants(
+    memory_root: Path, paths: Sequence[str], carried_ids: set[str]
+) -> list[str]:
+    if not carried_ids:
+        return []
+    out: list[str] = []
+    for raw in paths:
+        if not (rel := str(raw).strip().lstrip("/")).endswith(".json"):
+            continue
+        doc = _d.read_json_dict(memory_root / rel)
+        for sec in ("realizes", "proves"):
+            for row in _d.as_maps(doc.get(sec)):
+                if _d.sval(row, "id") in carried_ids and (iid := _d.sval(row, "invariant")):
+                    out.append(iid)
+    return out
+
+
+def _record_handoff_write_effects(
+    tx: MemoryTransaction, res: Mapping[str, Any], doc: object
+) -> None:
+    wm, dm = _d.as_map(res.get("writeManifest")), _d.as_map(doc)
+    hr, recs = _d.as_maps(res.get("historyRows")), _d.as_maps(res.get("records"))
+    ents = _d.as_maps(res.get("entries"))
+    dh, de = _d.as_maps(dm.get("history")), _d.as_maps(dm.get("entries"))
+    ps = [*(res.get("written") or ()), *(res.get("removed") or ())]
+    ps += [*(wm.get("written") or ()), *(wm.get("removed") or ())]
+    ps += [_d.sval(r, "history") for r in hr] + [_d.sval(r, "path") for r in recs]
+    ps += [_d.sval(e, "sidecar") for e in ents]
+    subjs = [
+        *(_d.sval(r, "subject") for r in (*hr, *dh)),
+        *(_d.sval(r, "id") for r in recs),
+        *(str(s).strip() for s in (res.get("carriedHistorySubjects") or ()) if str(s).strip()),
     ]
+    invs = [*(_d.sval(e, "invariant") for e in ents), *(_d.sval(e, "invariant_id") for e in de)]
+    invs += [rid for r in recs if (rid := _d.sval(r, "id")).startswith("INV-")]
+    invs += [s for s in subjs if s.startswith("INV-")]
+    carried = {str(x).strip() for x in (res.get("carried") or ()) if str(x).strip()}
+    invs += _carried_invariants(tx.active_memory_root, ps, carried)
+    tx.record_authorized_effects(paths=ps, history_subjects=subjs, invariant_ids=invs)
 
 
 def leaf_document_ref(contract: WorktreeContract) -> str | None:
-    """The coordination-relative task document path whose id is this leaf's id."""
-    root = contract.task_root
-    leaf_id = contract.leaf_id
-    if not leaf_id or not root.is_dir():
+    root, lid = contract.task_root, contract.leaf_id
+    if not lid or not root.is_dir():
         return None
-    for candidate in sorted(root.glob("*.json")):
-        try:
-            document = json.loads(candidate.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if isinstance(document, dict) and str(document.get("id") or "") == leaf_id:
-            return _task_relative(contract, candidate)
-    fallback = root / f"{leaf_id}.json"
-    if fallback.is_file():
-        return _task_relative(contract, fallback)
-    return None
+    troot = (contract.coordination_root / "tasks" / contract.repo_name).resolve()
+    for cand in sorted(root.glob("*.json")):
+        if _d.sval(_d.read_json_dict(cand), "id") == lid:
+            return cand.resolve().relative_to(troot).as_posix()
+    fb = root / f"{lid}.json"
+    return fb.resolve().relative_to(troot).as_posix() if fb.is_file() else None
 
 
-def _task_relative(contract: WorktreeContract, path: Path) -> str:
-    tasks_root = (contract.coordination_root / "tasks" / contract.repo_name).resolve()
-    return path.resolve().relative_to(tasks_root).as_posix()
+def _normalize_citation_fix(result: _d.Row, *, dry_run: bool) -> _d.Row:
+    auth = _d.as_map(result.get("authoring"))
 
+    def _m(*gs: Any) -> list[Any]:
+        seen = {
+            json.dumps(x, sort_keys=True, ensure_ascii=False): x
+            for g in gs
+            for x in (g if isinstance(g, list) else ())
+        }
+        return list(seen.values())
 
-def _project_sidecar_judgment_anchors(
-    census_doc: Mapping[str, Any], sidecar_path: str
-) -> list[dict[str, Any]]:
-    target = sidecar_path.strip().lstrip("/")
-    rows: list[dict[str, Any]] = []
-    for item in census_doc.get("targets") or ():
-        if not isinstance(item, Mapping):
-            continue
-        if (
-            str(item.get("sidecar") or "").strip().lstrip("/") != target
-            or str(item.get("repair") or "") != REPAIR_JUDGMENT
-        ):
-            continue
-        rows.append(
-            {
-                "field": str(item.get("field") or ""),
-                "path": str(item.get("path") or ""),
-                "locator": str(item.get("locator") or ""),
-                "state": str(item.get("state") or ""),
-                "reason": str(item.get("reason") or ""),
-            }
-        )
-    return rows
-
-
-def _merge_list_entries(*groups: Any) -> list[Any]:
-    merged: list[Any] = []
-    seen: set[str] = set()
-    for group in groups:
-        if not isinstance(group, list):
-            continue
-        for item in group:
-            key = json.dumps(item, sort_keys=True, ensure_ascii=False)
-            if key not in seen:
-                seen.add(key)
-                merged.append(item)
-    return merged
-
-
-def _normalize_citation_fix(result: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
-    authoring = result.get("authoring") if isinstance(result.get("authoring"), dict) else {}
-    normalized = dict(result)
-    normalized.setdefault("ok", bool(result.get("ok", False)))
-    normalized.setdefault("dryRun", dry_run)
-    normalized["rewrittenCount"] = len(result.get("rewrittenSidecars") or [])
-    normalized["refused"] = _merge_list_entries(
-        result.get("refused"), authoring.get("refused") if isinstance(authoring, dict) else None
-    )
-    normalized["unresolvedTargets"] = _merge_list_entries(
-        result.get("unresolvedTargets"),
-        authoring.get("unresolvedTargets") if isinstance(authoring, dict) else None,
-    )
-    normalized["stale"] = list(result.get("stale") or [])
-    normalized["unreadableSidecars"] = list(result.get("unreadableSidecars") or [])
-    return normalized
-
-
-__all__ = [
-    "BridgeStats",
-    "InProcessARBridge",
-    "extract_open_worklist_items",
-    "extract_structured_mqc_findings",
-    "leaf_document_ref",
-    "registered_item_kinds",
-]
+    d: _d.Row = {"ok": bool(result.get("ok", False)), "dryRun": dry_run, **result}
+    d["rewrittenCount"] = len(result.get("rewrittenSidecars") or [])
+    d["refused"] = _m(result.get("refused"), auth.get("refused"))
+    d["unresolvedTargets"] = _m(result.get("unresolvedTargets"), auth.get("unresolvedTargets"))
+    d["stale"] = list(result.get("stale") or [])
+    d["unreadableSidecars"] = list(result.get("unreadableSidecars") or [])
+    return d
