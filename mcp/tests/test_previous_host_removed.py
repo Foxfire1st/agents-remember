@@ -83,6 +83,12 @@ ALLOWED_IDENTIFIERS: dict[str, tuple[str, ...]] = {
         SRC + "certification/lifecycle_models.py",
     ),
     "remoteConnectorCarry": ("dashboard/src/panels/engine-room/remote.styles.ts",),
+    # Pipeline journal event field (ar-pipeline-chat-event/v1): the letters cross the word
+    # boundary between error and Category, not a host name.
+    "errorCategory": (
+        SRC + "cli/pipeline/observer_journal.py",
+        SRC + "package_data/paseo_plugin/server/curator_events.ts",
+    ),
 }
 # The tests that must write the name, allowed by file name: this module (items 2, 5 and 7 and the
 # receipts of the previous line) and the wording test of PNT-R06, whose list of forbidden

@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from agents_remember.application import worktree_tools
 from agents_remember.cli import (
+    paseo_bridge,
     paseo_catalog_reader,
     paseo_launch,
     role_launch_preparation,
@@ -68,6 +69,7 @@ def role_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _RoleStartFix
     receipt_path = role_launch_receipts._receipt_path(config, request)
     runtime = _CatalogRuntime()
     monkeypatch.setenv("HOME", (tmp_path / "home").as_posix())
+    monkeypatch.setattr(paseo_bridge, "bridge_call", runtime)
     monkeypatch.setattr(paseo_catalog_reader, "bridge_call", runtime)
     monkeypatch.setattr(paseo_launch, "bridge_call", runtime)
     return _RoleStartFixture(contract, config, request, runtime, receipt_path)

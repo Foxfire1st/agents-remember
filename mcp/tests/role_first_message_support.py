@@ -28,6 +28,7 @@ from agents_remember.application.role_launch_context import (
 )
 from agents_remember.application.worktree_services import build_default_worktree_services
 from agents_remember.cli import (
+    paseo_bridge,
     paseo_catalog_reader,
     paseo_launch,
     paseo_status,
@@ -133,6 +134,36 @@ class _CatalogRuntime(FakeRuntime):
 
     def _catalog(self, _payload: dict[str, Any]) -> dict[str, Any]:
         return HARNESS_CATALOG
+
+    def _daemon_config(self, _payload: dict[str, Any]) -> dict[str, Any]:
+        return {"config": {"providers": {}}}
+
+    def _agent_send(self, payload: dict[str, Any]) -> dict[str, Any]:
+        agent = self.agents.get(payload["agentId"])
+        if agent is None:
+            delivery: dict[str, Any] = {
+                "delivered": False,
+                "refused": "not-found",
+                "detail": "the host has no such agent",
+            }
+        elif agent["archivedAt"]:
+            delivery = {
+                "delivered": False,
+                "refused": "archived",
+                "detail": "the agent is archived",
+            }
+        elif agent["status"] == "running":
+            delivery = {
+                "delivered": False,
+                "refused": "busy",
+                "detail": "the agent is in a turn",
+            }
+        else:
+            agent.setdefault("received", []).append((payload["messageId"], payload["text"]))
+            agent.setdefault("timeline", []).append(payload["messageId"])
+            agent["status"] = "running"
+            delivery = {"delivered": True, "taken": "started", "turnId": "turn-1"}
+        return {"serverId": "srv_configured", "delivery": delivery}
 
     def _role_profiles(self, _payload: dict[str, Any]) -> dict[str, Any]:
         """The host knows no role profile: the settings' own choices apply."""
@@ -386,7 +417,7 @@ class FirstMessageMatrixBase(unittest.TestCase):
         # that happened must have a snapshot, and a seat still held has not had one yet.
         self.sent_launches: set[str] = set()
         self.runtime.observer = self._check_paths_at_send
-        for module in (paseo_catalog_reader, paseo_launch, paseo_status):
+        for module in (paseo_bridge, paseo_catalog_reader, paseo_launch, paseo_status):
             self._patch(module, "bridge_call", new=self.runtime)
         self._patch(
             role_launch_workspace,

@@ -826,8 +826,8 @@ def _assert_foundation_detail_at_its_action(
 def test_reviewer_complete_diff_rule_stays_inline_once() -> None:
     """The complete-diff rule's one home is the Reviewer role file."""
     inline = "inspect all changed/unattributed files"
-    assert (LIFECYCLE_ROOT / "roles/reviewer.md").read_text().count(inline) == 1
-    assert inline not in (LIFECYCLE_ROOT / "reference/knowledge/use.md").read_text()
+    assert (LIFECYCLE_ROOT / "roles/reviewer.md").read_text().casefold().count(inline) == 1
+    assert inline not in (LIFECYCLE_ROOT / "reference/knowledge/use.md").read_text().casefold()
 
 
 #: Each role that reads knowledge use, the operation it reads it in and its row trigger + link label.

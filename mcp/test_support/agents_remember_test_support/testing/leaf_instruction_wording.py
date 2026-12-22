@@ -322,11 +322,13 @@ REVIEW_CLAUSES = {
         "1. On code PASS, tell Manager to start Curator first.\n"
         "2. Send verdict path directly to Worker via `role_message` (no pasted "
         "text; block names sealed report + repair stretch).\n"
-        "3. Once Curator exists, run `handoff-check` (`server_info`) and send "
-        "Curator freeze, code-PASS verdict, list + result directly.",
+        "3. Once Curator exists (including a held guided-pipeline seat), run "
+        "`handoff-check` (`server_info`) and send Curator freeze, code-PASS "
+        "verdict, list + result directly.",
     ),
     "memory verdict to curator": (
-        "4. Review Curator's memory change; return findings or PASS directly.",
+        "4. Review Curator memory change; return sealed blocking findings "
+        "(target-confined repair, same seat) or PASS directly.",
     ),
     "identity and whole stretch": (
         "Name leaf, candidate, path + next stretch (sibling role, leaf refs, whole IDs).",

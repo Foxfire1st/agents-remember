@@ -149,10 +149,20 @@ class FirstMessageMatrixTests(FirstMessageMatrixBase):
                 with self.subTest(role=role, harness=harness):
                     where = f"{role}, {harness}, held delivery"
                     request = self.request(role, harness)
+                    creates_before = sum(
+                        1 for command, _payload in self.runtime.calls if command == "agent-create"
+                    )
                     role_launch_routes._start_execution(self.config, request, held=True)
                     receipt_path = self.receipt_path(request)
                     receipt = self.receipt(request)
                     self.assertIs(receipt.get("heldSeat"), True)
+                    self.assertIs(receipt.get("hostAgentExists"), False)
+                    self.assertEqual(receipt.get("execution"), {})
+                    creates_after_hold = sum(
+                        1 for command, _payload in self.runtime.calls if command == "agent-create"
+                    )
+                    self.assertEqual(creates_after_hold, creates_before)
+                    self.assertNotIn(receipt["agentId"], self.runtime.agents)
                     role_held_messages.hold_message(
                         receipt["workspace"]["path"],
                         receipt["agentId"],
@@ -165,8 +175,8 @@ class FirstMessageMatrixTests(FirstMessageMatrixBase):
                     )
                     outcome = role_held_messages.drain_held(self.config, receipt_path, receipt)
                     self.assertEqual(outcome["outcome"], "opened", f"{where}: {outcome}")
-                    # The held start creates the seat without a message; the open is the
-                    # create that carries one.
+                    # A held start reserves the seat without creating a host agent; opening
+                    # creates the host agent with the saved opening and waiting work.
                     opened = [
                         call[1]["prompt"]
                         for call in self.runtime.calls
