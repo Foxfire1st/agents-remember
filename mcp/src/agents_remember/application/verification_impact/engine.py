@@ -48,6 +48,7 @@ __all__ = [
 ]
 
 _FORMAL_PROBLEM_PREFIXES: Final = (
+    "knowledge/proof-packages/",
     "knowledge/formal-packages/",
     "knowledge/formal-claims/",
     "knowledge/formal-sources/",

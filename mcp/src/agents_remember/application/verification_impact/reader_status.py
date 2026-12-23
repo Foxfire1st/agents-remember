@@ -1,19 +1,16 @@
-"""Live SQLite-backed formal claim status projections for ``knowledge_read``."""
+"""Live SQLite-backed formal claim status projections for ``knowledge_read``.
+
+Delegates directly to the single shared :class:`FormalEvidenceReader` so ``knowledge_read``
+and Intent Reviewer never diverge on formal verification status, reasons, or triggers.
+"""
 
 from __future__ import annotations
 
 from collections.abc import Collection
 from typing import TYPE_CHECKING, Any
 
-from agents_remember.application.knowledge_currentness.observe import open_code_tree
-from agents_remember.application.verification_impact.engine import (
-    CodeBlobLookupError,
-    CodeBlobResolver,
-    FormalImpactOptions,
-    analyze_formal_impact,
-)
-from agents_remember.application.verification_impact.sqlite_view import SqliteFormalGraphView
-from agents_remember.models.verification.graph import FormalClaimImpact
+from agents_remember.application.knowledge_reader.formal_evidence import FormalEvidenceReader
+from agents_remember.models.verification.evidence import FormalClaimEvidence
 
 if TYPE_CHECKING:
     from agents_remember.application.knowledge_reader.selection import ReaderSelection
@@ -24,21 +21,7 @@ __all__ = [
 ]
 
 
-def _selection_code_blobs(selection: ReaderSelection) -> CodeBlobResolver | None:
-    if selection.code_tree is None:
-        return None
-    opened = open_code_tree(selection.code_tree)
-    if opened.problem is not None:
-        problem = opened.problem
-
-        def _failing(_path: str) -> str | None:
-            raise CodeBlobLookupError(problem)
-
-        return _failing
-    return opened.files
-
-
-def _claim_summary(item: FormalClaimImpact) -> dict[str, Any]:
+def _claim_summary(item: FormalClaimEvidence) -> dict[str, Any]:
     summary: dict[str, Any] = {
         "id": item.claimId,
         "status": item.status,
@@ -47,12 +30,11 @@ def _claim_summary(item: FormalClaimImpact) -> dict[str, Any]:
         "declarationName": item.declarationName,
         "hasException": item.hasException,
     }
-    if item.hasException:
+    if item.hasException and item.exception is not None:
         summary["exceptionValid"] = item.exceptionValid
-        if item.exceptionReason:
-            summary["exceptionReason"] = item.exceptionReason
+        summary["exceptionReason"] = item.exception.invalidReason or item.exception.reason
     if item.triggers:
-        summary["triggers"] = [hit.trigger for hit in item.triggers]
+        summary["triggers"] = list(dict.fromkeys(hit.trigger for hit in item.triggers))
     if item.incompleteDiagnostics:
         summary["incomplete"] = [
             {"input": diag.input, "detail": diag.detail} for diag in item.incompleteDiagnostics
@@ -60,25 +42,17 @@ def _claim_summary(item: FormalClaimImpact) -> dict[str, Any]:
     return summary
 
 
-def formal_claim_read_status(selection: ReaderSelection, claim_id: str) -> dict[str, Any] | None:
+def formal_claim_read_status(
+    selection: ReaderSelection,
+    claim_id: str,
+    *,
+    reader: FormalEvidenceReader | None = None,
+) -> dict[str, Any] | None:
     """Compute live status (``verified`` / ``exception`` / ``stale`` / ``failed`` / ``incomplete``) for one claim."""
 
-    view = SqliteFormalGraphView.from_selection(selection)
-    if view.claim(claim_id) is None:
-        return None
-    report = analyze_formal_impact(
-        base=view,
-        candidate=view,
-        changed_code_paths=(),
-        options=FormalImpactOptions(
-            candidate_code_blobs=_selection_code_blobs(selection),
-            scope_claim_ids=(claim_id,),
-        ),
-    )
-    matched = next((item for item in report.claims if item.claimId == claim_id), None)
-    if matched is None:
-        return None
-    return _claim_summary(matched)
+    active_reader = FormalEvidenceReader.from_selection(selection) if reader is None else reader
+    ev = active_reader.claim_evidence(claim_id)
+    return None if ev is None else _claim_summary(ev)
 
 
 def formal_claims_for_scope(
@@ -86,25 +60,15 @@ def formal_claims_for_scope(
     *,
     scope_paths: Collection[str],
     target_ids: Collection[str],
+    folder: str | None = None,
+    reader: FormalEvidenceReader | None = None,
 ) -> list[dict[str, Any]]:
     """Return compact live formal claim statuses for ``view='impact'`` without full-repo reads."""
 
-    view = SqliteFormalGraphView.from_selection(selection)
-    seed_ids = sorted(
-        {
-            *view.claims_for_code_paths(scope_paths),
-            *view.claims_for_targets(target_ids),
-        }
+    active_reader = FormalEvidenceReader.from_selection(selection) if reader is None else reader
+    scope = active_reader.scope_evidence(
+        scope_paths=scope_paths,
+        target_ids=target_ids,
+        folder=folder,
     )
-    if not seed_ids:
-        return []
-    report = analyze_formal_impact(
-        base=view,
-        candidate=view,
-        changed_code_paths=(),
-        options=FormalImpactOptions(
-            candidate_code_blobs=_selection_code_blobs(selection),
-            scope_claim_ids=seed_ids,
-        ),
-    )
-    return [_claim_summary(item) for item in report.claims if not item.removedFromCandidate]
+    return scope.to_impact_claims()

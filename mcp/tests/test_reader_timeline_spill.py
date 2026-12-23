@@ -399,6 +399,7 @@ def test_truth_view_acquires_full_history_only_on_manifest_miss(
     )
     monkeypatch.setattr(truth, "_outgoing", lambda _selection, _record: ([], None))
     monkeypatch.setattr(truth, "_kind_part", lambda *_: ({}, ()))
+    monkeypatch.setattr(truth, "_attach_formal_evidence", lambda *_: None)
     monkeypatch.setattr(truth, "Decisions", lambda _: None)
     monkeypatch.setattr(
         truth, "read_memory_file", lambda *_: SimpleNamespace(to_document=lambda: {})

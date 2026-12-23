@@ -104,6 +104,8 @@ def claim_node(path: str, record: FormalClaimRecord) -> FormalClaimNode:
         code_scope=tuple(normalize_path(p) for p in record.codeScope),
         depends_on_claims=record.dependsOnClaims,
         exception=record.exception,
+        clause_summary=record.covers.clauseSummary,
+        uncovered_clauses=record.covers.uncoveredClauses,
     )
 
 
@@ -164,4 +166,6 @@ def assumption_node(record: AssumptionRecord, document: Mapping[str, Any]) -> Fo
         current_stance=None if current is None else current.stance,
         linked_code_paths=tuple(sorted(code_paths)),
         linked_record_ids=tuple(sorted(record_ids)),
+        proposition=record.proposition,
+        current_reason=None if current is None else current.reason,
     )

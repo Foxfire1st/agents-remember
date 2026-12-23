@@ -229,6 +229,7 @@ unit-regression = [
   "mcp/tests/test_fv3_r03_verification_runner.py",
   "mcp/tests/test_fv3_r04_formal_gates_and_bundle.py",
   "mcp/tests/test_fv3_r04_formal_impact_views.py",
+  "mcp/tests/test_fv3_r05_shared_evidence_reader_and_review.py",
   "mcp/tests/test_gate_certificate_authority.py",
   "mcp/tests/test_gate_certification_evidence.py",
   "mcp/tests/test_generated_copy_worklist.py",

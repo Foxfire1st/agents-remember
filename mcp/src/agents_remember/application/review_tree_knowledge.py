@@ -89,7 +89,7 @@ from agents_remember.application.review_tree_entries import (
 )
 from agents_remember.application.review_tree_overview import summarize_inventory, summarize_worklist
 from agents_remember.application.review_tree_state import history_rows as _history_rows
-from agents_remember.application.review_tree_state import side_currentness
+from agents_remember.application.review_tree_state import side_currentness, side_formal_evidence
 from agents_remember.application.review_unexplained_lane import (
     classify_changed_path,
     unexplained_lane,
@@ -135,6 +135,7 @@ from agents_remember.models.knowledge_files.documents import (
     KNOWLEDGE_ROOT,
     ONBOARDING_ROOT,
 )
+from agents_remember.models.verification.evidence import ReviewFormalEvidence
 from agents_remember.serving.build_info import process_serving_build
 from agents_remember.serving.review_trees import ReviewTreesQuery
 from agents_remember.worktrees.worktree_contract import WorktreeContract
@@ -147,6 +148,7 @@ __all__ = [
     "read_review_trees",
     "resolve_tree_comparison",
     "side_currentness",
+    "side_formal_evidence",
     "snake_keys",
 ]
 
@@ -354,6 +356,7 @@ def _view(
         code_changes=parts.code_changes,
         entry_inventory=None if overview else inventory,
         overview=summarize_inventory(inventory) if overview else None,
+        formal_evidence=beside.formal_evidence(),
     )
 
 
@@ -393,6 +396,7 @@ class _Beside:
             for name, part in (
                 ("inventory", tree_entry_inventory),
                 ("currentness", side_currentness),
+                ("formal_evidence", side_formal_evidence),
             ):
                 value: Any = None
                 failure: BaseException | None = None
@@ -425,6 +429,11 @@ class _Beside:
         if self._inline is not None:
             return side_currentness(self._inline)
         return cast(dict[str, Any], self._take("currentness"))
+
+    def formal_evidence(self) -> ReviewFormalEvidence:
+        if self._inline is not None:
+            return side_formal_evidence(self._inline)
+        return cast(ReviewFormalEvidence, self._take("formal_evidence"))
 
 
 def _leaf_wide_parts(

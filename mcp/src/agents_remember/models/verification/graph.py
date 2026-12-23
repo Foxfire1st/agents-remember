@@ -89,6 +89,8 @@ class FormalClaimNode:
     code_scope: tuple[str, ...]
     depends_on_claims: tuple[str, ...]
     exception: FormalException | None
+    clause_summary: str = ""
+    uncovered_clauses: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -116,6 +118,8 @@ class FormalAssumptionNode:
     current_stance: str | None
     linked_code_paths: tuple[str, ...]
     linked_record_ids: tuple[str, ...]
+    proposition: str = ""
+    current_reason: str | None = None
 
 
 @runtime_checkable

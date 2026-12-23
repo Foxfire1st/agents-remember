@@ -15,7 +15,10 @@ from __future__ import annotations
 
 from typing import Any, Final
 
+from pydantic import ValidationError
+
 from agents_remember.models.tools.tool_answer import TOOL_ANSWER_LIST_MAX
+from agents_remember.models.verification.evidence import GuaranteeFormalEvidence
 
 # The number of recent timeline events a compact record answer carries: enough to show what
 # last happened, with the counts and the read-on pointer carrying the rest.
@@ -90,12 +93,24 @@ _HASH_FIELDS: Final = (
 )
 
 
-def bound_record_lists(answer: dict[str, Any], *, compact: bool = False) -> None:
+_COMPACT_FORMAL_KINDS: Final = frozenset({"invariant", "family", "assumption"})
+_FULL_FORMAL_KINDS: Final = frozenset({"formal_claim", "proof_package"})
+
+
+def bound_record_lists(
+    answer: dict[str, Any],
+    *,
+    compact: bool = False,
+    compact_formal_evidence: bool | None = None,
+) -> None:
     """Cap the record view's link lists and timeline, each with its total beside it.
 
     ``compact`` then projects away the repeated raw material (history documents, meaning
     diffs, entry documents and blob hashes) and bounds the large lists--family locations,
     members, dependent moved links and standing links--whose counts the answer names.
+    ``compact_formal_evidence`` projects ``formalEvidence`` on ``INV-*``/``FAM-*``/``ASM-*``
+    to its bounded summary while keeping full run and declaration evidence on direct
+    ``FCL-*`` and ``PPK-*`` reads.
     """
 
     limit = COMPACT_LINKS if compact else TOOL_ANSWER_LIST_MAX
@@ -116,8 +131,34 @@ def bound_record_lists(answer: dict[str, Any], *, compact: bool = False) -> None
         if len(events) > TOOL_ANSWER_LIST_MAX:
             answer["timeline"] = {**timeline, "events": events[:TOOL_ANSWER_LIST_MAX]}
             answer["timelineTruncated"] = True
+    should_compact_formal = compact if compact_formal_evidence is None else compact_formal_evidence
+    if should_compact_formal:
+        _compact_formal_evidence(answer)
     if compact:
         compact_record_answer(answer)
+
+
+def _record_kind(answer: dict[str, Any]) -> str | None:
+    record = answer.get("record")
+    if not isinstance(record, dict):
+        return None
+    kind = record.get("kind")
+    return kind if isinstance(kind, str) else None
+
+
+def _compact_formal_evidence(answer: dict[str, Any]) -> None:
+    """Bound ``formalEvidence`` on guarantees/assumptions; preserve full details on FCL/PPK."""
+
+    kind = _record_kind(answer)
+    if kind not in _COMPACT_FORMAL_KINDS:
+        return
+    raw = answer.get("formalEvidence")
+    if not isinstance(raw, dict):
+        return
+    try:
+        answer["formalEvidence"] = GuaranteeFormalEvidence.model_validate(raw).to_compact_dict()
+    except ValidationError:
+        return
 
 
 def compact_record_answer(answer: dict[str, Any]) -> None:
@@ -145,10 +186,16 @@ def compact_record_answer(answer: dict[str, Any]) -> None:
                 if isinstance(row, dict)
             ]
     record = answer.get("record")
-    if isinstance(record, dict) and isinstance(record.get("document"), dict):
+    kind = _record_kind(answer)
+    if (
+        kind not in _FULL_FORMAL_KINDS
+        and isinstance(record, dict)
+        and isinstance(record.get("document"), dict)
+    ):
         # The record's own document is an identity, but its standing links still carry the
         # 40-character blobs the compact shape removes; the fields themselves stay.
         record["document"] = _without_hashes(record["document"])
+    _compact_formal_evidence(answer)
     _compact_family(answer.get("family"))
     _compact_dependent(answer)
     timeline = answer.get("timeline")

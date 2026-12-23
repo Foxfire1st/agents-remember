@@ -26,6 +26,7 @@ from agents_remember.application.knowledge_query_formatting import (
     standing_label,
     trim_statement,
 )
+from agents_remember.application.knowledge_reader.formal_evidence import FormalEvidenceReader
 from agents_remember.application.knowledge_reader.paths import states_at
 from agents_remember.application.knowledge_reader.selection import ReaderSelection
 from agents_remember.memory.knowledge_index import (
@@ -40,6 +41,9 @@ from agents_remember.memory.knowledge_index import (
 DEFAULT_SEARCH_BUDGET_TOKENS: Final = 3350
 _SEARCH_FILE_CAP: Final = 4
 _MAX_ITEMS_PER_PAGE: Final = 20
+_FORMAL_HIT_KINDS: Final = frozenset(
+    {"invariant", "family", "assumption", "formal_claim", "proof_package"}
+)
 
 
 @dataclass(frozen=True)
@@ -61,6 +65,7 @@ class _HitFormatContext:
     standings: Mapping[str, RecordStanding]
     currentness: Currentness | None
     compact: bool
+    formal_reader: FormalEvidenceReader | None = None
 
 
 def search_view(selection: ReaderSelection, query: SearchQuery) -> dict[str, Any]:
@@ -124,8 +129,20 @@ def search_view(selection: ReaderSelection, query: SearchQuery) -> dict[str, Any
         states_at(selection, window_invs, []) if window_invs else (None, None)
     )
     standings = index.standings(list(window_records)).value if window_records else {}
+    formal_reader = (
+        FormalEvidenceReader.from_selection(selection)
+        if (
+            not query.compact
+            and any(rec.kind in _FORMAL_HIT_KINDS for rec in window_records.values())
+        )
+        else None
+    )
     fmt_ctx = _HitFormatContext(
-        index=index, standings=standings, currentness=currentness, compact=query.compact
+        index=index,
+        standings=standings,
+        currentness=currentness,
+        compact=query.compact,
+        formal_reader=formal_reader,
     )
     formatted_window = [
         _format_hit(fmt_ctx, hit, window_records[hit.record_id])
@@ -224,7 +241,7 @@ def _record_paths(index: KnowledgeIndex, record_id: str, kind: str) -> tuple[str
     if kind == "family":
         return _family_paths(index, record_id)
     rec = index.record(record_id).value
-    return () if rec is None else _single_record_paths(rec, kind)
+    return () if rec is None else _single_record_paths(index, rec, kind)
 
 
 def _family_paths(index: KnowledgeIndex, record_id: str) -> tuple[str, ...]:
@@ -261,7 +278,23 @@ def _formal_claim_paths(document: Mapping[str, Any]) -> tuple[str, ...]:
     )
 
 
-def _single_record_paths(record: Record, kind: str) -> tuple[str, ...]:
+def _proof_package_paths(index: KnowledgeIndex, record: Record) -> tuple[str, ...]:
+    paths: set[str] = set()
+    for entry in record.document.get("sourceFiles") or ():
+        if isinstance(entry, Mapping) and isinstance(entry.get("path"), str):
+            paths.add(normalize_repo_path(entry["path"]))
+    for (raw_claim_id,) in index.query_rows(
+        "SELECT DISTINCT claim_id FROM ix_formal_edge "
+        "WHERE relation = 'package' AND target_kind = 'proof_package' AND target_id = ?",
+        (record.id,),
+    ):
+        claim = index.record(str(raw_claim_id)).value
+        if claim is not None:
+            paths.update(_formal_claim_paths(claim.document))
+    return tuple(sorted(paths))
+
+
+def _single_record_paths(index: KnowledgeIndex, record: Record, kind: str) -> tuple[str, ...]:
     if kind == "weakness":
         anchor = record.document.get("anchor")
         if isinstance(anchor, Mapping) and isinstance(anchor.get("path"), str):
@@ -274,6 +307,8 @@ def _single_record_paths(record: Record, kind: str) -> tuple[str, ...]:
         return _assumption_paths(record.document)
     if kind == "formal_claim":
         return _formal_claim_paths(record.document)
+    if kind == "proof_package":
+        return _proof_package_paths(index, record)
     return ()
 
 
@@ -316,7 +351,34 @@ def _format_hit(ctx: _HitFormatContext, hit: FtsHit, record: Record) -> dict[str
         shown = list(paths[:_SEARCH_FILE_CAP])
         extra = len(paths) - len(shown)
         row["at"] = shown if extra == 0 else [*shown, f"+{extra} more"]
+    if ctx.formal_reader is not None and record.kind in _FORMAL_HIT_KINDS:
+        _attach_search_formal(ctx.formal_reader, record, row)
     return row
+
+
+def _attach_search_formal(
+    reader: FormalEvidenceReader, record: Record, row: dict[str, Any]
+) -> None:
+    if record.kind in ("invariant", "family"):
+        kind = "family" if record.kind == "family" else "invariant"
+        ev = reader.guarantee_evidence(record.id, kind)
+        row["formalStatus"] = ev.status
+        if ev.claimCount > 0 or ev.incompleteDiagnostics:
+            row["formalEvidence"] = ev.to_compact_dict(claim_cap=4, list_cap=4)
+    elif record.kind == "assumption":
+        ev = reader.assumption_evidence(record.id)
+        row["formalStatus"] = ev.status
+        row["formalEvidence"] = ev.to_compact_dict(claim_cap=4, list_cap=4)
+    elif record.kind == "formal_claim":
+        ev_opt = reader.claim_guarantee_evidence(record.id)
+        if ev_opt is not None:
+            row["formalStatus"] = ev_opt.status
+            row["formalEvidence"] = ev_opt.to_compact_dict(claim_cap=4, list_cap=4)
+    elif record.kind == "proof_package":
+        ev_opt = reader.package_evidence(record.id)
+        if ev_opt is not None:
+            row["formalStatus"] = ev_opt.status
+            row["formalEvidence"] = ev_opt.to_compact_dict(claim_cap=4, list_cap=4)
 
 
 def _compact_title(record: Record) -> str:

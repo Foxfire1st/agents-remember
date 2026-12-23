@@ -43,6 +43,7 @@ from agents_remember.models.knowledge.review_tree_overview import (
     ReviewOverview,
     ReviewWorklistSummary,
 )
+from agents_remember.models.verification.evidence import ReviewFormalEvidence
 
 __all__ = [
     "REVIEW_REF_NAMESPACE",
@@ -347,6 +348,8 @@ class ReviewTreesResult(KnowledgeModel):
     # The unexplained-changes lane's destinations, or one changed path's classification (MIK-R32).
     lane: ReviewUnexplainedLane | None = None
     file_classification: ReviewFileClassification | None = None
+    # Before/after server-computed formal evidence truth (shared with knowledge_read).
+    formal_evidence: ReviewFormalEvidence | None = None
     refusal: ReviewRefusal | None = None
 
 

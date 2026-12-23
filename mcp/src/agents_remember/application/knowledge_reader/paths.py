@@ -254,7 +254,10 @@ def states_at(
 
     try:
         return invariant_currentness(
-            selection.code_tree, selection.index, invariants, families
+            selection.opened_code_tree(),
+            selection.index,
+            invariants,
+            families,
         ), None
     except CURRENTNESS_FAILURES as error:
         return None, f"currentness could not be computed ({type(error).__name__}: {error})"

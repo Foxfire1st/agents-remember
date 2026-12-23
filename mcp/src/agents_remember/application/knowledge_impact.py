@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Final
 
 from agents_remember.application.file_briefs.titles import rule_title
@@ -28,6 +28,7 @@ from agents_remember.application.knowledge_query_formatting import (
     standing_label,
     trim_statement,
 )
+from agents_remember.application.knowledge_reader.formal_evidence import FormalEvidenceReader
 from agents_remember.application.knowledge_reader.marks import (
     DependentRead,
     WeaknessRead,
@@ -37,13 +38,15 @@ from agents_remember.application.knowledge_reader.marks import (
 from agents_remember.application.knowledge_reader.marks_compact import compact_dependent_rows
 from agents_remember.application.knowledge_reader.paths import states_at
 from agents_remember.application.knowledge_reader.selection import ReaderSelection
-from agents_remember.application.verification_impact.reader_status import formal_claims_for_scope
 from agents_remember.memory.knowledge_index import KnowledgeIndex, Record, RecordStanding
 
 DEFAULT_IMPACT_BUDGET_TOKENS: Final = 3150
 _SIBLING_FILE_CAP: Final = 3
 _ALSO_AT_FILE_CAP: Final = 3
 _MAX_ITEMS_PER_PAGE: Final = 20
+_FORMAL_CLAIMS_CAP: Final = 12
+_FORMAL_ASSUMPTIONS_CAP: Final = 12
+_FORMAL_EVIDENCE_TARGETS_CAP: Final = 8
 
 
 @dataclass(frozen=True)
@@ -102,6 +105,9 @@ class _PageContext:
     dependents: Sequence[dict[str, Any]]
     code_pairing: dict[str, Any]
     formal_claims: Sequence[dict[str, Any]] = ()
+    formal_assumptions: Sequence[dict[str, Any]] = ()
+    formal_evidence: Mapping[str, dict[str, Any]] = field(default_factory=dict)
+    formal_incomplete: Sequence[dict[str, Any]] = ()
 
 
 def impact_view(selection: ReaderSelection, query: ImpactQuery) -> dict[str, Any]:
@@ -159,6 +165,12 @@ def impact_view(selection: ReaderSelection, query: ImpactQuery) -> dict[str, Any
             "refusalDetail": f"continuation offset {start} is past the {len(units)} matched rules",
         }
 
+    formal_claims, formal_assumptions, formal_evidence, formal_incomplete = _scope_formal(
+        selection,
+        scope_paths=(*scope_paths, *unmatched),
+        target_ids={*inv_ids, *family_members},
+        folder=query.folder,
+    )
     page_ctx = _PageContext(
         scope_paths=scope_paths,
         unmatched=unmatched,
@@ -171,11 +183,10 @@ def impact_view(selection: ReaderSelection, query: ImpactQuery) -> dict[str, Any
         weaknesses=_scope_weaknesses(selection, scope_set, query.folder),
         dependents=_scope_dependents(selection, scope_paths, set(inv_ids)),
         code_pairing=_code_pairing_block(selection, currentness_problem),
-        formal_claims=formal_claims_for_scope(
-            selection,
-            scope_paths=scope_paths,
-            target_ids={*inv_ids, *family_members},
-        ),
+        formal_claims=formal_claims,
+        formal_assumptions=formal_assumptions,
+        formal_evidence=formal_evidence,
+        formal_incomplete=formal_incomplete,
     )
     return _paginate_impact(page_ctx, budget_tokens=query.budget_tokens)
 
@@ -243,13 +254,7 @@ def _render_impact_page(
         "enumerationComplete": not has_more,
     }
     if ctx.start == 0:
-        if ctx.weaknesses:
-            body["weaknesses"] = list(ctx.weaknesses)
-        if ctx.dependents:
-            body["dependents"] = list(ctx.dependents)
-        if ctx.formal_claims:
-            body["formalClaims"] = list(ctx.formal_claims)
-            counts["formalClaims"] = len(ctx.formal_claims)
+        _attach_first_page_extras(body, counts, ctx)
     if total_pages is not None and total_pages > 1:
         body["counts"]["totalPages"] = total_pages
         if not ctx.compact:
@@ -261,6 +266,32 @@ def _render_impact_page(
             "impact", ctx.start + len(page_units), ctx.digest
         )
     return body
+
+
+def _attach_first_page_extras(
+    body: dict[str, Any], counts: dict[str, Any], ctx: _PageContext
+) -> None:
+    if ctx.weaknesses:
+        body["weaknesses"] = list(ctx.weaknesses)
+    if ctx.dependents:
+        body["dependents"] = list(ctx.dependents)
+    if ctx.formal_claims:
+        body["formalClaims"] = list(ctx.formal_claims[:_FORMAL_CLAIMS_CAP])
+        counts["formalClaims"] = len(ctx.formal_claims)
+        if len(ctx.formal_claims) > _FORMAL_CLAIMS_CAP:
+            body["formalClaimsTruncated"] = True
+    if ctx.formal_assumptions:
+        body["formalAssumptions"] = list(ctx.formal_assumptions[:_FORMAL_ASSUMPTIONS_CAP])
+        counts["formalAssumptions"] = len(ctx.formal_assumptions)
+        if len(ctx.formal_assumptions) > _FORMAL_ASSUMPTIONS_CAP:
+            body["formalAssumptionsTruncated"] = True
+    if ctx.formal_evidence:
+        items = list(ctx.formal_evidence.items())
+        body["formalEvidence"] = dict(items[:_FORMAL_EVIDENCE_TARGETS_CAP])
+        if len(items) > _FORMAL_EVIDENCE_TARGETS_CAP:
+            body["formalEvidenceTruncated"] = True
+    if ctx.formal_incomplete:
+        body["formalIncomplete"] = list(ctx.formal_incomplete[:_FORMAL_EVIDENCE_TARGETS_CAP])
 
 
 def _invariants_for_paths(index: KnowledgeIndex, paths: Sequence[str]) -> dict[str, set[str]]:
@@ -531,6 +562,39 @@ def _scope_dependents(
     )
     ordered = sorted(rows, key=lambda row: (str(row.get("document", "")), str(row.get("id", ""))))
     return compact_dependent_rows(ordered)
+
+
+def _scope_formal(
+    selection: ReaderSelection,
+    *,
+    scope_paths: Sequence[str],
+    target_ids: set[str],
+    folder: str | None,
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    dict[str, dict[str, Any]],
+    list[dict[str, Any]],
+]:
+    """Prefilter formal claims, assumptions, and per-guarantee evidence via SQLite indexes."""
+
+    reader = FormalEvidenceReader.from_selection(selection)
+    scoped = reader.scope_evidence(
+        scope_paths=scope_paths,
+        target_ids=target_ids,
+        folder=folder,
+    )
+    claims = scoped.to_impact_claims()
+    assumptions = scoped.to_impact_assumptions()
+    incomplete = [diag.model_dump(mode="json", exclude_none=True) for diag in scoped.incomplete]
+    evidence_targets = sorted({item.targetId for item in scoped.claims})
+    if incomplete:
+        evidence_targets = sorted({*evidence_targets, *target_ids})
+    formal_evidence = {
+        tid: reader.guarantee_evidence(tid).to_compact_dict(claim_cap=6, list_cap=4)
+        for tid in evidence_targets
+    }
+    return claims, assumptions, formal_evidence, incomplete
 
 
 def _code_pairing_block(selection: ReaderSelection, problem: str | None) -> dict[str, Any]:

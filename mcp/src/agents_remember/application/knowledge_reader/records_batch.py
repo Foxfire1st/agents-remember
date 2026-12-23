@@ -23,6 +23,7 @@ from agents_remember.application.knowledge_query_formatting import (
     scope_digest,
     standing_label,
 )
+from agents_remember.application.knowledge_reader.formal_evidence import FormalEvidenceReader
 from agents_remember.application.knowledge_reader.paths import states_at
 from agents_remember.application.knowledge_reader.selection import ReaderSelection
 from agents_remember.application.verification_impact.reader_status import formal_claim_read_status
@@ -32,6 +33,9 @@ MAX_BATCH_RECORD_IDS: Final = 25
 MAX_RECORDS_PER_PAGE: Final = 20
 DEFAULT_RECORDS_BUDGET_TOKENS: Final = 4650
 STALE_ANCHOR_INLINE_CAP: Final = 10
+_FORMAL_EVIDENCE_KINDS: Final = frozenset(
+    {"invariant", "family", "assumption", "formal_claim", "proof_package"}
+)
 
 
 def records_view(
@@ -83,6 +87,11 @@ def records_view(
         states_at(selection, inv_ids, []) if inv_ids else (None, None)
     )
     standings = index.standings(list(found_records)).value if found_records else {}
+    formal_reader = (
+        FormalEvidenceReader.from_selection(selection)
+        if any(rec.kind in _FORMAL_EVIDENCE_KINDS for rec in found_records.values())
+        else None
+    )
 
     ordered_items = [
         _format_record(
@@ -90,6 +99,7 @@ def records_view(
             found_records[rid],
             standings.get(rid),
             currentness,
+            formal_reader,
         )
         for rid in cleaned_ids
         if rid in found_records
@@ -145,11 +155,17 @@ def _format_record(
     record: Record,
     standing: RecordStanding | None,
     currentness: Currentness | None,
+    formal_reader: FormalEvidenceReader | None = None,
 ) -> dict[str, Any]:
     index = selection.index
     if record.kind == "invariant":
-        return _format_invariant(index, record, standing, currentness)
-    row: dict[str, Any] = {
+        row = _format_invariant(index, record, standing, currentness)
+        if formal_reader is not None:
+            row["formalEvidence"] = formal_reader.guarantee_evidence(
+                record.id, "invariant"
+            ).to_compact_dict()
+        return row
+    row = {
         "id": record.id,
         "kind": record.kind,
         "standing": standing_label(standing),
@@ -158,13 +174,41 @@ def _format_record(
     if isinstance(title, str) and title.strip():
         row["title"] = " ".join(title.split())
     row.update(_kind_fields(index, record))
-    if record.kind == "formal_claim":
-        live = formal_claim_read_status(selection, record.id)
+    if formal_reader is not None:
+        _attach_batch_formal_evidence(selection, record, row, formal_reader)
+    return row
+
+
+def _attach_batch_formal_evidence(
+    selection: ReaderSelection,
+    record: Record,
+    row: dict[str, Any],
+    formal_reader: FormalEvidenceReader,
+) -> None:
+    if record.kind == "family":
+        row["formalEvidence"] = formal_reader.guarantee_evidence(
+            record.id, "family"
+        ).to_compact_dict()
+    elif record.kind == "assumption":
+        row["formalEvidence"] = formal_reader.assumption_evidence(record.id).to_compact_dict()
+    elif record.kind == "formal_claim":
+        live = formal_claim_read_status(selection, record.id, reader=formal_reader)
         if live is not None:
             row["formalStatus"] = live["status"]
             if live.get("triggers"):
                 row["formalTriggers"] = live["triggers"]
-    return row
+        claim_ev = formal_reader.claim_guarantee_evidence(record.id)
+        if claim_ev is not None:
+            summary = claim_ev.to_compact_dict()
+            if claim_ev.packages and claim_ev.packages[0].latestRun is not None:
+                summary["latestRun"] = claim_ev.packages[0].latestRun.model_dump(
+                    mode="json", exclude_none=True
+                )
+            row["formalEvidence"] = summary
+    elif record.kind == "proof_package":
+        pkg_ev = formal_reader.package_evidence(record.id)
+        if pkg_ev is not None:
+            row["formalEvidence"] = pkg_ev.to_compact_dict()
 
 
 def _kind_fields(index: KnowledgeIndex, record: Record) -> dict[str, Any]:

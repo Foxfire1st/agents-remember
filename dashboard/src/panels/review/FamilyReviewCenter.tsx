@@ -24,6 +24,7 @@ import {
   type FamilyExcerptOccurrence,
 } from './familyExpressions';
 import { FAMILY_SIDES } from '../../data/review';
+import { formalEvidenceForSubject } from '../../data/formalEvidence';
 import { treeComparisonNumber, type ReviewTreesRead } from '../../data/reviewTrees';
 import { MemberFamilyLabel, useInvariantTargetState } from './MarkerTargetState';
 import { IntentWordDiffScope, guaranteeFact } from './IntentWordDiff';
@@ -511,10 +512,14 @@ function FamilyContent({
   entry,
   layout,
   payload,
+  leafTrees,
+  onOpenFromCenter,
 }: {
   entry: ReviewFamilyContextEntry;
   layout: DiffLayout;
   payload: ReviewPayload;
+  leafTrees?: ReviewTreesRead | null;
+  onOpenFromCenter: (path: string) => void;
 }) {
   const measure = useMeasure();
   return (
@@ -524,7 +529,12 @@ function FamilyContent({
       data-family={entry.family_id}
       data-measure={measure}
     >
-      <GuaranteeComparisonBlock entry={entry} layout={layout} />
+      <GuaranteeComparisonBlock
+        entry={entry}
+        layout={layout}
+        formalEvidence={formalEvidenceForSubject(leafTrees, entry.family_id)}
+        onOpenFromCenter={onOpenFromCenter}
+      />
       <MeaningBlock payload={payload} record={entry.family_id} />
       <FamilyJudgment entry={entry} payload={payload} />
     </section>
@@ -672,11 +682,15 @@ function MemberContent({
   layout,
   payload,
   subject,
+  leafTrees,
+  onOpenFromCenter,
 }: {
   entry?: ReviewFamilyContextEntry;
   layout: DiffLayout;
   payload: ReviewPayload;
   subject: ReviewSubject;
+  leafTrees?: ReviewTreesRead | null;
+  onOpenFromCenter: (path: string) => void;
 }) {
   const measure = useMeasure();
   return (
@@ -693,6 +707,8 @@ function MemberContent({
         subject={subject}
         layout={layout}
         members={subjectRows(entry, subject)}
+        formalEvidence={formalEvidenceForSubject(leafTrees, subject.id)}
+        onOpenFromCenter={onOpenFromCenter}
       />
       <MeaningBlock payload={payload} record={subject.id} />
       <SubjectJudgment payload={payload} subject={subject} />
@@ -877,42 +893,48 @@ function SelectedCenter({
   addressedSubject?: ReviewSubject;
   invariant: boolean;
 }) {
-  const { payload, selection, layout, onRosterNext, onOpenMember } = props;
+  const { payload, selection, layout, onRosterNext, onOpenMember, leafTrees, onOpenFromCenter } =
+    props;
   const part = props.part ?? 'whole';
-  if (invariant)
-    return (
-      <CenterParts
-        part={part}
-        kind="member"
-        content={<MemberContent entry={entry} layout={layout} payload={payload} subject={addressedSubject!} />}
-        details={<MemberDetails {...common} entry={entry} member={member} subject={addressedSubject!} />}
+  if (invariant) {
+    const content = (
+      <MemberContent
+        entry={entry}
+        layout={layout}
+        payload={payload}
+        subject={addressedSubject!}
+        leafTrees={leafTrees}
+        onOpenFromCenter={onOpenFromCenter}
       />
     );
-  if (entry !== undefined && !member)
-    return (
-      <CenterParts
-        part={part}
-        kind="family"
-        content={<FamilyContent entry={entry} layout={layout} payload={payload} />}
-        details={
-          <FamilyDetails
-            {...common}
-            entry={entry}
-            listedPartial={payload.source.inventory.partial}
-            onOpenMember={(revision) => onOpenMember(entry.family_id, revision)}
-            outline={props.outline}
-          />
-        }
+    const details = <MemberDetails {...common} entry={entry} member={member} subject={addressedSubject!} />;
+    return <CenterParts part={part} kind="member" content={content} details={details} />;
+  }
+  if (entry !== undefined && !member) {
+    const content = (
+      <FamilyContent
+        entry={entry}
+        layout={layout}
+        payload={payload}
+        leafTrees={leafTrees}
+        onOpenFromCenter={onOpenFromCenter}
       />
     );
-  // A subject with no family entry, or a member whose identity this page did not supply: its own
-  // state, drawn whole with the content.
+    const details = (
+      <FamilyDetails
+        {...common}
+        entry={entry}
+        listedPartial={payload.source.inventory.partial}
+        onOpenMember={(revision) => onOpenMember(entry.family_id, revision)}
+        outline={props.outline}
+      />
+    );
+    return <CenterParts part={part} kind="family" content={content} details={details} />;
+  }
   if (part === 'after-code') return null;
+  const kind = selection === null ? 'none' : member ? 'member' : 'family';
   return (
-    <div
-      data-testid="review-center"
-      data-selection-kind={selection === null ? 'none' : member ? 'member' : 'family'}
-    >
+    <div data-testid="review-center" data-selection-kind={kind}>
       {entry === undefined ? (
         <UnselectedCenter payload={payload} knowledge={common.knowledge} />
       ) : (

@@ -51,6 +51,7 @@ from agents_remember.application.review_comparison_records import (
 )
 from agents_remember.application.review_master_claim import master_claim
 from agents_remember.application.review_side_open import SIDES, open_side_pair
+from agents_remember.application.review_tree_state import side_formal_evidence
 from agents_remember.kernel.canonical_json import canonical_json_bytes
 from agents_remember.kernel.git_command import (
     GIT_METADATA_TIMEOUT_SECONDS,
@@ -123,6 +124,7 @@ __all__ = [
     "reopened_trees",
     "review_ref",
     "review_task_id",
+    "side_formal_evidence",
     "tree_limitations",
     "tree_resolution",
     "tree_sides_refusal",

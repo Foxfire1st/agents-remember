@@ -18,6 +18,7 @@ from agents_remember.application.knowledge_consolidation_proposal import (
     proposal_view,
 )
 from agents_remember.application.knowledge_currentness import CodeTree
+from agents_remember.application.knowledge_read_defaults import effective_compact
 from agents_remember.application.knowledge_reader.marks import (
     dependent_list,
     weakness_list,
@@ -47,6 +48,7 @@ from .read_request import (
     _ObservedSource,
     _refused_read,
 )
+from .record_compact import bound_record_lists
 
 # The views this module answers: each reads one record, one listing or one table of a selected
 # tree, never a page of it.
@@ -141,7 +143,11 @@ def _record_view(
     if isinstance(prose, dict):
         # The prose file is named, never carried: this read names where a record is.
         answer["prose"] = {"path": prose.get("path"), "state": prose.get("state")}
-    _bound_record_lists(answer)
+    bound_record_lists(
+        answer,
+        compact=effective_compact(request.view, request.compact),
+        compact_formal_evidence=request.compact is not False,
+    )
     return answer
 
 
@@ -341,21 +347,7 @@ def _code_tree_of(source: _ObservedSource | None) -> CodeTree | None:
 def _bound_record_lists(answer: dict[str, Any]) -> None:
     """Cap the record view's link lists and timeline, each with its total beside it."""
 
-    for key in ("outgoing", "incoming"):
-        rows = answer.get(key)
-        if not isinstance(rows, list):
-            continue
-        answer[f"{key}Count"] = len(rows)
-        if len(rows) > TOOL_ANSWER_LIST_MAX:
-            answer[key] = rows[:TOOL_ANSWER_LIST_MAX]
-            answer[f"{key}Truncated"] = True
-    timeline = answer.get("timeline")
-    if isinstance(timeline, dict) and isinstance(timeline.get("events"), list):
-        events = timeline["events"]
-        answer["timelineCount"] = len(events)
-        if len(events) > TOOL_ANSWER_LIST_MAX:
-            answer["timeline"] = {**timeline, "events": events[:TOOL_ANSWER_LIST_MAX]}
-            answer["timelineTruncated"] = True
+    bound_record_lists(answer, compact=False)
 
 
 def _writers_view(

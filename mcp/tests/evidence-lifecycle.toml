@@ -361,6 +361,7 @@ consumers = [
   "mcp/tests/test_fv3_r03_verification_runner.py",
   "mcp/tests/test_fv3_r04_formal_gates_and_bundle.py",
   "mcp/tests/test_fv3_r04_formal_impact_views.py",
+  "mcp/tests/test_fv3_r05_shared_evidence_reader_and_review.py",
   "mcp/tests/test_gate_certificate_authority.py",
   "mcp/tests/test_gate_certification_evidence.py",
   "mcp/tests/test_generated_copy_worklist.py",
@@ -3161,6 +3162,7 @@ consumers = [
   "mcp/tests/test_fv3_r03_verification_runner.py",
   "mcp/tests/test_fv3_r04_formal_gates_and_bundle.py",
   "mcp/tests/test_fv3_r04_formal_impact_views.py",
+  "mcp/tests/test_fv3_r05_shared_evidence_reader_and_review.py",
   "mcp/tests/test_gate_certificate_authority.py",
   "mcp/tests/test_gate_certification_evidence.py",
   "mcp/tests/test_generated_copy_worklist.py",
@@ -3942,6 +3944,24 @@ consumer_scope = "exact"
 consumers = [
   "mcp/tests/test_cardless_knowledge_writer.py",
   "mcp/tests/test_fresh_repository_knowledge_path.py",
+]
+
+[[artifact]]
+path = "mcp/tests/fv3_r05_evidence_test_support.py"
+kind = "shared-support"
+authority = "internal-canonical"
+owner = "mcp/tests/fv3_r05_evidence_test_support.py"
+category = "unit-regression"
+fidelity = "in-process"
+cadence = "affected"
+source_version_or_generator = "paired Git code and converted v2 memory repository fixture with all six formal evidence statuses, disputed assumptions, uncovered clauses, claim chains, and leaf series contract"
+introduced_by = "261222-FV3-L5"
+lifetime = "permanent"
+permanence_rationale = "Shared formal-evidence reader and Intent Reviewer contract tests reuse one canonical six-status paired code/memory repository fixture."
+replacement_contract = "node:mcp/tests/test_fv3_r05_shared_evidence_reader_and_review.py::test_byte_for_byte_parity_across_knowledge_read_and_review_trees"
+consumer_scope = "exact"
+consumers = [
+  "mcp/tests/test_fv3_r05_shared_evidence_reader_and_review.py",
 ]
 
 [[artifact]]
