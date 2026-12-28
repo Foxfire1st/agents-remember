@@ -717,10 +717,10 @@ once the host runs. [Getting started](getting-started.md) tells the start.
 ### Held
 
 `held` is a status in the answers of `role_start`, `role_start_set` and `role_message`. A held
-start means that the role agent exists in the host and has taken no turn; the first message
-addressed to it opens its first turn. A **held message** is stored for a recipient that cannot
-take it at that moment: the product delivers it later, in the order taken, and the sender does not
-send it again.
+start reserves the seat on disk without creating a host agent yet; the first message addressed to
+it creates the host agent and opens its first turn. A **held message** is stored for a recipient
+that cannot take it at that moment: the product delivers it later, in the order taken, and the
+sender does not send it again.
 
 ### Helper
 

@@ -56,6 +56,8 @@ unless the table gives another type.
 | `memory_quality_check` | `false` | `status`, `nextAction`, `checklistStatus`, `qualityChecklistStatus`, `closeoutReady` (boolean), `curatorActionableCount` (integer), `knowledgeGate.state`, `knowledgeWorklist.state`, `reportPath` |
 | `memory_init` | `true` | `git.repairAttempted` (boolean) |
 | `memory_init` | `false` | `memoryRoot`, `initialBranch` |
+| `curator_coherence` | `true` | `state`, `action`, `candidatesPath`, `preparedBindingDigest`, `candidateSetDigest`, `closeoutReady` (boolean), `recordPath`, `reportPath`, `recordDigest`, `nextAction` |
+| `curator_coherence` | `false` | `code`, `state`, `action`, `nextAction`, `reportPath` |
 | `worktree_record_landing` | `true` for `recorded`, `would-record`, `already-recorded`, and `checkpointed` | `state`, `next` (object with `summary` and `tool` strings), `staleEntries.count` (integer), `staleDocuments.count` (integer), `staleEntries.record` (list of up to 20 strings) |
 | `worktree_record_landing` | `false` | `state`, `code`, `summary`, `ruleTotals` (object with `totalFindings` integer and `byCode` count map) |
 | `worktree_integrate` | `false` | `state`, `code`, `summary`, `ruleTotals` (object with `totalFindings` integer and `byCode` count map) |
