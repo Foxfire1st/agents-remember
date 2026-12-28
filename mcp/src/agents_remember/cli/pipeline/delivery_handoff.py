@@ -349,22 +349,34 @@ def compose_failure_notice(
     report = first_str(intent.get("reportPath"), receipt_report_path(receipt), default="none")
     stderr_log = first_str(receipt.get("runnerStderrLog"), default="none")
     unstructured = "unstructured_review_directives" in {stop, internal}
+    formal_required = "formal_verification_required" in {stop, internal}
     if first_str(intent.get("recipientRole"), default="manager") == "reviewer":
-        guidance = (
-            "No candidate produced — remaining findings lack typed RepairDirectives; "
-            "record typed RepairDirectives on each remaining finding or coordinate a "
-            "hosted Curator step_up via Manager."
-            if unstructured
-            else "No candidate produced — stop waiting."
-        )
+        if formal_required:
+            guidance = (
+                "No candidate produced — formal verification requires a full-capability "
+                "Curator seat; coordinate a hosted Curator step_up via Manager."
+            )
+        elif unstructured:
+            guidance = (
+                "No candidate produced — remaining findings lack typed RepairDirectives; "
+                "record typed RepairDirectives on each remaining finding or coordinate a "
+                "hosted Curator step_up via Manager."
+            )
+        else:
+            guidance = "No candidate produced — stop waiting."
     else:
         opt = (
             "have Reviewer record typed RepairDirectives on remaining findings, or "
             if unstructured
             else ""
         )
+        step_reason = (
+            "formal verification requires a full-capability Curator seat"
+            if formal_required
+            else "<reason>"
+        )
         guidance = (
-            f"Recovery options: {opt}run role_start(role='curator', step_up='<reason>') "
+            f"Recovery options: {opt}run role_start(role='curator', step_up='{step_reason}') "
             f"to step up, or replace with replacesAgentId={agent_id}. "
             "No automatic review or step_up was triggered."
         )

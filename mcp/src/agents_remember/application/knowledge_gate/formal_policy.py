@@ -15,7 +15,7 @@ from agents_remember.kernel.git_command import (
     run_git_bytes,
 )
 from agents_remember.models.knowledge_files.decisions import derived_status, superseded_by
-from agents_remember.models.knowledge_files.documents import KNOWLEDGE_ROOT
+from agents_remember.models.knowledge_files.documents import KNOWLEDGE_ROOT, RECORD_DIRECTORIES
 from agents_remember.models.knowledge_files.formal import (
     FORMAL_SOURCES_PREFIX,
     FormalReplayAttestation,
@@ -56,8 +56,8 @@ _MISSING_CLAIM_EXEMPT_TOKENS: Final = (
     "authoriz",
 )
 _KNOWLEDGE_SENSITIVE_PREFIXES: Final = (
-    f"{KNOWLEDGE_ROOT}/formal-packages/",
-    f"{KNOWLEDGE_ROOT}/formal-claims/",
+    f"{KNOWLEDGE_ROOT}/{RECORD_DIRECTORIES['proof_package']}/",
+    f"{KNOWLEDGE_ROOT}/{RECORD_DIRECTORIES['formal_claim']}/",
     FORMAL_SOURCES_PREFIX,
     f"{KNOWLEDGE_ROOT}/invariants/",
     f"{KNOWLEDGE_ROOT}/families/",

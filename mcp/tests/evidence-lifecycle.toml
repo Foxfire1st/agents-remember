@@ -362,6 +362,9 @@ consumers = [
   "mcp/tests/test_fv3_r04_formal_gates_and_bundle.py",
   "mcp/tests/test_fv3_r04_formal_impact_views.py",
   "mcp/tests/test_fv3_r05_shared_evidence_reader_and_review.py",
+  "mcp/tests/test_fv3_r06_formal_e2e_offline.py",
+  "mcp/tests/test_fv3_r06_guided_pipeline_preflight.py",
+  "mcp/tests/test_fv3_r06_real_bend2_e2e.py",
   "mcp/tests/test_gate_certificate_authority.py",
   "mcp/tests/test_gate_certification_evidence.py",
   "mcp/tests/test_generated_copy_worklist.py",
@@ -3163,6 +3166,9 @@ consumers = [
   "mcp/tests/test_fv3_r04_formal_gates_and_bundle.py",
   "mcp/tests/test_fv3_r04_formal_impact_views.py",
   "mcp/tests/test_fv3_r05_shared_evidence_reader_and_review.py",
+  "mcp/tests/test_fv3_r06_formal_e2e_offline.py",
+  "mcp/tests/test_fv3_r06_guided_pipeline_preflight.py",
+  "mcp/tests/test_fv3_r06_real_bend2_e2e.py",
   "mcp/tests/test_gate_certificate_authority.py",
   "mcp/tests/test_gate_certification_evidence.py",
   "mcp/tests/test_generated_copy_worklist.py",
@@ -3962,6 +3968,44 @@ replacement_contract = "node:mcp/tests/test_fv3_r05_shared_evidence_reader_and_r
 consumer_scope = "exact"
 consumers = [
   "mcp/tests/test_fv3_r05_shared_evidence_reader_and_review.py",
+]
+
+[[artifact]]
+path = "mcp/tests/fv3_r06_e2e_fixture.py"
+kind = "shared-support"
+authority = "internal-canonical"
+owner = "mcp/tests/fv3_r06_e2e_fixture.py"
+category = "unit-regression"
+fidelity = "in-process"
+cadence = "affected"
+source_version_or_generator = "paired Git code and converted v2 memory repository fixture, Bend2 runner handle, and formal package/replay helpers for E2E suites"
+introduced_by = "261222-FV3-L6"
+lifetime = "permanent"
+permanence_rationale = "Shared E2E scenario runner delegates paired Git/memory fixture construction and Bend2 runner/artifact helpers to one cohesive fixture module."
+replacement_contract = "node:mcp/tests/test_fv3_r06_formal_e2e_offline.py::test_offline_workflow_a_in_development_proof"
+consumer_scope = "exact"
+consumers = [
+  "mcp/tests/test_fv3_r06_formal_e2e_offline.py",
+  "mcp/tests/test_fv3_r06_real_bend2_e2e.py",
+]
+
+[[artifact]]
+path = "mcp/tests/fv3_r06_e2e_support.py"
+kind = "shared-support"
+authority = "internal-canonical"
+owner = "mcp/tests/fv3_r06_e2e_support.py"
+category = "unit-regression"
+fidelity = "in-process"
+cadence = "affected"
+source_version_or_generator = "five end-to-end formal verification workflow scenario assertions over the paired Git/memory fixture"
+introduced_by = "261222-FV3-L6"
+lifetime = "permanent"
+permanence_rationale = "Offline unit E2E and real installed Bend2 integration E2E suites share one five-scenario formal verification workflow harness."
+replacement_contract = "node:mcp/tests/test_fv3_r06_formal_e2e_offline.py::test_offline_workflow_a_in_development_proof"
+consumer_scope = "exact"
+consumers = [
+  "mcp/tests/test_fv3_r06_formal_e2e_offline.py",
+  "mcp/tests/test_fv3_r06_real_bend2_e2e.py",
 ]
 
 [[artifact]]

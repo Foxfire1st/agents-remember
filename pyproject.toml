@@ -374,7 +374,24 @@ minversion = "9.0"
 # No new support file or whole-suite runtime claim. Both over-budget
 # refusal directions remain enforced; only the declared rail moves.
 # 2026-12-01 -- unit 10000 -> 10500: main 66a84d13 collects 10013 unit cases; every case added since the last count under 10000 belongs in the unit lane.
-unit_case_budget = 10500
+# 2026-12-28 -- unit 10500 -> 11000:
+#   * distinct protection: formal-verification unit suites guard deterministic boundaries across
+#     assumption materialization, formal records and validator, opaque sources and index, Bend2
+#     bootstrap/runner, formal impact views and gates, shared evidence reader/review parity,
+#     guided-pipeline preflight refusal, and offline five-scenario E2E; consolidation is
+#     insufficient without dropping distinct contract checks.
+#   * case count: measured 10,632 collected unit cases (10,611 passed, 21 skipped, 5,208 subtests)
+#     against the prior 10,500 rail, including 127 formal-verification unit cases across 12 unit
+#     modules; integration stays unchanged at 2000 (1,556 collected).
+#   * support and test size: 3 shared formal support modules (2,016 lines / 74,392 bytes total;
+#     1,327 lines / 51,290 bytes for the paired E2E fixture and five-scenario harness shared with
+#     the real-toolchain integration suite) and 12 formal unit test modules (7,407 lines /
+#     291,148 bytes total; 942 lines / 36,325 bytes in the preflight and offline E2E unit modules).
+#   * elapsed runtime cost: 17.45s for the 127 formal unit cases and 817.35s for the full unit
+#     suite (`-m "not integration" -n=4 --dist loadfile`).
+#   * what is NOT relaxed: both over-budget refusal directions remain enforced and
+#     `integration_case_budget` stays at 2000; only `unit_case_budget` moves.
+unit_case_budget = 11000
 integration_case_budget = 2000
 
 # The single declaration of where the suite lives. `code_quality/check.py` reads this

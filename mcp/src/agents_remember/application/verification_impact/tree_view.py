@@ -190,6 +190,9 @@ class TreeFormalGraphView:
     def all_claims(self) -> tuple[FormalClaimNode, ...]:
         return tuple(self._claims[cid] for cid in sorted(self._claims))
 
+    def all_packages(self) -> tuple[FormalPackageNode, ...]:
+        return tuple(self._packages[pid] for pid in sorted(self._packages))
+
     def claim(self, claim_id: str) -> FormalClaimNode | None:
         return self._claims.get(claim_id)
 

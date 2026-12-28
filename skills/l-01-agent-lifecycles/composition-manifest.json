@@ -729,6 +729,12 @@
       "injected": false,
       "step_detail": true
     },
+    "knowledge/formal-verification": {
+      "source": "reference/knowledge/formal-verification.md",
+      "description": "Formal verification proving workflows during development and later from saved memory, Bend2 checking, and independent Reviewer formalReplay.",
+      "injected": false,
+      "step_detail": true
+    },
     "leaf-task": {
       "source": "templates/leaf-task.md",
       "description": "Leaf task scaffold: the task fields and sections a planning role authors through task_doc.",
@@ -1122,6 +1128,14 @@
           "bootstrap"
         ],
         "step": "row: reqs/`task_doc`/`context_packet`/`knowledge_read`; row: report, `memory_init`, cmds; row: knowledge/cli; row: knowledge readers; row: master (`task_doc`/`worktree_abandon`/`record_landing`), retire, cmds, msgs, sandbox, child; row: `knowledge_read`/`context_packet`, `role_message`, sandbox, child qs; row: baseline/knowledge; for a false note whose targets remain current; before using the public gate commands or tools"
+      },
+      "knowledge/formal-verification": {
+        "roles": [
+          "worker",
+          "curator",
+          "reviewer"
+        ],
+        "step": "row: knowledge/cli; row: baseline/knowledge"
       },
       "leaf-task": {
         "roles": [

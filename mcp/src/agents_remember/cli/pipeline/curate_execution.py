@@ -21,6 +21,9 @@ from typing import Any
 from agents_remember.application.agent_binding import read_agent_binding
 from agents_remember.application.curation_pipeline.backends.factory import build_backend
 from agents_remember.application.curation_pipeline.config import PipelineARSettings, PipelineConfig
+from agents_remember.application.curation_pipeline.formal_preflight import (
+    FORMAL_VERIFICATION_REQUIRED,
+)
 from agents_remember.application.curation_pipeline.lease import (
     TerminationRequested,
     acquire_curation_writer_lease,
@@ -51,6 +54,10 @@ from agents_remember.cli.pipeline.curate_outcome import (
     _record_terminal_failure,
 )
 from agents_remember.cli.pipeline.delivery_handoff import deliver_candidate_to_reviewer
+from agents_remember.cli.pipeline.formal_routing import (
+    check_formal_preflight_for_receipt,
+    directives_from_repair_verdict,
+)
 from agents_remember.cli.pipeline.intake import (
     INTAKE_REVIEWER_CHECKED,
     validate_canonical_code_pass_state,
@@ -350,6 +357,33 @@ def _run_bound_pipeline(
     _verify_profile_identity(
         profile_name, settings.curator_pipeline.profiles.get(profile_name), spec
     )
+    preflight = check_formal_preflight_for_receipt(
+        runtime,
+        receipt,
+        contract=contract,
+        repair_directives=directives_from_repair_verdict(repair_verdict_path),
+    )
+    if preflight.refuse:
+        return (
+            CurationRunResult(
+                ok=False,
+                state="failed",
+                stop_reason=FORMAL_VERIFICATION_REQUIRED,
+                run_id=str(receipt.get("requestId") or ""),
+                leaf_id=str(spec.get("leafId") or ""),
+                out_dir=loaded.round_dir.as_posix(),
+                phases={
+                    "preflight": {"refused": True},
+                    "stop": {"reason": FORMAL_VERIFICATION_REQUIRED},
+                },
+                detail=preflight.detail,
+                computation_ok=False,
+                evidence_flushed=True,
+                inner_seats_archived=True,
+            ),
+            _capture_tree(contract.code_worktree),
+            _capture_tree(mem_root),
+        )
     writer = journal_writer_for_receipt(receipt)
     backend = build_backend(
         settings,

@@ -272,6 +272,11 @@ For a selected invariant the reading column shows these parts.
   the decisions or the requirements it rests on. The proofs of the record follow, each with its
   state at the code after the change. "Judgment identifiers" and "Proof identifiers" open the raw
   identifiers.
+- **"Formal proofs".** Shown for an invariant or family when formal proof records (`PPK-` / `FCL-`)
+  cover or affect it. Displays the shared formal status (`verified`, `stale`, `failed`,
+  `unverified`, `exception`, or `incomplete`) identical to `knowledge_read`, covering claims,
+  disputed assumptions, uncovered clauses, scoped developer exceptions, and clickable links to
+  proof sources under `knowledge/formal-sources/`.
 - **"Worklist items about this record".** The worklist items of the task that name the record.
 - **"Technical details · raw records of comparison #n".** The raw identifiers: "Entry
   identifiers", "Selected subject's provenance", "Task and subject identifiers" and the two trees

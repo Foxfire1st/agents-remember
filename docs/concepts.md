@@ -383,8 +383,10 @@ that carry different names in different layers of the code, and the files that d
 
 A knowledge record is a JSON file under `knowledge/` in the memory repository. It holds one shared
 truth with a stable ID: an invariant, a family, a decision, or one of the other kinds. The other
-kinds are incident, assumption, limitation, failure mode, scenario, diagnostic, term, weakness and
-dependent. A **decision record** holds one decision: its context, at least two alternatives of
+kinds are incident, assumption, limitation, failure mode, scenario, diagnostic, term, weakness,
+dependent, proof package (`PPK-`), and formal claim (`FCL-`). Machine-checked proof sources that a
+proof package references live as opaque text files under `knowledge/formal-sources/` in the same
+memory repository. A **decision record** holds one decision: its context, at least two alternatives of
 which exactly one is chosen, and the condition under which to reconsider it. The
 [knowledge-system reference](reference/knowledge-system.md) describes every file.
 

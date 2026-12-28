@@ -52,7 +52,7 @@ from agents_remember.application.verification_impact import (
 from agents_remember.memory.knowledge_index import MemoryTreeError
 from agents_remember.memory_quality.knowledge_validator import CallParsePool
 from agents_remember.memory_quality.knowledge_validator.trees import knowledge_tree_from_git
-from agents_remember.models.knowledge_files.documents import KNOWLEDGE_ROOT
+from agents_remember.models.knowledge_files.documents import KNOWLEDGE_ROOT, RECORD_DIRECTORIES
 from agents_remember.models.knowledge_files.records import (
     DecisionRecord,
     FormalClaimRecord,
@@ -84,8 +84,8 @@ __all__ = [
 ]
 
 _FORMAL_DIRS: Final = (
-    f"{KNOWLEDGE_ROOT}/formal-packages",
-    f"{KNOWLEDGE_ROOT}/formal-claims",
+    f"{KNOWLEDGE_ROOT}/{RECORD_DIRECTORIES['proof_package']}",
+    f"{KNOWLEDGE_ROOT}/{RECORD_DIRECTORIES['formal_claim']}",
 )
 
 

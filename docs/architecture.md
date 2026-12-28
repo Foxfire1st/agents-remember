@@ -79,10 +79,13 @@ and under `<enclosure>/logs/` for a role agent on a task with an enclosure. The
 
 `agents-remember curate` runs one leaf's guided curation through the profile that
 `orchestration.curatorPipeline` names. It is a finite command: the process resolves its sources
-once, writes its run receipts beneath `--out` and applies leaf curation updates to the leaf's
-memory worktree through the canonical in-process routes, and starts no tool server. The
-[settings reference](reference/settings-json.md#orchestrationcuratorpipeline) describes its two
-profile kinds.
+once, refuses read-only before mutation when formal verification applies (routing to a
+full-capability Curator seat), writes its run receipts beneath `--out` and applies leaf curation
+updates to the leaf's memory worktree through the canonical in-process routes, and starts no tool
+server. `agents-remember verification` checks readiness, bootstraps the pinned Bend2 + BendTT
+toolchain into `AR_VERIFICATION_CACHE`, and runs isolated read-only proof checks. The
+[settings reference](reference/settings-json.md#orchestrationcuratorpipeline) describes the two
+profile kinds of `agents-remember curate`.
 
 ## The dashboard
 
@@ -200,7 +203,9 @@ under the coordination root in `memory-repos/ar-<id>`:
 ```
 
 The other record directories hold incidents, assumptions, limitations, failure
-modes, scenarios, diagnostics, terms, weaknesses and dependents. The
+modes, scenarios, diagnostics, terms, weaknesses, dependents, proof packages
+(`proof-packages/`, `PPK-`) and formal claims (`formal-claims/`, `FCL-`), with
+opaque formal proof sources under `knowledge/formal-sources/`. The
 [sidecars](concepts.md#sidecar) of the cards own the
 [realizations and proofs](concepts.md#realization-and-proof); [family](concepts.md#family)
 records own their members and routes. The derived

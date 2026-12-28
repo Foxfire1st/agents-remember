@@ -576,7 +576,7 @@ def test_timeout_kills_spawned_grandchild_via_process_group(tmp_path: Path) -> N
             cache_root=cache_root,
             manifest=manifest,
             platform_id="linux-x64",
-            timeout_seconds=0.4,
+            timeout_seconds=0.4,  # load-independent: exercises subprocess group timeout against 60s sleep stub
         )
     )
     assert not result.ok
@@ -584,7 +584,7 @@ def test_timeout_kills_spawned_grandchild_via_process_group(tmp_path: Path) -> N
     assert pid_file.is_file()
     grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
     # Give kernel a brief moment to reap the killed grandchild.
-    deadline = time.monotonic() + 2.0
+    deadline = time.monotonic() + 2.0  # load-independent: bounded poll for SIGKILL grandchild reap
     alive = True
     while time.monotonic() < deadline:
         stat_path = Path(f"/proc/{grandchild_pid}/stat")
@@ -690,7 +690,7 @@ def test_negative_control_requires_targeted_proof_rejection(
             cache_root=cache_root,
             manifest=manifest,
             platform_id="linux-x64",
-            timeout_seconds=0.4,
+            timeout_seconds=0.4,  # load-independent: exercises subprocess group timeout against 60s sleep stub
         )
     )
     assert result.ok is expect_pass

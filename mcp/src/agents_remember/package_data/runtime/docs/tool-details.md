@@ -167,6 +167,9 @@ Answer fields (delivered):
   `restartRequired`, `changes`, `deferred`, `notice` and `error`; a preview adds
   `wouldInstallHost` and `wouldStart`;
 - `dashboard`, when a dashboard runs: `action`, `detail`, `pid` and `sourceDigest`;
+- `verificationReady`: read-only formal-verification toolchain readiness summary (`ready`, `status`
+  and `resolutionId`); `runtime_install` never downloads or compiles the pinned Bend2/Lean
+  toolchain;
 - `runningServers`: the list of live tool servers and dashboards running on the coordination root
   with their build state (unlike `server_info`'s compact inline summary);
 - `sharedHeldStores`, when requested: the reconciliation state, `path`, and counts

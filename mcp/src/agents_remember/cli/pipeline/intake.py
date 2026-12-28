@@ -22,6 +22,7 @@ from agents_remember.application.task_docs.task_doc_route_review import (
 )
 from agents_remember.cli.paseo_launch import StartingAgent
 from agents_remember.cli.pipeline import (
+    formal_routing,
     observer_journal,
     observer_session,
     seat_store,
@@ -407,7 +408,7 @@ def preflight_held_pipeline_intake(
             "Record a passing code review round with producerChecksConfirmed=True and send a "
             "Reviewer message citing the PASS verdictRef.",
         )
-    return None
+    return formal_routing.held_preflight_refusal(config, recipient_receipt, agent_id)
 
 
 def determine_direct_start_intake(
@@ -422,6 +423,7 @@ def determine_direct_start_intake(
         raise HTTPException(
             status_code=409, detail="Guided curation pipeline requires a leaf task selection."
         )
+    formal_routing.require_no_formal_surface_for_task(context.effective_task.document, contract)
     selection = {
         "role": "curator",
         "sprintDocumentRef": (
@@ -528,6 +530,9 @@ def open_held_pipeline_seat(batch: _DrainBatch) -> dict[str, Any]:
     if refusal is not None or evidence is None:
         _rhs._release_claim(batch.ref, batch.claim)
         return refusal or {"outcome": "cannot-open", "detail": "Pipeline intake failed."}
+    if (formal_refusal := formal_routing.refuse_held_open_if_formal(batch)) is not None:
+        _rhs._release_claim(batch.ref, batch.claim)
+        return formal_refusal
 
     guard = seat_store.SeatIdentityGuard.from_receipt(
         batch.receipt, expected_statuses=("held",), require_no_process=True
