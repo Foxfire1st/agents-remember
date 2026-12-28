@@ -44,6 +44,7 @@ from agents_remember.application.knowledge_gate.document_staleness import (
     _changed_paths,
     document_staleness,
 )
+from agents_remember.application.knowledge_gate.formal import formal_landing_gate_findings
 from agents_remember.application.knowledge_gate.gate import RUN_INCOMPLETE, GateFinding
 from agents_remember.application.knowledge_gate.predicates import GateContext, GitReadFailed
 from agents_remember.application.knowledge_worklist.knowledge import (
@@ -177,6 +178,7 @@ def _evaluate_verdict(request: LandingGateRequest) -> LandingGateVerdict:
     if request.code_base:
         entry_findings, stale_entries = _net_stale_entries_detailed(request)
         findings += entry_findings
+    findings += formal_landing_gate_findings(request)
     if request.series_contract is not None and request.leaf_owner is None:
         try:
             owner_findings, inherited_open = _master_history_ownership_check(request)

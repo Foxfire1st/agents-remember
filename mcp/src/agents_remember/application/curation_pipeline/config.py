@@ -31,6 +31,7 @@ class StopReason(StrEnum):
     REPAIR_NO_PROGRESS = "repair_no_progress"
     REPAIR_TARGET_VIOLATION = "repair_target_violation"
     UNSTRUCTURED_REVIEW_DIRECTIVES = "unstructured_review_directives"
+    FORMAL_VERIFICATION_REQUIRED = "formal_verification_required"
     CHECKPOINT_DRIFT = "checkpoint_drift"
     SLICE_OVERFLOW = "slice_overflow"
     UNMAPPED_WORKLIST_KIND = "unmapped_worklist_kind"

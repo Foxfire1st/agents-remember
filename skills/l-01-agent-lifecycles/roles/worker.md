@@ -18,7 +18,7 @@ Uncommitted candidate (new cmds in scratch). No role starts, Reviewer/Curator ac
 
 | Trigger | Read |
 | --- | --- |
-| Knowledge/CLI | [use]({{detail:reference/knowledge/use.md}}), [cmds]({{detail:reference/knowledge/commands.md}}), [cli]({{detail:reference/knowledge/serving-build.md}}) |
+| Knowledge/CLI | [use]({{detail:reference/knowledge/use.md}}), [cmds]({{detail:reference/knowledge/commands.md}}), [cli]({{detail:reference/knowledge/serving-build.md}}), [formal]({{detail:reference/knowledge/formal-verification.md}}) |
 | Task/report/list | [task]({{detail:reference/tasks/document-authoring.md}}), [report]({{detail:templates/turn-report.md}}#shape), [list](../templates/curator-handoff-list.md), [explainer]({{detail:reference/writing/visual-explainers.md}}) |
 | Msg/sync/repairs | [msg]({{detail:reference/message-handover.md}}), [sync]({{detail:reference/worker/sync-and-repairs.md}}) |
 | Sandbox/ask | [sandbox]({{detail:reference/sandbox-actors.md}}), [ask](../operations/orientation.md#ask-for-a-developer-decision), [accept](../core/acceptance.md) |

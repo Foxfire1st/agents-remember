@@ -56,6 +56,8 @@ unless the table gives another type.
 | `memory_quality_check` | `false` | `status`, `nextAction`, `checklistStatus`, `qualityChecklistStatus`, `closeoutReady` (boolean), `curatorActionableCount` (integer), `knowledgeGate.state`, `knowledgeWorklist.state`, `reportPath` |
 | `memory_init` | `true` | `git.repairAttempted` (boolean) |
 | `memory_init` | `false` | `memoryRoot`, `initialBranch` |
+| `curator_coherence` | `true` | `state`, `action`, `candidatesPath`, `preparedBindingDigest`, `candidateSetDigest`, `closeoutReady` (boolean), `recordPath`, `reportPath`, `recordDigest`, `nextAction` |
+| `curator_coherence` | `false` | `code`, `state`, `action`, `nextAction`, `reportPath` |
 | `worktree_record_landing` | `true` for `recorded`, `would-record`, `already-recorded`, and `checkpointed` | `state`, `next` (object with `summary` and `tool` strings), `staleEntries.count` (integer), `staleDocuments.count` (integer), `staleEntries.record` (list of up to 20 strings) |
 | `worktree_record_landing` | `false` | `state`, `code`, `summary`, `ruleTotals` (object with `totalFindings` integer and `byCode` count map) |
 | `worktree_integrate` | `false` | `state`, `code`, `summary`, `ruleTotals` (object with `totalFindings` integer and `byCode` count map) |
@@ -131,7 +133,7 @@ covered. The row's `cardState` is the card's currentness.
 | Tool | Purpose | Main arguments |
 | --- | --- | --- |
 | `memory_init` | Initialize (or repair) the memory repository of a code repository. Its `knowledge` block reports `not-recorded` (no authored records), `recorded` (records present, with the exact identity) or `unusable` (a partial index, with its code, detail and next action). The `datasetPath` names the derived index; its existence does not prove an authored knowledge foundation. The call writes the layout marker `knowledge/layout.json` when it creates the memory; never create the marker by hand. | `repo_id`, `dry_run=false`, `initialize_git=true`, `initial_branch` |
-| `memory_quality_check` | Closeout memory-quality checks; the bounded inline answer includes `blockingByRule` (and `blockingByRuleTruncated` when capped) grouped across the full blocking population before the inline `blocking` slice, plus compact `knowledgeGateSummary` and `knowledgeWorklistSummary` counters whenever those blocks were computed, while the full logged result includes the full `knowledgeWorklist` and exact-tree `knowledgeGate` blocks of a task. A full contract-scoped call atomically replaces `<enclosure>/reports/curator-memory-quality.md` and its attestation `curator-memory-quality.json`, combining quality findings, current-addition coverage, route-index preview, drift candidates and report-only evidence. The persisted change-to-knowledge worklist is a separate artifact. | `request={"mode":"sync", "repo_id":..., "checks":..., "detail_limit":50, "contract_path":...}`; use `mode:"start"` for async admission and poll only with `mode:"poll"`, `repo_id`, `run_id` and, for a candidate run, the same `contract_path` |
+| `memory_quality_check` | Closeout memory-quality checks; the bounded inline answer includes `blockingByRule` (and `blockingByRuleTruncated` when capped) grouped across the full blocking population before the inline `blocking` slice, plus compact `knowledgeGateSummary` and `knowledgeWorklistSummary` counters whenever those blocks were computed, while the full logged result includes the full `knowledgeWorklist` and exact-tree `knowledgeGate` blocks (including optional `formalGate` when formal verification applies: pre-review reports `pending_reviewer_replay` non-blockingly while still blocking on failed/stale claims or missing `proofRequiredTargets`). A full contract-scoped call atomically replaces `<enclosure>/reports/curator-memory-quality.md` and its attestation `curator-memory-quality.json`, combining quality findings, current-addition coverage, route-index preview, drift candidates and report-only evidence. The persisted change-to-knowledge worklist is a separate artifact. | `request={"mode":"sync", "repo_id":..., "checks":..., "detail_limit":50, "contract_path":...}`; use `mode:"start"` for async admission and poll only with `mode:"poll"`, `repo_id`, `run_id` and, for a candidate run, the same `contract_path` |
 | `citation_fix` | Regenerate anchored citation ranges in an admitted memory scope; preview synchronously or in the shared background run registry. On converted runs (including when `ok` is true), the inline status answer carries compact `authoringSummary` counters, bounded `rewrittenSidecarsSample` (capped at 12, with `rewrittenSidecarsTruncated` when capped), and — whenever judgment-required stale references remain — `judgmentByFile` (sidecar path to count, ref numbers and reasons), `judgmentFileCount` and optional `judgmentByFileTruncated`. Ambiguous anchors, renames and deletions remain Curator work. | `repo_id`, `contract_path`, `document` or `documents`, `dry_run=false`, `mode="sync"`; preview with `mode="start", dry_run=true`, then `mode="poll", run_id=...` with the same repository and contract and no selectors |
 | `citation_note_revision` | Revise the note of one sidecar reference in a task's memory worktree, preserving targets, anchors and other references. Refuse a stale sidecar digest, missing key or empty note. | `repo_id`, `contract_path`, `card`, reference number `reference`, `note`, `base_digest`, `dry_run=false` |
 | `route_index_refresh` | Regenerate the [route indexes](../concepts.md#route-index), the files `overview.index.json` that list the files of each route that have a card, to match the cards under `onboarding/`. **Writes** into the memory root it resolves. | `repo_id`, `dry_run=false`, `contract_path` |
@@ -225,9 +227,12 @@ threshold. The answer then carries a `continuation`. A call that passes the `con
 resumes the same selection at the same memory tree, until every row has been returned once.
 
 The views `invariant` and `family` accept the text ID of a record in `recordId`, beside the
-revision IDs. `recordId` and `recordIds` accept text IDs (`INV-…`, `FAM-…`, `WKN-…`, `DPD-…`).
+revision IDs. `recordId` and `recordIds` accept text IDs (`INV-…`, `FAM-…`, `ASM-…`, `PPK-…`,
+`FCL-…`, `WKN-…`, `DPD-…`).
 The view `record` answers one record of any kind: its state, its links with the
-state of each target, the records that link to it and its [judgment rows](../concepts.md#judgment-row).
+state of each target, the records that link to it, its [judgment rows](../concepts.md#judgment-row),
+and — when formal verification applies — bounded `formalEvidence` (shared with the review page)
+and `formalStatus`.
 
 `knowledge_read` automatically pairs the code checkout from `contractPath` (leaf enclosure),
 `repo_id`, or `memoryRoot`, and observes the working tree when uncommitted edits exist; pass
@@ -236,16 +241,21 @@ state of each target, the records that link to it and its [judgment rows](../con
 The view `records` batch-reads verbatim full text for up to 25 requested `recordIds`, paginated at
 up to 20 records per page inside the answer bound without trimming statements. Each record returns
 its statement, conditions, exclusions, standing, realizations, proofs and families, naming stale
-anchor paths inline whenever `stale > 0`.
+anchor paths inline whenever `stale > 0`, plus `formalEvidence` / `formalStatus` where formal
+claims apply.
 
 The view `impact` accepts `files` (list of repo-relative paths) and/or `folder`, deduplicates live
 invariants across the scope, groups them by live family with family guarantees and out-of-scope
-`familySiblings`, includes open weaknesses and standing dependent documents, and trims statements
-past 80 words with a pointer to `records`. `compact` defaults to `true` for one-line-per-rule output; pass `compact=false` for full guarantees and `familySiblings`.
+`familySiblings`, includes open weaknesses, standing dependent documents, and bounded
+`formalEvidence`, `formalClaims`, `formalAssumptions`, and `formalIncomplete` when formal records
+touch the scope, and trims statements past 80 words with a pointer to `records`. `compact` defaults
+to `true` for one-line-per-rule output; pass `compact=false` for full guarantees and
+`familySiblings`.
 
 The view `search` runs deterministic SQLite FTS5 keyword search over live records using `query`
 (defaulting to `kinds=["invariant", "family", "weakness"]`, expandable across live non-history
-kinds, with optional `files`/`folder` scope and `compact=true`).
+kinds including `assumption`, `proof_package`, and `formal_claim`, with optional `files`/`folder`
+scope and `compact=true`).
 
 The view `dependent` lists standing dependent documents (filterable by `sourcePath`, `staleOnly`,
 and `standsOn`). Rows are compact by default (id, document, state, deferral conditions,
@@ -308,8 +318,9 @@ leaf:
   replaced atomically, and an over-budget pair is refused with no file left behind.
 - The lossless JSON holds `invariantCatalog` and `familyCatalog` (each record's prose,
   `recordPath` and candidate-first lifecycle `status` once), one `linkedItems[]` record per
-  touched/stale worklist item with its anchors and ordered `hunks[]`, `unexplainedHunks[]`, and a
-  separate `obligations` projection covering non-invariant worklist kinds with `recordPath`,
+  touched/stale worklist item with its anchors and ordered `hunks[]`, `unexplainedHunks[]`,
+  optional `formalImpact` and `formalImpactSummary` when formal records or `proofRequiredTargets`
+  apply, and a separate `obligations` projection covering non-invariant worklist kinds with `recordPath`,
   action cues, and JSON-only `standsOnTargets` on non-stale `changed_document` dependent items,
   stale sidecar reference anchors (`repairableDocuments` vs `judgmentDocuments`, with
   `bySidecar[].judgmentAnchors` bounded at `20` per sidecar and `200` total), due or orphaned
@@ -600,7 +611,7 @@ names, and "Priority Register", whose rows grade a task or a master `critical`, 
 or `low` for the closeout queue.
 - `replace`: whole-document rewrite from `fields` after schema validation.
 - `set_status`: set `fields.status`. `set_field`: scalar/list
-field updates. `append_decision`: append `decision={at, decision, rationale}`.
+field updates (including `workerAssumptions` and `proofRequiredTargets`). `append_decision`: append `decision={at, decision, rationale}`.
 - `put_open_question` takes `fields={key, text}`: append or replace the question starting
 with the nonempty key within the task owner's publication; `text` starts with that key.
 Alternatively, `fields={questions: [{key, text}, ...]}` validates every entry before one
@@ -635,9 +646,10 @@ refused `review-budget-exhausted`; a further round then needs, in the review obj
 `approval={by, text}` with `by` `architect` or `developer`, and a positive `additionalRounds`.
 An approval before the bound is refused `review-admission-invalid`. `reviewKind: "memory"`
 selects the separate sequence of memory reviews; the default is `code`.
-`record_review` takes `{verdict, findings:[{findingId, description, directives?}], producerChecksConfirmed?}` first,
+`record_review` takes `{verdict, findings:[{findingId, description, directives?}], producerChecksConfirmed?, assumptions?, formalReplay?}` first,
 then `remainingFindingIds:[...]`; successors only shrink the sealed set. Code rounds may record
-optional boolean `producerChecksConfirmed` on the round fact. For
+optional boolean `producerChecksConfirmed` and typed `assumptions` on the round fact; memory rounds
+may record `formalReplay` attestations matching replayed `PPK-*` proof-package digests. For
 `reviewKind: "memory"`, pass `candidateTree` (the 40-character hex Git tree of the
 checked memory candidate) and `verdictRef` (task-relative verdict path) so closeout
 can match the memory tree and record the review fact in `knowledge/history/`. Every newly

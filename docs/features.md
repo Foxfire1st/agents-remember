@@ -77,7 +77,8 @@ demonstrates a facet of one. A [route overview](concepts.md#route-overview), the
 folder, has a sidecar of its own, `overview.json`, which holds references.
 
 Shared truths live once in `knowledge/<kind>/<ID>-<slug>.json` records: invariants,
-families, decisions and other knowledge. Git records their meaning changes. The Curator writes
+families, decisions, assumptions, proof packages (`PPK-`), formal claims (`FCL-`), and other
+knowledge, with optional opaque proof sources under `knowledge/formal-sources/`. Git records their meaning changes. The Curator writes
 [judgment rows](concepts.md#judgment-row) into `knowledge/history/<owner>.json`: each row records
 its judgment of one change of a task. A recomputed
 [worklist](concepts.md#worklist-and-knowledge-gate), the list of the knowledge that a change

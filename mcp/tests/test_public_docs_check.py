@@ -89,12 +89,13 @@ def _assert_project_license_sync() -> None:
     root_license = (REPOSITORY_ROOT / "LICENSE").read_bytes()
     mcp_license = (REPOSITORY_ROOT / "mcp/LICENSE").read_bytes()
     assert root_license == mcp_license, "LICENSE and mcp/LICENSE must be byte-identical"
-    assert b"SPDX-License-Identifier: LicenseRef-MITNC-1.0" in root_license
+    assert root_license.startswith(b"MIT License\n")
     assert b"Copyright (c) 2026 Readone Mohamed" in root_license
+    assert b"MITNC" not in root_license
     project = tomllib.loads((REPOSITORY_ROOT / "mcp/pyproject.toml").read_text(encoding="utf-8"))[
         "project"
     ]
-    assert project["license"] == "LicenseRef-MITNC-1.0"
+    assert project["license"] == "MIT"
     assert project["license-files"] == ["LICENSE"]
     assert not any(
         classifier.startswith("License :: OSI Approved")

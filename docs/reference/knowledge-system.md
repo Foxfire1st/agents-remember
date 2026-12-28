@@ -13,6 +13,7 @@ Paths below are relative to the selected memory root.
 | --- | --- |
 | `knowledge/layout.json` | The layout marker of the memory tree, schema `ar-memory-layout/v2`, with the format version. `memory_init` writes it when it creates the memory. It can also hold `dependent_links`, a lookup that the knowledge writer (the tool `knowledge_write`; see [Writes and producer lists](#writes-and-producer-lists)) derives from the dependent records. |
 | `knowledge/<kind-directory>/<ID>-<slug>.json` | One shared record with its schema, stable ID, origin, revision, the [writer stamp](#state-writer-and-review) of its current revision (`writer`), a `status` where its kind has one or the record is retired, and kind-specific content. An optional Markdown file with the same stem holds explanation. |
+| `knowledge/formal-sources/**` | Opaque formal proof source files (for example Bend2 `.bend` modules) referenced by proof packages; excluded from JSON record parsing and preserved byte-for-byte by formatting and structural merges. |
 | `onboarding/<source path>.md` | Current file-level prose, with numbered citation markers. |
 | `onboarding/<source path>.json` | Its `ar-onboarding-file/v1` sidecar: source path, numbered references, `realizes` entries and, on test files, `proves` entries. |
 | `onboarding/<route>/overview.md` and `overview.json` | A route overview and its `ar-onboarding-route/v1` reference sidecar. The root route is `.`. |
@@ -21,10 +22,16 @@ Paths below are relative to the selected memory root.
 
 Record directories are `invariants`, `families`, `decisions`, `incidents`,
 `assumptions`, `limitations`, `failure-modes`, `scenarios`, `diagnostics`, `terms`,
-`weaknesses` and `dependents`. An invariant owns its title, statement and admission;
-realization and proof relationships belong to file sidecars. A family owns its
-members and routes. Other record kinds own their outgoing links. Stable IDs
-survive filename-slug changes; revisions change when meaning changes.
+`weaknesses`, `dependents`, `proof-packages` (`PPK-`) and `formal-claims` (`FCL-`). An invariant
+owns its title, statement and admission; realization and proof relationships belong to file
+sidecars. A family owns its members and routes. Other record kinds own their outgoing links.
+Proof packages bind opaque sources under `knowledge/formal-sources/**` to pinned Bend2 + BendTT
+verification run digests (`latestRun`); formal claims link a checked declaration in a proof
+package to the invariant or family it covers, the assumptions it relies on, and its declared code
+scope. A scoped formal exception on a claim takes effect only when backed by recorded developer
+approval and matching target, assumption, and code-scope bindings, and reports status `exception`
+rather than `verified`. Stable IDs survive filename-slug changes; revisions change when meaning
+changes.
 
 Every invariant has a title, a name of at most 80 characters on one line in its field `title`. The
 writer refuses a new invariant without a title and says that the `title` is missing. An invariant
@@ -371,7 +378,7 @@ counts, blockers and artifact locations; it does not inline these blocks:
 | Block | Fields |
 | --- | --- |
 | `knowledgeWorklist` | `state`, persisted `path`, `digest`, `itemCount`, `itemsByKind`, and `incomplete` inputs. |
-| `knowledgeGate` | `state` (`pass` or `refused`), `owner`, `worklistState`, `worklistDigest`, `worklistPath`, `findingCount`, `openItemCount`, `incompleteCount`, `violationCount`, `reportOnlyCount`. |
+| `knowledgeGate` | `state` (`pass` or `refused`), `owner`, `worklistState`, `worklistDigest`, `worklistPath`, `findingCount`, `openItemCount`, `incompleteCount`, `violationCount`, `reportOnlyCount`, and optional `formalGate` / `formalSummary` when formal proof obligations or active `PPK-`/`FCL-` records apply (pre-review checks report `pending_reviewer_replay` non-blockingly, whereas closeout and landing enforce Reviewer replay, failed/stale claims, and `proofRequiredTargets` strictly without staging formal findings as post-landing debt). |
 
 The persisted worklist holds every item's facts. `reportOnlyCount` does not
 contribute refusing findings. Gate findings contribute to
@@ -457,7 +464,8 @@ and `source_context`, `invariant`, `family`, `record`, `weakness`, `writers`,
 `consolidation_proposal` and `curation_bundle` return structured metadata, locations, or reports.
 `curation_bundle` is the pre-curation pair: a lossless JSON bundle holding the leaf contract's
 worklist, candidate-first catalog prose, `recordPath` and lifecycle status, linked items with their
-exact hunks, unexplained hunks, and a separate `obligations` projection (non-invariant worklist
+exact hunks, unexplained hunks, optional `formalImpact` and `formalImpactSummary` when formal
+records or `proofRequiredTargets` apply, and a separate `obligations` projection (non-invariant worklist
 kinds with JSON-only `standsOnTargets` on non-stale `changed_document` dependent items, stale
 sidecar reference anchors, due or orphaned deferrals, and `B..C`-touched stale dependents with
 JSON-only `standsOnTargets` and `unresolvableLinks`), alongside a compact, self-contained Markdown
@@ -492,6 +500,10 @@ If the brief on disk is missing or older, the answer reports that and says the n
 covering the file or the whole folder will renew it. If the header is unreadable, the answer
 reports unknown freshness. See [Brief](../concepts.md#brief) for where Reviewer and Curator
 start messages put the full list of touched rules.
+
+`knowledge_read` exposes shared `formalEvidence` (matching the review page's guarantee evidence),
+`formalStatus`, `formalClaims`, `formalAssumptions`, and `formalIncomplete` alongside record,
+batch, impact, and search results when formal records exist.
 
 `knowledge_diff` reports
 the files' Git differences; it infers no semantic effect.
@@ -601,6 +613,7 @@ the selected code/memory bindings and each operation's write authority.
 | `knowledge-index` | Build or reuse the derived index of one memory tree and print its state. The tree is a working tree (`--memory-root`) or a commit of a memory repository (`--repository` with `--revision`). A duplicate record ID gives a `partial` index that names the second file. |
 | `languages scan` | Inspect a code repository's detected languages, ambiguous suffixes and active `languages.json` overrides without downloading grammars. |
 | `languages warm` | Download, SHA-256 verify and unpack the pinned grammars detected for `--repo` (or every catalog grammar with `--all`) into `AR_LANGUAGE_CACHE`. |
+| `verification readiness` / `manifest` / `bootstrap` / `check` | Inspect local Bend2 + BendTT readiness read-only, print the packaged toolchain manifest, explicitly bootstrap and smoke-test the pinned toolchain into `AR_VERIFICATION_CACHE` (default `~/.cache/agents-remember/verification`), or run an isolated read-only proof check with optional negative control. |
 
 `knowledge-validate` with the option `--coordination-root` also lists every requirement endpoint
 of the tree with the state of its owner, beside the findings. These observations refuse nothing.

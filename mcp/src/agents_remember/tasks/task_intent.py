@@ -122,12 +122,13 @@ class TaskIntentV1(_StrictProjection):
     codeExamplesNote: str | None
     acceptanceObligations: tuple[TaskIntentAcceptanceObligation, ...]
     expectedKnowledgeEffects: tuple[TaskIntentExpectedKnowledgeEffect, ...] | None = None
+    proofRequiredTargets: tuple[str, ...] | None = None
     nonGoals: str | None = None
     acceptance: str | None = None
 
     def canonical_value(self) -> dict[str, object]:
         value = self.model_dump(mode="json", by_alias=True, exclude_none=False)
-        for name in ("expectedKnowledgeEffects", "nonGoals", "acceptance"):
+        for name in ("expectedKnowledgeEffects", "proofRequiredTargets", "nonGoals", "acceptance"):
             if value.get(name) is None:
                 value.pop(name, None)  # absent fields leave existing identities unchanged
         return value
@@ -151,6 +152,7 @@ _ROOT_FIELDS = frozenset(
         "codeExamplesNote",
         "openQuestions",
         "expectedKnowledgeEffects",
+        "proofRequiredTargets",
         "intentReview",
     }
 )
@@ -210,6 +212,10 @@ def task_intent_projection(
             codeExamplesNote=candidate.document.codeExamplesNote,
             acceptanceObligations=_acceptance_obligations(candidate.document),
             expectedKnowledgeEffects=_expected_effects(projected),
+            proofRequiredTargets=tuple(
+                str(one) for one in cast(list[object], projected["proofRequiredTargets"])
+            )
+            or None,
         )
     except (KeyError, TypeError, ValidationError) as exc:
         raise TaskIntentError(
@@ -259,6 +265,8 @@ def task_intent_master_projection(
     for name in ("expectedKnowledgeEffects", "nonGoals", "acceptance"):
         if projected.get(name) is None:
             projected.pop(name, None)  # absent fields leave existing identities unchanged
+    if not projected.get("proofRequiredTargets"):
+        projected.pop("proofRequiredTargets", None)
     projected["requirements"] = [
         value.model_dump(mode="json", by_alias=True)
         for value in _requirements(task_root, candidate.document)

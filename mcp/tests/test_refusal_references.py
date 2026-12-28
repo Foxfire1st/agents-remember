@@ -401,7 +401,9 @@ def test_family_5_closeout_gate_and_coherence_refusals_emit_pointers() -> None:
     observation = SimpleNamespace(code_candidate_tree="a" * 40, memory_candidate_tree="b" * 40)
     with (
         patch.object(curator_coherence, "converted_memory", return_value=True),
-        patch.object(curator_coherence, "leaf_gate_refusal", return_value="open worklist items"),
+        patch.object(
+            curator_coherence, "leaf_pre_review_gate_refusal", return_value="open worklist items"
+        ),
         pytest.raises(CuratorCoherenceError) as coherence_exc,
     ):
         curator_coherence._require_knowledge_gate(

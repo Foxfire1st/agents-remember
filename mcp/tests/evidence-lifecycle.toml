@@ -352,6 +352,19 @@ consumers = [
   "mcp/tests/test_fixture_recorded_paths.py",
   "mcp/tests/test_fresh_repository_knowledge_path.py",
   "mcp/tests/test_fresh_user_harness.py",
+  "mcp/tests/test_fv3_r01_assumption_materialization.py",
+  "mcp/tests/test_fv3_r01_assumptions_and_handoff.py",
+  "mcp/tests/test_fv3_r01_task_doc_handoff.py",
+  "mcp/tests/test_fv3_r02_formal_opaque_and_index.py",
+  "mcp/tests/test_fv3_r02_formal_records_and_validator.py",
+  "mcp/tests/test_fv3_r03_verification_bootstrap_and_cli.py",
+  "mcp/tests/test_fv3_r03_verification_runner.py",
+  "mcp/tests/test_fv3_r04_formal_gates_and_bundle.py",
+  "mcp/tests/test_fv3_r04_formal_impact_views.py",
+  "mcp/tests/test_fv3_r05_shared_evidence_reader_and_review.py",
+  "mcp/tests/test_fv3_r06_formal_e2e_offline.py",
+  "mcp/tests/test_fv3_r06_guided_pipeline_preflight.py",
+  "mcp/tests/test_fv3_r06_real_bend2_e2e.py",
   "mcp/tests/test_gate_certificate_authority.py",
   "mcp/tests/test_gate_certification_evidence.py",
   "mcp/tests/test_generated_copy_worklist.py",
@@ -1356,6 +1369,7 @@ consumers = [
   "mcp/tests/test_curation_pipeline_stage3_commit.py",
   "mcp/tests/test_curation_pipeline_stage3_mqc_coherence.py",
   "mcp/tests/test_curation_pipeline_writer_parity.py",
+  "mcp/tests/test_fv3_r01_assumption_materialization.py",
 ]
 
 [[artifact]]
@@ -3142,6 +3156,19 @@ consumers = [
   "mcp/tests/test_fixture_recorded_paths.py",
   "mcp/tests/test_fresh_repository_knowledge_path.py",
   "mcp/tests/test_fresh_user_harness.py",
+  "mcp/tests/test_fv3_r01_assumption_materialization.py",
+  "mcp/tests/test_fv3_r01_assumptions_and_handoff.py",
+  "mcp/tests/test_fv3_r01_task_doc_handoff.py",
+  "mcp/tests/test_fv3_r02_formal_opaque_and_index.py",
+  "mcp/tests/test_fv3_r02_formal_records_and_validator.py",
+  "mcp/tests/test_fv3_r03_verification_bootstrap_and_cli.py",
+  "mcp/tests/test_fv3_r03_verification_runner.py",
+  "mcp/tests/test_fv3_r04_formal_gates_and_bundle.py",
+  "mcp/tests/test_fv3_r04_formal_impact_views.py",
+  "mcp/tests/test_fv3_r05_shared_evidence_reader_and_review.py",
+  "mcp/tests/test_fv3_r06_formal_e2e_offline.py",
+  "mcp/tests/test_fv3_r06_guided_pipeline_preflight.py",
+  "mcp/tests/test_fv3_r06_real_bend2_e2e.py",
   "mcp/tests/test_gate_certificate_authority.py",
   "mcp/tests/test_gate_certification_evidence.py",
   "mcp/tests/test_generated_copy_worklist.py",
@@ -3926,6 +3953,62 @@ consumers = [
 ]
 
 [[artifact]]
+path = "mcp/tests/fv3_r05_evidence_test_support.py"
+kind = "shared-support"
+authority = "internal-canonical"
+owner = "mcp/tests/fv3_r05_evidence_test_support.py"
+category = "unit-regression"
+fidelity = "in-process"
+cadence = "affected"
+source_version_or_generator = "paired Git code and converted v2 memory repository fixture with all six formal evidence statuses, disputed assumptions, uncovered clauses, claim chains, and leaf series contract"
+introduced_by = "261222-FV3-L5"
+lifetime = "permanent"
+permanence_rationale = "Shared formal-evidence reader and Intent Reviewer contract tests reuse one canonical six-status paired code/memory repository fixture."
+replacement_contract = "node:mcp/tests/test_fv3_r05_shared_evidence_reader_and_review.py::test_byte_for_byte_parity_across_knowledge_read_and_review_trees"
+consumer_scope = "exact"
+consumers = [
+  "mcp/tests/test_fv3_r05_shared_evidence_reader_and_review.py",
+]
+
+[[artifact]]
+path = "mcp/tests/fv3_r06_e2e_fixture.py"
+kind = "shared-support"
+authority = "internal-canonical"
+owner = "mcp/tests/fv3_r06_e2e_fixture.py"
+category = "unit-regression"
+fidelity = "in-process"
+cadence = "affected"
+source_version_or_generator = "paired Git code and converted v2 memory repository fixture, Bend2 runner handle, and formal package/replay helpers for E2E suites"
+introduced_by = "261222-FV3-L6"
+lifetime = "permanent"
+permanence_rationale = "Shared E2E scenario runner delegates paired Git/memory fixture construction and Bend2 runner/artifact helpers to one cohesive fixture module."
+replacement_contract = "node:mcp/tests/test_fv3_r06_formal_e2e_offline.py::test_offline_workflow_a_in_development_proof"
+consumer_scope = "exact"
+consumers = [
+  "mcp/tests/test_fv3_r06_formal_e2e_offline.py",
+  "mcp/tests/test_fv3_r06_real_bend2_e2e.py",
+]
+
+[[artifact]]
+path = "mcp/tests/fv3_r06_e2e_support.py"
+kind = "shared-support"
+authority = "internal-canonical"
+owner = "mcp/tests/fv3_r06_e2e_support.py"
+category = "unit-regression"
+fidelity = "in-process"
+cadence = "affected"
+source_version_or_generator = "five end-to-end formal verification workflow scenario assertions over the paired Git/memory fixture"
+introduced_by = "261222-FV3-L6"
+lifetime = "permanent"
+permanence_rationale = "Offline unit E2E and real installed Bend2 integration E2E suites share one five-scenario formal verification workflow harness."
+replacement_contract = "node:mcp/tests/test_fv3_r06_formal_e2e_offline.py::test_offline_workflow_a_in_development_proof"
+consumer_scope = "exact"
+consumers = [
+  "mcp/tests/test_fv3_r06_formal_e2e_offline.py",
+  "mcp/tests/test_fv3_r06_real_bend2_e2e.py",
+]
+
+[[artifact]]
 path = "mcp/tests/gate_certification_test_support.py"
 kind = "shared-support"
 authority = "internal-canonical"
@@ -4475,6 +4558,8 @@ consumers = [
   "mcp/tests/test_family_history_judgments.py",
   "mcp/tests/test_family_row_writer_gate_alignment.py",
   "mcp/tests/test_fresh_repository_knowledge_path.py",
+  "mcp/tests/test_fv3_r01_assumptions_and_handoff.py",
+  "mcp/tests/test_fv3_r02_formal_records_and_validator.py",
   "mcp/tests/test_generated_copy_worklist.py",
   "mcp/tests/test_handoff_check.py",
   "mcp/tests/test_knowledge_conversion_toolchain.py",
@@ -5786,6 +5871,8 @@ consumers = [
   "mcp/tests/test_deferred_held_seat_archive.py",
   "mcp/tests/test_family_history_judgments.py",
   "mcp/tests/test_family_row_writer_gate_alignment.py",
+  "mcp/tests/test_fv3_r01_assumptions_and_handoff.py",
+  "mcp/tests/test_fv3_r02_formal_records_and_validator.py",
   "mcp/tests/test_integration_branch_authority.py",
   "mcp/tests/test_knowledge_conversion_toolchain.py",
   "mcp/tests/test_knowledge_crossing.py",

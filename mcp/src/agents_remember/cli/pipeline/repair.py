@@ -24,6 +24,12 @@ from agents_remember.application.task_docs.task_doc_route_review import (
     review_settings_limit,
 )
 from agents_remember.cli.paseo_launch import StartingAgent
+from agents_remember.cli.pipeline.formal_routing import (
+    FormalRefusalCommitOptions,
+    check_formal_preflight_for_receipt,
+    commit_and_route_formal_refusal,
+    extract_sealed_directives,
+)
 from agents_remember.cli.pipeline.intake import _contract_path_from_receipt, resolve_verdict_file
 from agents_remember.cli.pipeline.memory_pass import (
     acknowledge_memory_pass,
@@ -490,6 +496,21 @@ def handle_pipeline_block_message(msg: _CompletedMessageCtx) -> dict[str, Any]:
         agent_id=msg.agent_id,
         sender_id=msg.sender_id,
     )
+    preflight = check_formal_preflight_for_receipt(
+        msg.config,
+        msg.recipient_receipt,
+        contract=trigger.contract,
+        repair_directives=extract_sealed_directives(trigger.sealed_findings),
+    )
+    if preflight.refuse:
+        commit_and_route_formal_refusal(
+            msg.config,
+            msg.recipient_path,
+            msg.recipient_receipt,
+            preflight,
+            options=FormalRefusalCommitOptions(expected_statuses=("completed",)),
+        )
+        refuse_pipeline_message(msg.agent_id, preflight.detail, preflight.next_action)
     try:
         observer_outcome = reconfirm_observer_for_repair_round(
             msg.config,

@@ -1,0 +1,35 @@
+{
+  "schema": "ar-verification-toolchain-manifest/v1",
+  "engine": "bend2",
+  "platform": "linux-x64",
+  "resolutionId": "bend2-v2.0.41-lean-v4.34.0-linux-x64",
+  "bend": {
+    "version": "2.0.41",
+    "gitRevision": "6dda2093ab084e21529e1906b3d0e55b8b5ebe50",
+    "url": "https://github.com/bendlang/bend/releases/download/v2.0.41/bend-2.0.41-linux-x64.tar.gz",
+    "archiveSha256": "sha256:dd76436bd4f9fca944ca3a9afe5c4bfeb1d0049ec82186f174da470ffb73e25b",
+    "binaryRelativePath": "bend/bin/bend",
+    "binarySha256": "sha256:35aed5ddaea34dafe308a1d8a4e8afef00707719d8a5faff3a0fcc293507e028",
+    "baseBendRelativePath": "bend/bend2/base.bend",
+    "baseBendSha256": "sha256:bf00428ba6320fc92de5db11d2c2efd59ebbea8716b0ff8406b19e6f0a97676a",
+    "bendttLeanRelativePath": "bend/bend2/bendtt.lean",
+    "bendttLeanSha256": "sha256:3e9b678d00a754fc6f4281584e470f7c677093b03eccfc244085afdee8e020a6",
+    "effsRelativePath": "bend/bend2/effs",
+    "effsTreeSha256": "sha256:ce141fdf68d605b6d5e5445c70d5f63f33b9a69874576b0d2dc6129aa44d31ff"
+  },
+  "lean": {
+    "version": "4.34.0",
+    "url": "https://github.com/leanprover/lean4/releases/download/v4.34.0/lean-4.34.0-linux.tar.zst",
+    "archiveSha256": "sha256:caaa98356098c85dc0fcbbd28e1ec66f39eb6551829972b752ff20e1286b646b",
+    "leanRelativePath": "lean-4.34.0-linux/bin/lean",
+    "leancRelativePath": "lean-4.34.0-linux/bin/leanc"
+  },
+  "smoke": {
+    "positiveSource": "import Base\n\nlaw smoke_add_zero:\n  for x: Nat\n  {Nat.add(x, 0n) == x : Nat}\n\ndef smoke_add_zero(x):\n  match x:\n    case 0n:\n      {==}\n    case 1n+p:\n      %smoke_add_zero(p) : {1n+Nat.add(p, 0n) == 1n+_ : Nat}\n      {==}\n",
+    "expectedSmokeEmittedSha256": "sha256:52d19a34519d3cbe4b48199d45ecdc79b58cb2857dcbfc18cc2a0cd04097055c",
+    "expectedSmokeDeclarations": [
+      "smoke_add_zero"
+    ],
+    "falseControlSource": "import Base\n\nlaw smoke_false:\n  {0n == 1n : Nat}\n\ndef smoke_false():\n  {==}\n"
+  }
+}

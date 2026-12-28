@@ -49,15 +49,20 @@ from agents_remember.models.knowledge_files.records import (
 __all__ = ["TOUCHED_RECORD_KIND", "TOUCHED_RECORD_PREFIXES", "touched_record_items"]
 
 ITEM_KIND: Final = "touched_record"
+_EXCLUDED_TOUCHED_PREFIXES: Final[frozenset[str]] = frozenset(
+    {
+        RECORD_PREFIXES["weakness"],
+        RECORD_PREFIXES["proof_package"],
+        RECORD_PREFIXES["formal_claim"],
+    }
+)
 TOUCHED_RECORD_PREFIXES: Final = tuple(
-    prefix for prefix in RECORD_ROW_PREFIXES if prefix != RECORD_PREFIXES["weakness"]
+    prefix for prefix in RECORD_ROW_PREFIXES if prefix not in _EXCLUDED_TOUCHED_PREFIXES
 )
 """The record subjects a ``touched_record`` item is raised for.
 
-A weakness is excluded (MIK-R118 rule 4): it is an advisory mark with its own ``weakness_anchor``
-kind, and a changed weakness record must never raise a generic obligation that could refuse a
-leaf. It still takes a ``record`` history row when a leaf names one, so its own subject pattern
-stays the full record-row one below.
+Weaknesses, proof packages, and formal claims are excluded: weaknesses carry their own
+``weakness_anchor`` kind, and formal proof records never require prose history rows.
 """
 # The spelling of the writer's mark, canonical in
 # ``application/knowledge_writer/reconsideration.py``; repeated here so this module stays

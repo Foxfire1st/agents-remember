@@ -9,7 +9,7 @@ names the stale anchor paths and states inline (bounded list + total stale count
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Final
 
 from agents_remember.application.file_briefs.titles import rule_title
@@ -23,14 +23,19 @@ from agents_remember.application.knowledge_query_formatting import (
     scope_digest,
     standing_label,
 )
+from agents_remember.application.knowledge_reader.formal_evidence import FormalEvidenceReader
 from agents_remember.application.knowledge_reader.paths import states_at
 from agents_remember.application.knowledge_reader.selection import ReaderSelection
+from agents_remember.application.verification_impact.reader_status import formal_claim_read_status
 from agents_remember.memory.knowledge_index import Entry, KnowledgeIndex, Record, RecordStanding
 
 MAX_BATCH_RECORD_IDS: Final = 25
 MAX_RECORDS_PER_PAGE: Final = 20
 DEFAULT_RECORDS_BUDGET_TOKENS: Final = 4650
 STALE_ANCHOR_INLINE_CAP: Final = 10
+_FORMAL_EVIDENCE_KINDS: Final = frozenset(
+    {"invariant", "family", "assumption", "formal_claim", "proof_package"}
+)
 
 
 def records_view(
@@ -82,13 +87,19 @@ def records_view(
         states_at(selection, inv_ids, []) if inv_ids else (None, None)
     )
     standings = index.standings(list(found_records)).value if found_records else {}
+    formal_reader = (
+        FormalEvidenceReader.from_selection(selection)
+        if any(rec.kind in _FORMAL_EVIDENCE_KINDS for rec in found_records.values())
+        else None
+    )
 
     ordered_items = [
         _format_record(
-            index,
+            selection,
             found_records[rid],
             standings.get(rid),
             currentness,
+            formal_reader,
         )
         for rid in cleaned_ids
         if rid in found_records
@@ -140,14 +151,21 @@ def _clean_ids(record_ids: Sequence[str]) -> tuple[str, ...]:
 
 
 def _format_record(
-    index: KnowledgeIndex,
+    selection: ReaderSelection,
     record: Record,
     standing: RecordStanding | None,
     currentness: Currentness | None,
+    formal_reader: FormalEvidenceReader | None = None,
 ) -> dict[str, Any]:
+    index = selection.index
     if record.kind == "invariant":
-        return _format_invariant(index, record, standing, currentness)
-    row: dict[str, Any] = {
+        row = _format_invariant(index, record, standing, currentness)
+        if formal_reader is not None:
+            row["formalEvidence"] = formal_reader.guarantee_evidence(
+                record.id, "invariant"
+            ).to_compact_dict()
+        return row
+    row = {
         "id": record.id,
         "kind": record.kind,
         "standing": standing_label(standing),
@@ -156,7 +174,41 @@ def _format_record(
     if isinstance(title, str) and title.strip():
         row["title"] = " ".join(title.split())
     row.update(_kind_fields(index, record))
+    if formal_reader is not None:
+        _attach_batch_formal_evidence(selection, record, row, formal_reader)
     return row
+
+
+def _attach_batch_formal_evidence(
+    selection: ReaderSelection,
+    record: Record,
+    row: dict[str, Any],
+    formal_reader: FormalEvidenceReader,
+) -> None:
+    if record.kind == "family":
+        row["formalEvidence"] = formal_reader.guarantee_evidence(
+            record.id, "family"
+        ).to_compact_dict()
+    elif record.kind == "assumption":
+        row["formalEvidence"] = formal_reader.assumption_evidence(record.id).to_compact_dict()
+    elif record.kind == "formal_claim":
+        live = formal_claim_read_status(selection, record.id, reader=formal_reader)
+        if live is not None:
+            row["formalStatus"] = live["status"]
+            if live.get("triggers"):
+                row["formalTriggers"] = live["triggers"]
+        claim_ev = formal_reader.claim_guarantee_evidence(record.id)
+        if claim_ev is not None:
+            summary = claim_ev.to_compact_dict()
+            if claim_ev.packages and claim_ev.packages[0].latestRun is not None:
+                summary["latestRun"] = claim_ev.packages[0].latestRun.model_dump(
+                    mode="json", exclude_none=True
+                )
+            row["formalEvidence"] = summary
+    elif record.kind == "proof_package":
+        pkg_ev = formal_reader.package_evidence(record.id)
+        if pkg_ev is not None:
+            row["formalEvidence"] = pkg_ev.to_compact_dict()
 
 
 def _kind_fields(index: KnowledgeIndex, record: Record) -> dict[str, Any]:
@@ -170,12 +222,9 @@ def _kind_fields(index: KnowledgeIndex, record: Record) -> dict[str, Any]:
         if knowledge.routes:
             fields["routes"] = list(knowledge.routes)
         return fields
-    if record.kind == "weakness":
-        return _weakness_fields(doc)
-    if record.kind == "dependent":
-        return _dependent_fields(doc)
-    if record.kind == "decision":
-        return _decision_fields(doc)
+    extractor = _DOC_FIELD_EXTRACTORS.get(record.kind)
+    if extractor is not None:
+        return extractor(doc)
     return {
         key: doc[key]
         for key in ("statement", "applicability", "conditions", "exclusions")
@@ -215,6 +264,58 @@ def _decision_fields(doc: Mapping[str, Any]) -> dict[str, Any]:
     if doc.get("alternatives"):
         fields["alternatives"] = list(doc["alternatives"])
     return fields
+
+
+def _assumption_fields(doc: Mapping[str, Any]) -> dict[str, Any]:
+    fields: dict[str, Any] = {
+        "proposition": str(doc.get("proposition") or ""),
+        "basis": str(doc.get("basis") or ""),
+    }
+    if doc.get("status"):
+        fields["status"] = doc["status"]
+    for key in ("links", "attributions", "assessments"):
+        if doc.get(key):
+            fields[key] = list(doc[key])
+    return fields
+
+
+def _proof_package_fields(doc: Mapping[str, Any]) -> dict[str, Any]:
+    fields: dict[str, Any] = {
+        "engine": doc.get("engine"),
+        "toolchainResolutionId": doc.get("toolchainResolutionId"),
+        "entrypoint": doc.get("entrypoint"),
+        "sourceFiles": list(doc.get("sourceFiles") or ()),
+    }
+    for key in ("latestRun", "status"):
+        if doc.get(key) is not None:
+            fields[key] = doc[key]
+    return fields
+
+
+def _formal_claim_fields(doc: Mapping[str, Any]) -> dict[str, Any]:
+    fields: dict[str, Any] = {
+        "packageId": doc.get("packageId"),
+        "declarationName": doc.get("declarationName"),
+        "declarationDigest": doc.get("declarationDigest"),
+        "covers": dict(doc["covers"]) if isinstance(doc.get("covers"), Mapping) else {},
+    }
+    for key in ("assumptions", "codeScope", "dependsOnClaims"):
+        if doc.get(key):
+            fields[key] = list(doc[key])
+    for key in ("exception", "status"):
+        if doc.get(key) is not None:
+            fields[key] = doc[key]
+    return fields
+
+
+_DOC_FIELD_EXTRACTORS: Final[Mapping[str, Callable[[Mapping[str, Any]], dict[str, Any]]]] = {
+    "weakness": _weakness_fields,
+    "dependent": _dependent_fields,
+    "decision": _decision_fields,
+    "assumption": _assumption_fields,
+    "proof_package": _proof_package_fields,
+    "formal_claim": _formal_claim_fields,
+}
 
 
 def _format_invariant(

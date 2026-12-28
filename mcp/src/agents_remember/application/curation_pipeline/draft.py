@@ -14,16 +14,16 @@ from typing import Any, Final
 from agents_remember.application.knowledge_writer import handoff as ar_handoff
 from agents_remember.application.knowledge_writer.row_tests import TEST_KEYS
 from agents_remember.kernel.atomic_write import atomic_write_text
+from agents_remember.models.knowledge_files.documents import RECORD_DIRECTORIES
+from agents_remember.models.knowledge_files.ids import RECORD_PREFIXES
 
 Row = dict[str, Any]
 HANDOFF_RECORD_KEYS: Final[frozenset[str]] = frozenset(ar_handoff._RECORD_KEYS)
 HANDOFF_ROW_KEYS: Final[frozenset[str]] = frozenset(ar_handoff._ROW_KEYS) | frozenset(TEST_KEYS)
 RECORD_SUBDIR_BY_PREFIX: Final[dict[str, str]] = {
-    "INV": "invariants",
-    "FAM": "families",
-    "DPD": "dependents",
-    "DEC": "decisions",
-} | {"WKN": "weaknesses", "ASM": "assumptions", "CST": "constraints", "TRM": "terms"}
+    **{prefix: RECORD_DIRECTORIES[kind] for kind, prefix in RECORD_PREFIXES.items()},
+    "CST": "constraints",
+}
 _VERDICT_RANK: Final = {"no_impact": 0, "moved": 1, "extended": 2, "changed": 3, "deleted": 4}
 _FORBIDDEN_META: Final = frozenset(
     {"source_call_id", "prompt_sha256", "_provenance", "model_reasoning"}

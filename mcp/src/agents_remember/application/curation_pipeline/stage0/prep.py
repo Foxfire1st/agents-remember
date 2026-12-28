@@ -64,6 +64,7 @@ class Stage0State:
     shared_has_verified_tests: bool = False
     r80_7_relocated_cards: list[str] = field(default_factory=list)
     elapsed_seconds: float = 0.0
+    assumption_materialization: _d.Row = field(default_factory=dict)
 
 
 def run_stage0(
@@ -86,6 +87,16 @@ def run_stage0(
             )
         bundle = bridge.build_bundle()
         validate_bundle_worklist_kinds(bundle)
+    mat_fn = getattr(bridge, "materialize_assumptions", None)
+    mat: _d.Row = dict(mat_fn()) if callable(mat_fn) else {}
+    if mat and not mat.get("ok"):
+        _cfg.abort(
+            _cfg.StopReason.SCHEMA_OR_REGISTRY_DRIFT,
+            f"Stage 0 assumption materialization failed: {mat}",
+        )
+    if mat.get("wrote"):
+        bundle = bridge.build_bundle()
+        validate_bundle_worklist_kinds(bundle)
     base = _d.sval(_d.as_map(bundle.get("gitMeta")), "baseCommit")
     changed, diffs = capture_file_diffs(cfg.code_root, base)
     pcs = _d.as_maps(bundle.get("proofChanges"))
@@ -96,7 +107,9 @@ def run_stage0(
     sinp = SharedPrefixInputs(lid, td, changed, diffs, vtests, system_prompt, prompt_budget)
     sp, sf, ht = build_shared_prefix_if_fits(sinp)
     el = round(time.perf_counter() - t0, 3)
-    return Stage0State(lid, td, base, bundle, p1, diffs, changed, vtests, sp, sf, ht, reloc, el)
+    return Stage0State(
+        lid, td, base, bundle, p1, diffs, changed, vtests, sp, sf, ht, reloc, el, mat
+    )
 
 
 def verify_registry_kinds() -> None:

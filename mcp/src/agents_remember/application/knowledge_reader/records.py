@@ -71,6 +71,8 @@ _TITLE_FIELDS: Final[Mapping[str, tuple[str, ...]]] = {
     "diagnostic": ("condition",),
     "term": ("term",),
     "dependent": ("document",),
+    "proof_package": ("title",),
+    "formal_claim": ("title",),
 }
 _RECORD_TARGET_KINDS: Final = frozenset({"invariant", "family", "decision", "incident", "record"})
 
@@ -269,9 +271,10 @@ def _code_target_state(
     target: str, anchor: Mapping[str, Any], selection: ReaderSelection | None
 ) -> dict[str, Any]:
     tree = None if selection is None else selection.code_tree
+    code = open_code_tree(None) if selection is None else selection.opened_code_tree()
     # The same link-to-entry adapter as reconsideration_gate_reason; nothing is indexed or authored.
     observed = observe_entry(
-        Entry("link", "realization", "", target, "", {"anchor": dict(anchor)}), open_code_tree(tree)
+        Entry("link", "realization", "", target, "", {"anchor": dict(anchor)}), code
     ).to_document()
     observed.pop("id")
     observed.pop("kind")
@@ -280,7 +283,7 @@ def _code_target_state(
 
 def _route_target_state(target: str, selection: ReaderSelection | None) -> dict[str, Any]:
     tree = None if selection is None else selection.code_tree
-    code = open_code_tree(tree)
+    code = open_code_tree(None) if selection is None else selection.opened_code_tree()
     document: dict[str, Any] = {
         "path": target,
         "codeTree": None if tree is None else tree.to_document(),

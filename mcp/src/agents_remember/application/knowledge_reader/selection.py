@@ -29,13 +29,17 @@ from __future__ import annotations
 
 import logging
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Literal
 
 import apsw
 
 from agents_remember.application.knowledge_currentness import CodeTree
+from agents_remember.application.knowledge_currentness.observe import (
+    OpenedCodeTree,
+    open_code_tree,
+)
 from agents_remember.application.published_intent import (
     converted_memory_tree,
     select_knowledge_dataset,
@@ -150,8 +154,19 @@ class ReaderSelection:
     """The task plane whose requirement owner resolves record links, when available."""
     leaf_id: str | None = None
     """The leaf task ID when opened directly as a ``leaf:<scope>`` selection."""
+    _opened_code_tree: OpenedCodeTree | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def opened_code_tree(self) -> OpenedCodeTree:
+        """Open ``self.code_tree`` at most once per selection (shared across all view checks)."""
+
+        if self._opened_code_tree is None or self._opened_code_tree.tree != self.code_tree:
+            self._opened_code_tree = open_code_tree(self.code_tree)
+        return self._opened_code_tree
 
     def close(self) -> None:
+        self._opened_code_tree = None
         self.index.close()
         if self.code_capture is not None:
             self.code_capture.close()

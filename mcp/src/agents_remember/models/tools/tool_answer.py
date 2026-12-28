@@ -267,6 +267,7 @@ RUNTIME_INSTALL_ANSWER_FIELDS = frozenset(
         "removedPartStores",
         "sharedHeldStores",
         "checkoutEnvironments",
+        "verificationReady",
         "log",
     }
 )

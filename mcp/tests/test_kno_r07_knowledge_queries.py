@@ -251,7 +251,7 @@ def test_ix_fts_is_deterministic_and_excludes_retired_closed_and_history(tmp_pat
     cache1 = KnowledgeIndexCache(tmp_path / "cache1")
     cache2 = KnowledgeIndexCache(tmp_path / "cache2")
     with cache1.for_directory(world.memory) as idx1, cache2.for_directory(world.memory) as idx2:
-        assert INDEX_FORMAT == "ar-knowledge-index/v8"
+        assert INDEX_FORMAT == "ar-knowledge-index/v9"
         hits1 = idx1.search_fts("host-confirmed archival or absence").value
         hits2 = idx2.search_fts("host-confirmed archival or absence").value
         assert hits1 == hits2

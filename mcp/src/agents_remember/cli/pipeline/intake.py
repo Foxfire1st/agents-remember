@@ -14,46 +14,31 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
+from pydantic import ValidationError
 
 from agents_remember.application.role_launch_context import RoleLaunchContext
 from agents_remember.application.task_docs.task_doc_route_review import (
     candidate_identity_for_review,
 )
 from agents_remember.cli.paseo_launch import StartingAgent
-from agents_remember.cli.pipeline.observer_journal import (
-    ObserverAttachError,
-    emit_journal_event_for_receipt,
-)
-from agents_remember.cli.pipeline.observer_session import (
-    commit_observer_attachment_to_receipt,
-    ensure_pipeline_observer,
+from agents_remember.cli.pipeline import (
+    formal_routing,
+    observer_journal,
+    observer_session,
+    seat_store,
 )
 from agents_remember.cli.pipeline.process_control import (
     PipelineSpawnOptions,
     spawn_pipeline_worker,
 )
-from agents_remember.cli.pipeline.seat_store import (
-    GUIDED_PIPELINE_EXECUTION_KIND,
-    ObserverState,
-    PipelineError,
-    PipelineSeatStore,
-    SeatIdentityGuard,
-    is_closing_receipt,
-    now_iso,
-)
 from agents_remember.cli.role_activity import publish_receipt_role_agent
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
+from agents_remember.models.knowledge_files import assumptions as _asm
 from agents_remember.models.role_agents import RoleMessageCall
 from agents_remember.models.role_launcher import RoleSelection
 from agents_remember.models.task_document_ref import TaskDocumentRef
+from agents_remember.tasks import route_review as _rr
 from agents_remember.tasks.document_refs import TaskDocumentTopology
-from agents_remember.tasks.route_review import (
-    PASSING_VERDICTS,
-    ReviewRound,
-    ReviewState,
-    RouteReviewRecord,
-    usable_verdict_ref,
-)
 from agents_remember.worktrees.worktree_contract import WorktreeContract, load_contract
 
 if TYPE_CHECKING:
@@ -64,7 +49,7 @@ INTAKE_STANDALONE_DASHBOARD = "standalone-dashboard"
 DELIVERED_AS_TRIGGER = "delivered-as-trigger"
 
 
-class PipelineIntakeError(PipelineError):
+class PipelineIntakeError(seat_store.PipelineError):
     """Raised when checked Reviewer intake evidence is missing, stale, or mismatched."""
 
 
@@ -78,8 +63,13 @@ class CodePassEvidence:
     candidate_identity: str
     reviewer_agent_id: str | None
     producer_list_checked: bool
+    worker_assumptions_state: _asm.AssumptionGapState = "absent"
+    reviewer_assumptions_state: _asm.AssumptionGapState = "absent"
+    worker_assumptions: _asm.ProducerAssumptionAccount | None = None
+    reviewer_assumptions: _asm.ProducerAssumptionAccount | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        w_acc, r_acc = self.worker_assumptions, self.reviewer_assumptions
         return {
             "round": self.round_number,
             "verdictRef": self.verdict_ref,
@@ -87,6 +77,10 @@ class CodePassEvidence:
             "candidateIdentity": self.candidate_identity,
             "reviewerAgentId": self.reviewer_agent_id,
             "producerListChecked": self.producer_list_checked,
+            "workerAssumptionsState": self.worker_assumptions_state,
+            "reviewerAssumptionsState": self.reviewer_assumptions_state,
+            "workerAssumptionsCount": len(w_acc.entries) if w_acc is not None else 0,
+            "reviewerAssumptionsCount": len(r_acc.entries) if r_acc is not None else 0,
         }
 
 
@@ -134,10 +128,7 @@ def inspect_leaf_seat_receipt(
     config: McpRuntimeConfig, selection: RoleSelection | Mapping[str, Any], role: str
 ) -> tuple[str, tuple[Path, dict[str, Any]] | str | None]:
     """Classify a leaf seat receipt as live, absent, or unreadable."""
-    from agents_remember.cli.role_launch_receipts import (  # noqa: PLC0415
-        _read_receipt,
-        _receipt_path,
-    )
+    from agents_remember.cli.role_launch_receipts import _read_receipt, _receipt_path  # noqa: PLC0415
 
     if isinstance(selection, RoleSelection):
         sel = RoleSelection(
@@ -158,7 +149,7 @@ def inspect_leaf_seat_receipt(
     if (
         receipt is None
         or isinstance(receipt.get("retiredBy"), dict)
-        or is_closing_receipt(receipt)
+        or seat_store.is_closing_receipt(receipt)
         or str(receipt.get("status")) == "rejected"
     ):
         return ("absent", None)
@@ -201,32 +192,45 @@ def resolve_verdict_file(
     return None
 
 
-def _validate_latest_code_round(latest: ReviewRound) -> tuple[int, str]:
+def _validate_assumption_account(
+    account: _asm.ProducerAssumptionAccount | None, *, label: str
+) -> None:
+    if account is None:
+        return
+    try:
+        _asm.ProducerAssumptionAccount.model_validate(account)
+    except ValidationError as error:
+        raise PipelineIntakeError(f"Canonical {label} failed validation: {error}") from error
+
+
+def _validate_latest_code_round(latest: _rr.ReviewRound) -> tuple[int, str]:
     if latest.kind != "code":
         raise PipelineIntakeError(
             f"Latest code review round {latest.round} has kind={latest.kind!r}; expected 'code'."
         )
-    verdict = latest.verdict
-    if not isinstance(verdict, str) or verdict not in PASSING_VERDICTS:
+    if not isinstance(latest.verdict, str) or latest.verdict not in _rr.PASSING_VERDICTS:
         raise PipelineIntakeError(
             f"Latest code review round {latest.round} lacks a passing canonical verdict "
-            f"(verdict={verdict!r}); record verdict='pass' or 'pass-with-notes' via task_doc."
+            f"(verdict={latest.verdict!r}); record verdict='pass' or 'pass-with-notes' via task_doc."
         )
     if latest.producerChecksConfirmed is not True:
         raise PipelineIntakeError(
             f"Latest code review round {latest.round} lacks canonical producerChecksConfirmed=True."
         )
-    verdict_ref = usable_verdict_ref(latest.verdictRef)
+    _validate_assumption_account(latest.assumptions, label=f"round {latest.round} assumptions")
+    verdict_ref = _rr.usable_verdict_ref(latest.verdictRef)
     if verdict_ref is None:
         raise PipelineIntakeError(
-            f"Latest code review round {latest.round} has no usable verdictRef; "
-            "an empty or invalid reference does not prove PASS."
+            f"Latest code review round {latest.round} has no usable verdictRef; an empty or invalid reference does not prove PASS."
         )
     return latest.round, verdict_ref
 
 
 def validate_canonical_code_pass_state(
-    review_state: ReviewState | None, route_review: RouteReviewRecord | None = None
+    review_state: _rr.ReviewState | None,
+    route_review: _rr.RouteReviewRecord | None = None,
+    *,
+    worker_assumptions: _asm.ProducerAssumptionAccount | None = None,
 ) -> tuple[int, str]:
     """Validate canonical code-lane PASS authority (shared by intake and detached execution)."""
     if review_state is None or review_state.round < 1 or not review_state.recordedRounds:
@@ -241,19 +245,24 @@ def validate_canonical_code_pass_state(
         raise PipelineIntakeError(
             "Code review still has open findings: " + ", ".join(review_state.remainingFindingIds)
         )
+    _validate_assumption_account(worker_assumptions, label="workerAssumptions")
     round_num, verdict_ref = _validate_latest_code_round(review_state.recordedRounds[-1])
-    if route_review is not None and route_review.verdict not in PASSING_VERDICTS:
+    if route_review is not None and route_review.verdict not in _rr.PASSING_VERDICTS:
         raise PipelineIntakeError(
-            f"Canonical routeReview verdict is {route_review.verdict!r}; "
-            "expected 'pass' or 'pass-with-notes'."
+            f"Canonical routeReview verdict is {route_review.verdict!r}; expected 'pass' or 'pass-with-notes'."
         )
     return round_num, verdict_ref
 
 
 def _validate_review_state_pass(
-    state: ReviewState | None, route_review: RouteReviewRecord | None = None
+    state: _rr.ReviewState | None,
+    route_review: _rr.RouteReviewRecord | None = None,
+    *,
+    worker_assumptions: _asm.ProducerAssumptionAccount | None = None,
 ) -> tuple[int, str, str]:
-    round_num, verdict_ref = validate_canonical_code_pass_state(state, route_review)
+    round_num, verdict_ref = validate_canonical_code_pass_state(
+        state, route_review, worker_assumptions=worker_assumptions
+    )
     assert state is not None
     candidate_id = getattr(state, "candidateIdentity", None)
     if not isinstance(candidate_id, str) or not candidate_id.strip():
@@ -303,9 +312,12 @@ def verify_code_pass_evidence(
 ) -> CodePassEvidence:
     """Verify canonical code PASS evidence from TaskDocument.reviewState and live candidateIdentity."""
     resolved = TaskDocumentTopology(Path(config.coordination_root)).resolve(task_ref)
+    doc = resolved.document
     round_num, verdict_ref, recorded_identity = _validate_review_state_pass(
-        resolved.document.reviewState, resolved.document.routeReview
+        doc.reviewState, doc.routeReview, worker_assumptions=doc.workerAssumptions
     )
+    assert doc.reviewState is not None
+    reviewer_assumptions = doc.reviewState.recordedRounds[-1].assumptions
     live_identity = candidate_identity_for_review(
         config, contract, contract.repo_name, {"reviewKind": "code"}
     )
@@ -334,6 +346,10 @@ def verify_code_pass_evidence(
         candidate_identity=live_identity,
         reviewer_agent_id=reviewer_id,
         producer_list_checked=True,
+        worker_assumptions_state=_asm.assumption_account_state(doc.workerAssumptions),
+        reviewer_assumptions_state=_asm.assumption_account_state(reviewer_assumptions),
+        worker_assumptions=doc.workerAssumptions,
+        reviewer_assumptions=reviewer_assumptions,
     )
 
 
@@ -358,15 +374,13 @@ def _verify_held_trigger(
             f"Guided-pipeline Curator contract could not be loaded: {error}"
         ) from error
     reviewer_pair = live_leaf_seat_receipt(config, selection, "reviewer")
+    ctx = IntakeCheckContext(
+        reviewer_receipt=reviewer_pair[1] if reviewer_pair else None,
+        trigger_messages=messages,
+        require_reviewer_sender=True,
+    )
     return verify_code_pass_evidence(
-        config,
-        TaskDocumentRef.model_validate(task_ref_raw),
-        contract,
-        IntakeCheckContext(
-            reviewer_receipt=reviewer_pair[1] if reviewer_pair else None,
-            trigger_messages=messages,
-            require_reviewer_sender=True,
-        ),
+        config, TaskDocumentRef.model_validate(task_ref_raw), contract, ctx
     )
 
 
@@ -394,7 +408,7 @@ def preflight_held_pipeline_intake(
             "Record a passing code review round with producerChecksConfirmed=True and send a "
             "Reviewer message citing the PASS verdictRef.",
         )
-    return None
+    return formal_routing.held_preflight_refusal(config, recipient_receipt, agent_id)
 
 
 def determine_direct_start_intake(
@@ -409,6 +423,7 @@ def determine_direct_start_intake(
         raise HTTPException(
             status_code=409, detail="Guided curation pipeline requires a leaf task selection."
         )
+    formal_routing.require_no_formal_surface_for_task(context.effective_task.document, contract)
     selection = {
         "role": "curator",
         "sprintDocumentRef": (
@@ -471,23 +486,23 @@ def _rollback_starting_to_held(
     batch: _DrainBatch,
     starting_snapshot: Mapping[str, Any],
     *,
-    error: ObserverAttachError | None = None,
+    error: observer_journal.ObserverAttachError | None = None,
 ) -> None:
-    guard = SeatIdentityGuard.from_receipt(
+    guard = seat_store.SeatIdentityGuard.from_receipt(
         starting_snapshot, expected_statuses=("starting",), require_no_process=True
     )
-    snap_obs = ObserverState.from_receipt(starting_snapshot)
+    snap_obs = seat_store.ObserverState.from_receipt(starting_snapshot)
 
     def _revert(current: dict[str, Any]) -> dict[str, Any]:
-        obs = ObserverState.from_receipt(current)
-        updated = {**current, "status": "held", "updatedAt": now_iso()}
+        obs = seat_store.ObserverState.from_receipt(current)
+        updated = {**current, "status": "held", "updatedAt": seat_store.now_iso()}
         updated.pop("startingAt", None)
         if obs.status == "create_uncertain":
             obs.apply_to_receipt(updated)
         elif snap_obs.status == "create_uncertain":
             snap_obs.apply_to_receipt(updated)
         elif error is not None and error.create_uncertain:
-            ObserverState(
+            seat_store.ObserverState(
                 "create_uncertain",
                 error.attempt_id or obs.attempt_id,
                 obs.journal_path,
@@ -495,39 +510,38 @@ def _rollback_starting_to_held(
             ).apply_to_receipt(updated)
         return updated
 
-    res = PipelineSeatStore.transition(batch.path, guard, _revert, touch_updated_at=False)
+    res = seat_store.PipelineSeatStore.transition(
+        batch.path, guard, _revert, touch_updated_at=False
+    )
     if res.committed and res.receipt is not None:
         publish_receipt_role_agent(batch.config, res.receipt)
 
 
 def open_held_pipeline_seat(batch: _DrainBatch) -> dict[str, Any]:
     """Open a held guided-pipeline Curator seat after closing fence & checked Reviewer intake."""
-    from agents_remember.cli.role_held_messages import _confirmed, _stage_batch_ends  # noqa: PLC0415
-    from agents_remember.cli.role_held_store import (  # noqa: PLC0415
-        HeldSeatClosed,
-        _release_claim,
-        _remove_ids,
-        open_held_store,
-        receipt_is_closed,
-    )
+    from agents_remember.cli import role_held_messages as _rhm  # noqa: PLC0415
+    from agents_remember.cli import role_held_store as _rhs  # noqa: PLC0415
 
-    messages = _confirmed(batch)
-    with open_held_store(batch.ref) as transaction:
-        if is_closing_receipt(transaction.receipt):
-            raise HeldSeatClosed(batch.agent_id, "closed")
+    messages = _rhm._confirmed(batch)
+    with _rhs.open_held_store(batch.ref) as transaction:
+        if seat_store.is_closing_receipt(transaction.receipt):
+            raise _rhs.HeldSeatClosed(batch.agent_id, "closed")
     evidence, refusal = _verify_held_pipeline_batch(batch, messages)
     if refusal is not None or evidence is None:
-        _release_claim(batch.ref, batch.claim)
+        _rhs._release_claim(batch.ref, batch.claim)
         return refusal or {"outcome": "cannot-open", "detail": "Pipeline intake failed."}
+    if (formal_refusal := formal_routing.refuse_held_open_if_formal(batch)) is not None:
+        _rhs._release_claim(batch.ref, batch.claim)
+        return formal_refusal
 
-    guard = SeatIdentityGuard.from_receipt(
+    guard = seat_store.SeatIdentityGuard.from_receipt(
         batch.receipt, expected_statuses=("held",), require_no_process=True
     )
 
     def _to_starting(current: dict[str, Any]) -> dict[str, Any]:
-        if receipt_is_closed(current):
-            raise HeldSeatClosed(batch.agent_id, "closed")
-        now_starting = now_iso()
+        if _rhs.receipt_is_closed(current):
+            raise _rhs.HeldSeatClosed(batch.agent_id, "closed")
+        now_starting = seat_store.now_iso()
         return {
             **current,
             "status": "starting",
@@ -537,29 +551,31 @@ def open_held_pipeline_seat(batch: _DrainBatch) -> dict[str, Any]:
             "updatedAt": now_starting,
         }
 
-    tx = PipelineSeatStore.transition(batch.path, guard, _to_starting, touch_updated_at=False)
+    tx = seat_store.PipelineSeatStore.transition(
+        batch.path, guard, _to_starting, touch_updated_at=False
+    )
     if not tx.committed or tx.receipt is None:
         if tx.reason in {"closing", "retired", "missing"}:
-            raise HeldSeatClosed(batch.agent_id, "closed")
-        _release_claim(batch.ref, batch.claim)
+            raise _rhs.HeldSeatClosed(batch.agent_id, "closed")
+        _rhs._release_claim(batch.ref, batch.claim)
         return {"outcome": "open-failed", "detail": f"Cannot open held seat: {tx.reason}"}
     starting_snapshot = tx.receipt
     publish_receipt_role_agent(batch.config, starting_snapshot)
 
     try:
-        observer = ensure_pipeline_observer(
+        observer = observer_session.ensure_pipeline_observer(
             batch.config, batch.path, starting_snapshot, intake_mode=INTAKE_REVIEWER_CHECKED
         )
-        attached = commit_observer_attachment_to_receipt(
+        attached = observer_session.commit_observer_attachment_to_receipt(
             batch.config, batch.path, starting_snapshot, observer
         )
-    except ObserverAttachError as error:
+    except observer_journal.ObserverAttachError as error:
         _rollback_starting_to_held(batch, starting_snapshot, error=error)
-        _release_claim(batch.ref, batch.claim)
+        _rhs._release_claim(batch.ref, batch.claim)
         return {"outcome": "open-failed", "detail": str(error)}
 
     ev_round = evidence.round_number or 1
-    emit_journal_event_for_receipt(
+    observer_journal.emit_journal_event_for_receipt(
         attached,
         "message_received",
         senderRole="reviewer",
@@ -572,17 +588,17 @@ def open_held_pipeline_seat(batch: _DrainBatch) -> dict[str, Any]:
         batch.config, batch.path, attached, PipelineSpawnOptions(mode="opened_held")
     )
     if not spawn.ok:
-        _release_claim(batch.ref, batch.claim)
+        _rhs._release_claim(batch.ref, batch.claim)
         return {
             "outcome": "open-failed",
             "detail": f"Failed to start guided curation pipeline: {spawn.error}",
         }
-    _stage_batch_ends(batch, messages, DELIVERED_AS_TRIGGER)
-    removed = _remove_ids(batch.ref, {row["id"] for row in messages}, batch.claim)
+    _rhm._stage_batch_ends(batch, messages, DELIVERED_AS_TRIGGER)
+    removed = _rhs._remove_ids(batch.ref, {row["id"] for row in messages}, batch.claim)
     final_receipt = spawn.receipt or attached
     agent_id = str(final_receipt.get("agentId") or batch.agent_id)
     opened_exec = final_receipt.get("execution") or {
-        "kind": GUIDED_PIPELINE_EXECUTION_KIND,
+        "kind": seat_store.GUIDED_PIPELINE_EXECUTION_KIND,
         "agentId": agent_id,
     }
     return {
@@ -606,9 +622,7 @@ def handle_pipeline_role_message(
     recipient_receipt: dict[str, Any],
 ) -> dict[str, Any]:
     """Handle ``role_message`` addressed to a non-held guided-pipeline Curator seat."""
-    from agents_remember.cli.pipeline.repair import (  # noqa: PLC0415
-        handle_pipeline_completed_message,
-    )
+    from agents_remember.cli.pipeline.repair import handle_pipeline_completed_message  # noqa: PLC0415
 
     return handle_pipeline_completed_message(
         config, call, sender, recipient_path, recipient_receipt

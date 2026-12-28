@@ -282,12 +282,18 @@ def _int_field(mapping: Mapping[str, Any], key: str) -> int:
 def _attach_knowledge_summaries(whole: Mapping[str, Any], answer: dict[str, Any]) -> None:
     gate = whole.get("knowledgeGate")
     if isinstance(gate, Mapping):
-        answer["knowledgeGateSummary"] = {
+        gate_summary: dict[str, Any] = {
             "state": str(gate.get("state") or ""),
             "openItemCount": _int_field(gate, "openItemCount"),
             "violationCount": _int_field(gate, "violationCount"),
             "findingCount": _int_field(gate, "findingCount"),
         }
+        if isinstance(gate.get("formalGate"), Mapping):
+            gate_summary["formalGate"] = dict(gate["formalGate"])
+        answer["knowledgeGateSummary"] = gate_summary
+    formal = whole.get("formalGate")
+    if isinstance(formal, Mapping):
+        answer["formalGate"] = dict(formal)
     worklist = whole.get("knowledgeWorklist")
     if isinstance(worklist, Mapping):
         summary: dict[str, Any] = {

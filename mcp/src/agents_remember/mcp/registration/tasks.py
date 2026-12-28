@@ -4,13 +4,15 @@ from importlib import import_module
 from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator
 
 from agents_remember.application.worktree_tool_requests import (
     FinalizeTaskDocs,
 )
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.models.curation_pipeline.contracts import RepairDirective
+from agents_remember.models.knowledge_files.assumptions import ProducerAssumptionAccount
+from agents_remember.models.knowledge_files.formal import FormalReplayAttestation
 from agents_remember.models.lifecycles.curator_coherence import CuratorCoherenceRequest
 from agents_remember.models.queue.closeout_queue import CloseoutQueueRequest
 
@@ -35,7 +37,23 @@ class TaskDocReviewInput(BaseModel):
     findings: list[TaskDocReviewFindingInput] | None = None
     addedFindings: list[TaskDocAddedFindingInput] | None = None
     producerChecksConfirmed: StrictBool | None = None
+    assumptions: dict[str, Any] | None = None
+    formalReplay: dict[str, Any] | None = None
     additionalRounds: StrictInt | None = None
+
+    @field_validator("assumptions")
+    @classmethod
+    def _validate_assumptions(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        return ProducerAssumptionAccount.model_validate(value).model_dump(mode="json")
+
+    @field_validator("formalReplay")
+    @classmethod
+    def _validate_formal_replay(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        return FormalReplayAttestation.model_validate(value).model_dump(mode="json")
 
 
 def _register_closeout_queue_tools(server: MCPServer[Any], config: McpRuntimeConfig) -> None:
@@ -81,7 +99,7 @@ def _register_task_finalizer_tools(server: MCPServer[Any], config: McpRuntimeCon
         )
 
 
-_TASK_DOC_TOOL_DESCRIPTION = """Write task docs (read .md as file). Kind: subTask or master. Supports edits, reviews, execution graphs, and archive_sprint. Packet writes add alignmentSweep. Memory block findings require directives. Docs: docs/reference/mcp-tools.md."""
+_TASK_DOC_TOOL_DESCRIPTION = """Write task docs (read .md as file). Kind: subTask or master. Ops include create, set_field, set_step, linkage_report, retire_master, archive_sprint, reviews, graphs. Packet writes add alignmentSweep; memory blocks need directives. Docs: docs/reference/mcp-tools.md."""
 
 
 def _register_task_document_tools(server: MCPServer[Any], config: McpRuntimeConfig) -> None:

@@ -24,7 +24,7 @@ No Git writes, code/gate/lifecycle/contract/closeout edits, role starts, fake ha
 
 | Trigger | Read |
 | --- | --- |
-| Knowledge/CLI | [use]({{detail:reference/knowledge/use.md}}), [cmds]({{detail:reference/knowledge/commands.md}}), [cli]({{detail:reference/knowledge/serving-build.md}}) |
+| Knowledge/CLI | [use]({{detail:reference/knowledge/use.md}}), [cmds]({{detail:reference/knowledge/commands.md}}), [cli]({{detail:reference/knowledge/serving-build.md}}), [formal]({{detail:reference/knowledge/formal-verification.md}}) |
 | Intake/worklist | [keys](../templates/curator-handoff-ingestion.md), [reconcile]({{detail:reference/curator/intent-reconciliation.md}}), [worklist]({{detail:reference/curator/worklist.md}}) |
 | Write/route | [ingest]({{detail:reference/curator/knowledge-ingest.md}}), [pub]({{detail:reference/curator/publication-report.md}}), [families]({{detail:reference/curator/family-obligations.md}}), [route]({{detail:reference/curator/change-routing.md}}), [encountered]({{detail:reference/curator/encountered-records.md}}) |
 | Cards/style | [prose]({{detail:reference/curator/current-prose-and-history.md}}), [sentences]({{detail:reference/curator/card-sentence-decisions.md}}), [cards]({{detail:reference/curator/card-formats-and-citations.md}}), [governing]({{detail:reference/curator/governing-sources.md}}), [style]({{detail:reference/writing/technical-english-profile.md}}) |

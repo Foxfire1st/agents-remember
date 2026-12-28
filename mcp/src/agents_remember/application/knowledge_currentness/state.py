@@ -30,6 +30,7 @@ from agents_remember.application.knowledge_currentness.observe import (
     CodeTree,
     EntryObservation,
     ObservationKey,
+    OpenedCodeTree,
     observe_entry,
     open_code_tree,
     prefetch_observed_blobs,
@@ -154,7 +155,7 @@ class Currentness:
 
 
 def invariant_currentness(
-    code_tree: CodeTree | None,
+    code_tree: CodeTree | OpenedCodeTree | None,
     index: KnowledgeIndex,
     invariants: Iterable[str],
     families: Iterable[str] = (),
@@ -168,7 +169,7 @@ def invariant_currentness(
     because its header counts its stale members. Reads only: nothing is written or re-anchored.
     """
 
-    code = open_code_tree(code_tree)
+    code = code_tree if isinstance(code_tree, OpenedCodeTree) else open_code_tree(code_tree)
     inputs = index.currentness_inputs(invariants, families).value
     family_members = inputs.families
     evaluated: dict[str, InvariantCurrentness] = {}
@@ -191,7 +192,7 @@ def invariant_currentness(
             id=invariant, state=invariant_state(observations), entries=observations
         )
     return Currentness(
-        code_tree=code_tree,
+        code_tree=code.tree,
         problem=code.problem,
         invariants=tuple(evaluated.values()),
         families=tuple(

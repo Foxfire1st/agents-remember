@@ -170,6 +170,11 @@ _INSTALL_ORDINARY_CASE = {
         "replacedLinks": 0,
         "unchangedFiles": 0,
     },
+    "verificationReady": {
+        "ready": False,
+        "resolutionId": "bend2-v2.0.41-lean-v4.34.0-linux-x64",
+        "status": "not_bootstrapped",
+    },
 }
 
 
@@ -228,6 +233,11 @@ _INSTALL_LARGEST_CASE = {
         "replacedLinks": 0,
         "unchangedFiles": 0,
     },
+    "verificationReady": {
+        "ready": False,
+        "resolutionId": "bend2-v2.0.41-lean-v4.34.0-linux-x64",
+        "status": "not_bootstrapped",
+    },
 }
 
 
@@ -247,6 +257,7 @@ _INSTALL_FIELDS = {
     "removedPartStores": "tell the user that stores of removed parts remain and which command lists or removes them",
     "sharedHeldStores": "read proposed or completed shared-store and lock removals, preserved seats, or the blocker",
     "checkoutEnvironments": "run each stale checkout's Python bootstrap command once the checkout has the uv-managed bootstrap",
+    "verificationReady": "check whether the pinned Bend2 formal verification cache is ready before running checks or bootstrap",
     "log": "open the detail file holding the whole install result",
 }
 

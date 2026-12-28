@@ -60,8 +60,8 @@ from agents_remember.worktrees.cutover_lock import legacy_format_refusal
 from agents_remember.worktrees.knowledge_gate import (
     GateProbeError,
     converted_memory,
-    leaf_gate_refusal,
     leaf_line,
+    leaf_pre_review_gate_refusal,
 )
 from agents_remember.worktrees.modules.future_code_candidate import (
     capture_future_code_candidate,
@@ -413,7 +413,7 @@ def _require_knowledge_gate(
             ),
             next_action="memory_quality_check",
         )
-    refusal = leaf_gate_refusal(
+    refusal = leaf_pre_review_gate_refusal(
         contract,
         code_tree=observation.code_candidate_tree,
         memory_tree=observation.memory_candidate_tree,

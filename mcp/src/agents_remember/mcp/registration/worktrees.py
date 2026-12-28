@@ -133,7 +133,7 @@ def _register_worktree_observation_tools(server: MCPServer[Any], config: McpRunt
         parent_task: str | None = None,
         caller: DeclaredCaller | None = None,
     ) -> dict[str, Any]:
-        """Report a task worktree's lifecycle phase, blockers, next call, and task-doc copy drift. Docs: docs/reference/mcp-tools.md."""
+        """Report worktree phase, blockers, next call, and task-doc drift. States: worktree-started, carryover-pending. Docs: docs/reference/mcp-tools.md."""
         return tools.worktree_status_payload(
             config,
             TaskRef(
@@ -154,7 +154,7 @@ def _register_worktree_observation_tools(server: MCPServer[Any], config: McpRunt
         dry_run: bool = False,
         sync_source: SyncSource | None = None,
     ) -> dict[str, Any]:
-        """Pull the official line (or sync_source='repository-default') into a live worktree; validates memory before moving refs and marks changed reviews pre-sync. Merges memory only here; raw git merge is an unsupported hand edit. Docs: docs/reference/mcp-tools.md."""
+        """Pull official line (or sync_source='repository-default'), validate memory, mark changed reviews pre-sync. Merges memory only here; raw git merge is an unsupported hand edit. States: synced, sync-resolution-required. Docs: docs/reference/mcp-tools.md."""
         return tools.worktree_sync_payload(
             config,
             contract_path,

@@ -117,6 +117,7 @@ def _strip_inherited_service_inputs(environment: MutableMapping[str, str]) -> No
                 "AR_CODEX_APP_SERVER_LIVE_SMOKE",
                 "AR_CODEX_APP_SERVER_LIVE_CONFORMANCE",
                 "AR_LIVE_PASEO_HOST",
+                "AR_VERIFICATION_CACHE",
                 "SSH_AUTH_SOCK",
                 "TMUX",
                 "TMUX_PANE",

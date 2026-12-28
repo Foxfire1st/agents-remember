@@ -22,6 +22,8 @@ import type { ReviewTreesRead } from '../../data/reviewTrees';
 import type { ReviewCatalogueRead } from '../../data/useReviewCatalogue';
 import { carriedPage, FAMILY_SIDES } from '../../data/review';
 import type { DiffMode } from '../changeset/DiffPane';
+import { formalEvidenceForSubject, isMemoryChangePath } from '../../data/formalEvidence';
+import { GuaranteeEvidence } from './GuaranteeEvidence';
 import { FamilyReviewCenter, type CenterPart } from './FamilyReviewCenter';
 import { GuaranteeChangeBadge } from './ChangeBadges';
 import { MeaningBlock } from './MeaningEffects';
@@ -504,11 +506,18 @@ function SlotWaiting({ props, meta }: { props: SelectedSlotProps; meta: React.Re
 // never shown nowhere, and the family's own record stays reachable (MIK-R211 rule 10).
 function FamilyState({ props, answered }: { props: SelectedSlotProps; answered: boolean }) {
   const { shown } = props;
+  const openChanges = useContext(ReviewChangeSetNavigation);
   if (!answered || !shown) return <SlotWaiting props={props} meta={null} />;
   const family = shown.family_context?.entries.find((entry) => entry.family_id === props.subject?.id);
   return (
     <div className={slotBox} data-testid="review-subject-slot" data-slot-state="answered">
       {family ? <GuaranteeChangeBadge kinds={family.change_kinds} /> : null}
+      <GuaranteeEvidence
+        evidence={formalEvidenceForSubject(props.leafTrees, props.subject?.id)}
+        onOpenFromCenter={(path) =>
+          openChanges?.('all', path, isMemoryChangePath(path) ? 'memory' : undefined)
+        }
+      />
       {props.subject ? <MeaningBlock payload={shown} record={props.subject.id} /> : null}
       {props.subject ? (
         <div data-testid="review-family-judgment">
@@ -538,7 +547,9 @@ export function SelectedSlot(props: SelectedSlotProps) {
         subject={props.subject}
         selection={props.chosen}
         layout={props.layout}
-        onOpenFromCenter={(path) => openChanges?.('all', path)}
+        onOpenFromCenter={(path) =>
+          openChanges?.('all', path, isMemoryChangePath(path) ? 'memory' : undefined)
+        }
         onOpenMember={props.onOpenMember}
         onRosterNext={props.onRosterNext}
         leafTrees={props.leafTrees}

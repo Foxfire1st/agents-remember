@@ -48,6 +48,7 @@ from typing import TYPE_CHECKING, Final
 
 from agents_remember.application.knowledge_worklist.leaf import CandidateTrees
 from agents_remember.application.runtime.startup import measuring_build_stamp
+from agents_remember.errors import VerificationError
 from agents_remember.kernel.recorded_reads import (
     ABSENT,
     changed_observations,
@@ -56,6 +57,7 @@ from agents_remember.kernel.recorded_reads import (
     replay_reads,
 )
 from agents_remember.memory.knowledge.read_anchor_memo import BoundedMemo
+from agents_remember.memory_quality.verification.manifest import toolchain_manifest_digest
 from agents_remember.tasks.leaf_decisions import LeafDocumentUnresolved, strict_leaf_doc
 from agents_remember.worktrees.worktree_contract import WorktreeContract
 
@@ -81,6 +83,8 @@ class GateMemoKey:
     build: str
     memory_base_commit: str
     memory_candidate_commit: str | None
+    require_reviewer_replay: bool = True
+    manifest_digest: str = ""
 
 
 @dataclass(frozen=True)
@@ -124,6 +128,8 @@ def memo_key(
     candidate: CandidateTrees,
     parent_memory_tip: str | None,
     leaf_memory_head: str | None = None,
+    *,
+    require_reviewer_replay: bool = True,
 ) -> GateMemoKey | None:
     """The key of one evaluation, or ``None`` when an input cannot be identified (no memo then).
 
@@ -136,7 +142,8 @@ def memo_key(
         found = strict_leaf_doc(contract.task_root, contract.leaf_id or contract.task_name)
         document = b"" if found is None else _read_bytes(found[0])
         build = json.dumps(measuring_build_stamp(), sort_keys=True, separators=(",", ":"))
-    except (OSError, LeafDocumentUnresolved, RuntimeError, ValueError):
+        manifest_digest = toolchain_manifest_digest()
+    except (OSError, LeafDocumentUnresolved, VerificationError, RuntimeError, ValueError):
         return None
     return GateMemoKey(
         code_tree=candidate.code,
@@ -148,6 +155,8 @@ def memo_key(
         build=build,
         memory_base_commit=contract.memory_base_commit,
         memory_candidate_commit=candidate.memory_commit or leaf_memory_head,
+        require_reviewer_replay=require_reviewer_replay,
+        manifest_digest=manifest_digest,
     )
 
 

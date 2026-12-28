@@ -104,6 +104,7 @@ __all__ = [
     "leaf_gate_refusal",
     "leaf_line",
     "leaf_memory_converted",
+    "leaf_pre_review_gate_refusal",
     "master_document_base",
     "parent_memory_tip",
     "require_readable_closings",
@@ -245,6 +246,37 @@ def leaf_gate_refusal(
         CandidateTrees(code=code_tree, memory=memory_tree, memory_commit=memory_commit),
         parent_memory_tip=tip,
         persist_worklist=persist_worklist,
+    )
+
+
+def leaf_pre_review_gate_refusal(
+    contract: WorktreeContract,
+    *,
+    code_tree: str,
+    memory_tree: str,
+    persist_worklist: bool = True,
+) -> str | None:
+    """Pre-review Curator gate refusal (defers missing Reviewer replay to closeout/landing)."""
+
+    if is_disabled_contract(contract):
+        return opt_out_detail_for_contract(contract, "the closeout validator")
+    applies, refusal = _leaf_gate_applies(contract, memory_tree)
+    if refusal is not None:
+        return refusal
+    if not applies:
+        return leaf_cutover_refusal(contract, "the closeout validator")
+    port = _port()
+    if port is None:
+        return GATE_UNBOUND
+    pre_review = getattr(port, "pre_review_leaf_refusal", None)
+    if pre_review is not None:
+        return pre_review(
+            contract,
+            CandidateTrees(code=code_tree, memory=memory_tree),
+            persist_worklist=persist_worklist,
+        )
+    return leaf_gate_refusal(
+        contract, code_tree=code_tree, memory_tree=memory_tree, persist_worklist=persist_worklist
     )
 
 

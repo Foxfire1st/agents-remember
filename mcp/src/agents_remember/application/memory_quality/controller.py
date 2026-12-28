@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from agents_remember.application.knowledge_gate import GateResult, evaluate_leaf_gate
+from agents_remember.application.knowledge_gate import GateResult, evaluate_pre_review_leaf_gate
 from agents_remember.application.knowledge_worklist import (
     answering_trace_subjects,
     leaf_onboarding_trace_sides,
@@ -585,7 +585,7 @@ def _knowledge_gate(
         or contract.memory_mode != "external"
     ):
         return None
-    return evaluate_leaf_gate(
+    return evaluate_pre_review_leaf_gate(
         contract,
         CandidateTrees(code=candidate_inputs.code_tree, memory=candidate_inputs.memory_tree),
         shared_parses=shared_parses,

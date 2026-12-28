@@ -26,6 +26,7 @@
 
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
+import type { ReviewFormalEvidence } from './formalEvidence';
 import { qs } from './files';
 import type { SyntaxHighlights } from './highlights';
 import { useIntentEntryGeneration } from './intentEntryRevalidation';
@@ -312,6 +313,7 @@ export interface ReviewTreesResult {
   entries?: ReviewTreeEntry[];
   entry_inventory?: { state: 'ready' | 'unavailable'; entries: ReviewTreeEntry[]; reason?: string };
   entry_memory?: ReviewEntryMemoryState;
+  formal_evidence?: ReviewFormalEvidence;
   refusal?: ReviewRefusal;
 }
 

@@ -16,7 +16,7 @@ from agents_remember.models.knowledge_files.documents import KNOWLEDGE_ROOT, ONB
 from agents_remember.tasks.route_review import AddedFinding, ReviewFinding
 
 _CROCK: Final = frozenset(id_mod.CROCKFORD_ALPHABET)
-_RECS: Final = frozenset({"INV", "FAM", "DPD", "DEC", "WKN", "ASM", "CST"})
+_RECS: Final = frozenset({"INV", "FAM", "DPD", "DEC", "WKN", "ASM", "CST", "PPK", "FCL"})
 _H_PFX: Final = ("onboarding:", "hunk:", "file:", "reconsider:", "planned:")
 _H_DIR: Final = f"{KNOWLEDGE_ROOT}/history/"
 _LENS: Final = (id_mod.MINTED_BODY_LENGTH, id_mod.DERIVED_BODY_LENGTH)

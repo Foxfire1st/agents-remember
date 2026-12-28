@@ -5,7 +5,7 @@ description: "Independent reviewer: examine one assigned seam or review round ag
 
 # Reviewer
 
-Review 1 leaf round vs criteria (non-leaf: index); `task_doc` edits, local verdicts (template: `verdictRef`).
+Review 1 leaf round vs criteria (non-leaf: index); `task_doc` edits, local `verdictRef`.
 
 <!-- ar:needs leaf-review-intake from manager: mode, task-and-purpose, seam, requirement-set, tools-file -->
 <!-- ar:needs leaf-review-intake from architect: mode, task-and-purpose, seam, requirement-set, tools-file -->
@@ -16,9 +16,9 @@ Require before inspecting: mode (`baseline`/`fix-verification`; no whole-review 
 
 ## Bind the seam and catalogs
 
-Leaf binds leaf: [code-seam](../criteria/code-seam.md), [report-verification](../criteria/report-verification.md), [doctrine](../criteria/doctrine.md) (docs/skills), [onboarding-memory](../criteria/onboarding-memory.md) (memory); briefs!=override; log Catalog Binding.
+Leaf: [code-seam](../criteria/code-seam.md), [report-verification](../criteria/report-verification.md), [doctrine](../criteria/doctrine.md) (docs/skills), [onboarding-memory](../criteria/onboarding-memory.md) (memory); briefs!=override; log Catalog Binding.
 
-Briefs (`read_ar_files`); code lane: one `knowledge_read view=impact` over `files=[changed…]` (compact default), not per-file `source_context`; memory lane: `dependent(staleOnly=true)`; `search`/`records` for prior findings and rule text. Inspect all changed/unattributed files, check card dates vs commits, keep Curator producer fields. Focused tests (full/drift if asked/`## Final checks`); curation: full `memory_quality_check` (BLOCK if Curator-actionable); consolidation: edits/code+`stands`. Adjudicate each attempt (accepted/rejected); check `expectedKnowledgeEffects`; append Reviewer row (no Worker edits; classes); same Reviewer post-block; state broken property.
+Briefs (`read_ar_files`); code: one `knowledge_read view=impact` (`files=[changed…]`, compact default; not per-file `source_context`); memory: `dependent(staleOnly=true)`; `search`/`records` for findings/rules. Inspect all changed/unattributed files, check card dates vs commits, keep Curator producer fields. Focused tests (full/drift if asked/`## Final checks`); curation: full `memory_quality_check` (BLOCK if Curator-actionable); consolidation: edits/code+`stands`. Adjudicate attempts; check `expectedKnowledgeEffects`; Reviewer row (no Worker edits; classes); same Reviewer post-block; state broken property.
 
 ## Boundaries
 
@@ -31,6 +31,6 @@ Repair faults in your work or instruments, including mistaken records, wrong evi
 | Trigger | Read |
 | --- | --- |
 | Non-leaf/rounds | [non-leaf]({{detail:reference/review/non-leaf-seams-and-catalogs.md}}), [rounds]({{detail:reference/review/rounds-and-late-findings.md}}) |
-| Baseline/knowledge | [baseline]({{detail:reference/review-baseline.md}}), [use]({{detail:reference/knowledge/use.md}}), [cmds]({{detail:reference/knowledge/commands.md}}) |
+| Baseline/knowledge | [baseline]({{detail:reference/review-baseline.md}}), [use]({{detail:reference/knowledge/use.md}}), [cmds]({{detail:reference/knowledge/commands.md}}), [formal]({{detail:reference/knowledge/formal-verification.md}}) |
 | Templates & msg | [verdict](../templates/verdict.md), [list](../templates/curator-handoff-list.md), [msg]({{detail:reference/message-handover.md}}) |
 | Sandbox/ask | [sandbox]({{detail:reference/sandbox-actors.md}}), [ask](../operations/orientation.md#ask-for-a-developer-decision), [accept](../core/acceptance.md) |

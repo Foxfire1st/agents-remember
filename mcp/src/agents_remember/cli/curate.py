@@ -33,6 +33,9 @@ from agents_remember.application.curation_pipeline.config import (
     PipelineARSettings,
     PipelineConfig,
 )
+from agents_remember.application.curation_pipeline.formal_preflight import (
+    evaluate_formal_preflight,
+)
 from agents_remember.application.curation_pipeline.lease import (
     TerminationRequested,
     acquire_curation_writer_lease,
@@ -147,6 +150,9 @@ def run(args: argparse.Namespace) -> int:
             contract_path=str(args.contract.resolve()),
             operation="curate",
         )
+        preflight = evaluate_formal_preflight(contract)
+        if preflight.refuse:
+            raise ValueError(f"{preflight.detail} {preflight.next_action}")
         backend = build_backend(
             load_agentic_settings(runtime.coordination_root, contract.code_worktree),
             runtime,

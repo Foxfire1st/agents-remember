@@ -130,7 +130,10 @@ _PRESERVED_CONTENT_KEYS: Final[frozenset[str]] = frozenset(
     {
         "add_citations",
         "affected",
+        "assessments",
+        "attributions",
         "base",
+        "basis",
         "body",
         "diff",
         "diffText",
@@ -149,6 +152,7 @@ _PRESERVED_CONTENT_KEYS: Final[frozenset[str]] = frozenset(
         "previous_patch_errors",
         "previous_write_refusals",
         "proposal",
+        "proposition",
         "rationale",
         "reason",
         "record_quote",
@@ -459,8 +463,8 @@ def build_stage3_repair_prompt(
     var = sanitize_prompt_value(raw_v, strip_roots=strip_roots)
     effs = "|".join(ADMITTED_EFFECT_LABELS)
     rec_shape = (
-        'Record item: `{"id":"<INV|FAM|DPD|DEC|WKN-id>","key":"<same id>","kind":"invariant|family|dependent|decision|weakness","fields":{...}}` '
-        "(add `\"keep\":[\"<unchanged field>\",...]` beside `fields` ONLY on `kind:'invariant'` and `kind:'family'` updates — NEVER on `dependent`/`decision`/`weakness`; "
+        'Record item: `{"id":"<INV|FAM|DPD|DEC|WKN|ASM-id>","key":"<same id>","kind":"invariant|family|dependent|decision|weakness|assumption","fields":{...}}` '
+        "(add `\"keep\":[\"<unchanged field>\",...]` beside `fields` ONLY on `kind:'invariant'` and `kind:'family'` updates — NEVER on `dependent`/`decision`/`weakness`/`assumption`; "
         "NO `patch`, NO history keys like `covers`/`disposition` on records or inside `fields`; `keep` never overlaps `fields` and ONLY lists fields actually stored on the record; "
         "for `kind:'invariant'` updates, ALL 3 scope fields `applicability`/`conditions`/`exclusions` MUST appear in `fields` or `keep`).\n"
     )

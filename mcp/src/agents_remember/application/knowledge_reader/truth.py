@@ -42,6 +42,7 @@ from agents_remember.application.knowledge_reader.files import (
     normal_path,
     read_memory_file,
 )
+from agents_remember.application.knowledge_reader.formal_evidence import FormalEvidenceReader
 from agents_remember.application.knowledge_reader.marks import dependent_detail
 from agents_remember.application.knowledge_reader.paths import entry_document, states_at
 from agents_remember.application.knowledge_reader.records import (
@@ -60,6 +61,7 @@ from agents_remember.application.knowledge_reader.timeline import record_timelin
 from agents_remember.application.knowledge_reader.weakness_closure import closure_document
 from agents_remember.application.knowledge_worklist.code import CodeReadError, CodeTrees
 from agents_remember.application.record_standing_answers import stamp_summaries, standing_fields
+from agents_remember.application.verification_impact.reader_status import formal_claim_read_status
 from agents_remember.memory.knowledge_index import Entry, HistoryRow, KnowledgeIndex, Record
 from agents_remember.memory_quality.knowledge_census import census_reports, read_censuses
 from agents_remember.models.knowledge_files.documents import RECORD_DIRECTORIES
@@ -123,6 +125,8 @@ def record_view(
             parsed_dependent = None
         if parsed_dependent is not None:
             document["dependent"] = dependent_detail(selection, parsed_dependent)
+    if record.kind in ("invariant", "family", "assumption", "formal_claim", "proof_package"):
+        _attach_formal_evidence(selection, record, document)
     document["timeline"] = record_timeline(
         selection,
         record,
@@ -131,6 +135,33 @@ def record_view(
         continuation=continuation,
     )
     return document
+
+
+def _attach_formal_evidence(
+    selection: ReaderSelection, record: Record, document: dict[str, Any]
+) -> None:
+    """Attach server-computed ``GuaranteeFormalEvidence`` using one shared reader per call."""
+
+    reader = FormalEvidenceReader.from_selection(selection)
+    if record.kind in ("invariant", "family"):
+        kind = "family" if record.kind == "family" else "invariant"
+        document["formalEvidence"] = reader.guarantee_evidence(record.id, kind).to_full_dict()
+        return
+    if record.kind == "assumption":
+        document["formalEvidence"] = reader.assumption_evidence(record.id).to_full_dict()
+        return
+    if record.kind == "formal_claim":
+        live_formal = formal_claim_read_status(selection, record.id, reader=reader)
+        if live_formal is not None:
+            document["formalStatus"] = live_formal
+        claim_ev = reader.claim_guarantee_evidence(record.id)
+        if claim_ev is not None:
+            document["formalEvidence"] = claim_ev.to_full_dict()
+        return
+    if record.kind == "proof_package":
+        pkg_ev = reader.package_evidence(record.id)
+        if pkg_ev is not None:
+            document["formalEvidence"] = pkg_ev.to_full_dict()
 
 
 def _record_history(index: KnowledgeIndex, record: Record) -> tuple[HistoryRow, ...]:

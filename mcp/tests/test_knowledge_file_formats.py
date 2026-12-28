@@ -172,6 +172,49 @@ _KIND_FIELDS: dict[RecordKind, dict[str, Any]] = {
             "uncommitted": False,
         },
     },
+    "proof_package": {
+        "revision": 1,
+        "title": "Sample Bend2 proof package",
+        "engine": "bend2",
+        "toolchainResolutionId": "bend2-0.1.0-pinned",
+        "entrypoint": "knowledge/formal-sources/sample/main.bend",
+        "sourceFiles": [
+            {"path": "knowledge/formal-sources/sample/main.bend", "sha256": CONTENT},
+        ],
+        "latestRun": {
+            "outcome": "passed",
+            "executedAt": "2026-12-22T15:00:00+00:00",
+            "resolutionId": "bend2-0.1.0-pinned",
+            "sourceClosureSha256": CONTENT,
+            "emittedBendttSha256": CONTENT,
+            "kernelBinarySha256": CONTENT,
+            "negativeControlPassed": True,
+            "runnerRole": "curator",
+            "checkedDeclarations": [
+                {
+                    "name": "thm_main",
+                    "emittedName": "sample/thm_main",
+                    "declarationDigest": CONTENT,
+                }
+            ],
+        },
+    },
+    "formal_claim": {
+        "revision": 1,
+        "title": "Sample formal claim",
+        "packageId": "PPK-7K3F9Q",
+        "declarationName": "thm_main",
+        "declarationDigest": CONTENT,
+        "covers": {
+            "targetId": "INV-7K3F9Q",
+            "targetRevision": 1,
+            "clauseSummary": "Proves the core state invariant.",
+            "uncoveredClauses": ["External network timeout handling."],
+        },
+        "assumptions": ["ASM-7K3F9Q"],
+        "codeScope": ["mcp/x.py"],
+        "dependsOnClaims": [],
+    },
     "invariant": {
         "revision": 1,
         "status": "accepted",

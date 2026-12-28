@@ -791,7 +791,7 @@ def test_each_published_diff_command_is_the_argument_list_its_measurement_execut
     after = TreeSide(tree_id="b" * 40, root="/scratch/after")
     executed: list[tuple[Path, list[str]]] = []
 
-    def observed(root: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+    def observed(root: Path, args: list[str], *_options: Any) -> subprocess.CompletedProcess[str]:
         executed.append((root, list(args)))
         return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
 

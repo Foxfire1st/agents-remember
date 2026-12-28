@@ -42,6 +42,7 @@ from agents_remember.cli import (
     removed_stores,
     tool_log_stats,
     upgrade_user_settings,
+    verification,
 )
 from agents_remember.cli.paseo_host import PaseoHost
 from agents_remember.cli.pipeline import curate_execution
@@ -192,6 +193,12 @@ def _register_knowledge_commands(sub: argparse._SubParsersAction) -> None:
     )
     explainer_browser.add_arguments(browser)
     browser.set_defaults(func=explainer_browser.run)
+    verify = sub.add_parser(
+        "verification",
+        help="Inspect, bootstrap, or run the pinned Bend2 + BendTT formal verification checker.",
+    )
+    verification.add_arguments(verify)
+    verify.set_defaults(func=verification.run)
 
 
 def _register_curation_commands(sub: argparse._SubParsersAction) -> None:

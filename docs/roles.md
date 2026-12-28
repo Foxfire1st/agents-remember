@@ -3,7 +3,8 @@
 Agents Remember runs work on a code repository through role agents. Most role agents run as chats
 of a harness that the host (Paseo) runs in one role for one assignment; a Curator configured with
 the user-layer `"curator-pipeline"` harness instead runs as a detached native guided-curation
-process (`_curate-execution`) with no Paseo chat. This page names the roles and
+process (`_curate-execution`) with no Paseo chat (and refuses read-only before mutating memory
+whenever formal verification applies, routing the leaf to a full-capability Curator seat). This page names the roles and
 tells how you start work and who coordinates it. It also tells what a role agent receives at its
 start, how role agents send messages, and where their questions reach you.
 

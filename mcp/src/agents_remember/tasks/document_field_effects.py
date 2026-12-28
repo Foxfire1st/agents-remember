@@ -11,6 +11,15 @@ from pydantic import BaseModel
 
 from agents_remember.errors import AgentsRememberError
 from agents_remember.models.curation_pipeline.contracts import RepairDirective
+from agents_remember.models.knowledge_files.assumptions import (
+    DurableRef,
+    ProducerAssumptionAccount,
+    ProducerAssumptionEntry,
+)
+from agents_remember.models.knowledge_files.formal import (
+    FormalReplayAttestation,
+    FormalReplayRun,
+)
 from agents_remember.models.lifecycles.evidence_dependencies import (
     EvidenceDependencies,
     EvidenceDependency,
@@ -179,6 +188,7 @@ TASK_DOCUMENT_FIELD_EFFECTS: dict[type[BaseModel], dict[str, FieldEffects]] = {
         "lifecycleId": LIFECYCLE,
         "knowledgeMaintenanceScope": LIFECYCLE,
         "expectedKnowledgeEffects": NORMATIVE,
+        "proofRequiredTargets": NORMATIVE,
         "consolidationList": LIFECYCLE,
         "intentReview": NORMATIVE,
         "objective": NORMATIVE,
@@ -193,6 +203,7 @@ TASK_DOCUMENT_FIELD_EFFECTS: dict[type[BaseModel], dict[str, FieldEffects]] = {
         "routeReview": EVIDENCE,
         "reviewState": EVIDENCE,
         "memoryReviewState": EVIDENCE,
+        "workerAssumptions": EVIDENCE,
         "openQuestions": NORMATIVE,
         "references": EVIDENCE,
         "subTasks": STRUCTURAL | PROGRESS_AND_READINESS,
@@ -280,6 +291,42 @@ TASK_DOCUMENT_FIELD_EFFECTS: dict[type[BaseModel], dict[str, FieldEffects]] = {
         "handedOverBy": EVIDENCE,
         "verdict": EVIDENCE,
         "producerChecksConfirmed": EVIDENCE,
+        "assumptions": EVIDENCE,
+        "formalReplay": EVIDENCE,
+    },
+    FormalReplayAttestation: {
+        "confirmed": EVIDENCE,
+        "runs": EVIDENCE,
+    },
+    FormalReplayRun: {
+        "packageId": EVIDENCE,
+        "packageRevision": EVIDENCE,
+        "sourceClosureSha256": EVIDENCE,
+        "emittedBendttSha256": EVIDENCE,
+        "resolutionId": EVIDENCE,
+        "outcome": EVIDENCE,
+        "negativeControlPassed": EVIDENCE,
+        "correspondenceReviewed": EVIDENCE,
+        "evidenceRef": EVIDENCE,
+    },
+    ProducerAssumptionAccount: {
+        "entries": EVIDENCE,
+    },
+    ProducerAssumptionEntry: {
+        "key": EVIDENCE,
+        "proposition": EVIDENCE,
+        "basis": EVIDENCE,
+        "targets": EVIDENCE,
+        "stance": EVIDENCE,
+        "reason": EVIDENCE,
+        "assessedKey": EVIDENCE,
+        "assessedDigest": EVIDENCE,
+        "ref": EVIDENCE,
+    },
+    DurableRef: {
+        "path": EVIDENCE,
+        "kind": EVIDENCE,
+        "locator": EVIDENCE,
     },
     RouteReviewRecord: {
         "candidateTree": EVIDENCE,

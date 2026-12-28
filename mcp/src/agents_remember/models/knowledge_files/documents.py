@@ -70,6 +70,8 @@ RECORD_DIRECTORIES: Final[Mapping[RecordKind, str]] = {
     "term": "terms",
     "weakness": "weaknesses",
     "dependent": "dependents",
+    "proof_package": "proof-packages",
+    "formal_claim": "formal-claims",
 }
 
 SCHEMA_MODELS: Final[Mapping[str, type[FileModel]]] = {

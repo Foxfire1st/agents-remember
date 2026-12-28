@@ -7,9 +7,15 @@ from pathlib import Path
 from typing import Any
 
 from agents_remember.application.knowledge_currentness import CodeTree, invariant_currentness
-from agents_remember.application.review_tree_comparison import ReviewTrees
+from agents_remember.application.knowledge_reader.formal_evidence import FormalEvidenceReader
 from agents_remember.memory.knowledge_index import HistoryRow, KnowledgeIndex
+from agents_remember.memory.knowledge_index.projection import text_uuid
+from agents_remember.models.knowledge.review_trees import ReviewTrees
 from agents_remember.models.knowledge_files.documents import owner_history_attempt
+from agents_remember.models.verification.evidence import (
+    ReviewFormalEvidence,
+    ReviewSideFormalEvidence,
+)
 
 
 def side_currentness(trees: ReviewTrees) -> dict[str, dict[str, Any]]:
@@ -42,6 +48,56 @@ def side_currentness(trees: ReviewTrees) -> dict[str, dict[str, Any]]:
                 ]
             result[name] = {**document, "indexState": index.state.state}
     return result
+
+
+def side_formal_evidence(trees: ReviewTrees) -> ReviewFormalEvidence:
+    """Before/after server-computed ``GuaranteeFormalEvidence`` for one review comparison.
+
+    Uses the exact same :class:`FormalEvidenceReader` as ``knowledge_read`` over each side's own
+    derived index, pinned memory tree, and paired code tree.
+    """
+
+    record = trees.record
+    sides_meta = {
+        "before": (
+            trees.before,
+            Path(record.memory_base.repository),
+            CodeTree(Path(record.code_base.repository), record.code_base.tree),
+        ),
+        "after": (
+            trees.after,
+            Path(record.memory_candidate.repository),
+            CodeTree(Path(record.code_candidate.repository), record.code_candidate.tree),
+        ),
+    }
+    evaluated: dict[str, ReviewSideFormalEvidence] = {}
+    for name in ("before", "after"):
+        side, memory_repo, code_tree = sides_meta[name]
+        side_label = side.wire.side
+        if side.database is None:
+            evaluated[name] = ReviewSideFormalEvidence(
+                side=side_label,
+                state="unavailable",
+                detail=side.wire.detail or side.wire.state,
+            )
+            continue
+        with KnowledgeIndex(side.database) as index:
+            reader = FormalEvidenceReader.from_git_tree(
+                index,
+                memory_repo,
+                side.wire.tree,
+                code_tree=code_tree,
+            )
+            guarantees, has_surface = reader.all_guarantees_evidence()
+            selector_map = {text_uuid("identity", gid): gid for gid in sorted(guarantees)}
+            evaluated[name] = ReviewSideFormalEvidence(
+                side=side_label,
+                state="available",
+                guarantees=guarantees,
+                selector_map=selector_map,
+                has_formal_surface=has_surface,
+            )
+    return ReviewFormalEvidence(before=evaluated["before"], after=evaluated["after"])
 
 
 def history_rows(

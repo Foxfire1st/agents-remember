@@ -310,7 +310,11 @@ def _record_view(
     if isinstance(prose, dict):
         # The prose file is named, never carried: this read names where a record is.
         answer["prose"] = {"path": prose.get("path"), "state": prose.get("state")}
-    bound_record_lists(answer, compact=compact)
+    bound_record_lists(
+        answer,
+        compact=compact,
+        compact_formal_evidence=request.compact is not False,
+    )
     return answer
 
 

@@ -20,6 +20,7 @@ from agents_remember.models.knowledge_files.ids import RECORD_PREFIXES
 from ..draft import HANDOFF_RECORD_KEYS, HandoffDraft, Row, as_map, as_maps, sval
 
 _RECORD_PFXS: Final[frozenset[str]] = frozenset(RECORD_PREFIXES.values()) | frozenset({"CST"})
+STAGE2_ALLOWED_RECORD_KINDS: Final[frozenset[str]] = frozenset(RECORD_PREFIXES)
 _BECAUSE_ADAPTER: Final = TypeAdapter(Annotated[tuple[Because, ...], Field(min_length=1)])
 
 
@@ -32,17 +33,18 @@ class ProblemBag:
     def add(
         self, code: str, msg: str, fld: str | None = None, idx: int | None = None, **kw: Any
     ) -> None:
-        p = ValidationProblem(
-            code=code,
-            where_section=kw.get("sec") or self.section,
-            where_index=idx,
-            where_field=fld,
-            target_id=self.target or None,
-            expected_kind=kw.get("exp"),
-            observed_kind=kw.get("obs"),
-            message=msg,
+        self.items.append(
+            ValidationProblem(
+                code=code,
+                where_section=kw.get("sec") or self.section,
+                where_index=idx,
+                where_field=fld,
+                target_id=self.target or None,
+                expected_kind=kw.get("exp"),
+                observed_kind=kw.get("obs"),
+                message=msg,
+            )
         )
-        self.items.append(p)
 
     def extend(self, probs: Sequence[ValidationProblem]) -> None:
         self.items.extend(probs)
@@ -98,12 +100,8 @@ class EvidenceRef(BaseModel):
     @classmethod
     def _validate(cls, v: str) -> str:
         c = v.strip()
-        if (
-            not c
-            or "\\" in c
-            or c.startswith("/")
-            or any(s in ("", ".", "..") for s in c.split("/"))
-        ):
+        parts = c.split("/")
+        if not c or "\\" in c or c.startswith("/") or any(s in ("", ".", "..") for s in parts):
             raise ValueError(f"EvidenceRef path must be relative POSIX: {v!r}")
         return c
 
@@ -141,7 +139,9 @@ def _record_owner(record: Mapping[str, Any]) -> tuple[str, str]:
     if rid := sval(record, "id"):
         return ("record", f"id:{rid}")
     flds = as_map(record.get("fields"))
-    disc = sval(record, "title") or sval(flds, "title") or sval(flds, "name")
+    disc = sval(record, "title") or next(
+        (v for k in ("title", "name", "proposition") if (v := sval(flds, k))), ""
+    )
     return ("record", f"{sval(record, 'kind')}:{disc}")
 
 
@@ -244,8 +244,7 @@ class LocalHandleAllocator:
     ) -> tuple[list[Row], dict[str, str]]:
         amap, bound_e = dict[str, str](), []
         for idx, raw_e in enumerate(entries):
-            e = copy.deepcopy(dict(raw_e))
-            raw_id = sval(e, "id", f"entry-{idx}")
+            e, raw_id = copy.deepcopy(dict(raw_e)), sval(raw_e, "id", f"entry-{idx}")
             if raw_id in amap:
                 raise ValueError(f"duplicate raw entry id {raw_id!r} in scope {scope!r}")
             own = _entry_owner(e)
@@ -344,13 +343,8 @@ def _check_one_cover(
         if cov.strip() not in owned_ids:
             bag.add("foreign_cover_id", f"covers[{i}] foreign entry ID", "covers", i)
     elif not isinstance(cov, Mapping):
-        bag.add(
-            "invalid_cover_shape",
-            f"covers[{i}] must be str/obj",
-            "covers",
-            i,
-            obs=type(cov).__name__,
-        )
+        kw = {"obs": type(cov).__name__}
+        bag.add("invalid_cover_shape", f"covers[{i}] must be str/obj", "covers", i, **kw)
     elif ("id" in cov) == ("handoff" in cov):
         bag.add("invalid_cover_discriminator", f"covers[{i}] needs id or handoff", "covers", i)
     elif "id" in cov:
@@ -429,25 +423,21 @@ def validate_entry_problems(
                 fld = f"target[{ti}].rationale"
                 bag.add("missing_rationale", f"target[{ti}] requires rationale", fld, index)
     if isinstance(adm := entry.get("admission"), Mapping):
-        rc = adm.get("criteria")
+        rc, fld = adm.get("criteria"), "admission.criteria"
         if rc is not None and not isinstance(rc, list):
-            obs, fld = type(rc).__name__, "admission.criteria"
-            bag.add(
-                "invalid_admission_criteria",
-                f"{fld} must be a list",
-                fld,
-                index,
-                exp="list",
-                obs=obs,
-            )
+            kw = {"exp": "list", "obs": type(rc).__name__}
+            bag.add("invalid_admission_criteria", f"{fld} must be a list", fld, index, **kw)
         elif (
             new_rule
             and not entry.get("proofs")
             and isinstance(rc, list)
             and "guarded_by_test" in rc
         ):
-            msg = "admission.criteria includes 'guarded_by_test' without proofs[]; add a proof or omit 'guarded_by_test'"
-            bag.add("guarded_by_test_requires_proof", msg, "admission.criteria", index)
+            msg = (
+                "admission.criteria includes 'guarded_by_test' without proofs[]; "
+                "add a proof or omit 'guarded_by_test'"
+            )
+            bag.add("guarded_by_test_requires_proof", msg, fld, index)
     doc, shape_probs = ar_handoff.read_handoff_shapes(
         {"entries": [dict(entry)], "records": [], "history": []}
     )
@@ -499,12 +489,8 @@ def format_validation_problems(problems: Sequence[ValidationProblem]) -> str:
     for p in problems:
         idx = f"[{p.where_index}]" if p.where_index is not None else ""
         fld = f".{p.where_field}" if p.where_field else ""
-        pts = (
-            ("target", p.target_id),
-            ("expected", p.expected_kind),
-            ("observed", p.observed_kind),
-        )
-        meta = [f"{k}={v}" for k, v in pts if v]
+        t, e, o = p.target_id, p.expected_kind, p.observed_kind
+        meta = [f"{k}={v}" for k, v in (("target", t), ("expected", e), ("observed", o)) if v]
         out.append(" | ".join([f"[{p.code}] {p.where_section}{idx}{fld}", *meta, p.message]))
     return "\n".join(out)
 
@@ -520,17 +506,17 @@ def _check_patch_rec(i: int, rec: Row, defined: set[str]) -> list[str]:
         errs.append(f"upsert_records[{i}] has history keys {bad}")
     if extra := sorted(set(rec) - HANDOFF_RECORD_KEYS):
         errs.append(f"upsert_records[{i}] unknown keys {extra}")
-    if sval(rec, "kind") == "onboarding":
-        errs.append(f"upsert_records[{i}] invalid kind='onboarding'")
+    if (rk := sval(rec, "kind")) and rk not in STAGE2_ALLOWED_RECORD_KINDS:
+        errs.append(f"upsert_records[{i}] invalid kind={rk!r}")
     f = as_map(rec.get("fields"))
     if bad_f := sorted(set(f) & _PATCH_HIST_KEYS):
         errs.append(f"upsert_records[{i}].fields has history keys {bad_f}")
-    if "title" in f and (
-        tp := validate_title_problem(
+    if "title" in f:
+        tp = validate_title_problem(
             f, new_rule=False, section="records", index=i, target_id=sval(rec, "id")
         )
-    ):
-        errs.append(format_validation_problems([tp]))
+        if tp:
+            errs.append(format_validation_problems([tp]))
     for m in f.get("members") or ():
         if isinstance(m, str) and m.startswith("handoff:") and m[8:] not in defined:
             errs.append(f"upsert_records[{i}] undefined handle {m!r}")

@@ -20,7 +20,7 @@ from agents_remember.application.review_source_inventory import (
     review_inventory,
     tree_difference_observation,
 )
-from agents_remember.kernel.git_command import PARSED_DIFF_OPTIONS, run_git
+from agents_remember.kernel.git_command import PARSED_DIFF_OPTIONS, GitRunnerOptions, run_git
 from agents_remember.memory.knowledge import read_anchors
 from agents_remember.memory.knowledge.diff_display import TreeChange, TreePaths, TreeSide
 from agents_remember.memory.knowledge.read_anchor_memo import TREE_ENTRIES
@@ -203,9 +203,9 @@ def test_combined_inventory_equals_two_native_calls_for_rename_binary_and_space(
             expected_entries[(str(fixture.root), tree, path)] = entry
     executed: list[list[str]] = []
 
-    def counted(root: Path, args: list[str]):
+    def counted(root: Path, args: list[str], options: GitRunnerOptions | None = None):
         executed.append(args)
-        return run_git(root, args)
+        return run_git(root, args, options)
 
     monkeypatch.setattr(review_source_inventory, "run_git", counted)
     assert tree_difference_observation(before, after) == expected
@@ -219,9 +219,9 @@ def test_combined_inventory_equals_two_native_calls_for_rename_binary_and_space(
     assert TREE_ENTRIES.get((str(fixture.root / "foreign"), endpoints[0], PLAIN_PATH)) is None
     point_reads = []
 
-    def point_counted(root: Path, args: list[str]):
+    def point_counted(root: Path, args: list[str], options: GitRunnerOptions | None = None):
         point_reads.append(args)
-        return run_git(root, args)
+        return run_git(root, args, options)
 
     monkeypatch.setattr(read_anchors, "run_git", point_counted)
     for (root, tree, path), entry in expected_entries.items():

@@ -30,6 +30,7 @@ from agents_remember.application.knowledge_gate.gate import (
     GateResult,
     GateTrees,
     evaluate_leaf_gate,
+    evaluate_pre_review_leaf_gate,
     judge,
     recompute_for_gate,
 )
@@ -49,6 +50,7 @@ __all__ = [
     "GateTrees",
     "KnowledgeGate",
     "evaluate_leaf_gate",
+    "evaluate_pre_review_leaf_gate",
     "item_open_reason",
     "judge",
     "recompute_for_gate",

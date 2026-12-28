@@ -597,6 +597,11 @@ class KnowledgeIndex:
 
         return self._answer(search_fts(self._connection, query_text, kinds=kinds, limit=limit))
 
+    def query_rows(self, sql: str, parameters: tuple[Any, ...] = ()) -> tuple[tuple[Any, ...], ...]:
+        """Execute one read-only SQL query against this opened index connection."""
+
+        return tuple(tuple(row) for row in self._rows(sql, parameters))
+
     def _record(self, record_id: str) -> Record | None:
         row = next(
             iter(

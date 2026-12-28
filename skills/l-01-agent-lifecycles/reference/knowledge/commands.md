@@ -1,8 +1,8 @@
 # Knowledge, workflow and runtime command reference
 
-All nine roles use this reference before choosing or interpreting knowledge commands, workflow tools, runtime or settings commands. It gives effects, admitted interpreter and workspace bindings, asynchronous results, producer-list checks and owning-source locations; it grants no write, review, commit, integration or cleanup authority.
+All nine roles use this reference for knowledge, workflow, runtime and settings commands. It states effects, bindings, asynchronous results, producer-list checks and owning sources, without granting write, review, commit, integration or cleanup authority.
 
-Preserve the task contract, role gates and independent acceptance. Producer lists describe observed code; the Curator authors knowledge judgments.
+Preserve the task contract, role gates and independent acceptance. Producer lists describe observed code; the Curator authors judgments.
 
 ## Bind examples to the assigned workspace
 
@@ -36,6 +36,7 @@ The public command registry is `mcp/src/agents_remember/cli/__main__.py::build_p
 | `memory-briefs` | Refreshes Git-ignored `briefs/` in a converted memory checkout for `--repo` (with optional `--config`) or explicit `--memory-root --code-root --coordination-root` (optional `--code-commit`, `--json`). Refuses unconverted legacy memory without writing; creates no Git commit. | Any operator or agent refreshing derived briefs manually (for example after pulling memory or on a landing `briefsProblem` advisory). | `agents-remember memory-briefs --repo app --config /work/settings.json` |
 | `memory-citations` | Reports references; `--fix` repairs regenerable sidecars, `--dry-run` previews. `--document` bounds repairs; `--census` writes/names full evidence. Only explicit pre-baseline admission exempts the contract. | Curator repairing moved anchors; census owner preparing evidence. | `agents-remember memory-citations --repo app --contract /work/series-contract.md --fix --document src/widget.py.md --dry-run` |
 | `curate` | Runs leaf guided curation via `orchestration.curatorPipeline` (`--profile`, receipts under `--out`); `--check` verifies profile readiness read-only. | Curator or operator checking or running leaf curation. | `agents-remember curate --check --profile local` |
+| `verification check` | Runs pinned Bend2 + `bendtt` read-only on a package (optional `--negative-control`, `--json`), emitting `FormalRunEvidence` without downloading. | Curator proving a package or Reviewer replaying read-only. | `agents-remember verification check /work/memory/knowledge/proof-packages/PPK-ID-slug.json --json` |
 
 Ingest/bootstrap planning checks writer admission and validation and may cache the base; planning grants no write authority.
 
@@ -43,16 +44,16 @@ Ingest/bootstrap planning checks writer admission and validation and may cache t
 
 | Command | What it does | Who and when | Example |
 | --- | --- | --- | --- |
-| `dashboard` | Runs the local dashboard. `--status` observes dashboard/host state; `--daemon` ensures the daemon and starts the installed host; `--stop` stops the dashboard without stopping host sessions. It does not install the host. | Developer or authorized runtime operator starting or inspecting the dashboard. | `agents-remember dashboard --config /work/settings.json --status` |
-| `paseo` | Selects `provision`, `status` or `stop`; each requires the explicit active settings file. | Runtime operator choosing the host operation. | `agents-remember paseo status --config /work/settings.json` |
-| `paseo provision` | Installs pinned runtime/plugin and daemon config and starts the host; changed start settings can restart it, ending open turns and permission prompts. | Authorized runtime operator provisioning the configured host. | `agents-remember paseo provision --config /work/settings.json` |
-| `paseo status` | Reports whether the configured host daemon is running and its identity. | Runtime operator diagnosing the configured host. | `agents-remember paseo status --config /work/settings.json` |
-| `paseo stop` | Stops the configured host; open turns and permission prompts end, while sessions remain resumable. | Authorized runtime operator intentionally stopping that host. | `agents-remember paseo stop --config /work/settings.json` |
-| `provider-limits` | Selects `status`, `suppress` or `unsuppress`; requires `--config` naming the active settings file and prints JSON. | Runtime operator inspecting or managing active provider-limit holds. | `agents-remember provider-limits status --config /work/settings.json` |
-| `provider-limits status` | Lists every live provider-limit report (recorded timestamp, windows, mapped seats) and active suppression as JSON. | Runtime operator diagnosing recorded provider usage limits or active suppressions. | `agents-remember provider-limits status --config /work/settings.json` |
-| `provider-limits suppress` | Suppresses live exhausted windows until reset by `--report` (`--window` optional unless multiple live windows) or `--agent`, printing JSON. | Authorized runtime operator overriding a recorded provider-limit hold. | `agents-remember provider-limits suppress --config /work/settings.json --report REPORT_ID --window WINDOW_ID` |
-| `provider-limits unsuppress` | Removes an active window suppression by `--report` (optional `--window`) or `--agent`, printing JSON. | Authorized runtime operator restoring an overridden provider-limit hold. | `agents-remember provider-limits unsuppress --config /work/settings.json --agent AGENT_ID` |
-| `tool-log-stats` | Reads tool-call logs and prints per-tool answer sizes; optional date limits and JSON output. | Investigator or maintainer measuring captured calls. | `agents-remember tool-log-stats /work/coordination/logs/mcp --json` |
+| `dashboard` | Runs the local dashboard. `--status` observes state; `--daemon` ensures the daemon and starts the installed host; `--stop` stops only the dashboard. Never installs the host. | Developer or authorized runtime operator. | `agents-remember dashboard --config /work/settings.json --status` |
+| `paseo` | Selects `provision`, `status` or `stop` with the explicit settings file. | Runtime operator choosing the host action. | `agents-remember paseo status --config /work/settings.json` |
+| `paseo provision` | Installs pinned runtime/plugin and daemon config and starts the host; changed start settings can restart it, ending open turns and permission prompts. | Authorized runtime operator. | `agents-remember paseo provision --config /work/settings.json` |
+| `paseo status` | Reports whether the configured host daemon runs and its identity. | Runtime operator diagnosing the host. | `agents-remember paseo status --config /work/settings.json` |
+| `paseo stop` | Stops the configured host; open turns and permission prompts end while sessions stay resumable. | Authorized runtime operator. | `agents-remember paseo stop --config /work/settings.json` |
+| `provider-limits` | Selects `status`, `suppress` or `unsuppress` with `--config`, printing JSON. | Runtime operator managing provider-limit holds. | `agents-remember provider-limits status --config /work/settings.json` |
+| `provider-limits status` | Lists live provider-limit reports (timestamp, windows, mapped seats) and active suppressions as JSON. | Runtime operator diagnosing limits or suppressions. | `agents-remember provider-limits status --config /work/settings.json` |
+| `provider-limits suppress` | Suppresses live exhausted windows until reset by `--report` (optional `--window`) or `--agent` as JSON. | Authorized runtime operator overriding a hold. | `agents-remember provider-limits suppress --config /work/settings.json --report REPORT_ID --window WINDOW_ID` |
+| `provider-limits unsuppress` | Removes an active suppression by `--report` (optional `--window`) or `--agent` as JSON. | Authorized runtime operator restoring a hold. | `agents-remember provider-limits unsuppress --config /work/settings.json --agent AGENT_ID` |
+| `tool-log-stats` | Reads tool-call logs and prints per-tool answer sizes (optional dates, `--json`). | Investigator or maintainer measuring calls. | `agents-remember tool-log-stats /work/coordination/logs/mcp --json` |
 
 `start-leaf-enclosure` is an internal dispatcher branch absent from public help: only the dashboard backend invokes `-P -m agents_remember.cli start-leaf-enclosure --config /work/settings.json` with a root-bound stdin request when a launch needs an enclosure (not an agent worktree-start route). `agents-remember-mcp` is the separate MCP console script, not a subcommand.
 

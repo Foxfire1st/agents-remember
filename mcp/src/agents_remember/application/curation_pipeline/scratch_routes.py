@@ -11,7 +11,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from agents_remember.application.knowledge_gate import GateResult, evaluate_leaf_gate
+from agents_remember.application.knowledge_gate import GateResult, evaluate_pre_review_leaf_gate
 from agents_remember.application.knowledge_worklist.leaf import CandidateTrees
 from agents_remember.application.knowledge_writer.reconsideration import OpenQuestions
 from agents_remember.application.memory_quality import (
@@ -225,8 +225,11 @@ def run_scratch_mqc(inputs: ScratchMqcContext) -> dict[str, Any]:
     trees = CandidateTrees(
         code=capture_memory_tree(inputs.code_root), memory=capture_memory_tree(inputs.scratch_mem)
     )
-    gate = evaluate_leaf_gate(
-        inputs.scratch_contract, trees, persist_worklist=False, shared_parses=shared_parses
+    gate = evaluate_pre_review_leaf_gate(
+        inputs.scratch_contract,
+        trees,
+        persist_worklist=False,
+        shared_parses=shared_parses,
     )
     worklist = (dict(gate.worklist), None) if gate is not None else None
     payload = _run_scratch_style_checks(inputs, ctx, shared_parses)

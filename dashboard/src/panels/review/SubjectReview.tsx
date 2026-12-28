@@ -1,5 +1,6 @@
 // Statements and judgments belong to the server-selected subject, not to a local roster row.
 import { css } from '../../../styled-system/css';
+import type { SubjectFormalEvidencePair } from '../../data/formalEvidence';
 import type {
   ReviewFamilyMember,
   ReviewKnowledgePane,
@@ -7,6 +8,7 @@ import type {
 } from '../../data/review';
 import type { ReviewSubject } from './ReviewNavigation';
 import type { DiffMode as DiffLayout } from '../changeset/DiffPane';
+import { GuaranteeEvidence } from './GuaranteeEvidence';
 import { IntentStatementBody } from './IntentWordDiff';
 import {
   revisionMeta,
@@ -162,19 +164,29 @@ export function SelectedStatement({
   subject,
   layout,
   members = NO_ROWS,
+  formalEvidence,
+  onOpenFromCenter,
 }: {
   knowledge: ReviewKnowledgePane;
   subject: ReviewSubject;
   layout: DiffLayout;
   members?: MemberSides;
+  formalEvidence?: SubjectFormalEvidencePair | null;
+  onOpenFromCenter?: (path: string) => void;
 }) {
+  const formal = (
+    <GuaranteeEvidence evidence={formalEvidence} onOpenFromCenter={onOpenFromCenter} />
+  );
   const selection = selectedRevision(knowledge, subject);
   if (!selection)
     return (
-      <p className={muted} data-testid="review-center-member-unavailable">
-        The selected subject's revision comparison was not supplied. No statement comparison is
-        claimed.
-      </p>
+      <>
+        <p className={muted} data-testid="review-center-member-unavailable">
+          The selected subject's revision comparison was not supplied. No statement comparison is
+          claimed.
+        </p>
+        {formal}
+      </>
     );
   const sides = authoredSides(knowledge, selection, members);
   const oneRevision = selection.before_revision_id === selection.after_revision_id;
@@ -217,6 +229,7 @@ export function SelectedStatement({
           </p>
         </>
       )}
+      {formal}
     </div>
   );
 }

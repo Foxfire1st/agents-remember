@@ -125,6 +125,9 @@ def _drop_index_tables(path: Path) -> None:
             "ix_link",
             "ix_history_row",
             "ix_revision",
+            "ix_formal_package",
+            "ix_formal_claim",
+            "ix_formal_edge",
             "ix_uuid",
             "ix_fts",
         ):

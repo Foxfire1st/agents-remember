@@ -1,5 +1,7 @@
+import type { SubjectFormalEvidencePair } from '../../data/formalEvidence';
 import type { ReviewFamilyContextEntry, ReviewFamilyGuarantee } from '../../data/review';
 import { guaranteeComparison } from '../../data/review';
+import { GuaranteeEvidence } from './GuaranteeEvidence';
 import { GuaranteeTextChange, OneSidedGuaranteeLabel, guaranteeTextChange, useTreeComparison } from './IntentWordDiff';
 import { guaranteeRevisionLabels, revisionMeta } from './statementWording';
 import { DiffPane } from '../changeset/DiffPane';
@@ -45,7 +47,7 @@ function GuaranteeBlock({
   );
 }
 
-export function GuaranteeComparisonBlock({
+function GuaranteeComparisonBody({
   entry,
   layout,
 }: {
@@ -113,6 +115,25 @@ export function GuaranteeComparisonBlock({
     );
   }
   return <ChangedGuarantee before={comparison.before} after={comparison.after} layout={layout} />;
+}
+
+export function GuaranteeComparisonBlock({
+  entry,
+  layout,
+  formalEvidence,
+  onOpenFromCenter,
+}: {
+  entry: ReviewFamilyContextEntry;
+  layout: DiffLayout;
+  formalEvidence?: SubjectFormalEvidencePair | null;
+  onOpenFromCenter?: (path: string) => void;
+}) {
+  return (
+    <>
+      <GuaranteeComparisonBody entry={entry} layout={layout} />
+      <GuaranteeEvidence evidence={formalEvidence} onOpenFromCenter={onOpenFromCenter} />
+    </>
+  );
 }
 
 // A changed guarantee's two texts as a diff that sizes to its content (`fit`): the selected family
