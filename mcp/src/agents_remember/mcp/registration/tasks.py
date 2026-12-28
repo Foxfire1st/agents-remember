@@ -99,7 +99,7 @@ def _register_task_finalizer_tools(server: MCPServer[Any], config: McpRuntimeCon
         )
 
 
-_TASK_DOC_TOOL_DESCRIPTION = """Write task docs (read .md as file). Kind: subTask or master. Supports edits, reviews, execution graphs, and archive_sprint. Packet writes add alignmentSweep. Memory block findings require directives. Docs: docs/reference/mcp-tools.md."""
+_TASK_DOC_TOOL_DESCRIPTION = """Write task docs (read .md as file). Kind: subTask or master. Ops include create, set_field, set_step, linkage_report, retire_master, archive_sprint, reviews, graphs. Packet writes add alignmentSweep; memory blocks need directives. Docs: docs/reference/mcp-tools.md."""
 
 
 def _register_task_document_tools(server: MCPServer[Any], config: McpRuntimeConfig) -> None:

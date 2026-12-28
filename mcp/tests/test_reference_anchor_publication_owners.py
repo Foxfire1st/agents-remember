@@ -360,6 +360,7 @@ def test_a_recorded_leaf_landing_refuses_the_stale_pair_and_records_the_repaired
     # Everything except the anchor is answered now, and the anchor rule still refuses: the leaf's
     # rows are not a waiver (MIK-R198 rule 7 publishes no exemption on a publication route).
     answered_memory = _author_the_merged_code_rows(world)
+    git(world.lines.line, "update-ref", "refs/heads/main", answered_memory)
     still_refused = world.record(landed_code, answered_memory)
 
     assert still_refused.returncode != 0, still_refused.payload
@@ -370,6 +371,7 @@ def test_a_recorded_leaf_landing_refuses_the_stale_pair_and_records_the_repaired
         fix_references(world.lines.leaf, world.code_worktree),
         "re-record the anchors at the merged code",
     )
+    git(world.lines.line, "update-ref", "refs/heads/main", repaired_memory)
 
     recorded = world.record(landed_code, repaired_memory)
 
@@ -402,6 +404,7 @@ def test_the_merge_that_named_the_debt_then_refuses_and_publishes_the_repaired_p
     landed_code = git(world.code_worktree, "rev-parse", "HEAD")
     git(world.code_repo, "update-ref", "refs/heads/main", landed_code)
     answered = _author_the_merged_code_rows(world)
+    git(world.lines.line, "update-ref", "refs/heads/main", answered)
 
     refused = world.record(landed_code, answered)
 
@@ -417,6 +420,7 @@ def test_the_merge_that_named_the_debt_then_refuses_and_publishes_the_repaired_p
         fix_references(world.lines.leaf, world.code_worktree),
         "re-record the anchors at the merged code",
     )
+    git(world.lines.line, "update-ref", "refs/heads/main", repaired)
 
     recorded = world.record(landed_code, repaired)
 

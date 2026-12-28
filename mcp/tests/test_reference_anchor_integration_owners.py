@@ -318,6 +318,7 @@ def test_series_publication_refuses_synced_anchor_debt_and_publishes_a_real_leaf
         # The pull-request operation receives immutable landed commits. The source branch has
         # already landed only the source side of the sync; main is its legitimate landing target.
         git(contract.code_repo_path, "update-ref", "refs/heads/main", code)
+        git(contract.memory_repo_path, "update-ref", "refs/heads/main", memory)
         return record_landing_result(
             WorktreeArgs(
                 contract_path=contract.contract_path,
@@ -335,6 +336,12 @@ def test_series_publication_refuses_synced_anchor_debt_and_publishes_a_real_leaf
             "update-ref",
             "refs/heads/main",
             git(series.code_repo_path, "rev-parse", series.code_work_branch),
+        )
+        git(
+            series.memory_repo_path,
+            "update-ref",
+            "refs/heads/main",
+            git(series.memory_repo_path, "rev-parse", series.memory_work_branch),
         )
         before = _refs(series)
     for dry_run in (True, False):

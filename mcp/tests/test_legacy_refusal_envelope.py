@@ -323,7 +323,7 @@ def test_record_landing_converted_candidate_on_legacy_line_reaches_its_validator
     git(work, "commit", "-q", "-m", "Converted scratch commit")
     converted_tip = git(work, "rev-parse", "HEAD")
     git(fixture.memory, "worktree", "remove", "--force", work.as_posix())
-    git(fixture.memory, "branch", "-f", "scratch-converted", converted_tip)
+    git(fixture.memory, "merge", "-q", "--ff-only", converted_tip)
     contract_before = leaf.contract_path.read_bytes()
     refs_before = (
         _refs(fixture.code),
