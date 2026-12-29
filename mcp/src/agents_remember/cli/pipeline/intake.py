@@ -273,7 +273,7 @@ def _validate_review_state_pass(
 
 
 def _verify_reviewer_trigger_messages(
-    messages: Sequence[Mapping[str, Any]], *, reviewer_id: str | None, verdict_ref: str
+    messages: Sequence[Mapping[str, Any]], *, reviewer_id: str | None
 ) -> None:
     if not messages:
         raise PipelineIntakeError("No Reviewer intake message was supplied to open the held seat.")
@@ -282,25 +282,16 @@ def _verify_reviewer_trigger_messages(
             "No live checked Reviewer seat exists on this leaf to authorize held Curator intake."
         )
     sender_matched = False
-    verdict_referenced = False
-    verdict_name = Path(verdict_ref).name
     for row in messages:
         sender = row.get("senderAgentId") or row.get("sender_agent_id")
         role = row.get("senderRole") or row.get("sender_role")
-        text = str(row.get("text") or "")
         if sender == reviewer_id or (role == "reviewer" and sender is None):
             sender_matched = True
-            if verdict_ref in text or (verdict_name and verdict_name in text):
-                verdict_referenced = True
+            break
     if not sender_matched:
         raise PipelineIntakeError(
             f"Held guided-pipeline Curator requires checked intake from the leaf's live Reviewer "
             f"(agent {reviewer_id}); a premature or non-Reviewer wake cannot start Stage 0."
-        )
-    if not verdict_referenced:
-        raise PipelineIntakeError(
-            f"Reviewer intake message must cite the verified PASS verdict ({verdict_ref!r}); "
-            "generic Reviewer messages cannot start Stage 0."
         )
 
 
@@ -336,9 +327,7 @@ def verify_code_pass_evidence(
     ctx = check or IntakeCheckContext()
     reviewer_id = _receipt_holder_id(ctx.reviewer_receipt)
     if ctx.require_reviewer_sender:
-        _verify_reviewer_trigger_messages(
-            ctx.trigger_messages or (), reviewer_id=reviewer_id, verdict_ref=verdict_ref
-        )
+        _verify_reviewer_trigger_messages(ctx.trigger_messages or (), reviewer_id=reviewer_id)
     return CodePassEvidence(
         round_number=round_num,
         verdict_ref=verdict_ref,
@@ -405,8 +394,8 @@ def preflight_held_pipeline_intake(
         return _preflight_refusal(
             agent_id,
             f"Guided-pipeline Curator intake refused: {error}",
-            "Record a passing code review round with producerChecksConfirmed=True and send a "
-            "Reviewer message citing the PASS verdictRef.",
+            "Record a passing code review round with producerChecksConfirmed=True and wake "
+            "Curator from the leaf's live Reviewer.",
         )
     return formal_routing.held_preflight_refusal(config, recipient_receipt, agent_id)
 

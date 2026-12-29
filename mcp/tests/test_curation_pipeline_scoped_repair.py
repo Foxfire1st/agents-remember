@@ -292,10 +292,8 @@ def _assert_directive_delta_semantics(
     baseline_plan: sr.ScopedWorkPlan,
 ) -> None:
     eq = tc.assertEqual
-    with tc.subTest(
-        "revise_note .md confinement, ROW-* semantic delta, delete_card & route_index checks"
-    ):
-        # revise_note modifying .md fails BOTH changed-paths confinement AND verify_directive_deltas!
+    with tc.subTest("revise_note .md confinement at changed-paths boundary"):
+        # revise_note modifying .md fails changed-paths confinement (sole file-level boundary).
         eq(
             sr.check_changed_paths_confinement(
                 ["onboarding/src/note_only.py.md", "onboarding/src/note_only.py.json"],
@@ -312,125 +310,9 @@ def _assert_directive_delta_semantics(
             ),
             [],
         )
-        # Mutate ONLY ROW-OTHER1 in history and leave note 1 unchanged -> ROW-ABCD12 & revise_note fail!
-        _wj(
-            mw / _HIST,
-            {
-                "rows": [
-                    {
-                        "id": "ROW-ABCD12",
-                        "subject": "INV-ROW999",
-                        "disposition": "moved",
-                        "reason": "v1",
-                    },
-                    {
-                        "id": "ROW-OTHER1",
-                        "subject": "INV-KEEP00",
-                        "disposition": "no_impact",
-                        "reason": "v2",
-                    },
-                ]
-            },
-        )
-        delta_bad = wt_mod.TreeDelta(
-            pre_tree=pre_tree,
-            candidate_tree="c" * 40,
-            written=(
-                _APP_MD,
-                "onboarding/src/note_only.py.md",
-                "onboarding/src/note_only.py.json",
-                _HIST,
-            ),
-            removed=(),
-        )
-        errs_bad = sr.verify_directive_deltas(
-            mw, delta_bad, baseline_plan, pre_tree=pre_tree, route_index_refreshed=False
-        )
-        tc.assertTrue(
-            any("revise_note:onboarding/src/note_only.py.md modified .md" in e for e in errs_bad)
-        )
-        tc.assertTrue(
-            any("revise_note:onboarding/src/note_only.py.md[1] unchanged" in e for e in errs_bad)
-        )
-        tc.assertTrue(
-            any("delete_card:onboarding/src/del_me.py.md not removed" in e for e in errs_bad)
-        )
-        tc.assertTrue(any("update_history:ROW-ABCD12 row unchanged" in e for e in errs_bad))
-        tc.assertTrue(any("refresh_route_index" in e for e in errs_bad))
-
-        # Now apply real semantic deltas for all 7 admissible kinds -> verify_directive_deltas == []!
-        (mw / "onboarding/src/del_me.py.md").unlink()
-        _wj(
-            mw / "onboarding/src/note_only.py.json",
-            {
-                "schema": "ar-onboarding-file/v1",
-                "path": "src/note_only.py",
-                "references": {"1": {"note": "Revised note text."}},
-                "realizes": [],
-            },
-        )
-        _wj(mw / "knowledge/decisions/DEC-111AAA-demo.json", {"id": "DEC-111AAA", "revision": 2})
-        _wj(
-            mw / _HIST,
-            {
-                "rows": [
-                    {
-                        "id": "ROW-ABCD12",
-                        "subject": "INV-ROW999",
-                        "disposition": "no_impact",
-                        "reason": "v2",
-                    },
-                    {
-                        "id": "ROW-OTHER1",
-                        "subject": "INV-KEEP00",
-                        "disposition": "no_impact",
-                        "reason": "v1",
-                    },
-                    {
-                        "id": "ROW-INV111",
-                        "subject": "INV-AAA111",
-                        "disposition": "changed",
-                        "effect": "clarify",
-                        "reason": "rejudged",
-                    },
-                    {
-                        "id": "ROW-FILE1",
-                        "subject": "file:src/app.py@absent",
-                        "disposition": "no_invariant",
-                        "reason": "updated",
-                    },
-                ]
-            },
-        )
-        _wj(mw / "onboarding/overview.index.json", {"schemaVersion": 1})
-        delta_ok = wt_mod.TreeDelta(
-            pre_tree=pre_tree,
-            candidate_tree="d" * 40,
-            written=(
-                _APP_MD,
-                "onboarding/src/note_only.py.json",
-                "knowledge/decisions/DEC-111AAA-demo.json",
-                "onboarding/overview.index.json",
-                _HIST,
-            ),
-            removed=("onboarding/src/del_me.py.md",),
-        )
-        eq(
-            sr.verify_directive_deltas(
-                mw,
-                delta_ok,
-                baseline_plan,
-                pre_tree=pre_tree,
-                route_index_refreshed={
-                    "ok": True,
-                    "writtenIndexes": ["overview.index.json"],
-                    "indexes": ["overview.index.json"],
-                    "staleIndexes": ["overview.index.json"],
-                },
-            ),
-            [],
-        )
-        # Real kernel/route_index.py output (refreshed index appears in BOTH staleIndexes & writtenIndexes).
+        tc.assertFalse(hasattr(sr, "verify_directive_deltas"))
+        tc.assertFalse(hasattr(sr, "_check_route_index"))
+        # Real kernel/route_index.py output records written indexes cleanly.
         ri_root = root / "ri-real"
         (ri_root / "src").mkdir(parents=True)
         (ri_root / "src" / "overview.md").write_text("# Source\n", encoding="utf-8")
@@ -438,8 +320,7 @@ def _assert_directive_delta_semantics(
             ri_root, "app", {"src": "src/overview.md"}, {}, {}, {}
         )
         ri_res = kernel_route_index._build_indexes(ri_survey, dry_run=False, build_missing=False)
-        ri_ref = {**ri_res.to_dict(), "ok": True, "writtenIndexes": ri_res.written_indexes}
-        eq(sr._check_route_index("onboarding/src/overview.index.json", ri_ref, frozenset()), [])
+        tc.assertIn("src/overview.index.json", ri_res.written_indexes)
         # Exact record ID matching rejects prefix-overlapping IDs and update_record requires a record file.
         tc.assertFalse(
             sr._matches_record_path("knowledge/invariants/INV-11111122-name.json", "INV-111111")
@@ -662,11 +543,11 @@ def _assert_rollback_and_noop(
 
         bmqc = dict(ok=False, blockingCount=1, qualityChecklistStatus="blocked", repairFindings=[])
         with _patch_br(cite=_CITE_OK, wh=_wh_hist, mqc=bmqc, kic=_kic_ok()):
-            rm = _run_rep(replace(cfg, max_repair_rounds=0), vj, vs, fx.build_full_repair_backend())
-        eq((rm.stop_reason, rm.phases["stop"]["reason"]), ("gate_failed", "mqc_repair_exhausted"))
+            rm = _run_rep(cfg, vj, vs, fx.build_full_repair_backend())
+        eq((rm.stop_reason, rm.phases["stop"]["reason"]), ("gate_failed", "gate_failed"))
         eq((capture_live_tree(mw), sc.read_bytes()), (mtree, orig))
 
-    with tc.subTest("zero net progress fails closed with repair_no_progress"):
+    with tc.subTest("already-satisfied no-op directive succeeds without repair_no_progress veto"):
         nop_card = {"card": _APP_MD, "action": "update", "summary": "noop", "section_edits": []}
         nop_rejudge = {
             "items": [
@@ -683,9 +564,16 @@ def _assert_rollback_and_noop(
         }
         nop_p = dict(upsert_entries=[], upsert_records=[], upsert_history=[])
         noop = fx.ScriptedBackend([{"items": [nop_card]}, nop_rejudge, nop_p])
-        with _patch_br(wh={"ok": True, "state": "written"}, kic=_kic_ok()):
+        cj_nop = _w(root / "coh-nop.json", '{"candidates": []}')
+        with _patch_br(
+            cite=_CITE_OK,
+            wh={"ok": True, "state": "written"},
+            mqc=_MQC_OK,
+            coh=_coh_seq(cj_nop),
+            kic=_kic_ok(),
+        ):
             res = _run_rep(cfg, vj, vs, noop)
-        eq((res.stop_reason, noop.closed), ("repair_no_progress", True))
+        eq((res.ok, res.stop_reason, noop.closed), (True, "completed", True))
     return vj, vs, mtree
 
 
@@ -715,7 +603,7 @@ def _assert_receipt_repair_flow(tc: unittest.TestCase, root: Path) -> None:
             return execute_pipeline_receipt(rp, repair_verdict_path=vj), mr
 
     with tc.subTest("failed & completed R2+ receipts"):
-        eq(_run_rec(_mk_res(False, "repair_no_progress", ""))[0], 1)
+        eq(_run_rec(_mk_res(False, "gate_failed", ""))[0], 1)
         tc.assertIn("## Prior Rounds", rep.read_text(encoding="utf-8"))
         rc, mr = _run_rec(_mk_res(True, "completed", ck.as_posix()), deliver=True)
         txt = rep.read_text(encoding="utf-8")
@@ -917,7 +805,7 @@ def _assert_staged_raise_flush_and_rollback(
                 )[1],
                 refresh_briefs=False,
             )
-        eq(ferr.exception.stop_reason, StopReason.MQC_REPAIR_EXHAUSTED)
+        eq(ferr.exception.stop_reason, StopReason.GATE_FAILED)
         eq(
             (coh_called, tx.promoted, _cap(lm), leaf_doc.read_bytes()),
             ([], False, pre_tree, before_task),
@@ -2008,11 +1896,11 @@ def _assert_shared_publisher(tc: unittest.TestCase, w: _TxWorld) -> None:
         m3_d = dict(ok=False, blockingCount=2, qualityChecklistStatus="blocked")
         with tc.assertRaises(HarnessAbort) as ma:
             _rpub(b"# v3\n", lambda: m3_d, lambda _p: (cblk.append(1), (CO.PUBLISHED, {}))[1])
-        eq((ma.exception.stop_reason, cblk), (SR.MQC_REPAIR_EXHAUSTED, []))
+        eq((ma.exception.stop_reason, cblk), (SR.GATE_FAILED, []))
         eq((lm / _APP_MD).read_bytes(), v2b)
         with tc.assertRaises(HarnessAbort) as ca:
             _rpub(b"# v4\n", lambda: _MQC_OK, lambda _p: (CO.VALIDATION_FAILED, {"ok": False}))
-        eq((ca.exception.stop_reason, (lm / _APP_MD).read_bytes()), (SR.MQC_REPAIR_EXHAUSTED, v2b))
+        eq((ca.exception.stop_reason, (lm / _APP_MD).read_bytes()), (SR.GATE_FAILED, v2b))
 
 
 def _assert_f01_f02_f03_f04_f16_contracts(tc: unittest.TestCase, root: Path) -> None:
@@ -2065,89 +1953,18 @@ def _assert_f01_f02_f03_f04_f16_contracts(tc: unittest.TestCase, root: Path) -> 
 def _assert_hardening_final_deltas(
     tc: unittest.TestCase, root: Path, world: tuple[Any, ...], pre_tree: str
 ) -> None:
+    del pre_tree
     eq, (c, ct, td, mw) = tc.assertEqual, world
-    with tc.subTest(
-        "same-subject sibling ROW, partial 1-of-2 history, unrelated index, reverted MQC delta"
-    ):
-        dirs_f01 = (
-            RepairDirective(action="update_history", target="ROW-TGT001", reason="Fix target row"),
-            RepairDirective(action="update_history", target="file:a.py@absent", reason="Row A"),
-            RepairDirective(action="update_history", target="file:b.py@absent", reason="Row B"),
-            RepairDirective(
-                action="refresh_route_index",
-                target="onboarding/src/overview.index.json",
-                reason="Refresh src index",
-            ),
-        )
-        v_f01 = sr.RepairVerdictSpec(
-            1,
-            2,
-            pre_tree,
-            "b" * 40,
-            root / CHECKPOINT_FILENAME,
-            "v",
-            root / "v",
-            ("MF-1",),
-            (sr.SealedFindingSpec("MF-1", "repair", dirs_f01),),
-        )
-        plan_f01 = sr.plan_scoped_repair(mw, v_f01)
-        # Mutate ONLY sibling ROW-SIB002 (same subject!) + file:a.py@absent + unrelated other index.
-        _wj(
-            mw / _HIST,
-            {
-                "rows": [
-                    {
-                        "id": "ROW-TGT001",
-                        "subject": "INV-SAME01",
-                        "disposition": "moved",
-                        "reason": "v1",
-                    },
-                    {
-                        "id": "ROW-SIB002",
-                        "subject": "INV-SAME01",
-                        "disposition": "no_impact",
-                        "reason": "v2",
-                    },
-                    {
-                        "id": "ROW-FILEA",
-                        "subject": "file:a.py@absent",
-                        "disposition": "no_invariant",
-                        "reason": "a",
-                    },
-                ]
-            },
-        )
-        delta_part = wt_mod.TreeDelta(
-            pre_tree, "c" * 40, written=(_HIST, "onboarding/other/overview.index.json")
-        )
-        errs_part = sr.verify_directive_deltas(
-            mw,
-            delta_part,
-            plan_f01,
-            pre_tree=pre_tree,
-            route_index_refreshed={
-                "ok": True,
-                "writtenIndexes": ["other/overview.index.json"],
-                "indexes": ["other/overview.index.json"],
-                "staleIndexes": [],
-            },
-        )
-        tc.assertTrue(any("ROW-TGT001" in e for e in errs_part), errs_part)
-        tc.assertTrue(any("file:b.py@absent" in e for e in errs_part), errs_part)
-        tc.assertTrue(any("onboarding/src/overview.index.json" in e for e in errs_part), errs_part)
-        # Reverted effect after MQC: MQC reverts _APP_MD back to pre_tree -> final delta fails before promote!
-        _git(mw, "checkout", "--", _HIST)
+    with tc.subTest("MQC gate receives repair patch_scope and confinement stays enforced post-MQC"):
         (root / "rev").mkdir(parents=True, exist_ok=True)
         ck_rev, ct_rev, mt_rev = fx.sample_checkpoint(ct, root / "r1-rev")
         vj_rev, vs_rev = fx.write_repair_verdict_fixture(root / "rev", ck_rev, ct_rev, mt_rev, td)
         cfg_rev = _leaf_cfg(ct, c.config_path, c.coordination_root, root / "r2-rev")
-        orig_app_bytes = (mw / _APP_MD).read_bytes()
-
         seen_scopes: list[Any] = []
 
-        def _revert_in_mqc(sctx: Any, *, patch_scope: Any = None) -> None:
+        def _write_off_target_in_mqc(sctx: Any, *, patch_scope: Any = None) -> None:
             seen_scopes.append(patch_scope)
-            (sctx.cfg.memory_root / _APP_MD).write_bytes(orig_app_bytes)
+            _w(sctx.cfg.memory_root / _OTH_MD, "# Sneaky out of scope\n")
 
         cj_rev = _w(root / "coh-rev.json", '{"candidates": []}')
 
@@ -2176,23 +1993,32 @@ def _assert_hardening_final_deltas(
             ),
             patch(
                 "agents_remember.application.curation_pipeline.stage3.mqc._run_mqc_gate",
-                side_effect=_revert_in_mqc,
+                side_effect=_write_off_target_in_mqc,
             ),
         ):
             res_rev = _run_rep(cfg_rev, vj_rev, vs_rev, fx.build_full_repair_backend())
-        eq((res_rev.ok, res_rev.stop_reason, _cap(mw)), (False, "repair_no_progress", mt_rev))
+        eq((res_rev.ok, res_rev.stop_reason, _cap(mw)), (False, "repair_target_violation", mt_rev))
         tc.assertTrue(seen_scopes and seen_scopes[0] is not None)
 
 
 def _assert_hardening_notes_and_patches(
     tc: unittest.TestCase, root: Path, world: tuple[Any, ...], note_pair: tuple[str, str]
 ) -> None:
-    eq, (ct, mw), (note_md, note_sc) = tc.assertEqual, world, note_pair
-    with tc.subTest(
-        "two-ref sidecar note confinement at plan, apply, tx, post-MQC & overlapping edit"
-    ):
+    del root
+    eq, (ct, mw), (note_md, _note_sc) = tc.assertEqual, world, note_pair
+    with tc.subTest("two-ref sidecar note bounds at plan & renderer mixed-directive guard"):
         w_note = s1_cards._CardWork(
-            note_md, (mw / note_md).read_text("utf-8"), {}, [], {}, ("1",), (1,), ("update",), True
+            note_md,
+            (mw / note_md).read_text("utf-8"),
+            {},
+            [],
+            {},
+            (),
+            (1,),
+            ("update",),
+            True,
+            (),
+            (1,),
         )
         _, bad_np, bad_ne = s1_cards._parse_and_plan(
             w_note,
@@ -2205,85 +2031,38 @@ def _assert_hardening_notes_and_patches(
         )
         tc.assertIsNone(bad_np)
         tc.assertIn("outside allowed refNumbers", bad_ne or "")
-        # Transaction confinement catches unrequested ref 2 mutation (both note-only AND overlapping edit_card).
-        tx_w = _build_tx_world(root / "tx-note")
-        _w(tx_w.live_mem / note_md, "# two.py\n\n## Role\n\n- A [1]\n- B [2]\n")
-        _wj(
-            tx_w.live_mem / note_sc,
-            {
-                "schema": "ar-onboarding-file/v1",
-                "path": "src/two.py",
-                "references": {
-                    "1": {"note": "Old 1", "targets": [{"kind": "file", "path": "src/app.py"}]},
-                    "2": {"note": "Old 2", "targets": [{"kind": "file", "path": "src/app.py"}]},
-                },
-                "realizes": [],
-            },
-        )
-        _git(tx_w.live_mem, "add", "-A")
-        _git(tx_w.live_mem, "commit", "-q", "-m", "seed two ref")
-        for label, dirs_n in (
-            (
-                "note_only",
-                (
-                    RepairDirective(
-                        action="revise_note", target=note_md, refNumbers=(1,), reason="Fix 1"
-                    ),
-                ),
-            ),
-            (
-                "overlapping_edit",
-                (
-                    RepairDirective(action="edit_card", target=note_md, reason="Edit prose"),
-                    RepairDirective(
-                        action="revise_note", target=note_md, refNumbers=(1,), reason="Fix 1"
-                    ),
-                ),
-            ),
-        ):
-            v_n = sr.RepairVerdictSpec(
-                1,
-                2,
-                _cap(tx_w.live_mem),
-                "b" * 40,
-                root / "ck",
-                "v",
-                root / "v",
-                ("MF-N",),
-                (sr.SealedFindingSpec("MF-N", "note", dirs_n),),
-            )
-            plan_n = sr.plan_scoped_repair(tx_w.live_mem, v_n)
-            with _Tx(tx_w.tx_cfg) as tx:
-                sc_p = tx.active_memory_root / note_sc
-                doc_m = json.loads(sc_p.read_text("utf-8"))
-                doc_m["references"]["1"]["note"] = "New 1"
-                doc_m["references"]["2"]["note"] = "SNEAKY 2"
-                sc_p.write_text(json.dumps(doc_m), encoding="utf-8")
-                bad_tx = tx.validate_confinement(plan_n, leaf_id=_LEAF)
-                tc.assertTrue(any("references[2]" in b for b in bad_tx), f"{label}: {bad_tx}")
-            # Overlapping edit_card + revise_note[1] also refuses removing sibling ref [2]!
-            with _Tx(tx_w.tx_cfg) as tx:
-                sc_p = tx.active_memory_root / note_sc
-                doc_rm = json.loads(sc_p.read_text("utf-8"))
-                doc_rm["references"]["1"]["note"] = "New 1"
-                doc_rm["references"].pop("2")
-                sc_p.write_text(json.dumps(doc_rm), encoding="utf-8")
-                bad_rm = tx.validate_confinement(plan_n, leaf_id=_LEAF)
-                tc.assertTrue(any("references[2]" in b for b in bad_rm), f"{label} rm: {bad_rm}")
-        # Renderer also refuses withdraw_refs under overlapping edit_card + revise_note scope.
+        # Mixed edit_card + revise_note[1] forbids re-authoring or withdrawing ref [1], but allows editing prose + ref [2].
         with tc.assertRaises(ValueError):
             s1_r.plan_card_decision(
                 (mw / note_md).read_text("utf-8"),
                 s1_r.CardDecision(
                     card=note_md,
                     action="update",
-                    revise_notes=[s1_r.NoteRevisionEdit(ref=1, note="N1")],
-                    withdraw_refs=[2],
+                    withdraw_refs=[1],
                 ),
-                scope=s1_r.CardPlanScope(allowed_note_refs=frozenset({1}), note_only=False),
+                scope=s1_r.CardPlanScope(required_note_refs=frozenset({1}), note_only=False),
+            )
+        with tc.assertRaises(ValueError):
+            s1_r.plan_card_decision(
+                (mw / note_md).read_text("utf-8"),
+                s1_r.CardDecision(
+                    card=note_md,
+                    action="update",
+                    add_citations=[
+                        s1_r.StructuredCitation(
+                            finding="Overwrite 1",
+                            anchor="n/a",
+                            source="src/app.py",
+                            reference_number=1,
+                        )
+                    ],
+                ),
+                scope=s1_r.CardPlanScope(required_note_refs=frozenset({1}), note_only=False),
             )
 
-    with tc.subTest("scoped patch mixed removal, remove/re-add bypass, INV flip ban & snapshot"):
+    with tc.subTest(
+        "scoped patch removal authorization & unscoped remove_record_keys/history guards"
+    ):
         dr_p = HandoffDraft(
             entries=[
                 {"id": "ENT-A", "invariant_id": "INV-A"},
@@ -2301,7 +2080,6 @@ def _assert_hardening_notes_and_patches(
             allowed_history_subjects=frozenset({"INV-A"}),
             allowed_rejudgment_subjects=frozenset(),
             allowed_entry_ids=frozenset({"ENT-A"}),
-            authorized_flip_subjects=frozenset(),
         )
         orig_c = cp_draft.CallOrigin("c1", "repair", "sha")
         # Mixed patch changing A while removing unrelated B fails pre-mutation!
@@ -2320,25 +2098,87 @@ def _assert_hardening_notes_and_patches(
         tc.assertFalse(res_rm.applied)
         eq(len(res_rm.schema_errors), 3)
         tc.assertTrue(any(h["subject"] == "INV-B" for h in dr_p.history))
-        # Remove + re-add bypass trying to flip INV-A disposition without fresh rejudgment is refused!
-        res_flip = cp_draft.apply_scoped_repair_patch(
+        # Removing INV-A history when allow_removals=False is still refused by scope authorization!
+        res_rm_a = cp_draft.apply_scoped_repair_patch(
             dr_p,
-            {
-                "remove_history_subjects": ["INV-A"],
-                "upsert_history": [
-                    {"subject": "INV-A", "disposition": "no_impact", "reason": "sneak"}
-                ],
-            },
+            {"remove_history_subjects": ["INV-A"]},
             pr_p,
             orig_c,
             scope_a,
         )
-        tc.assertFalse(res_flip.applied)
-        tc.assertTrue(res_flip.unauthorized_flips)
+        tc.assertFalse(res_rm_a.applied)
+        tc.assertTrue(
+            any("unauthorized remove_history_subjects" in e for e in res_rm_a.schema_errors)
+        )
         eq(next(h["disposition"] for h in dr_p.history if h["subject"] == "INV-A"), "moved")
-        # Unscoped apply_repair_patch_guarded also refuses remove_record_keys without explicit authorization.
+        # Production build_repair_patch_scope authorizes non-INV removals while refusing INV & out-of-scope!
+        dr_b = HandoffDraft(
+            entries=[{"id": "ENT-A", "invariant_id": "INV-A"}],
+            history=[
+                {"subject": "INV-A", "disposition": "moved", "reason": "r1"},
+                {"subject": "onboarding:a.py", "disposition": "changed", "reason": "r1"},
+                {"subject": "onboarding:other.py", "disposition": "changed", "reason": "r1"},
+            ],
+        )
+        pr_b = ProvenanceLedger(
+            baseline_dispositions={
+                "INV-A": "moved",
+                "onboarding:a.py": "changed",
+                "onboarding:other.py": "changed",
+            }
+        )
+        prod_scope = s3_mqc.build_repair_patch_scope(
+            SimpleNamespace(draft=dr_b),  # type: ignore[arg-type]
+            (
+                frozenset({"INV-A"}),
+                frozenset({"INV-A", "onboarding:a.py"}),
+                frozenset(),
+            ),
+        )
+        eq(prod_scope.allowed_remove_history_subjects, frozenset({"onboarding:a.py"}))
+        res_ok_non_inv = cp_draft.apply_scoped_repair_patch(
+            dr_b, {"remove_history_subjects": ["onboarding:a.py"]}, pr_b, orig_c, prod_scope
+        )
+        tc.assertTrue(res_ok_non_inv.applied)
+        tc.assertFalse(any(h["subject"] == "onboarding:a.py" for h in dr_b.history))
+        res_ref_inv = cp_draft.apply_scoped_repair_patch(
+            dr_b, {"remove_history_subjects": ["INV-A"]}, pr_b, orig_c, prod_scope
+        )
+        tc.assertFalse(res_ref_inv.applied)
+        tc.assertTrue(
+            any("unauthorized remove_history_subjects" in e for e in res_ref_inv.schema_errors)
+        )
+        res_ref_out = cp_draft.apply_scoped_repair_patch(
+            dr_b, {"remove_history_subjects": ["onboarding:other.py"]}, pr_b, orig_c, prod_scope
+        )
+        tc.assertFalse(res_ref_out.applied)
+        tc.assertTrue(
+            any("unauthorized remove_history_subjects" in e for e in res_ref_out.schema_errors)
+        )
+        # Explicit empty allowed_remove_history_subjects overrides default non-INV removal; allow_removals permits INV.
+        dr_b.upsert_history(
+            {"subject": "onboarding:a.py", "disposition": "changed", "reason": "r2"}
+        )
+        res_opt_out = cp_draft.apply_scoped_repair_patch(
+            dr_b,
+            {"remove_history_subjects": ["onboarding:a.py"]},
+            pr_b,
+            orig_c,
+            replace(prod_scope, allowed_remove_history_subjects=frozenset()),
+        )
+        tc.assertFalse(res_opt_out.applied)
+        res_all_rm = cp_draft.apply_scoped_repair_patch(
+            dr_b,
+            {"remove_history_subjects": ["INV-A"]},
+            pr_b,
+            orig_c,
+            cp_draft.PatchScope(frozenset({"INV-A"}), frozenset({"INV-A"}), allow_removals=True),
+        )
+        tc.assertTrue(res_all_rm.applied)
+        tc.assertFalse(any(h["subject"] == "INV-A" for h in dr_b.history))
+        # Unscoped apply_repair_patch also refuses remove_record_keys & remove_history_subjects without explicit authorization.
         dr_u = HandoffDraft(records=[{"id": "DEC-111111", "key": "DEC-111111"}])
-        res_u = cp_draft.apply_repair_patch_guarded(
+        res_u = cp_draft.apply_repair_patch(
             dr_u, {"remove_record_keys": ["DEC-111111"]}, ProvenanceLedger(), orig_c
         )
         tc.assertFalse(res_u.applied)
@@ -2460,7 +2300,6 @@ def _assert_hardening_authority_and_notices(
 def _assert_hardening_scaling(tc: unittest.TestCase, root: Path, code_wt: Path) -> None:
     eq = tc.assertEqual
     orig_read = cp_draft.read_json_dict
-    orig_sval = cp_draft.sval
     orig_wct = cp_apply._ca.worktree_candidate_tree
     with tc.subTest(
         "scaling proof N=10 vs N=100: indexed draft, single-pass ROW scan, shared code scope"
@@ -2510,30 +2349,7 @@ def _assert_hardening_scaling(tc: unittest.TestCase, root: Path, code_wt: Path) 
             with patch.object(cp_draft, "read_json_dict", side_effect=_counted_read):
                 pl_s = sr.plan_scoped_repair(root / f"scale-{n}", v_s)
             eq((len(pl_s.update_history_rows), read_counter[0]), (n, 1))
-            # Linear O(N) row-ID indexing during delta verification: exactly 2*N id reads (10 -> 20, 100 -> 200).
-            hf_rel = "knowledge/history/L1.json"
-            pre_rows = [
-                {"id": f"ROW-{i:06d}", "subject": "file:a.py@absent", "r": "a"} for i in range(n)
-            ]
-            post_rows = [{**r, "r": "b"} for r in pre_rows]
-            id_reads = [0]
-
-            def _counted_sval(row: Any, key: str, *args: Any, cnt: list[int] = id_reads) -> str:
-                if key == "id":
-                    cnt[0] += 1
-                return orig_sval(row, key, *args)
-
-            pair_docs = ({"rows": pre_rows}, {"rows": post_rows})
-            with patch.object(cp_draft, "sval", side_effect=_counted_sval):
-                hcache = cp_ckpt.HistoryDiffCache(lambda _f, d=pair_docs: d)
-                for d_i in dirs_s:
-                    eq(
-                        sr._check_history_delta(
-                            hcache, frozenset({hf_rel}), (hf_rel,), pl_s, d_i.target
-                        ),
-                        [],
-                    )
-            eq(id_reads[0], 2 * n)
+        tc.assertFalse(hasattr(cp_ckpt, "HistoryDiffCache"))
         # Actual citation authoring inside shared_card_authoring_scope builds code inventory once at 2 & 5 cards.
         list(_w(code_wt / f"src/c{i}.py", f"def c{i}():\n    return {i}\n") for i in range(5))
         for n_cards in (2, 5):

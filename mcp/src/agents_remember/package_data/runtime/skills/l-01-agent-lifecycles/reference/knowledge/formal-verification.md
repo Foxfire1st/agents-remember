@@ -1,9 +1,10 @@
 # Formal verification proving workflows
 
-The Worker, Curator, and Reviewer read this file before authoring, checking, replaying, or reading formal proof records. It covers both proving during active development and starting a proof later from saved memory without code changes.
+The Architect, Worker, Curator, and Reviewer read this file before declaring proof obligations or authoring, checking, replaying, or reading formal proof records. It covers both proving during active development and starting a proof later from saved memory without code changes.
 
 ## Concepts and records
 
+- **Architect proof obligations (`proofRequiredTargets`):** During planning, the Architect declares consequential `INV-…` or `FAM-…` guarantees requiring formal Bend2 proofs in `proofRequiredTargets` on the leaf `task_doc` (normative for both active development under Workflow A and unchanged-code proof leaves from saved memory under Workflow B). Waiving a declared or active proof gate requires an explicit Developer-authorized scoped `FormalException` recorded on the leaf task document.
 - **Assumption (`ASM-…`):** Durable record under `knowledge/assumptions/ASM-<id>-<slug>.json` capturing a reliance premise, its basis, append-only attributions, and digest-bound assessments. A revised assertion produces a new digest and never inherits an earlier acceptance.
 - **Opaque formal sources:** Raw Bend2 proof files under `knowledge/formal-sources/<package>/<file>.bend` in the paired memory worktree. These files are opaque bytes outside the JSON formatter, citation parser, and derived-index record parser.
 - **Proof package (`PPK-…`):** Durable record under `knowledge/proof-packages/PPK-<id>-<slug>.json` declaring the engine (`bend2`), pinned toolchain resolution identifier, entrypoint, exact `sourceFiles` SHA-256 digests under `knowledge/formal-sources/`, and the latest check result (`latestRun`).

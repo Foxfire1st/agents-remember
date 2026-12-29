@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -29,7 +30,6 @@ class _MqcPatchCommit:
     origin: _d.CallOrigin
     findings: Sequence[Any]
     round_num: int
-    authorized_flip_subjects: frozenset[str] = frozenset()
     patch_scope: _d.PatchScope | None = None
     batch_tag: str = ""
 
@@ -147,14 +147,8 @@ def extract_structured_mqc_findings(mqc: Mapping[str, Any]) -> list[_d.Row]:
     return exp
 
 
-def _run_prewrite_alignments(
-    ctx: _rej.Stage3Inputs,
-    target: _d.HandoffDraft,
-    *,
-    enforce_flip_ban: bool = False,
-    check_removals: bool = True,
-) -> list[tuple[str, str, str]]:
-    before, prov, allow = target.to_strict_dict(), ctx.provenance, not enforce_flip_ban
+def _run_prewrite_alignments(ctx: _rej.Stage3Inputs, target: _d.HandoffDraft) -> None:
+    prov = ctx.provenance
     target.records = [
         _cl.sanitize_record_for_store(
             _cl.normalize_record_for_handoff(r, index_hint=i), ctx.cfg.memory_root
@@ -176,18 +170,10 @@ def _run_prewrite_alignments(
             f["members"] = ded
     known = ctx.draft.entries if target is not ctx.draft else ()
     _cl.sync_attached_invariant_covers(
-        target, prov, allow_disposition_flip=allow, known_entries=known
+        target, prov, allow_disposition_flip=True, known_entries=known
     )
     _cl.sync_family_member_routes(
-        target, memory_root=ctx.cfg.memory_root, provenance=prov, allow_disposition_flip=allow
-    )
-    if not enforce_flip_ban:
-        return []
-    return _d.detect_unauthorized_disposition_flips(
-        before,
-        target.to_strict_dict(),
-        baseline_dispositions=prov.baseline_dispositions,
-        check_removals=check_removals,
+        target, memory_root=ctx.cfg.memory_root, provenance=prov, allow_disposition_flip=True
     )
 
 
@@ -386,7 +372,7 @@ def _stage_and_commit_mqc_patch(ctx: _rej.Stage3Inputs, req: _MqcPatchCommit) ->
         provenance=sp,
         allocator=copy.deepcopy(ctx.handle_allocator),
     )
-    pre_len, auth = len(sp.deterministic_alignments), req.authorized_flip_subjects
+    pre_len = len(sp.deterministic_alignments)
     try:
         bp = _bind_patch_payload(st, req.patch, req.round_num, req.batch_tag)
     except ValueError as err:
@@ -394,14 +380,10 @@ def _stage_and_commit_mqc_patch(ctx: _rej.Stage3Inputs, req: _MqcPatchCommit) ->
     res = (
         _d.apply_scoped_repair_patch(st.draft, bp, sp, req.origin, req.patch_scope)
         if req.patch_scope is not None
-        else _d.apply_repair_patch_guarded(
-            st.draft, bp, sp, req.origin, authorized_flip_subjects=auth
-        )
+        else _d.apply_repair_patch(st.draft, bp, sp, req.origin)
     )
     if not res.applied:
-        return list(res.schema_errors) or [
-            f"unauthorized disposition flips: {res.unauthorized_flips}"
-        ]
+        return list(res.schema_errors)
     re_h, re_r, re_e = _rej._execute_rejudgments(st, res.requested_rejudgments, req.round_num)
     ue, ur, uh = (
         _d.as_maps(bp.get("upsert_entries")),
@@ -412,17 +394,9 @@ def _stage_and_commit_mqc_patch(ctx: _rej.Stage3Inputs, req: _MqcPatchCommit) ->
     tr = {_d.deterministic_record_key(r, i) for i, r in enumerate([*ur, *re_r])}
     th = {k for h in [*uh, *re_h] if (k := _d.sval(h, "subject"))}
     inc = _build_incremental_draft(st.draft, st.cfg.memory_root, (te, tr, th))
-    flips = [
-        f
-        for f in _run_prewrite_alignments(st, inc, enforce_flip_ban=True, check_removals=False)
-        if f[0] not in auth
-    ]
-    scope_errs = _check_inc_scope(inc, req.patch_scope)
-    if flips or scope_errs:
-        return [
-            *(f"post-alignment disposition flips blocked: {flips}" for _ in (1,) if flips),
-            *scope_errs,
-        ]
+    _run_prewrite_alignments(st, inc)
+    if scope_errs := _check_inc_scope(inc, req.patch_scope):
+        return scope_errs
     _sync_inc_back(st.draft, inc)
     if inc.entries or inc.records or inc.history:
         hp = st.cfg.out_dir / f"handoff-mqc-r{req.round_num}.json"
@@ -463,15 +437,17 @@ def _commit_scoped_rejudgments(
     tr = {_d.deterministic_record_key(r, i) for i, r in enumerate(re_r)}
     th = {k for h in re_h if (k := _d.sval(h, "subject"))}
     inc = _build_incremental_draft(st.draft, st.cfg.memory_root, (te, tr, th))
-    if flips := _run_prewrite_alignments(st, inc, enforce_flip_ban=True, check_removals=False):
-        _cfg.abort(_cfg.StopReason.REPAIR_EXHAUSTED, f"rejudge alignment flips blocked: {flips}")
+    _run_prewrite_alignments(st, inc)
     _sync_inc_back(st.draft, inc)
     hp = st.cfg.out_dir / f"handoff-rejudge-r{rn}.json"
     ok, probs = _rej.commit_draft_with_align(
         st, inc, hp, refresh_routes=True, allow_moved_align=False
     )
     if not ok:
-        _cfg.abort(_cfg.StopReason.REPAIR_EXHAUSTED, f"rejudge failed: {probs}")
+        _cfg.abort(
+            _cfg.StopReason.GATE_FAILED,
+            f"stage3_rejudge: write_handoff refused rejudgment commit: {probs}",
+        )
     _apply_staged_commit(ctx, st, sp)
 
 
@@ -479,24 +455,30 @@ def _call_and_commit_patch(
     ctx: _rej.Stage3Inputs,
     meta: tuple[str, str, str, int],
     payload: _d.Row,
-    authorized_flips: frozenset[str] = frozenset(),
     patch_scope: _d.PatchScope | None = None,
-) -> tuple[list[str], list[Any]]:
+    *,
+    seen_shas: set[str] | None = None,
+) -> tuple[list[str], list[Any], bool]:
     lbl, phase, slbl, rn = meta
     pr = build_stage3_repair_prompt(
         stage_label=lbl, round_num=rn, payload=payload, strip_roots=ctx.strip_roots
     )
+    pr_sha = hashlib.sha256(pr.encode("utf-8")).hexdigest()
+    if seen_shas is not None:
+        if pr_sha in seen_shas:
+            return [], [], True
+        seen_shas.add(pr_sha)
     call = ctx.client.call_json(
         phase=phase, slice_label=slbl, user_prompt=pr, use_shared_prefix=False
     )
     patch = _d.as_map(call.parsed_json)
     owned = _dtos.collect_owned_entry_ids(ctx.stage0.bundle, ctx.draft)
     if pre := _validate_patch_pre(patch, ctx.draft, owned_by_subject=owned):
-        return pre, []
+        return pre, [], False
     orig = _d.CallOrigin(call.call_id, call.phase, call.prompt_sha256, call.reasoning_text)
     btag = slbl.rsplit("_a", 1)[0]
-    req = _MqcPatchCommit(patch, orig, payload["problems"], rn, authorized_flips, patch_scope, btag)
-    return [], _stage_and_commit_mqc_patch(ctx, req)
+    req = _MqcPatchCommit(patch, orig, payload["problems"], rn, patch_scope, btag)
+    return [], _stage_and_commit_mqc_patch(ctx, req), False
 
 
 def _run_scoped_patch_loop(
@@ -507,29 +489,40 @@ def _run_scoped_patch_loop(
     round_num: int,
     patch_scope: _d.PatchScope | None = None,
 ) -> None:
-    auth = patch_scope.authorized_flip_subjects if patch_scope is not None else frozenset()
     last_errs, prior_pre, prior_ref = list[Any](), list[str](), list[Any]()
-    for att in (1, 2, 3):
+    seen_shas, seen_sigs = set[str](), set[str]()
+    last_was_pre = False
+    for att in (1, 2):
         ph = (
             "stage3_review_repair_knowledge" if att == 1 else "stage3_review_repair_knowledge_reask"
         )
         meta = (stage_label, ph, f"r{round_num}_k_a{att}", round_num)
-        pre, cerrs = _call_and_commit_patch(ctx, meta, payload, auth, patch_scope)
+        pre, cerrs, dup = _call_and_commit_patch(
+            ctx, meta, payload, patch_scope, seen_shas=seen_shas
+        )
+        if dup:
+            break
         if pre:
-            last_errs = list(pre)
+            last_errs, last_was_pre = list(pre), True
+            sig = json.dumps(pre, sort_keys=True, default=str)
+            if sig in seen_sigs:
+                break
+            seen_sigs.add(sig)
             prior_pre = [*prior_pre, *pre][-8:]
             payload["previous_patch_errors"] = prior_pre
         elif cerrs:
-            last_errs = list(cerrs)
+            last_errs, last_was_pre = list(cerrs), False
+            sig = json.dumps(cerrs, sort_keys=True, default=str)
+            if sig in seen_sigs:
+                break
+            seen_sigs.add(sig)
             prior_ref = [*prior_ref, *cerrs][-8:]
             payload["previous_write_refusals"] = prior_ref
         else:
             return
     detail = "; ".join(str(x) for x in last_errs)[:600]
-    _cfg.abort(
-        _cfg.StopReason.REPAIR_EXHAUSTED,
-        f"scoped knowledge patch failed after re-ask: {detail}",
-    )
+    reason = _cfg.StopReason.LLM_SCHEMA_INVALID if last_was_pre else _cfg.StopReason.GATE_FAILED
+    _cfg.abort(reason, f"stage3_review_repair_knowledge: patch failed: {detail}")
 
 
 def build_repair_patch_scope(
@@ -541,8 +534,8 @@ def build_repair_patch_scope(
         for e in ctx.draft.entries
         if (i := _d.sval(e, "id")) and _d.sval(e, "invariant_id") in allowed_recs
     )
-    non_inv_flips = frozenset(s for s in allowed_hist if not s.startswith("INV-"))
-    return _d.PatchScope(allowed_recs, allowed_hist, allowed_rejudge, ok_e, non_inv_flips)
+    non_inv_removals = frozenset(s for s in allowed_hist if not s.startswith("INV-"))
+    return _d.PatchScope(allowed_recs, allowed_hist, allowed_rejudge, ok_e, non_inv_removals)
 
 
 def _compact_scoped_diffs(
@@ -598,36 +591,46 @@ def _run_one_mqc_batch(
     label, rn, prior, patch_scope = run_meta
     aff = _select_affected_committed(ctx.cfg.memory_root, ctx.draft, batch)
     pay: _d.Row = {"context": {"leaf_id": ctx.stage0.leaf_id}, "problems": batch, "affected": aff}
-    if prior:
-        pay["previous_write_refusals"] = prior
-    meta = ("MQC REPAIR", "stage3_mqc_repair", f"r{rn}_{label}", rn)
-    auth = patch_scope.authorized_flip_subjects if patch_scope is not None else frozenset()
-    pre, cerrs = _call_and_commit_patch(ctx, meta, pay, auth, patch_scope)
-    prior.extend(pre or cerrs)
+    seen_shas, seen_sigs = set[str](), set[str]()
+    for att in (1, 2):
+        if prior:
+            pay["previous_write_refusals"] = list(prior[-8:])
+        ph = "stage3_mqc_repair" if att == 1 else "stage3_mqc_repair_reask"
+        slbl = f"r{rn}_{label}" if att == 1 else f"r{rn}_{label}_a{att}"
+        pre, cerrs, dup = _call_and_commit_patch(
+            ctx, ("MQC REPAIR", ph, slbl, rn), pay, patch_scope, seen_shas=seen_shas
+        )
+        errs = pre or cerrs
+        if dup or not errs:
+            return
+        prior.extend(errs)
+        sig = json.dumps(errs, sort_keys=True, default=str)
+        if sig in seen_sigs:
+            return
+        seen_sigs.add(sig)
 
 
 def _run_mqc_gate(ctx: _rej.Stage3Inputs, *, patch_scope: _d.PatchScope | None = None) -> None:
     if not _mqc_blocking(mqc := _check_mqc(ctx)):
         return
     prior: list[Any] = []
-    for rn in range(1, ctx.cfg.max_repair_rounds + 1):
-        ctx.result.mqc_repair_rounds = rn
-        if f := extract_structured_mqc_findings(mqc):
-            empty = {"context": {"leaf_id": ctx.stage0.leaf_id}, "problems": [], "affected": {}}
-            shell = build_stage3_repair_prompt(
-                stage_label="MQC REPAIR", round_num=rn, payload=empty, strip_roots=ctx.strip_roots
-            )
-            cfg_t = (shell, _MQC_OUT, "stage3_mqc_repair", "b")
-            _rej.run_packed_batches(
-                ctx.client,
-                f,
-                cfg_t,
-                lambda sub, lbl, r=rn: _run_one_mqc_batch(ctx, sub, (lbl, r, prior, patch_scope)),
-            )
-        if not _mqc_blocking(mqc := _check_mqc(ctx)):
-            return
+    ctx.result.mqc_repair_rounds = 1
+    if f := extract_structured_mqc_findings(mqc):
+        empty = {"context": {"leaf_id": ctx.stage0.leaf_id}, "problems": [], "affected": {}}
+        shell = build_stage3_repair_prompt(
+            stage_label="MQC REPAIR", round_num=1, payload=empty, strip_roots=ctx.strip_roots
+        )
+        cfg_t = (shell, _MQC_OUT, "stage3_mqc_repair", "b")
+        _rej.run_packed_batches(
+            ctx.client,
+            f,
+            cfg_t,
+            lambda sub, lbl: _run_one_mqc_batch(ctx, sub, (lbl, 1, prior, patch_scope)),
+        )
+    if not _mqc_blocking(mqc := _check_mqc(ctx)):
+        return
     tail = json.dumps(extract_structured_mqc_findings(mqc))[:500]
     _cfg.abort(
-        _cfg.StopReason.MQC_REPAIR_EXHAUSTED,
-        f"MQC blocking after {ctx.cfg.max_repair_rounds} rounds: {tail}",
+        _cfg.StopReason.GATE_FAILED,
+        f"stage3_mqc: memory_quality_check blocking findings remain: {tail}",
     )

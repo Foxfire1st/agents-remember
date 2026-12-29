@@ -17,7 +17,6 @@ type BackendKind = Literal["host_seat", "openai_compatible"]
 type StopReason = Literal[
     "completed",
     "slice_overflow",
-    "anchor_retry_exhausted",
     "llm_schema_invalid",
     "backend_error",
     "permission_refused",

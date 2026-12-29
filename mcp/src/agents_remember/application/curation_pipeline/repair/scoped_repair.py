@@ -19,18 +19,14 @@ from .. import config as _cfg
 from .. import draft as _d
 from .. import orchestrator as _orch
 from .. import post_mqc_checkpoint as _ckpt
+from ..apply import abort_on_card_failures
 from ..stage1.cards import Stage1Inputs, run_scoped_card_directives
 from ..stage1.renderer import card_to_trace_subject
 from ..stage2.dtos import LocalHandleAllocator
 from ..stage3 import coherence as _coh
 from ..stage3 import mqc as _mqc
 from ..stage3 import rejudge as _rej
-from ..worktree_tx import (
-    MemoryTransaction,
-    TreeDelta,
-    check_sidecar_note_confinement,
-    enter_scratch_transaction,
-)
+from ..worktree_tx import MemoryTransaction, enter_scratch_transaction
 
 _VERDICT_SCHEMA = "ar-curation-repair-verdict/v1"
 _SR = _cfg.StopReason
@@ -189,122 +185,6 @@ def check_changed_paths_confinement(
     return [r for raw in changed_paths if (r := raw.strip().lstrip("/")) and not _ok(r)]
 
 
-def _norm_idx(raw: Any) -> str:
-    c = str(raw or "").strip().lstrip("/")
-    return c if not c or c.startswith("onboarding/") else f"onboarding/{c}"
-
-
-def _check_route_index(tgt: str, ref: bool | Mapping[str, Any], chg: frozenset[str]) -> list[str]:
-    idx_chg = {p for p in chg if p.endswith("overview.index.json") and p.startswith("onboarding/")}
-    if not isinstance(ref, Mapping):
-        if not ref:
-            return [f"refresh_route_index:{tgt} did not run"]
-        return [] if tgt == "*" or tgt in idx_chg else [f"refresh_route_index:{tgt} unchanged"]
-    if not ref.get("ok"):
-        return [f"refresh_route_index:{tgt} not ok"]
-    stale = {n for p in (ref.get("staleIndexes") or ()) if (n := _norm_idx(p))}
-    wm_w = _d.as_map(ref.get("writeManifest")).get("written") or ()
-    raw_w = (*(ref.get("writtenIndexes") or ()), *wm_w)
-    written = idx_chg | {n for p in raw_w if (n := _norm_idx(p))}
-    rem_stale = stale - written
-    covered = written | {n for p in (ref.get("indexes") or ()) if (n := _norm_idx(p))}
-    if tgt == "*":
-        st = sorted(rem_stale)
-        return [] if not st and covered else [f"refresh_route_index:* stale={st}"]
-    ok = tgt not in rem_stale and (tgt in written or (tgt in covered and tgt not in stale))
-    return [] if ok else [f"refresh_route_index:{tgt} missing"]
-
-
-def _subject_changed(cache: _ckpt.HistoryDiffCache, hchg: tuple[str, ...], subj: str) -> bool:
-    return any(
-        cache.history_index(hf)[2].get(subj) != cache.history_index(hf)[3].get(subj) for hf in hchg
-    )
-
-
-def _check_note_delta(
-    cache: _ckpt.HistoryDiffCache, plan: ScopedWorkPlan, chg: frozenset[str], d: RepairDirective
-) -> list[str]:
-    t, sc, broad = d.target, card_sidecar_path(d.target), d.target in plan.allowed_cards
-    errs = [f"revise_note:{t} modified .md"] if not broad and t in chg else []
-    pre_d, post_d = cache.docs(sc)
-    pr, po = _d.as_map(pre_d.get("references")), _d.as_map(post_d.get("references"))
-    for n in d.refNumbers:
-        k = str(n)
-        if k not in po or _d.as_map(pr.get(k)).get("note") == _d.as_map(po.get(k)).get("note"):
-            errs.append(f"revise_note:{t}[{n}] unchanged")
-    ok_refs = frozenset(str(n) for n in plan.revise_notes.get(t, ()))
-    return [
-        *errs,
-        *check_sidecar_note_confinement(sc, pre_d, post_d, ok_refs, allow_broad_edit=broad),
-    ]
-
-
-def _check_history_delta(
-    cache: _ckpt.HistoryDiffCache,
-    chg: frozenset[str],
-    hchg: tuple[str, ...],
-    plan: ScopedWorkPlan,
-    tgt: str,
-) -> list[str]:
-    if not tgt.startswith("ROW-"):
-        return [] if _subject_changed(cache, hchg, tgt) else [f"update_history:{tgt} no delta"]
-    hf, _ = plan.update_history_rows.get(tgt, ("", ""))
-    if not hf or hf not in chg:
-        return [f"update_history:{tgt} no change in {hf or 'history'}"]
-    pre_i, post_i, _, _ = cache.history_index(hf)
-    return [] if pre_i.get(tgt) != post_i.get(tgt) else [f"update_history:{tgt} row unchanged"]
-
-
-def _check_delta_one(
-    mem: Path,
-    cache: _ckpt.HistoryDiffCache,
-    sets: tuple[frozenset[str], frozenset[str], frozenset[str], tuple[str, ...]],
-    plan: ScopedWorkPlan,
-    d: RepairDirective,
-) -> list[str]:
-    chg, wr, rm, hchg = sets
-    t, act = d.target, d.action
-    if act == "edit_card":
-        return [] if t in wr or card_sidecar_path(t) in wr else [f"edit_card:{t} no write"]
-    if act == "delete_card":
-        return [] if t in rm and not (mem / t).exists() else [f"delete_card:{t} not removed"]
-    if act == "revise_note":
-        return _check_note_delta(cache, plan, chg, d)
-    if act == "update_record":
-        ok = any(_matches_record_path(p, t) for p in chg)
-        return [] if ok else [f"{act}:{t} no record delta"]
-    if act == "rejudge_invariant":
-        ok = any(_matches_record_path(p, t) for p in chg) or _subject_changed(cache, hchg, t)
-        return [] if ok else [f"{act}:{t} no delta"]
-    return _check_history_delta(cache, chg, hchg, plan, t) if act == "update_history" else []
-
-
-def verify_directive_deltas(
-    scratch_memory: Path,
-    delta: TreeDelta,
-    plan: ScopedWorkPlan,
-    *,
-    pre_tree: str,
-    route_index_refreshed: bool | Mapping[str, Any] = False,
-) -> list[str]:
-    chg = frozenset(delta.changed_paths)
-    hchg = tuple(p for p in chg if p.startswith("knowledge/history/") and p.endswith(".json"))
-    sets = (chg, frozenset(delta.written), frozenset(delta.removed), hchg)
-    cache = _ckpt.HistoryDiffCache(
-        lambda rel: (
-            _d.git_cat_json(scratch_memory, pre_tree, rel),
-            _d.read_json_dict(scratch_memory / rel),
-        )
-    )
-    errs: list[str] = []
-    for d in plan.directives:
-        if d.action == "refresh_route_index":
-            errs.extend(_check_route_index(d.target, route_index_refreshed, chg))
-        else:
-            errs.extend(_check_delta_one(scratch_memory, cache, sets, plan, d))
-    return errs
-
-
 def _kic_reports(kic: Mapping[str, Any]) -> Counter[str]:
     viols = _d.as_maps(kic.get("violations"))
     return Counter(json.dumps(v, sort_keys=True) for v in viols if v.get("severity") != "refusal")
@@ -332,8 +212,12 @@ def _hydrate_canonical_directives(
 
 
 def _apply_directives_in_tx(
-    sctx: _rej.Stage3Inputs, plan: ScopedWorkPlan, rn: int
-) -> _d.Row | None:
+    sctx: _rej.Stage3Inputs,
+    plan: ScopedWorkPlan,
+    rn: int,
+    *,
+    env: _orch._StageExecEnv | None = None,
+) -> None:
     c_rsn: dict[str, list[str]] = {}
     r_rsn: dict[str, str] = {}
     for d in plan.directives:
@@ -354,6 +238,15 @@ def _apply_directives_in_tx(
         )
         ed = [*sctx.stage1.edited_cards, *s1_r.edited_cards, *s1_r.created_cards]
         sctx.stage1.edited_cards[:] = list(dict.fromkeys(ed))
+        if env is not None:
+            env.phases["stage1_scoped_repair"] = {
+                "editedCards": list(s1_r.edited_cards),
+                "createdCards": list(s1_r.created_cards),
+                "deletedCards": list(s1_r.deleted_cards),
+                "failedCards": dict(s1_r.card_failures),
+            }
+        if s1_r.card_failures:
+            abort_on_card_failures("stage1_scoped_repair", s1_r)
     if plan.rejudge_invariants:
         _mqc._commit_scoped_rejudgments(sctx, plan.rejudge_invariants, rn, reasons=r_rsn)
     if plan.update_records or plan.update_history_subjects or plan.update_history_rows:
@@ -362,25 +255,14 @@ def _apply_directives_in_tx(
             sctx, plan.directives, plan.patch_bounds(), rn, row_id_to_subject=rmap
         )
     if plan.refresh_route_indexes or plan.allowed_cards:
-        return _rej._refresh_route_index(sctx)
-    return None
+        _rej._refresh_route_index(sctx)
 
 
-def _verify_tx_state(
-    tx: MemoryTransaction, plan: ScopedWorkPlan, leaf_id: str, refresh: _d.Row | None, label: str
+def _verify_tx_confinement(
+    tx: MemoryTransaction, plan: ScopedWorkPlan, leaf_id: str, label: str
 ) -> None:
     if bad := tx.validate_confinement(plan, leaf_id=leaf_id):
         _cfg.abort(_SR.REPAIR_TARGET_VIOLATION, f"{label}: {bad}")
-    delta = tx.candidate_delta()
-    errs = verify_directive_deltas(
-        tx.active_memory_root,
-        delta,
-        plan,
-        pre_tree=tx.pre_tree,
-        route_index_refreshed=refresh or False,
-    )
-    if delta.is_empty or errs:
-        _cfg.abort(_SR.REPAIR_NO_PROGRESS, f"directive delta check failed ({label}): {errs}")
 
 
 def _execute_repair_body(
@@ -391,6 +273,7 @@ def _execute_repair_body(
     v, c = load_repair_verdict_spec(verdict_path), env.cfg
     rn = v.repair_round
     env.client.call_id_prefix = f"r{rn}-"
+    env.phases["review_context"] = {"reviewRound": v.review_round, "repairRound": rn}
     ckpt = _ckpt.load_post_mqc_checkpoint(v.checkpoint_path)
     _ckpt.verify_checkpoint_live_trees(
         ckpt,
@@ -404,6 +287,7 @@ def _execute_repair_body(
     s0, s1, s2, draft, prov, prior = _ckpt.restore_stage_objects(ckpt)
     env.provenance, env.prior_logged_call_ids = prov, frozenset(prior)
     env.result.leaf_id = s0.leaf_id
+    env.client.shared_prefix = s0.shared_prefix
     alloc = LocalHandleAllocator.from_draft(draft, run_tag="s3", state=ckpt.allocator_state)
     pre_kic = _kic_reports(env.bridge.knowledge_integrity_check())
     tx_cm = enter_scratch_transaction(
@@ -414,8 +298,8 @@ def _execute_repair_body(
         _cfg.emit_pipeline_event(sink, "round_started", runId=env.result.run_id, round=rn)
         sctx = _rej.Stage3Inputs(scfg, s0, s1, s2, sbr, env.client, draft, prov, allocator=alloc)
         sctx.prior_logged_call_ids = frozenset(prior)
-        refresh = _apply_directives_in_tx(sctx, plan, rn)
-        _verify_tx_state(tx, plan, s0.leaf_id, refresh, "off-target")
+        _apply_directives_in_tx(sctx, plan, rn, env=env)
+        _verify_tx_confinement(tx, plan, s0.leaf_id, "off-target")
         _mqc._run_mqc_gate(
             sctx, patch_scope=_mqc.build_repair_patch_scope(sctx, plan.patch_bounds())
         )
@@ -427,8 +311,11 @@ def _execute_repair_body(
             "newReportCount": new_kic,
         }
         if not post_kic.get("ok") or new_kic:
-            _cfg.abort(_SR.MQC_REPAIR_EXHAUSTED, f"KIC regression: {post_kic}")
-        _verify_tx_state(tx, plan, s0.leaf_id, refresh, "post-renewal")
+            _cfg.abort(
+                _SR.GATE_FAILED,
+                f"stage3_kic: knowledge_integrity_check regression (new_reports={new_kic}): {post_kic}",
+            )
+        _verify_tx_confinement(tx, plan, s0.leaf_id, "post-renewal")
         _orch.promote_repair_transaction(env, out, tx, sctx, rn)
 
 

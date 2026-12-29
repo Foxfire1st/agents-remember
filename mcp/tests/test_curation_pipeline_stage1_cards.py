@@ -391,27 +391,13 @@ def test_stage1_cards_small_batch_and_onboarding_traces(tmp_path: Path) -> None:
                     }
                 ]
             },
-            # Pass-2 repair reply after first citation_fix reports stale target.
-            {
-                "items": [
-                    {
-                        "id": "onboarding/overview.md",
-                        "card": "onboarding/overview.md",
-                        "action": "unchanged",
-                        "summary": "Checked",
-                    }
-                ]
-            },
         ]
     )
     br_ov = _StubBridge(
         memory_root=cfg2.memory_root,
         code_root=cfg2.code_root,
         bundle=real_bundle,
-        citation_replies=[
-            {"ok": False, "stale": [{"card": "onboarding/overview.md"}]},
-            {"ok": True, "stale": []},
-        ],
+        citation_replies=[{"ok": True, "stale": []}],
     )
     cl_ov = BatchModelClient(backend=be_ov, system_prompt="sys")
     dr_ov, pr_ov = HandoffDraft(), ProvenanceLedger()
@@ -431,12 +417,12 @@ def test_stage1_cards_small_batch_and_onboarding_traces(tmp_path: Path) -> None:
         {"stale": [{"path": "onboarding/src/a.py.json"}]},
         ["onboarding/src/a.py.md", "onboarding/src/b.py.md"],
     ) == ["onboarding/src/a.py.md"]
-    # Persistently unclean Pass-2 citation_fix aborts ANCHOR_RETRY_EXHAUSTED.
+    # Unclean Pass-2 citation_fix surfaces exact MCP refusal directly as GATE_FAILED (0 retry loop).
     br_fail = _StubBridge(
         memory_root=cfg2.memory_root,
         code_root=cfg2.code_root,
         bundle=real_bundle,
-        citation_replies=[{"ok": False, "refused": [{"card": "onboarding/overview.md"}]}] * 4,
+        citation_replies=[{"ok": False, "refused": [{"card": "onboarding/overview.md"}]}],
     )
     be_fail = _ScriptedBackend(
         replies=[
@@ -453,24 +439,6 @@ def test_stage1_cards_small_batch_and_onboarding_traces(tmp_path: Path) -> None:
                     }
                 ]
             },
-            {
-                "items": [
-                    {
-                        "id": "onboarding/overview.md",
-                        "card": "onboarding/overview.md",
-                        "action": "unchanged",
-                    }
-                ]
-            },
-            {
-                "items": [
-                    {
-                        "id": "onboarding/overview.md",
-                        "card": "onboarding/overview.md",
-                        "action": "unchanged",
-                    }
-                ]
-            },
         ]
     )
     with pytest.raises(HarnessAbort) as ab_p2:
@@ -484,7 +452,9 @@ def test_stage1_cards_small_batch_and_onboarding_traces(tmp_path: Path) -> None:
                 ProvenanceLedger(),
             )
         )
-    assert ab_p2.value.stop_reason == StopReason.ANCHOR_RETRY_EXHAUSTED
+    assert ab_p2.value.stop_reason == StopReason.GATE_FAILED
+    assert "onboarding/overview.md" in ab_p2.value.detail
+    assert len(be_fail.requests) == 1
 
     # Bounded chunking: prefix overflow restores diffs, no-H2 & 15-ref single section chunked,
     # out-of-range heading refused, update+unchanged aggregates truthfully, terminal delete stops.
@@ -932,7 +902,11 @@ def test_truncated_judgment_anchors_and_chunked_large_card(tmp_path: Path) -> No
 
         def complete_json(self, request: Any) -> Any:
             seen_labels.append(request.slice_key.split(":", 1)[1])
-            cards_payload = json.loads(request.user_prompt.split("--- CARDS ---\n", 1)[1].strip())
+            after_cards = request.user_prompt.split("--- CARDS ---\n", 1)[1]
+            cards_payload = json.loads(after_cards.splitlines()[0])
+            assert request.user_prompt.index("existing_markdown") < request.user_prompt.index(
+                "CHUNK:"
+            )
             chunk_nums = sorted(int(k) for k in cards_payload[0]["sidecar_references"])
             assert 1 <= len(chunk_nums) <= 24
             assert "# Evidence Lifecycle" in cards_payload[0]["existing_markdown"]

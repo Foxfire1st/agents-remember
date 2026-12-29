@@ -29,7 +29,7 @@ from agents_remember.application.curation_pipeline.draft import (
     HandoffDraft,
     ProvenanceItem,
     ProvenanceLedger,
-    apply_repair_patch_guarded,
+    apply_repair_patch,
     register_emitted,
 )
 from agents_remember.application.curation_pipeline.prompts import (
@@ -288,7 +288,7 @@ def test_mqc_repair_touched_record_guard_blocks_history_keys_and_surfaces_refusa
             {"ok": True, "state": "written"},
             {"ok": True, "state": "written"},
         ],
-        mqc_replies=[blocking_mqc, blocking_mqc, clean_mqc],
+        mqc_replies=[blocking_mqc, clean_mqc],
         coherence_replies=[
             {
                 "ok": True,
@@ -352,7 +352,7 @@ def test_mqc_repair_touched_record_guard_blocks_history_keys_and_surfaces_refusa
             provenance=prov,
         )
     )
-    assert res.mqc_repair_rounds == 2
+    assert res.mqc_repair_rounds == 1
     assert draft.records == []
     assert any(h.get("subject") == "DEC-FC437Q" for h in draft.history)
     assert len(backend.requests) == 2
@@ -449,7 +449,7 @@ def test_transactional_mqc_commit_and_hunk_no_invariant_guard(tmp_path: Path) ->
             return 200_000
 
     client = BatchModelClient(backend=cast(Any, _DummyBackend()), system_prompt="sys")
-    for cid, sl in (("call-r1", "r1"), ("call-r2", "r2")):
+    for cid, sl in (("call-r1", "r1"), ("call-r2", "r2"), ("call-r3", "r3")):
         client.calls.append(
             CallRecord(
                 cid,
@@ -514,21 +514,32 @@ def test_transactional_mqc_commit_and_hunk_no_invariant_guard(tmp_path: Path) ->
     assert len(draft.history) == 1 and draft.history[0]["disposition"] == "no_impact"
     prov.snapshot_baseline_dispositions(draft.to_strict_dict())
 
-    # Unauthorized flip on already-committed 'onboarding:a.py' IS refused!
-    flip_probs = stage3_mqc._stage_and_commit_mqc_patch(
+    # Unauthorized remove_history_subjects IS refused while disposition updates proceed cleanly!
+    rm_probs = stage3_mqc._stage_and_commit_mqc_patch(
         ctx,
         stage3_mqc._MqcPatchCommit(
-            {
-                "upsert_history": [
-                    {"subject": "onboarding:a.py", "disposition": "updated", "reason": "flip"}
-                ]
-            },
+            {"remove_history_subjects": ["onboarding:a.py"]},
             CallOrigin("call-r2", "stage3_mqc_repair", "sha2"),
             [],
             3,
         ),
     )
-    assert len(flip_probs) == 1 and "unauthorized disposition flip" in str(flip_probs[0])
+    assert len(rm_probs) == 1 and "unauthorized remove_history_subjects" in str(rm_probs[0])
+    upd_probs = stage3_mqc._stage_and_commit_mqc_patch(
+        ctx,
+        stage3_mqc._MqcPatchCommit(
+            {
+                "upsert_history": [
+                    {"subject": "onboarding:a.py", "disposition": "updated", "reason": "revised"}
+                ]
+            },
+            CallOrigin("call-r3", "stage3_mqc_repair", "sha3"),
+            [],
+            3,
+        ),
+    )
+    assert upd_probs == []
+    assert draft.history[0]["disposition"] == "updated"
 
 
 def test_validate_because_across_stage2_stage3_and_prompt() -> None:
@@ -930,27 +941,7 @@ class Stage3CoherenceAndMqcHalvingTests(unittest.TestCase):
             prose_changed=True,
             card_deleted=False,
         )
-        self.assertEqual(
-            stage3_truth.detect_coherence_truth_contradictions(
-                {"rationale": "Updated card prose; this was not a sidecar-only update."},
-                truth_prose,
-            ),
-            [],
-        )
-        self.assertEqual(
-            stage3_truth.detect_coherence_truth_contradictions(
-                {
-                    "rationale": "Updated both prose and sidecar (not only sidecar; no longer a sidecar-only card)."
-                },
-                truth_prose,
-            ),
-            [],
-        )
-        hit_prose = stage3_truth.detect_coherence_truth_contradictions(
-            {"rationale": "Only sidecar-only update occurred."},
-            truth_prose,
-        )
-        self.assertTrue(hit_prose and "sidecar-only" in hit_prose[0].message)
+        self.assertTrue(truth_prose.prose_changed and truth_prose.card_md_exists)
         (tmp_path / "pkg").mkdir()
         self.assertEqual(
             stage3_truth._source_exists_and_status(tmp_path, "pkg", {"pkg/a.py": "M"}),
@@ -1011,7 +1002,7 @@ class Stage3CoherenceAndMqcHalvingTests(unittest.TestCase):
         conflict_pp = {"upsert_entries": [{**e_inv2, "id": bound_e1["id"]}]}
         pre_conf = stage3_mqc._validate_patch_pre(conflict_pp, dr_rest)
         self.assertTrue(any("handle_owner_conflict" in e for e in pre_conf), pre_conf)
-        raw_res = apply_repair_patch_guarded(
+        raw_res = apply_repair_patch(
             dr_rest, conflict_pp, prov_rest, CallOrigin("call-raw", "stage3_mqc", "sharaw")
         )
         self.assertFalse(raw_res.applied)
@@ -1020,7 +1011,7 @@ class Stage3CoherenceAndMqcHalvingTests(unittest.TestCase):
             cast(Any, SimpleNamespace(handle_allocator=restored)), conflict_pp, 2, "b2"
         )
         self.assertNotEqual(bound_conf["upsert_entries"][0]["id"], bound_e1["id"])
-        ok_res = apply_repair_patch_guarded(
+        ok_res = apply_repair_patch(
             dr_rest, bound_conf, prov_rest, CallOrigin("call-2", "stage3_mqc", "sha2")
         )
         self.assertTrue(ok_res.applied)
@@ -1341,39 +1332,7 @@ class Stage3CoherenceAndMqcHalvingTests(unittest.TestCase):
         self.assertTrue(t_a.prose_changed and t_a.card_md_exists)
         self.assertTrue(t_g.card_deleted and not t_g.source_exists)
         self.assertEqual(t_g.fallback_evidence_ref, "memory:onboarding/overview.md")
-
-        # Claiming "sidecar-only" when prose changed is caught deterministically!
-        p_sidecar = stage3_ct.detect_coherence_truth_contradictions(
-            {
-                "rationale": "Sidecar-only anchor refresh; prose unchanged.",
-                "evidenceRef": "code:src/a.py",
-            },
-            t_a,
-        )
-        self.assertEqual([p.code for p in p_sidecar], ["coherence_sidecar_only_contradiction"])
-
-        # Claiming card deleted when card exists on disk is caught!
-        p_del = stage3_ct.detect_coherence_truth_contradictions(
-            {"rationale": "Card was deleted.", "evidenceRef": "code:src/a.py"},
-            t_a,
-        )
-        self.assertEqual([p.code for p in p_del], ["coherence_deleted_card_contradiction"])
-
-        # Citing deleted file on deleted source+card pair is caught with fallback hint!
-        p_ev = stage3_ct.detect_coherence_truth_contradictions(
-            {"rationale": "Deleted pair.", "evidenceRef": "code:src/gone.py"},
-            t_g,
-        )
-        self.assertEqual([p.code for p in p_ev], ["coherence_deleted_evidence_ref"])
-        self.assertIn("memory:onboarding/overview.md", p_ev[0].message)
-        # Fallback ref passes cleanly!
-        self.assertEqual(
-            stage3_ct.detect_coherence_truth_contradictions(
-                {"rationale": "Deleted pair.", "evidenceRef": "memory:onboarding/overview.md"},
-                t_g,
-            ),
-            [],
-        )
+        self.assertFalse(hasattr(stage3_ct, "detect_coherence_truth_contradictions"))
 
     def _assert_coherence_halving(self, tmp_path: Path) -> None:
         cfg = _make_cfg(tmp_path)
@@ -1631,7 +1590,7 @@ class Stage3CoherenceAndMqcHalvingTests(unittest.TestCase):
             ctx_bad, br_bad = _make_ctx(bad_kic)
             with self.assertRaises(HarnessAbort) as err:
                 run_stage3(ctx_bad)
-            self.assertIs(err.exception.stop_reason, StopReason.MQC_REPAIR_EXHAUSTED)
+            self.assertIs(err.exception.stop_reason, StopReason.GATE_FAILED)
             self.assertNotIn("curator_coherence", [n for n, _ in br_bad.calls])
 
     def _assert_typed_validation_problems(self) -> None:
@@ -2260,7 +2219,7 @@ class Stage3CoherenceAndMqcHalvingTests(unittest.TestCase):
             ]
         }
         self.assertEqual(stage3_mqc._validate_patch_pre(good_patch, draft), [])
-        res_ok = apply_repair_patch_guarded(
+        res_ok = apply_repair_patch(
             draft, good_patch, prov, CallOrigin("call-rep", "stage3_writer_repair", "sha")
         )
         self.assertTrue(res_ok.applied)

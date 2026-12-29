@@ -151,7 +151,18 @@ def _run_stages_body(
         lambda: run_stage0(cfg, br, system_prompt=env.system_prompt, prompt_budget=bud),
     )
     env.result.leaf_id, cl.shared_prefix = s0.leaf_id, s0.shared_prefix
-    s1 = _timed_env(env, "stage1_cards", lambda: run_stage1(Stage1Inputs(cfg, s0, br, cl, dr, pr)))
+    s1_in = Stage1Inputs(cfg, s0, br, cl, dr, pr)
+    try:
+        s1 = _timed_env(env, "stage1_cards", lambda: run_stage1(s1_in))
+    except BaseException:
+        if s1_in.result.card_failures or s1_in.result.edited_cards or s1_in.result.created_cards:
+            env.phases["stage1_cards"] = {
+                "editedCards": list(s1_in.result.edited_cards),
+                "createdCards": list(s1_in.result.created_cards),
+                "deletedCards": list(s1_in.result.deleted_cards),
+                "failedCards": dict(s1_in.result.card_failures),
+            }
+        raise
     s2 = _timed_env(
         env,
         "stage2_knowledge",

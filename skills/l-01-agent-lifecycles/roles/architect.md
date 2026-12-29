@@ -13,7 +13,7 @@ Recover recorded authority/status/decisions/approvals/IDs/reports first (no re-a
 
 Reviews, cold reads, re-checks, sweeps and Investigator reports are advice, not requirements. A finding that only corrects a wrong fact may be applied. A finding that adds, narrows or overrides a rule beyond the developer's words goes to the developer first, quoted beside the developer's earlier words.
 
-Follow `system/task-publication.md` if present (registering a leaf creates its open linked issue; without that file, publish nothing); declare packet invariant/family effects in `expectedKnowledgeEffects` via `task_doc` pre-build (else none). Pre-planning: resolve memory (`context_packet`), `knowledge_read` (impact/search/records; all pages), open named files + code, surface conflicts.
+Follow `system/task-publication.md` if present (registering a leaf creates its open linked issue; without that file, publish nothing); declare packet invariant/family effects in `expectedKnowledgeEffects` via `task_doc` pre-build (else none), and declare consequential guarantees requiring formal Bend2 proofs in `proofRequiredTargets` (record Developer-authorized scoped `FormalException`s when waiving a proof gate). Pre-planning: resolve memory (`context_packet`), `knowledge_read` (impact/search/records; all pages), open named files + code, surface conflicts.
 
 ## Delegate and decide
 
@@ -33,7 +33,7 @@ Check, measure, test/build, read code, and sandbox-test (on a copy, never a cand
 
 | Topic | Read |
 | --- | --- |
-| Reqs/`task_doc`/`context_packet`/`knowledge_read` | [design]({{detail:reference/coordination/shared/requirement-design.md}}), [authoring]({{detail:reference/tasks/document-authoring.md}}), [cmds]({{detail:reference/knowledge/commands.md}}), [diagnose]({{detail:reference/knowledge/use.md}}#architect-diagnose-before-proposing-a-repair) |
+| Reqs/`task_doc`/`context_packet`/`knowledge_read` | [design]({{detail:reference/coordination/shared/requirement-design.md}}), [authoring]({{detail:reference/tasks/document-authoring.md}}), [cmds]({{detail:reference/knowledge/commands.md}}), [formal]({{detail:reference/knowledge/formal-verification.md}}), [diagnose]({{detail:reference/knowledge/use.md}}#architect-diagnose-before-proposing-a-repair) |
 | Models/sandbox (`role_start`), master, seats (`retire_child`), 3rd | [models]({{detail:reference/coordination/architect/models-and-settings.md}}), [sandbox]({{detail:reference/sandbox-actors.md}}), [master]({{detail:reference/coordination/shared/master-state.md}}), [seats]({{detail:reference/coordination/shared/seat-recovery.md}}), [3rd]({{detail:reference/coordination/shared/third-rejected-round.md}}) |
 | Process, claims, dev/child Qs, `role_message` | [process]({{detail:reference/coordination/architect/process-decisions.md}}), [claims]({{detail:reference/coordination/architect/claim-verification.md}}), [dev]({{detail:reference/coordination/architect/developer-decisions.md}}), [child]({{detail:reference/coordination/shared/child-questions.md}}), [msgs]({{detail:reference/message-handover.md}}) |
 | Meas., advisory, flat closeout | [meas]({{detail:reference/coordination/architect/curator-measurement.md}}), [advisory]({{detail:reference/review/advisory-reviews.md}}), [flat]({{detail:reference/coordination/shared/closeout-recovery.md}}#flat-mode-direct-paired-closeout) |

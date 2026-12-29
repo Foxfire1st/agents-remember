@@ -253,7 +253,7 @@ def build_system_contract() -> str:
         '- covers[] uses {"id":"ENT-..."} or {"handoff":"<id>"}; never mix or cite foreign IDs.\n'
         "- `changed`/`extended` need verbatim `diff_quote`+`record_quote`; new `title`<=80 single-line; `FAM-*` `examined` lists stored `INV-*`.\n"
         "- Stage 1 emits typed `CardDecision` JSON (`section_edits`, `add_citations`, `revise_notes`, `withdraw_refs`); forbid GFM citation tables, `[N]` markers, scheme prefixes, and NEW `add_citations` on `overview.md` (re-authoring existing `required_stale_refs` with `reference_number: N` is allowed).\n"
-        "- Coherence respects `ground_truth`; repair patches never silently flip dispositions.\n"
+        "- Coherence respects `ground_truth`; repair patches stay within authorized scope.\n"
     )
 
 
@@ -309,13 +309,16 @@ def build_stage1_cards_prompt(
         "Address EVERY integer in `required_stale_refs` by re-authoring it via `add_citations` with "
         "`reference_number: N` (use bare repo `source` path `dir/file.ext` for whole-file or "
         "`dir/file.ext:start-end` for line ranges; `anchor` is a backticked symbol or `'n/a'`) or "
-        "removing it via `withdraw_refs`; do NOT use `revise_notes` alone for `stale:content` refs "
-        "(use `revise_notes` only for `required_note_revisions` note-only edits on fresh anchors). "
+        "removing it via `withdraw_refs`; do NOT use `revise_notes` alone for `stale:content` refs.\n"
+        "For EVERY integer in `required_note_revisions`, emit a `revise_notes` entry "
+        '`{"ref": N, "note": "..."}` and do NOT re-author or withdraw ref `N` in `add_citations` '
+        "or `withdraw_refs` (when both prose edits and `required_note_revisions` apply to the same "
+        "card, emit `section_edits` and `revise_notes` together in one `action='update'` item). "
         "For EVERY new citation (and ALWAYS on `action='create'`), set `reference_number: null` "
         "(the renderer assigns numbers automatically); set `reference_number: N` ONLY to re-author "
         "an existing marker `N` already present on the card.\n"
     )
-    return f"{hdr}Expected cards: {compact_json(expected)}.\n{extra}\n--- CARDS ---\n{compact_json(pay)}\n"
+    return f"{hdr}\n--- CARDS ---\n{compact_json(pay)}\nExpected cards: {compact_json(expected)}.\n{extra}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -479,7 +482,7 @@ def build_stage3_repair_prompt(
     return (
         f"=== STAGE 3: {stage_label} ===\n"
         'Return {"upsert_entries":[...],"upsert_records":[...],"upsert_history":[...],"remove_entry_ids":[...],"remove_record_keys":[...],"remove_history_subjects":[...],"request_fresh_rejudgment_subjects":[{"subject":"...","trigger":"..."}]}.\n'
-        f"No silent flips; no history keys in records; `changed` needs `effect` in `{effs}`; `hunk:`/`file:` needs `no_invariant`.\n"
+        f"Stay within authorized scope; no history keys in records; `changed` needs `effect` in `{effs}`; `hunk:`/`file:` needs `no_invariant`.\n"
         f"{rec_shape}{hist_shape}{BECAUSE_FIELD_NOTE}\n"
         f"--- SHARED CONTEXT ---\n{compact_json(sh)}\n\nRound: {round_num}\n\n--- PROBLEMS & AFFECTED ---\n{compact_json(var)}\n"
     )

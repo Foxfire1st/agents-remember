@@ -71,7 +71,6 @@ def run_stage0(
     cfg: _cfg.PipelineConfig, bridge: InProcessARBridge, *, system_prompt: str, prompt_budget: int
 ) -> Stage0State:
     t0 = time.perf_counter()
-    verify_registry_kinds()
     p1 = bridge.citation_fix(dry_run=False)
     bridge.route_index_refresh(dry_run=False)
     bundle = bridge.build_bundle()

@@ -806,9 +806,11 @@ def _assert_budget_and_extra_round(
     }
     cur_path.write_text(json.dumps(replaced), "utf-8")
     write_mem_state(task_dir, make_review_state(mem_tree, rounds=3))
-    with tc.assertRaises(_Refused) as err:
-        handle_pipeline_role_message(config, call, rev_sender, cur_path, replaced)
-    tc.assertIn("review-budget-exhausted", err.exception.detail)
+    # cli/pipeline/repair.py does NOT enforce review-round budgets; round policy belongs to review_history.
+    with patch(spawn_target, side_effect=_spawn(44, 2)):
+        tc.assertTrue(
+            handle_pipeline_role_message(config, call, rev_sender, cur_path, replaced)["ok"]
+        )
     doc = TaskDocument.model_validate(json.loads((task_dir / "01_leaf.json").read_text("utf-8")))
     approval = dict(
         reviewKind="memory",
@@ -816,9 +818,11 @@ def _assert_budget_and_extra_round(
         additionalRounds=1,
     )
     write_task_doc(task_dir, begin_task_review(doc, approval, limit=3))
-    with patch(spawn_target, side_effect=_spawn(44, 2)):
+    replaced2 = {**replaced, "agentId": "cur-replaced-2", "repairTriggersHandled": []}
+    cur_path.write_text(json.dumps(replaced2), "utf-8")
+    with patch(spawn_target, side_effect=_spawn(45, 3)):
         tc.assertTrue(
-            handle_pipeline_role_message(config, call, rev_sender, cur_path, replaced)["ok"]
+            handle_pipeline_role_message(config, call, rev_sender, cur_path, replaced2)["ok"]
         )
 
 

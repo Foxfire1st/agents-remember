@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final
@@ -502,10 +503,15 @@ def _call_rejudge_validated(
         s0.leaf_id, s0.task_doc_rel_str, ctx.strip_roots, s0.verified_test_nodeids
     )
     err: str | None = None
+    seen_shas, seen_errs = set[str](), set[str]()
     for att in (1, 2):
         pr = build_stage2a_knowledge_prompt("invariants", [item], pctx)
         if err:
             pr += f"\nPREVIOUS ERRORS:\n{err}\n"
+        pr_sha = hashlib.sha256(pr.encode("utf-8")).hexdigest()
+        if pr_sha in seen_shas:
+            break
+        seen_shas.add(pr_sha)
         ph = "stage3_rejudgment" if att == 1 else "stage3_rejudgment_reask"
         call = ctx.client.call_json(
             phase=ph, slice_label=f"r{rn}_{inv_id}_a{att}", user_prompt=pr, use_shared_prefix=False
@@ -515,18 +521,23 @@ def _call_rejudge_validated(
         if matched is None:
             got = [_d.sval(x, "id") for x in raw]
             err = f"[id_mismatch] expected item id {inv_id!r}, got {got}"
-            continue
-        ex_ho = owned_handoff_handles_for_subject(inv_id, ctx.draft.entries)
-        err = _s2k.validate_invariant_reply(
-            matched,
-            (corpus, diffs, []),
-            check_quotes=True,
-            owned_entry_ids=owned,
-            existing_handoff_handles=ex_ho,
-        )
-        if err is None:
-            return matched, call
-    _cfg.abort(_cfg.StopReason.REPAIR_EXHAUSTED, f"rejudgment {inv_id} failed after re-ask: {err}")
+        else:
+            ex_ho = owned_handoff_handles_for_subject(inv_id, ctx.draft.entries)
+            err = _s2k.validate_invariant_reply(
+                matched,
+                (corpus, diffs, []),
+                check_quotes=True,
+                owned_entry_ids=owned,
+                existing_handoff_handles=ex_ho,
+            )
+            if err is None:
+                return matched, call
+        if err in seen_errs:
+            break
+        seen_errs.add(err)
+    _cfg.abort(
+        _cfg.StopReason.LLM_SCHEMA_INVALID, f"stage3_rejudgment: {inv_id} invalid reply: {err}"
+    )
 
 
 def _merge_rejudge_covers(

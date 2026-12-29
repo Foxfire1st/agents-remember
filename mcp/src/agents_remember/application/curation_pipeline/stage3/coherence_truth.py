@@ -13,7 +13,6 @@ from agents_remember.memory_quality.integrity.onboarding_drift_check.entities im
     CensusEntityRow,
     parse_entity_census_rows,
 )
-from agents_remember.models.curation_pipeline.contracts import ValidationProblem
 from agents_remember.models.knowledge_files.documents import LAYOUT_MARKER_PATH, ONBOARDING_ROOT
 from agents_remember.worktrees.integration.closeout.curator_coherence_paths import (
     resolve_curator_evidence_ref,
@@ -25,49 +24,6 @@ from ..draft import Row, git_run, sval
 SourceStatus = Literal["added", "modified", "deleted", "unchanged"]
 _MAX_DIFF_EXCERPT_CHARS = 1_600
 _MAX_ROUTE_SOURCES = 50
-_SC1 = ("sidecar-only", "sidecar only", "only sidecar", "only the sidecar")
-_SIDECAR_ONLY = (
-    *_SC1,
-    "markdown unchanged",
-    "prose unchanged",
-    "no markdown change",
-    "no prose change",
-)
-_CARD_DELETED = ("card deleted", "card was deleted", "onboarding card deleted", "deleted card")
-_NEGATION_PREFIXES = (
-    "not ",
-    "not a ",
-    "not an ",
-    "not only ",
-    "not just ",
-    "not just a ",
-    "not merely ",
-    "not merely a ",
-    "not simply ",
-    "no longer ",
-    "no longer a ",
-    "no longer an ",
-    "non-",
-    "rather than ",
-    "rather than a ",
-    "instead of ",
-    "instead of a ",
-    "beyond ",
-    "beyond a ",
-    "more than ",
-    "more than a ",
-    "never ",
-    "is not ",
-    "is not a ",
-    "isn't ",
-    "isn't a ",
-    "was not ",
-    "was not a ",
-    "wasn't ",
-    "wasn't a ",
-    "aren't ",
-    "are not ",
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -458,47 +414,3 @@ def collect_coherence_truth(
             source_diff_excerpt=excerpt,
         )
     return out
-
-
-def _first_unnegated_claim(text: str, phrases: Sequence[str]) -> str | None:
-    for phrase in phrases:
-        start = 0
-        while (idx := text.find(phrase, start)) != -1:
-            prefix = text[max(0, idx - 24) : idx].rstrip("\"'`(")
-            if not any(prefix.endswith(neg) for neg in _NEGATION_PREFIXES):
-                return phrase
-            start = idx + len(phrase)
-    return None
-
-
-def detect_coherence_truth_contradictions(
-    judgment: Mapping[str, Any], truth: CoherenceCandidateTruth
-) -> list[ValidationProblem]:
-    probs: list[ValidationProblem] = []
-    rat, ev = sval(judgment, "rationale").lower(), sval(judgment, "evidenceRef")
-
-    def _p(code: str, fld: str, msg: str) -> None:
-        tid = truth.onboarding_file
-        probs.append(
-            ValidationProblem(
-                code=code, where_section="coherence", where_field=fld, target_id=tid, message=msg
-            )
-        )
-
-    if truth.prose_changed and (hit := _first_unnegated_claim(rat, _SIDECAR_ONLY)):
-        msg = (
-            f"{truth.card_rel} prose changed (prose_changed=true); "
-            f"rewrite rationale describing the prose update WITHOUT the phrase {hit!r}"
-        )
-        _p("coherence_sidecar_only_contradiction", "rationale", msg)
-    if truth.card_md_exists and (hit := _first_unnegated_claim(rat, _CARD_DELETED)):
-        msg = (
-            f"{truth.card_rel} exists on disk (card_md_exists=true); "
-            f"rewrite rationale WITHOUT the phrase {hit!r}"
-        )
-        _p("coherence_deleted_card_contradiction", "rationale", msg)
-    deleted_pair = truth.card_deleted and not truth.source_exists
-    if deleted_pair and ev in (f"code:{truth.source_file}", f"memory:{truth.card_rel}"):
-        hint = f" (use {truth.fallback_evidence_ref})" if truth.fallback_evidence_ref else ""
-        _p("coherence_deleted_evidence_ref", "evidenceRef", f"deleted source & card{hint}")
-    return probs

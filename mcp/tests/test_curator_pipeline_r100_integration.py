@@ -728,7 +728,7 @@ def _assert_part1_exec_failures(
         checkpoint_path="",
         out_dir=(rec_path.parent / "round-2").as_posix(),
         counts={"repairRound": 2},
-        phases={"stage3_review_repair": {}, "stop": {"reason": "repair_exhausted"}},
+        phases={"stage3_review_repair": {}, "stop": {"reason": "gate_failed"}},
     )
     with (
         patch(
@@ -750,8 +750,9 @@ def _assert_part1_exec_failures(
     by_recipient = {m["agentId"]: m for m in fake_host.sent}
     tc.assertEqual(set(by_recipient), {mgr_id, rev_id})
     tc.assertIn("step_up", by_recipient[mgr_id]["text"])
-    tc.assertIn("repair_exhausted", by_recipient[mgr_id]["text"])
-    tc.assertIn("No candidate produced — stop waiting.", by_recipient[rev_id]["text"])
+    tc.assertIn("gate_failed", by_recipient[mgr_id]["text"])
+    tc.assertIn("stage3_review_repair", by_recipient[rev_id]["text"])
+    tc.assertNotIn("No candidate produced — stop waiting.", by_recipient[rev_id]["text"])
     with _patch_fake_host(fake_host):
         drain_pipeline_delivery_intents(config, rec_path)
     tc.assertEqual(len(fake_host.sent), 2)

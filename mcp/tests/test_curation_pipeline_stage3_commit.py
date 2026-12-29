@@ -843,7 +843,7 @@ def test_deterministic_alignment_does_not_burn_writer_repair_rounds(tmp_path: Pa
 def _assert_writer_abort_and_scoped_rejudgment(
     tmp_path: Path, cfg: Any, repair_client_cls: type[Any], seq_bridge_cls: type[Any]
 ) -> None:
-    # Twice-invalid writer repair patch aborts REPAIR_EXHAUSTED with zero mutation to draft.
+    # Twice-invalid writer repair patch aborts LLM_SCHEMA_INVALID with zero mutation to draft.
     draft_bad = HandoffDraft(
         history=[{"subject": "INV-KEEP1", "disposition": "no_impact", "reason": "valid sibling"}]
     )
@@ -871,7 +871,7 @@ def _assert_writer_abort_and_scoped_rejudgment(
     )
     with pytest.raises(HarnessAbort) as ab_wr:
         stage3_publish._commit_with_bounded_repair(ctx_bad)
-    assert ab_wr.value.stop_reason == StopReason.REPAIR_EXHAUSTED
+    assert ab_wr.value.stop_reason == StopReason.LLM_SCHEMA_INVALID
     assert draft_bad.entries == [] and draft_bad.history[0]["subject"] == "INV-KEEP1"
 
     # Scoped rejudgment: checkpoint restores linked_paths_by_inv across disjoint files, rejects wrong-ID
@@ -915,7 +915,7 @@ def _assert_writer_abort_and_scoped_rejudgment(
     )
     assert list(scoped_d) == ["src/a.py"]
 
-    # Wrong-ID rejudgment reply is rejected without relabeling & aborts REPAIR_EXHAUSTED after re-ask.
+    # Wrong-ID rejudgment reply is rejected without relabeling & aborts LLM_SCHEMA_INVALID after re-ask.
     be_wid = _ScriptedBackend(
         replies=[
             {"items": [{"id": "INV-WRONG1", "disposition": "no_impact"}]},
@@ -936,7 +936,7 @@ def _assert_writer_abort_and_scoped_rejudgment(
         stage3_rejudge._execute_rejudgments(
             ctx_wid, [{"subject": "INV-A00001", "trigger": "MF-1", "reason": "Check a.py"}], 2
         )
-    assert ab_rj.value.stop_reason == StopReason.REPAIR_EXHAUSTED
+    assert ab_rj.value.stop_reason == StopReason.LLM_SCHEMA_INVALID
     assert "Check a.py" in be_wid.requests[0].user_prompt
 
     # Nine subjects processed in bounded groups + non-destructive withdrawal + per-call origins!

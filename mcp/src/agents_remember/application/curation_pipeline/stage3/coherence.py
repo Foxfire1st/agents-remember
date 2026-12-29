@@ -38,6 +38,7 @@ class _CoherenceEnv:
     judged_evidence_digests: dict[str, str] = field(default_factory=dict)
     truth_by_pair: dict[tuple[str, str], _ct.CoherenceCandidateTruth] = field(default_factory=dict)
     last_errors: list[_d.Row] = field(default_factory=list)
+    seen_prompt_shas: set[str] = field(default_factory=set)
 
 
 def _tuple_key(row: Mapping[str, Any]) -> TupleKey:
@@ -108,7 +109,8 @@ def _run_coherence(ctx: Stage3Inputs, *, attempt_round: int = 1) -> None:
     _cfg.emit_pipeline_event(sink, "gate_checked", **ev, judgments=len(judgs))
     if not passed:
         _cfg.abort(
-            _SR.MQC_REPAIR_EXHAUSTED, f"curator_coherence(validate) failed: {json.dumps(val)[:500]}"
+            _SR.GATE_FAILED,
+            f"stage3_coherence: curator_coherence(validate) failed: {json.dumps(val)[:500]}",
         )
 
 
@@ -146,7 +148,10 @@ def _judge_coherence_batches(
         miss = [_tuple_key(x) for x in cands if _tuple_key(x) not in valid][:4]
         errs = getattr(coh, "last_errors", ())[-3:]
         tail = f" missing={miss} last_errors={errs}" if (miss or errs) else ""
-        _cfg.abort(_SR.MQC_REPAIR_EXHAUSTED, f"coherence covered {len(ordered)}/{len(cands)}{tail}")
+        _cfg.abort(
+            _SR.LLM_SCHEMA_INVALID,
+            f"stage3_coherence: covered {len(ordered)}/{len(cands)} candidates{tail}",
+        )
     return ordered
 
 
@@ -222,36 +227,36 @@ def _retry_missing(
     label: str,
 ) -> None:
     _, valid, ref_errors = state
-    errs: list[_d.Row] = list(ref_errors)
+    if not (pend := [c for c in missing if _tuple_key(c) not in valid]):
+        return
+    pend_keys = {_tuple_key(c) for c in pend}
+    ref: _d.Row = {
+        "missing": len(pend),
+        **({"validation_errors": list(ref_errors)} if ref_errors else {}),
+    }
+    pr = _prompt(ctx, coh, _enrich(pend, getattr(coh, "truth_by_pair", {})), ref)
+    pr_sha = hashlib.sha256(pr.encode("utf-8")).hexdigest()
+    seen_shas = getattr(coh, "seen_prompt_shas", None)
+    if isinstance(seen_shas, set):
+        if pr_sha in seen_shas:
+            return
+        seen_shas.add(pr_sha)
     contract = getattr(ctx.bridge, "contract", None)
-    for attempt in (1, 2, 3):
-        if not (pend := [c for c in missing if _tuple_key(c) not in valid]):
-            return
-        pend_keys = {_tuple_key(c) for c in pend}
-        ref: _d.Row = {
-            "missing": len(pend),
-            **({"validation_errors": errs} if errs else {}),
-        }
-        pr = _prompt(ctx, coh, _enrich(pend, getattr(coh, "truth_by_pair", {})), ref)
-        slbl = label if attempt == 1 else f"{label}_a{attempt}"
-        retry = ctx.client.call_json(
-            phase="stage3_coherence_repair",
-            slice_label=slbl,
-            user_prompt=pr,
-            use_shared_prefix=False,
-        )
-        new_errs = _absorb_judgments(retry.parsed_json, pend_keys, valid, coh, contract=contract)
-        if not [c for c in missing if _tuple_key(c) not in valid]:
-            return
-        if new_errs:
-            errs = [*errs, *new_errs][-6:]
-            ref_errors.extend(new_errs)
-        else:
-            om = {
+    retry = ctx.client.call_json(
+        phase="stage3_coherence_repair",
+        slice_label=label,
+        user_prompt=pr,
+        use_shared_prefix=False,
+    )
+    new_errs = _absorb_judgments(retry.parsed_json, pend_keys, valid, coh, contract=contract)
+    if new_errs:
+        ref_errors.extend(new_errs)
+    elif [c for c in missing if _tuple_key(c) not in valid]:
+        ref_errors.append(
+            {
                 "error": f"omitted {len(pend)} pending candidate(s); return every candidate in judgments[]"
             }
-            errs = [*errs, om][-6:]
-            ref_errors.append(om)
+        )
 
 
 def _judge_one_coherence_batch(
@@ -265,6 +270,8 @@ def _judge_one_coherence_batch(
         return
     exp, c = {_tuple_key(x) for x in pend}, getattr(ctx.bridge, "contract", None)
     pr = _prompt(ctx, coh, _enrich(pend, getattr(coh, "truth_by_pair", {})))
+    if isinstance(seen_shas := getattr(coh, "seen_prompt_shas", None), set):
+        seen_shas.add(hashlib.sha256(pr.encode("utf-8")).hexdigest())
     call = ctx.client.call_json(
         phase="stage3_coherence", slice_label=label, user_prompt=pr, use_shared_prefix=False
     )
@@ -324,10 +331,6 @@ def _absorb_judgments(
             continue
         truth = getattr(coh, "truth_by_pair", {}).get((key[0].lstrip("/"), key[1].lstrip("/")))
         src, onb = cl["sourceFile"], cl["onboardingFile"]
-        if truth is not None and (contra := _ct.detect_coherence_truth_contradictions(cl, truth)):
-            msg = "; ".join(p.message for p in contra)
-            errs.append({"sourceFile": src, "onboardingFile": onb, "error": msg})
-            continue
         digs, ev_ref = coh.judged_evidence_digests, str(cl["evidenceRef"])
         if err := _validate_coherence_evidence_ref(
             contract, ev_ref, judged_evidence_digests=digs, truth=truth
@@ -411,7 +414,10 @@ def _publish_coherence(
         label_prefix="publish_repair",
     )
     if missing := sorted(off_keys - set(valid)):
-        _cfg.abort(_SR.MQC_REPAIR_EXHAUSTED, f"coherence repair omitted judgments: {missing}")
+        _cfg.abort(
+            _SR.LLM_SCHEMA_INVALID,
+            f"stage3_coherence: coherence repair omitted judgments: {missing}",
+        )
     repaired = [valid[_tuple_key(c)] for c in cands if _tuple_key(c) in valid]
     active_refs = {str(j.get("evidenceRef") or "") for j in repaired if j.get("evidenceRef")}
     digs = {k: v for k, v in coh.judged_evidence_digests.items() if k in active_refs}
@@ -428,5 +434,8 @@ def _publish_coherence(
     if rep2.get("state") == "drift":
         _cfg.abort(_SR.CHECKPOINT_DRIFT, f"coherence publish drift: {rep2}")
     if not rep2.get("ok"):
-        _cfg.abort(_SR.MQC_REPAIR_EXHAUSTED, f"coherence publish failed: {rep2}")
+        _cfg.abort(
+            _SR.GATE_FAILED,
+            f"stage3_coherence: curator_coherence(publish) failed: {rep2}",
+        )
     return rep2

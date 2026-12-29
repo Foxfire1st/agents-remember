@@ -6185,12 +6185,12 @@
   "derived": {
     "current_measurements": {
       "capsules": {
-        "architect/orientation": 1017,
-        "architect/planning": 931,
-        "architect/review": 724,
-        "architect/coordination": 970,
-        "architect/authorized-closeout": 892,
-        "architect/recovery": 747,
+        "architect/orientation": 1037,
+        "architect/planning": 951,
+        "architect/review": 744,
+        "architect/coordination": 990,
+        "architect/authorized-closeout": 912,
+        "architect/recovery": 767,
         "orchestrator/orientation": 950,
         "orchestrator/planning": 678,
         "orchestrator/review": 668,
@@ -6255,7 +6255,7 @@
         "reference/curator/worklist.md": 788,
         "reference/instruction-shortfall-review.md": 514,
         "reference/knowledge/commands.md": 2717,
-        "reference/knowledge/formal-verification.md": 966,
+        "reference/knowledge/formal-verification.md": 1033,
         "reference/knowledge/serving-build.md": 355,
         "reference/knowledge/use.md": 1542,
         "reference/message-handover.md": 314,
@@ -6349,8 +6349,8 @@
         "sha256": "a8405ccc439f75ab64b1a544888ddc730b2e5290b71624b8173f2fad3f8a63b6"
       },
       "skills/l-01-agent-lifecycles/composition-manifest.json": {
-        "size_words": 3832,
-        "sha256": "63097a972fd6092993792381847592cbec376fb4092c8a9c2c1e5fd6ad0039c1"
+        "size_words": 3835,
+        "sha256": "e7b17e692e1ae8bc69d2bd98ec5789c513f9e6d336d748a9e91ae560f6f3c9f6"
       },
       "skills/l-01-agent-lifecycles/core/acceptance.md": {
         "size_words": 1708,
@@ -6577,8 +6577,8 @@
         "sha256": "b024d278f44a9c50aa7a84861349e09314f46d38af9e96871bfe7f910b3e647f"
       },
       "skills/l-01-agent-lifecycles/reference/knowledge/formal-verification.md": {
-        "size_words": 966,
-        "sha256": "f84bf553c3de4cf2782916498b344c1c4e2b5ca3466cd14532787940f78a4613"
+        "size_words": 1033,
+        "sha256": "3857e6ab5f69f22784b4bbac5d0d0c549bc35581af831d47b2785801a6e258ba"
       },
       "skills/l-01-agent-lifecycles/reference/knowledge/serving-build.md": {
         "size_words": 355,
@@ -6641,8 +6641,8 @@
         "sha256": "c11ed6c846183bd54433dd007c53467810982712f021400a7cbb3794b0f79ad3"
       },
       "skills/l-01-agent-lifecycles/roles/architect.md": {
-        "size_words": 615,
-        "sha256": "bd0005d8fd93fc642f8fb01d0125f64c5fb886eb54213c139fbf3710fdd5953c"
+        "size_words": 635,
+        "sha256": "8b61627d49859461450bf5061ce1a0d67b37a3ce1f72f27492f0ce466f2afeb5"
       },
       "skills/l-01-agent-lifecycles/roles/bootstrap.md": {
         "size_words": 265,
@@ -6747,7 +6747,7 @@
     },
     "compiler_input_revisions": {
       "SKILL.md": "sha256:a8405ccc439f75ab64b1a544888ddc730b2e5290b71624b8173f2fad3f8a63b6",
-      "composition-manifest.json": "sha256:63097a972fd6092993792381847592cbec376fb4092c8a9c2c1e5fd6ad0039c1",
+      "composition-manifest.json": "sha256:e7b17e692e1ae8bc69d2bd98ec5789c513f9e6d336d748a9e91ae560f6f3c9f6",
       "core/acceptance.md": "sha256:9e48aff21a6f46631511d0fdbe0917765b26b91f339231ac98f1e3ec87d2c4d5",
       "core/authority.md": "sha256:65c59261b204f82b39459676d6002fcb47fa8444a21e31676b497f83348e69cf",
       "core/every-role.md": "sha256:3d50abf896d33c9b23a855fdc5e41d7db598bb06fc848cbd8698ae2568bb2ac6",
@@ -6796,7 +6796,7 @@
       "reference/curator/worklist.md": "sha256:deb53d456a86a0ad14ea1532cffa5f8655af9bbc6d388a843f21c30584a74ecc",
       "reference/instruction-shortfall-review.md": "sha256:445d398f29d81662c2c82584b04d96cdf7ff23a3b758880f092a9cf0e286a703",
       "reference/knowledge/commands.md": "sha256:b024d278f44a9c50aa7a84861349e09314f46d38af9e96871bfe7f910b3e647f",
-      "reference/knowledge/formal-verification.md": "sha256:f84bf553c3de4cf2782916498b344c1c4e2b5ca3466cd14532787940f78a4613",
+      "reference/knowledge/formal-verification.md": "sha256:3857e6ab5f69f22784b4bbac5d0d0c549bc35581af831d47b2785801a6e258ba",
       "reference/knowledge/serving-build.md": "sha256:79a1761a40073452f21a7fb4927a350ea1b9988b4fe3899cc47b2995b9028ea1",
       "reference/knowledge/use.md": "sha256:d10dfade47047df714e56672f135daaf2eb66632ed4fdbb34b156a95f558fca0",
       "reference/message-handover.md": "sha256:12f9b61c2bf425072d2de5cae97279cefbf5b8d10a12751964c00489d51d22dc",
@@ -6810,7 +6810,7 @@
       "reference/worker/sync-and-repairs.md": "sha256:f6ac9f8d6053ab04cc838b6f3c4074d41151db9fb2c0788791dc91b5c8cd62bb",
       "reference/writing/technical-english-profile.md": "sha256:108f0d12d4d641990b37dc821f03f3e32839ef6ea924d1ce242be5580a68801a",
       "reference/writing/visual-explainers.md": "sha256:c11ed6c846183bd54433dd007c53467810982712f021400a7cbb3794b0f79ad3",
-      "roles/architect.md": "sha256:bd0005d8fd93fc642f8fb01d0125f64c5fb886eb54213c139fbf3710fdd5953c",
+      "roles/architect.md": "sha256:8b61627d49859461450bf5061ce1a0d67b37a3ce1f72f27492f0ce466f2afeb5",
       "roles/bootstrap.md": "sha256:292b937834bdb9186cc4f70c74a2530c61145ba90ec03909a86395ca3c3a762c",
       "roles/consolidator.md": "sha256:55089946596c80e4a8c8de417adac29f9a29f725ece80996414d01ea8b8a0bb8",
       "roles/curator.md": "sha256:7f5c1ce7ed327f25fa8c4b6835c7e27adf6551d8a54583b7b8fca70b1e9a632d",

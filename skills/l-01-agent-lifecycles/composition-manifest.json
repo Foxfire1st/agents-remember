@@ -1131,11 +1131,12 @@
       },
       "knowledge/formal-verification": {
         "roles": [
+          "architect",
           "worker",
           "curator",
           "reviewer"
         ],
-        "step": "row: knowledge/cli; row: baseline/knowledge"
+        "step": "row: reqs/`task_doc`/`context_packet`/`knowledge_read`; row: knowledge/cli; row: baseline/knowledge"
       },
       "leaf-task": {
         "roles": [

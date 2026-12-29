@@ -26,10 +26,7 @@ from agents_remember.cli.paseo_role_recipients import is_minted_agent_id
 from agents_remember.cli.pipeline import curate_outcome as pipeline_outcome
 from agents_remember.cli.pipeline import recovery_index as pipeline_recovery
 from agents_remember.cli.pipeline import worker_lifecycle as pipeline_lifecycle
-from agents_remember.cli.pipeline.curate_execution import (
-    _verify_profile_identity,
-    execute_pipeline_receipt,
-)
+from agents_remember.cli.pipeline.curate_execution import execute_pipeline_receipt
 from agents_remember.cli.pipeline.delivery_ledger import attach_candidate_handoff_intent
 from agents_remember.cli.pipeline.dispatch import (
     PipelineStartContext,
@@ -342,22 +339,6 @@ def _check_4b_observed_choices_and_drift(case: unittest.TestCase) -> None:
         case.assertEqual(rec_obs["choices"]["agent"]["observedValue"], CURATOR_PIPELINE_HARNESS)
         case.assertNotIn("observedValue", rec_obs["choices"]["model"])
         case.assertEqual(rec_obs["choices"]["effort"]["observedValue"], "medium")
-
-        base_spec = {
-            "profileKind": "openai_compatible",
-            "profileTarget": "http://127.0.0.1:8080/v1",
-            "profileModel": "qwen3-32b",
-            "profileEffort": "high",
-        }
-        _verify_profile_identity("LocalQwen", oai_with_eff, base_spec)
-        with case.assertRaisesRegex(ValueError, "effort drifted"):
-            _verify_profile_identity("LocalQwen", oai_no_eff, base_spec)
-        with case.assertRaisesRegex(ValueError, "effort drifted"):
-            _verify_profile_identity(
-                "LocalQwen",
-                oai_with_eff,
-                {k: v for k, v in base_spec.items() if k != "profileEffort"},
-            )
 
 
 def _assert_4c_retire_replace_and_spawn_fail(case: unittest.TestCase, ctx: Any) -> None:

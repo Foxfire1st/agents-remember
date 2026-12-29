@@ -9,8 +9,6 @@ from pathlib import Path
 from typing import Any, Final, NoReturn, Protocol
 
 LARGE_CARD_THRESHOLD_BYTES: Final[int] = 40_960
-DEFAULT_MAX_REPAIR_ROUNDS: Final[int] = 2
-DEFAULT_MAX_CARD_REPAIR_ROUNDS: Final[int] = 2
 STRICT_HANDOFF_KEYS: Final[tuple[str, str, str]] = ("entries", "records", "history")
 
 _S2A_K = ("unexplained_file", "unexplained_hunk", "touched_invariant", "stale_invariant")
@@ -26,9 +24,7 @@ SUPPORTED_ITEM_KINDS: Final[dict[str, str]] = {
 
 class StopReason(StrEnum):
     CLOSED = "closed"
-    REPAIR_EXHAUSTED = "repair_exhausted"
-    MQC_REPAIR_EXHAUSTED = "mqc_repair_exhausted"
-    REPAIR_NO_PROGRESS = "repair_no_progress"
+    GATE_FAILED = "gate_failed"
     REPAIR_TARGET_VIOLATION = "repair_target_violation"
     UNSTRUCTURED_REVIEW_DIRECTIVES = "unstructured_review_directives"
     FORMAL_VERIFICATION_REQUIRED = "formal_verification_required"
@@ -36,7 +32,6 @@ class StopReason(StrEnum):
     SLICE_OVERFLOW = "slice_overflow"
     UNMAPPED_WORKLIST_KIND = "unmapped_worklist_kind"
     SCHEMA_OR_REGISTRY_DRIFT = "schema_or_registry_drift"
-    ANCHOR_RETRY_EXHAUSTED = "anchor_retry_exhausted"
     LLM_SCHEMA_INVALID = "llm_schema_invalid"
     BACKEND_ERROR = "backend_error"
     PERMISSION_REFUSED = "permission_refused"
@@ -46,8 +41,6 @@ MODEL_STOP_WORDS: Final[dict[StopReason, str]] = {
     **{r: r.value for r in StopReason},
     StopReason.CLOSED: "completed",
     StopReason.SCHEMA_OR_REGISTRY_DRIFT: "backend_error",
-    StopReason.REPAIR_EXHAUSTED: "gate_failed",
-    StopReason.MQC_REPAIR_EXHAUSTED: "gate_failed",
     StopReason.UNMAPPED_WORKLIST_KIND: "gate_failed",
 }
 
@@ -91,8 +84,6 @@ class PipelineConfig:
     config_path: Path
     ar: PipelineARSettings
     authorization_ref: str = "admitted-curation"
-    max_repair_rounds: int = DEFAULT_MAX_REPAIR_ROUNDS
-    max_card_repair_rounds: int = DEFAULT_MAX_CARD_REPAIR_ROUNDS
     event_sink: PipelineEventSink | None = None
     writer_lease_held: bool = False
 
@@ -102,8 +93,6 @@ class PipelineConfig:
                 raise ValueError(f"PipelineConfig.{name} must be an absolute path")
         if not str(self.authorization_ref).strip():
             raise ValueError("PipelineConfig.authorization_ref must be non-empty")
-        if self.max_repair_rounds < 0 or self.max_card_repair_rounds < 0:
-            raise ValueError("PipelineConfig repair round caps must be non-negative")
 
 
 def merge_strip_roots(client: Any, cfg: PipelineConfig) -> tuple[str, ...]:
