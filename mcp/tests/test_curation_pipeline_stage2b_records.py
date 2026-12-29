@@ -738,7 +738,7 @@ def test_family_examined_full_coverage_and_committed_mqc_records(tmp_path: Path)
         draft=dup_draft,
         provenance=prov,
     )
-    stage3_mqc._run_prewrite_alignments(s3ctx, dup_draft, enforce_flip_ban=False)
+    stage3_mqc._run_prewrite_alignments(s3ctx, dup_draft)
     assert dup_draft.records[0]["fields"]["members"] == ["INV-EXISTING", "INV-7K90B7"]
     assert any(a["kind"] == "dedupe_family_members" for a in prov.deterministic_alignments)
 

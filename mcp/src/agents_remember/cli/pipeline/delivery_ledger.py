@@ -62,6 +62,8 @@ class FailureIntentSpec:
     last_stage: str = ""
     detail: str = ""
     report_path: str = ""
+    review_round: int | None = None
+    surviving_work: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -271,24 +273,27 @@ class DeliveryLedger:
         for role in roles:
             key = _intent_key(request_id, repair_round, PURPOSE_TERMINAL_FAILURE, role)
             if key not in existing_keys:
-                deliveries.append(
-                    {
-                        "intentKey": key,
-                        "purpose": PURPOSE_TERMINAL_FAILURE,
-                        "repairRound": repair_round,
-                        "recipientRole": role,
-                        "recipientAgentId": None,
-                        "deliveryId": None,
-                        "state": "pending",
-                        "stopReason": spec.stop_reason,
-                        "internalReason": spec.internal_reason or spec.stop_reason,
-                        "lastStage": spec.last_stage,
-                        "detail": spec.detail,
-                        "reportPath": spec.report_path or default_report_path,
-                        "attempts": 0,
-                        "updatedAt": ts,
-                    }
-                )
+                entry: dict[str, Any] = {
+                    "intentKey": key,
+                    "purpose": PURPOSE_TERMINAL_FAILURE,
+                    "repairRound": repair_round,
+                    "recipientRole": role,
+                    "recipientAgentId": None,
+                    "deliveryId": None,
+                    "state": "pending",
+                    "stopReason": spec.stop_reason,
+                    "internalReason": spec.internal_reason or spec.stop_reason,
+                    "lastStage": spec.last_stage,
+                    "detail": spec.detail,
+                    "reportPath": spec.report_path or default_report_path,
+                    "attempts": 0,
+                    "updatedAt": ts,
+                }
+                if spec.review_round is not None:
+                    entry["reviewRound"] = spec.review_round
+                if spec.surviving_work:
+                    entry["survivingWork"] = spec.surviving_work
+                deliveries.append(entry)
         return DeliveryLedger(tuple(deliveries))
 
     def with_candidate_handoff(

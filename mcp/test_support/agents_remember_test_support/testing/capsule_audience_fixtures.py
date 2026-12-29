@@ -24,6 +24,10 @@ ROLE_POINTER_ACTIONS = {
             "| Reqs/`task_doc`/`context_packet`/`knowledge_read` |",
         ),
         (
+            "reference/knowledge/formal-verification.md",
+            "| Reqs/`task_doc`/`context_packet`/`knowledge_read` |",
+        ),
+        (
             "reference/knowledge/use.md",
             "| Reqs/`task_doc`/`context_packet`/`knowledge_read` |",
         ),

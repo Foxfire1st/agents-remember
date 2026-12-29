@@ -53,7 +53,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Collection, Generator, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -102,6 +102,7 @@ __all__ = [
     "author_card_references",
     "author_structured_references",
     "authoring_code_scope",
+    "protected_note_refs",
     "revise_reference_note",
 ]
 
@@ -131,6 +132,21 @@ class _Code:
 
 
 _authoring_code_in_call: ContextVar[_Code | None] = ContextVar("card_authoring_code", default=None)
+_protected_note_refs_in_call: ContextVar[frozenset[int]] = ContextVar(
+    "card_authoring_protected_note_refs", default=frozenset()
+)
+
+
+@contextmanager
+def protected_note_refs(refs: Collection[int]) -> Generator[frozenset[int]]:
+    """Protect note-revised reference numbers from re-authoring or pruning during authoring."""
+
+    protected = frozenset(refs)
+    token = _protected_note_refs_in_call.set(protected)
+    try:
+        yield protected
+    finally:
+        _protected_note_refs_in_call.reset(token)
 
 
 @contextmanager
@@ -779,8 +795,16 @@ def _index_card_layout(
 
 
 class _StructuredAuthor:
-    def __init__(self, lines: list[str], sidecar: dict[str, Any], ctx: RowContext) -> None:
+    def __init__(
+        self,
+        lines: list[str],
+        sidecar: dict[str, Any],
+        ctx: RowContext,
+        *,
+        protected_refs: Collection[int] = (),
+    ) -> None:
         self.lines, self.sidecar, self.ctx = lines, sidecar, ctx
+        self.protected_refs = frozenset(protected_refs)
         self.anchors, self.markers = _index_card_layout(lines)
         self.next_num = max((int(k) for k in sidecar["references"]), default=0) + 1
         self.tally, self.seen = TargetTally(), set[int]()
@@ -792,8 +816,14 @@ class _StructuredAuthor:
         refs, m = self.sidecar["references"], _NAMED.match(c.finding)
         named = int(m["number"]) if m and m["number"] in refs else None
         if (num := c.reference_number if c.reference_number is not None else named) is None:
+            while self.next_num in self.protected_refs:
+                self.next_num += 1
             out, self.next_num = self.next_num, self.next_num + 1
             return c.finding, out, False
+        if num in self.protected_refs:
+            raise CardAuthoringError(
+                f"cannot re-author note-revised reference [{num}] via add_citations"
+            )
         if str(num) not in refs or num in self.seen:
             raise CardAuthoringError(f"invalid or duplicate re-authoring of [{num}]")
         if m and int(m["number"]) != num and m["number"] in refs:
@@ -888,12 +918,16 @@ def author_structured_references(
             raise CardAuthoringError(source_problem)
     lines = card_file.read_text(encoding="utf-8").removesuffix("\n").split("\n")
     ctx = _context(_Card(card_rel, list(lines), sidecar, existing is None), code)
-    builder = _StructuredAuthor(lines, sidecar, ctx)
+    protected = _protected_note_refs_in_call.get()
+    builder = _StructuredAuthor(lines, sidecar, ctx, protected_refs=protected)
     for c in citations:
         builder.add(c)
     final_text = builder.render()
     cited = {m.number for m in _scan_markers(final_text)}
-    sidecar["references"] = {k: v for k, v in sidecar["references"].items() if k in cited}
+    protected_keys = {str(n) for n in protected}
+    sidecar["references"] = {
+        k: v for k, v in sidecar["references"].items() if k in cited or k in protected_keys
+    }
     try:
         parse_document(sidecar)
     except ValueError as err:

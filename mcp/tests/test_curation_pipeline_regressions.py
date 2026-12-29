@@ -26,7 +26,6 @@ from agents_remember.application.curation_pipeline.draft import (
     HandoffDraft,
     ProvenanceItem,
     ProvenanceLedger,
-    detect_unauthorized_disposition_flips,
     register_emitted,
 )
 from agents_remember.application.curation_pipeline.prompts import (
@@ -95,10 +94,10 @@ def test_core_pipeline_invariants_and_strict_contracts(tmp_path: Path) -> None:
         stage0_prep.capture_file_diffs(tmp_path, "deadbeef")
     assert bad_git_exc.value.stop_reason is StopReason.SCHEMA_OR_REGISTRY_DRIFT
 
-    # HandoffDraft.upsert_history blocks silent disposition flips.
+    # HandoffDraft.upsert_history updates disposition cleanly without semantic flip-ban veto.
     draft = HandoffDraft(history=[{"subject": "INV-1", "disposition": "moved"}])
-    with pytest.raises(ValueError, match="unauthorized flip"):
-        draft.upsert_history({"subject": "INV-1", "disposition": "changed"})
+    draft.upsert_history({"subject": "INV-1", "disposition": "changed"})
+    assert draft.history[0]["disposition"] == "changed"
 
     # Quote grounding rejects diff headers and non-contiguous fragmented lines.
     diff_with_headers = (
@@ -301,8 +300,8 @@ def test_batching_stage2_and_stage3_validation_invariants(tmp_path: Path) -> Non
     assert m_draft.history[0]["disposition"] == "changed"
     assert m_draft.history[0]["covers"] == [{"id": "RLZ-A"}, {"id": "RLZ-B"}]
     assert m_draft.history[0]["quotes"] == ["q1", "q2"]
-    with pytest.raises(ValueError, match="unauthorized flip"):
-        m_draft.upsert_history({"subject": "INV-3", "disposition": "moved"})
+    m_draft.upsert_history({"subject": "INV-3", "disposition": "moved"})
+    assert m_draft.history[0]["disposition"] == "moved"
 
     # Family validator refuses blank subject, mismatched row disposition, and foreign subject.
     assert stage2_relations._validate_family_reply({"id": ""}, {"disposition": "no_impact"})
@@ -449,16 +448,7 @@ def test_handoff_record_row_key_and_target_list_guards() -> None:
     assert STANDS_ON_LINK_SHAPES_NOTE in dep_prompt
 
 
-def test_flip_ban_baseline_precedence_and_post_alignment(tmp_path: Path) -> None:
-    # 1. baseline_dispositions takes precedence over mutated before on subsequent rounds.
-    flips = detect_unauthorized_disposition_flips(
-        before={"history": [{"subject": "INV-1", "disposition": "extended"}]},
-        candidate={"history": [{"subject": "INV-1", "disposition": "extended"}]},
-        baseline_dispositions={"INV-1": "no_impact"},
-    )
-    assert flips == [("INV-1", "no_impact", "extended")]
-
-    # 2. Post-patch _run_prewrite_alignments(enforce_flip_ban=True) never silently flips dispositions.
+def test_prewrite_alignments_promote_covers_and_family_routes(tmp_path: Path) -> None:
     cfg = _make_cfg(tmp_path)
     fam_dir = cfg.memory_root / "knowledge" / "families"
     fam_dir.mkdir(parents=True, exist_ok=True)
@@ -511,10 +501,10 @@ def test_flip_ban_baseline_precedence_and_post_alignment(tmp_path: Path) -> None
         provenance=prov,
         result=Stage3Result(),
     )
-    assert stage3_mqc._run_prewrite_alignments(ctx, draft, enforce_flip_ban=True) == []
+    stage3_mqc._run_prewrite_alignments(ctx, draft)
     by_subj = {h["subject"]: h for h in draft.history}
-    assert by_subj["INV-1"]["disposition"] == "no_impact"
-    assert by_subj["FAM-1"]["disposition"] == "no_impact"
+    assert by_subj["INV-1"]["disposition"] == "extended"
+    assert by_subj["FAM-1"]["disposition"] == "rerouted"
 
 
 def test_stage2b_unassigned_invariant_partition_no_family_and_assigned(tmp_path: Path) -> None:

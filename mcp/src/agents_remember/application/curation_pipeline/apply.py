@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,8 +15,10 @@ from agents_remember.kernel.atomic_write import atomic_write_bytes, atomic_write
 from agents_remember.memory.conversion import card_authoring as _ca
 from agents_remember.memory_quality.converted_cards import card_sidecar_path
 from agents_remember.models.curation_pipeline.contracts import WriteManifest
+from agents_remember.worktrees.modules import onboarding_trace as _ot
 
-from .draft import as_map, read_json_dict
+from . import config as _cfg
+from .draft import as_map, git_run, read_json_dict
 from .stage1.renderer import CardApplyPlan, resolve_confined_card_path
 
 if TYPE_CHECKING:
@@ -31,6 +33,7 @@ class CardApplyResult:
     changed_sidecar: bool = False
     new_unresolved: tuple[tuple[str, str], ...] = ()
     error: str | None = None
+    error_kind: str = ""
 
 
 @contextmanager
@@ -125,49 +128,36 @@ def _apply_note_revisions(
     return written
 
 
-@dataclass(frozen=True, slots=True)
-class NoteConfinement:
-    allowed_note_refs: frozenset[int] | None = None
-    note_only: bool = False
+def _run_card_writes(
+    memory_root: Path,
+    code_root: Path,
+    plan: CardApplyPlan,
+    author: str,
+    tx: MemoryTransaction | None,
+) -> list[str]:
+    written: list[str] = []
+    if plan.rendered_markdown is not None:
+        m_md = write_card_markdown(memory_root, plan.card_rel, plan.rendered_markdown, tx=tx)
+        written.extend(m_md.written)
+    if plan.add_citations or plan.withdraw_refs:
+        prot = frozenset(e.ref for e in plan.revise_notes)
+        with _ca.protected_note_refs(prot):
+            auth = _ca.author_structured_references(
+                memory_root, code_root, plan.card_rel, plan.add_citations, dry_run=False
+            )
+        written.extend(auth.written)
+        if tx is not None and auth.written:
+            tx.record_authorized_effects(paths=auth.written)
+    written.extend(_apply_note_revisions(memory_root, plan, author, tx, plan.allowed_note_refs))
+    return written
 
 
-def _check_note_ref_entries(
-    pre_r: Mapping[str, Any], post_r: Mapping[str, Any], conf: NoteConfinement
-) -> str | None:
-    if conf.note_only and set(pre_r) != set(post_r):
-        return f"note-only revision changed reference key set: {sorted(set(post_r) ^ set(pre_r))}"
-    allow_k = {str(n) for n in (conf.allowed_note_refs or ())}
-    for k in sorted(pre_r):
-        if k not in post_r:
-            return f"unrequested removal of reference [{k}]"
-        pv, nv = as_map(pre_r.get(k)), as_map(post_r.get(k))
-        if k not in allow_k and pv != nv:
-            return f"unrequested reference [{k}] was modified"
-        if k in allow_k and {fk: fv for fk, fv in pv.items() if fk != "note"} != {
-            fk: fv for fk, fv in nv.items() if fk != "note"
-        }:
-            return f"note revision mutated non-note fields on reference [{k}]"
-    return None
-
-
-def _verify_note_confinement(
-    snap: tuple[bytes | None, bytes | None],
-    post: tuple[bytes | None, bytes | None],
-    conf: NoteConfinement,
-) -> str | None:
-    if not conf.note_only and conf.allowed_note_refs is None:
-        return None
-    if conf.note_only and post[0] != snap[0]:
-        return "note-only revision mutated card markdown bytes"
-    pre_d = json.loads(snap[1].decode("utf-8")) if snap[1] else {}
-    post_d = json.loads(post[1].decode("utf-8")) if post[1] else {}
-    if conf.note_only and {k: v for k, v in pre_d.items() if k != "references"} != {
-        k: v for k, v in post_d.items() if k != "references"
-    }:
-        return "note-only revision mutated sidecar outside references"
-    return _check_note_ref_entries(
-        as_map(pre_d.get("references")), as_map(post_d.get("references")), conf
-    )
+def _apply_error_kind(err: Exception) -> str:
+    if isinstance(err, OSError):
+        return "io"
+    if isinstance(err, (CardAuthoringError, _ca.NoteRevisionRefused)):
+        return "mcp_refusal"
+    return "plan"
 
 
 def apply_card_plan(
@@ -178,46 +168,105 @@ def apply_card_plan(
     author: str,
     tx: MemoryTransaction | None = None,
 ) -> CardApplyResult:
-    conf = NoteConfinement(plan.allowed_note_refs, plan.note_only)
     if plan.action == "unchanged" or not plan.changed:
         return CardApplyResult(True, WriteManifest())
-    if conf.note_only and (
+    if plan.note_only and (
         plan.action != "update"
         or plan.rendered_markdown is not None
         or plan.add_citations
         or plan.withdraw_refs
     ):
-        return CardApplyResult(False, WriteManifest(), error="note-only apply forbids card edits")
+        return CardApplyResult(
+            False, WriteManifest(), error="note-only apply forbids card edits", error_kind="plan"
+        )
     if plan.action == "delete":
         m = delete_card_pair(memory_root, plan.card_rel, tx=tx)
         return CardApplyResult(True, m, plan.card_rel in m.removed, plan.sidecar_rel in m.removed)
     snap = read_card_pair_bytes(memory_root, plan.card_rel)
-    pre_u, written = sidecar_unresolved_targets(memory_root, plan.card_rel), []
+    pre_u = sidecar_unresolved_targets(memory_root, plan.card_rel)
     try:
-        if plan.rendered_markdown is not None:
-            m_md = write_card_markdown(memory_root, plan.card_rel, plan.rendered_markdown, tx=tx)
-            written.extend(m_md.written)
-        if plan.add_citations or plan.withdraw_refs:
-            auth = _ca.author_structured_references(
-                memory_root, code_root, plan.card_rel, plan.add_citations, dry_run=False
-            )
-            written.extend(auth.written)
-            if tx is not None and auth.written:
-                tx.record_authorized_effects(paths=auth.written)
-        written.extend(_apply_note_revisions(memory_root, plan, author, tx, conf.allowed_note_refs))
+        written = _run_card_writes(memory_root, code_root, plan, author, tx)
         new_u = tuple(sorted(sidecar_unresolved_targets(memory_root, plan.card_rel) - pre_u))
         post = read_card_pair_bytes(memory_root, plan.card_rel)
-        cerr = None if new_u else _verify_note_confinement(snap, post, conf)
-        if new_u or cerr:
+        if new_u:
             restore_card_pair_bytes(memory_root, plan.card_rel, snap)
             return CardApplyResult(
                 False,
                 WriteManifest(),
                 new_unresolved=new_u,
-                error=cerr or f"new unresolved targets: {list(new_u)}",
+                error=f"new unresolved targets: {list(new_u)}",
+                error_kind="mcp_refusal",
             )
     except (CardAuthoringError, _ca.NoteRevisionRefused, ValueError, OSError) as err:
         restore_card_pair_bytes(memory_root, plan.card_rel, snap)
-        return CardApplyResult(False, WriteManifest(), error=str(err))
+        return CardApplyResult(
+            False, WriteManifest(), error=str(err), error_kind=_apply_error_kind(err)
+        )
     wm = WriteManifest(written=tuple(dict.fromkeys(written)))
     return CardApplyResult(True, wm, post[0] != snap[0], post[1] != snap[1])
+
+
+def format_card_failures_detail(stage: str, res: Any) -> str:
+    failed = "; ".join(f"{c}: {e}" for c, e in sorted(res.card_failures.items()))
+    pairs = (
+        ("edited", res.edited_cards),
+        ("created", res.created_cards),
+        ("deleted", res.deleted_cards),
+    )
+    surv = ", ".join(f"{lbl}={sorted(vals)}" for lbl, vals in pairs if vals)
+    return f"{stage}: card failure(s): {failed}" + (f" | surviving {surv}" if surv else "")
+
+
+def abort_on_card_failures(stage: str, res: Any) -> None:
+    if not res.card_failures:
+        return
+    all_schema = all(res.card_failure_kinds.get(c) == "schema" for c in res.card_failures)
+    reason = _cfg.StopReason.LLM_SCHEMA_INVALID if all_schema else _cfg.StopReason.GATE_FAILED
+    _cfg.abort(reason, format_card_failures_detail(stage, res))
+
+
+def is_counted_card_change(
+    mem: Path,
+    crel: str,
+    pre_b: dict[str, tuple[bytes | None, bytes | None]],
+    facts: Any,
+) -> bool:
+    if "countedChange" in facts:
+        return bool(facts["countedChange"])
+    sc = card_sidecar_path(crel)
+    if (mem / ".git").exists():
+        p1, p2 = (
+            git_run(mem, "show", f"HEAD:{crel}", timeout=15),
+            git_run(mem, "show", f"HEAD:{sc}", timeout=15),
+        )
+        bm = p1.stdout if p1.returncode == 0 else None
+        bs = p2.stdout if p2.returncode == 0 else None
+    else:
+        bm, bs = None, None
+    if bm is None and bs is None:
+        bm, bs = pre_b.get(crel, (None, None))
+    cm, cs = read_card_pair_bytes(mem, crel)
+    return _ot.counted_change({crel: bm, sc: bs}, {crel: cm, sc: cs}, crel, sc)
+
+
+def summarize_oversized_diff(path: str, diff_text: str) -> str:
+    lns = diff_text.splitlines()
+    add = sum(1 for x in lns if x.startswith("+") and not x.startswith("+++ "))
+    rem = sum(1 for x in lns if x.startswith("-") and not x.startswith("--- "))
+    hdr = "\n".join([x for x in lns if x.startswith(("+++ ", "--- ", "@@ "))][:20])
+    return f"[oversized diff summarized for {path}: +{add}/-{rem} lines]\n{hdr}"
+
+
+def collect_card_source_diffs(
+    tr: Any, ref: Any, file_diffs: dict[str, str], *, is_ov: bool, src_path: str
+) -> dict[str, str]:
+    cands: set[str] = set() if is_ov else {src_path}
+    facts = as_map(as_map(tr).get("facts"))
+    if src := str(facts.get("sourcePath") or "").strip():
+        cands.add(src)
+    raw_srcs = (*(facts.get("sources") or ()), *as_map(facts.get("sourceBlobs")))
+    cands.update(s.strip() for s in raw_srcs if isinstance(s, str) and s.strip())
+    for a in as_map(ref).get("judgmentAnchors") or ():
+        if isinstance(a, dict) and (p := str(a.get("path") or "").strip()):
+            cands.add(p)
+    return {p: file_diffs[p] for p in sorted(cands) if p in file_diffs}

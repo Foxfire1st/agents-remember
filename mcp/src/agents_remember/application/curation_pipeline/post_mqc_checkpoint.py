@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -40,7 +40,8 @@ _TOP = _pairs(
 )
 _REFS = _pairs(
     "file_diffs:fileDiffs stored_base_by_id:storedBaseById invariant_catalog:invariantCatalog "
-    "linked_paths_by_inv:linkedPathsByInv"
+    "linked_paths_by_inv:linkedPathsByInv shared_prefix:sharedPrefix "
+    "shared_diff_files:sharedDiffFiles shared_has_verified_tests:sharedHasVerifiedTests"
 )
 _PROVS = _pairs(
     "started_at:startedAt provenance_items:items deterministic_alignments:deterministicAlignments "
@@ -78,6 +79,9 @@ class PostMqcCheckpoint:
     stage_summaries: _d.Row = field(default_factory=dict)
     linked_paths_by_inv: dict[str, list[str]] = field(default_factory=dict)
     allocator_state: _d.Row = field(default_factory=dict)
+    shared_prefix: str = ""
+    shared_diff_files: list[str] = field(default_factory=list)
+    shared_has_verified_tests: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +170,9 @@ def build_post_mqc_checkpoint(inp: CheckpointBuildInputs) -> PostMqcCheckpoint:
     r |= {"started_at": p.started_at, "stage_summaries": dict(inp.stage_summaries)}
     r["linked_paths_by_inv"] = _extract_linked_paths(s2, bundle)
     r["allocator_state"] = copy.deepcopy(dict(inp.allocator_state))
+    r["shared_prefix"] = str(getattr(s0, "shared_prefix", "") or "")
+    r["shared_diff_files"] = sorted(getattr(s0, "shared_diff_files", ()) or ())
+    r["shared_has_verified_tests"] = bool(getattr(s0, "shared_has_verified_tests", False))
     return PostMqcCheckpoint(**r)
 
 
@@ -260,6 +267,9 @@ def load_post_mqc_checkpoint(path: Path) -> PostMqcCheckpoint:
     raw["allocator_state"] = dict(_d.as_map(raw.get("allocator_state")))
     raw["invariant_catalog"] = dict(_d.as_map(raw["invariant_catalog"]))
     raw["stage_summaries"] = dict(_d.as_map(raw["stage_summaries"]))
+    raw["shared_prefix"] = str(raw.get("shared_prefix") or "")
+    raw["shared_diff_files"] = [str(x) for x in (raw.get("shared_diff_files") or ())]
+    raw["shared_has_verified_tests"] = bool(raw.get("shared_has_verified_tests"))
     raw["handoff_draft"] = dict(
         _d.as_map(raw["handoff_draft"]) or {"entries": [], "records": [], "history": []}
     )
@@ -382,7 +392,17 @@ def restore_stage_objects(
     )
     diffs, chg = dict(ckpt.file_diffs), list(ckpt.changed_files)
     s0 = Stage0State(
-        ckpt.leaf_id, ckpt.task_doc_rel, ckpt.base_commit, copy.deepcopy(cat), {}, diffs, chg, nodes
+        ckpt.leaf_id,
+        ckpt.task_doc_rel,
+        ckpt.base_commit,
+        copy.deepcopy(cat),
+        {},
+        diffs,
+        chg,
+        nodes,
+        shared_prefix=ckpt.shared_prefix,
+        shared_diff_files=frozenset(ckpt.shared_diff_files),
+        shared_has_verified_tests=ckpt.shared_has_verified_tests,
     )
     s1 = Stage1Result(edited_cards=list(ckpt.edited_cards), post_stage1_bundle=cat)
     inv_o, sbase = copy.deepcopy(ckpt.invariant_outcomes), copy.deepcopy(ckpt.stored_base_by_id)
@@ -409,50 +429,3 @@ def restore_stage_objects(
     prov = _d.ProvenanceLedger(items, da, df, dict(ckpt.baseline_dispositions), ckpt.started_at)
     prov.snapshot_baseline_dispositions(draft.to_strict_dict())
     return s0, s1, s2, draft, prov, {c for c in ckpt.logged_call_ids if c}
-
-
-class HistoryDiffCache:
-    """Per-verification JSON blob and indexed history-row cache (reclaimed after one call)."""
-
-    def __init__(self, get_docs: Callable[[str], tuple[_d.Row, _d.Row]]) -> None:
-        self._get = get_docs
-        self._docs: dict[str, tuple[_d.Row, _d.Row]] = {}
-        self._idx: dict[
-            str,
-            tuple[
-                dict[str, list[_d.Row]],
-                dict[str, list[_d.Row]],
-                dict[str, list[_d.Row]],
-                dict[str, list[_d.Row]],
-            ],
-        ] = {}
-
-    def docs(self, rel: str) -> tuple[_d.Row, _d.Row]:
-        if rel not in self._docs:
-            self._docs[rel] = self._get(rel)
-        return self._docs[rel]
-
-    def history_index(
-        self, rel: str
-    ) -> tuple[
-        dict[str, list[_d.Row]],
-        dict[str, list[_d.Row]],
-        dict[str, list[_d.Row]],
-        dict[str, list[_d.Row]],
-    ]:
-        if rel not in self._idx:
-            pre_d, post_d = self.docs(rel)
-            pre_i, post_i = dict[str, list[_d.Row]](), dict[str, list[_d.Row]]()
-            pre_s, post_s = dict[str, list[_d.Row]](), dict[str, list[_d.Row]]()
-            for r in _d.as_maps(pre_d.get("rows") or pre_d.get("history")):
-                if rid := _d.sval(r, "id"):
-                    pre_i.setdefault(rid, []).append(r)
-                if s := _d.sval(r, "subject"):
-                    pre_s.setdefault(s, []).append(r)
-            for r in _d.as_maps(post_d.get("rows") or post_d.get("history")):
-                if rid := _d.sval(r, "id"):
-                    post_i.setdefault(rid, []).append(r)
-                if s := _d.sval(r, "subject"):
-                    post_s.setdefault(s, []).append(r)
-            self._idx[rel] = (pre_i, post_i, pre_s, post_s)
-        return self._idx[rel]

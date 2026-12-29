@@ -507,8 +507,8 @@ def _run_live_gates(
     live_mqc = run_live_mqc() if run_live_mqc is not None else {}
     if live_mqc and not _mqc_passed(live_mqc):
         raise HarnessAbort(
-            StopReason.MQC_REPAIR_EXHAUSTED,
-            f"post-promote live MQC failed: blocking={live_mqc.get('blockingCount')}, "
+            StopReason.GATE_FAILED,
+            f"publish_transaction: post-promote live MQC failed: blocking={live_mqc.get('blockingCount')}, "
             f"status={live_mqc.get('qualityChecklistStatus')}",
         )
     from .scratch_routes import flush_staged_questions_for_coherence  # noqa: PLC0415
@@ -523,8 +523,8 @@ def _run_live_gates(
             CoherencePublicationOutcome.ALREADY_CURRENT,
         ):
             raise HarnessAbort(
-                StopReason.MQC_REPAIR_EXHAUSTED,
-                f"post-promote coherence failed ({coh_outcome}): {json.dumps(coh_payload)[:400]}",
+                StopReason.GATE_FAILED,
+                f"publish_transaction: post-promote coherence failed ({coh_outcome}): {json.dumps(coh_payload)[:400]}",
             )
     return live_mqc, q_keys, q_ext, coh_outcome, coh_payload
 

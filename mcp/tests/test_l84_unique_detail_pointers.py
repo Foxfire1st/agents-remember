@@ -37,6 +37,7 @@ ROLE_DETAILS = {
         "reference/coordination/shared/requirement-design.md",
         "reference/tasks/document-authoring.md",
         "reference/knowledge/commands.md",
+        "reference/knowledge/formal-verification.md",
         "reference/knowledge/use.md",
         "reference/coordination/architect/models-and-settings.md",
         "reference/sandbox-actors.md",
@@ -179,6 +180,12 @@ ROLE_INDEX_POINTERS: dict[str, list[tuple[str, str, str, str]]] = {
             "reference/knowledge/commands.md",
             "Reqs/`task_doc`/`context_packet`/`knowledge_read`",
             "cmds",
+            "",
+        ),
+        (
+            "reference/knowledge/formal-verification.md",
+            "Reqs/`task_doc`/`context_packet`/`knowledge_read`",
+            "formal",
             "",
         ),
         (
@@ -898,3 +905,23 @@ def test_every_required_detail_has_one_pointer_in_all_real_compiles(tmp_path: Pa
         "investigator",
         "bootstrap",
     }
+
+
+def test_architect_capsule_references_formal_verification_and_proof_required_targets() -> None:
+    """Architect capsules link formal-verification.md and declare proofRequiredTargets duty."""
+    for operation in ("orientation", "planning"):
+        result = _compiled("architect", operation)
+        assert result.capsule is not None
+        rendered = result.render_instructions()
+        assert "{{detail:reference/knowledge/formal-verification.md}}" in rendered
+        assert "proofRequiredTargets" in rendered
+        assert "FormalException" in rendered
+        formal_detail = next(
+            detail
+            for detail in result.capsule.detail_references
+            if detail.source_path == "reference/knowledge/formal-verification.md"
+        )
+        formal_text = formal_detail.content.decode("utf-8")
+        assert "Architect" in formal_text
+        assert "proofRequiredTargets" in formal_text
+        assert "Workflow A" in formal_text and "Workflow B" in formal_text

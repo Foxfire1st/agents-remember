@@ -341,6 +341,17 @@ def compose_failure_notice(
     leaf_id = first_str(spec.get("leafId"), default="unknown-leaf")
     agent_id, req_id = first_str(receipt.get("agentId")), first_str(receipt.get("requestId"))
     rround = int(intent.get("repairRound") or receipt.get("repairRound") or 1)
+    raw_rev = (
+        intent.get("reviewRound")
+        if intent.get("reviewRound") is not None
+        else outcome.get("reviewRound")
+    )
+    if raw_rev is None:
+        handled = receipt.get("repairTriggersHandled")
+        if isinstance(handled, list) and handled and isinstance(handled[-1], Mapping):
+            raw_rev = handled[-1].get("reviewRound")
+    rev_round = raw_rev if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) else None
+    surviving = first_str(intent.get("survivingWork"), outcome.get("survivingWork"))
     profile = first_str(receipt.get("pipelineProfile"), spec.get("profileName"), default="unknown")
     stage = first_str(intent.get("lastStage"), outcome.get("lastStage"), default="unknown")
     raw_detail = " ".join(first_str(intent.get("detail"), receipt.get("detail")).split())
@@ -353,17 +364,19 @@ def compose_failure_notice(
     if first_str(intent.get("recipientRole"), default="manager") == "reviewer":
         if formal_required:
             guidance = (
-                "No candidate produced — formal verification requires a full-capability "
-                "Curator seat; coordinate a hosted Curator step_up via Manager."
+                "Formal verification required before publishing a memory candidate; "
+                "coordinate a full-capability Curator step_up via Manager."
             )
         elif unstructured:
             guidance = (
-                "No candidate produced — remaining findings lack typed RepairDirectives; "
-                "record typed RepairDirectives on each remaining finding or coordinate a "
-                "hosted Curator step_up via Manager."
+                "Remaining findings lack typed RepairDirectives; record typed RepairDirectives "
+                "on each remaining finding or coordinate a hosted Curator step_up via Manager."
             )
         else:
-            guidance = "No candidate produced — stop waiting."
+            guidance = (
+                "Curation stopped before publishing a memory candidate (see stage/detail and "
+                "report); Manager has been notified to retry or step up."
+            )
     else:
         opt = (
             "have Reviewer record typed RepairDirectives on remaining findings, or "
@@ -380,26 +393,31 @@ def compose_failure_notice(
             f"to step up, or replace with replacesAgentId={agent_id}. "
             "No automatic review or step_up was triggered."
         )
+    rev_line = f"\n- reviewRound: {rev_round}" if rev_round is not None else ""
+    surv_line = f"\n- survivingWork: {surviving}" if surviving else ""
+    rev_tag = f", reviewRound={rev_round}" if rev_round is not None else ""
+    surv_tag = f" Surviving: {surviving}." if surviving else ""
     full_body = (
-        f"Guided-pipeline Curator failed on {leaf_id} (round {rround}):\n"
+        f"Guided-pipeline Curator stopped on {leaf_id} (round {rround}{rev_tag}):\n"
         f"- Curator agentId: {agent_id}\n- requestId: {req_id}\n"
         f"- profile / observed model: {profile} / {obs_model}\n"
-        f"- stopReason / internalReason: {stop} / {internal}\n- lastStage: {stage}\n"
+        f"- stopReason / internalReason: {stop} / {internal}\n- lastStage: {stage}"
+        f"{rev_line}{surv_line}\n"
         f"- cleanup: evidenceFlushed={flushed}, innerSeatsArchived={inner_ok}\n"
-        f"- detail: {detail}\n- report: {report}\n- stderrLog: {stderr_log}\n- action: {guidance}"
+        f"- detail: {raw_detail}\n- report: {report}\n- stderrLog: {stderr_log}\n- action: {guidance}"
     )
     compact = (
-        f"Curator pipeline failed on {leaf_id} (round {rround}, agent {agent_id}, req {req_id}, "
-        f"{profile}/{obs_model}): stop={stop} (internal={internal}, stage={stage}, "
-        f"flushed={flushed}, innerArchived={inner_ok}). {detail} "
+        f"Curator pipeline stopped on {leaf_id} (round {rround}{rev_tag}, agent {agent_id}, "
+        f"req {req_id}, {profile}/{obs_model}): stop={stop} (internal={internal}, stage={stage}, "
+        f"flushed={flushed}, innerArchived={inner_ok}). {detail}{surv_tag} "
         f"Report: {report} | Log: {stderr_log}. {guidance}"
     )
     limit = product_message_limit(config, recipient_receipt)
     if len(compact) <= limit:
         return compact, full_body
     short = (
-        f"Curator pipeline failed on {leaf_id} (r{rround}, {stop}/{internal}, "
-        f"agent {agent_id[:8]}): {guidance}"
+        f"Curator pipeline stopped on {leaf_id} (r{rround}{rev_tag}, {stop}/{internal}, "
+        f"stage={stage}, agent {agent_id[:8]}): {guidance}"
     )
     return (
         short if len(short) <= limit else short[: max(1, limit - 3)].rstrip() + "..."

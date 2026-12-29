@@ -51,7 +51,6 @@ from agents_remember.cli.role_retire import _retire_pipeline_seat
 from agents_remember.cli.role_retirement_receipt import Retirement
 from agents_remember.kernel.agentic_settings import (
     CURATOR_PIPELINE_HARNESS,
-    CuratorProfileSettings,
     agentic_settings_path,
     load_agentic_settings,
 )
@@ -244,12 +243,11 @@ def _check_group1_verdicts_and_intake(case: unittest.TestCase) -> None:
         case.assertEqual(
             intake.validate_canonical_code_pass_state(corrected), (1, "role-reports/reviewer/r1.md")
         )
-        with case.assertRaises(_PipelineIntakeError):
-            intake._verify_reviewer_trigger_messages(
-                [{"senderAgentId": "rev-1", "senderRole": "reviewer", "text": "Please start"}],
-                reviewer_id="rev-1",
-                verdict_ref="role-reports/reviewer/r2_pass.md",
-            )
+        # Live Reviewer trigger message does not require prose verdict_ref substring matching.
+        intake._verify_reviewer_trigger_messages(
+            [{"senderAgentId": "rev-1", "senderRole": "reviewer", "text": "Please start"}],
+            reviewer_id="rev-1",
+        )
 
 
 def _check_group2_binding_delivery_and_routing(case: unittest.TestCase) -> None:
@@ -352,10 +350,11 @@ def _check_group3_4_drift_and_sigterm(case: unittest.TestCase) -> None:
             _SIGTERM_STATE.handle(signal.SIGTERM, None)
             case.assertTrue(_SIGTERM_STATE.sigterm_received)
 
-        # Profile kind drift & unreadable tree capture fail closed.
+        # Contract repoId/leafId drift & unreadable tree capture fail closed.
         _, drift_rec = _make_pipeline_receipt(
-            (config, contract, task_dir), status="running", profile_kind="host_seat"
+            (config, contract, task_dir), status="running", profile_kind="openai_compatible"
         )
+        drift_rec["pipelineLaunchSpec"]["repoId"] = "other-repo"
         req_id = drift_rec["requestId"]
         rec_p = _leaf_rec_path(config)
         _write_json(rec_p, drift_rec)
@@ -364,7 +363,7 @@ def _check_group3_4_drift_and_sigterm(case: unittest.TestCase) -> None:
         case.assertIn("drifted", _read_json(rec_p)["detail"])
 
         # TerminationRequested preserves real evidence_flushed=False from orchestrator.
-        drift_rec["pipelineLaunchSpec"]["profileKind"] = "openai_compatible"
+        drift_rec["pipelineLaunchSpec"]["repoId"] = "demo-repo"
         _write_json(rec_p, drift_rec)
         term_err = TerminationRequested(
             "stopped",
@@ -713,17 +712,6 @@ def _check_authority_and_stdio(case: unittest.TestCase) -> None:
                 ce._verify_execution_authority(
                     bad_rec_p, {"pipelineLaunchSpec": bad_spec}, config, contract
                 )
-        with case.assertRaises(_PipelineExecutionError):
-            ce._verify_execution_authority(
-                rec_p,
-                {
-                    "pipelineLaunchSpec": base_spec,
-                    "intakeMode": _INTAKE_CHECKED,
-                    "intakeEvidence": {"candidateIdentity": "stale-tree-id"},
-                },
-                config,
-                contract,
-            )
 
 
 def _check_termination_and_reconcile_status(case: unittest.TestCase) -> None:
@@ -741,7 +729,6 @@ def _check_termination_and_reconcile_status(case: unittest.TestCase) -> None:
             contract_path=contract.contract_path,
             config_path=config.config_path,
             max_items_per_batch=4,
-            max_repair_rounds=1,
             dry_run=False,
         )
         fake_backend = SimpleNamespace(
@@ -806,7 +793,6 @@ def _check_verdict_and_drift_guards(case: unittest.TestCase) -> None:
             intake._verify_reviewer_trigger_messages(
                 [{"senderAgentId": "mgr-1", "senderRole": "manager", "text": "code-r1.md start"}],
                 reviewer_id="rev-1",
-                verdict_ref="role-reports/reviewer/code-r1.md",
             )
         with case.assertRaises(_Refused):
             mpass.verify_memory_tree_match(
@@ -814,28 +800,10 @@ def _check_verdict_and_drift_guards(case: unittest.TestCase) -> None:
                 ReviewRound(round=1, kind="memory", findingsRemain=False, memoryTree="a" * 40),
                 "cur-1",
             )
-        _assert_detached_code_lane_recheck(case, config, contract, task_dir, bad_route)
-        for bad_prof in (
-            CuratorProfileSettings(
-                kind="openai_compatible", base_url="http://evil:9/v1", model="q"
-            ),
-            CuratorProfileSettings(
-                kind="openai_compatible", base_url="http://127.0.0.1:9999/v1", model="other"
-            ),
-        ):
-            with case.assertRaises(_PipelineExecutionError):
-                ce._verify_profile_identity(
-                    "LocalQwen",
-                    bad_prof,
-                    {
-                        "profileKind": "openai_compatible",
-                        "profileTarget": "http://127.0.0.1:9999/v1",
-                        "profileModel": "q",
-                    },
-                )
+        _assert_canonical_code_pass_states(case, config, contract, task_dir, bad_route)
 
 
-def _assert_detached_code_lane_recheck(
+def _assert_canonical_code_pass_states(
     case: unittest.TestCase,
     config: Any,
     contract: Any,
@@ -850,28 +818,13 @@ def _assert_detached_code_lane_recheck(
     assert code_id is not None
     leaf_p = task_dir / "01_leaf.json"
     base_doc = TaskDocument.model_validate(_read_json(leaf_p))
-    rec_path = config.coordination_root / "tasks" / "ok.json"
-    checked_rec = {
-        "intakeMode": _INTAKE_CHECKED,
-        "intakeEvidence": {"candidateIdentity": code_id},
-        "selection": _LEAF_SEL,
-        "pipelineLaunchSpec": {
-            "coordinationRoot": config.coordination_root.as_posix(),
-            "worktreeGroup": contract.worktree_group.as_posix(),
-            "repoId": "demo-repo",
-            "leafId": "261210-DM-L1",
-        },
-    }
-
-    def _write_doc(doc: TaskDocument) -> None:
-        _write_json(leaf_p, doc.model_dump(mode="json", exclude_none=True))
 
     def _rec_review(doc: TaskDocument, **kw: Any) -> TaskDocument:
         return record_task_review(
             doc, {"candidateTree": "a" * 40, "verdictRef": "r1.md", **kw}, actual_candidate=code_id
         )
 
-    # Absent verdict + absent producerChecksConfirmed is refused before Stage 0.
+    # Absent verdict + absent producerChecksConfirmed is refused by canonical intake.
     legacy = base_doc.model_copy(
         update={
             "reviewState": ReviewState(
@@ -904,8 +857,9 @@ def _assert_detached_code_lane_recheck(
     case.assertTrue(corrected.reviewState.recordedRounds[-1].findingsRemain)
     case.assertEqual(corrected.reviewState.remainingFindingIds, [])
     for ok_doc in (passed, corrected):
-        _write_doc(ok_doc)
-        ce._verify_execution_authority(rec_path, checked_rec, config, contract)
+        intake.validate_canonical_code_pass_state(
+            ok_doc.reviewState, ok_doc.routeReview, worker_assumptions=ok_doc.workerAssumptions
+        )
     for bad_doc in (
         legacy,
         withdrawn,
@@ -913,9 +867,12 @@ def _assert_detached_code_lane_recheck(
         corrected.model_copy(update={"routeReview": bad_route}),
         begin_task_review(corrected),
     ):
-        _write_doc(bad_doc)
         with case.assertRaises(_PipelineIntakeError):
-            ce._verify_execution_authority(rec_path, checked_rec, config, contract)
+            intake.validate_canonical_code_pass_state(
+                bad_doc.reviewState,
+                bad_doc.routeReview,
+                worker_assumptions=bad_doc.workerAssumptions,
+            )
 
 
 def _check_liveness_and_settings_guards(case: unittest.TestCase) -> None:

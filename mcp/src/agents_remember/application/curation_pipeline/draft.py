@@ -1,4 +1,4 @@
-"""Handoff draft assembly, O(1)-indexed provenance tracking, shared JSON/git IO, and flip-ban guards."""
+"""Handoff draft assembly, O(1)-indexed provenance tracking, shared JSON/git IO, and scope guards."""
 
 from __future__ import annotations
 
@@ -242,6 +242,7 @@ class HandoffDraft:
         allow_disposition_change: bool = False,
         merge_same_pass: bool = False,
     ) -> None:
+        del allow_disposition_change
         self._sync_if_mutated()
         c, subj = _clean_meta(dict(row)), sval(row, "subject")
         pos = self._hist_idx.get(subj)
@@ -250,9 +251,6 @@ class HandoffDraft:
             if merge_same_pass:
                 self.history[pos] = merge_history_rows(ex, c)
                 return
-            cur_d, new_d = sval(ex, "disposition"), sval(c, "disposition")
-            if cur_d and new_d and cur_d != new_d and not allow_disposition_change:
-                raise ValueError(f"unauthorized flip on {subj!r}: {cur_d!r} -> {new_d!r}")
             self.history[pos] = c
             return
         self.history.append(c)
@@ -396,14 +394,13 @@ class PatchScope:
     allowed_history_subjects: frozenset[str]
     allowed_rejudgment_subjects: frozenset[str] = frozenset()
     allowed_entry_ids: frozenset[str] | None = None
-    authorized_flip_subjects: frozenset[str] = frozenset()
+    allowed_remove_history_subjects: frozenset[str] | None = None
     allow_removals: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class RepairPatchResult:
     applied: bool
-    unauthorized_flips: list[tuple[str, str, str]] = field(default_factory=list)
     requested_rejudgments: list[Row] = field(default_factory=list)
     schema_errors: list[str] = field(default_factory=list)
 
@@ -414,21 +411,6 @@ def extract_dispositions(document: Mapping[str, Any]) -> dict[str, str]:
         for r in as_maps(document.get("history"))
         if (s := sval(r, "subject")) and (d := sval(r, "disposition"))
     }
-
-
-def detect_unauthorized_disposition_flips(
-    before: Mapping[str, Any],
-    candidate: Mapping[str, Any],
-    *,
-    baseline_dispositions: Mapping[str, str] | None = None,
-    check_removals: bool = True,
-) -> list[tuple[str, str, str]]:
-    base = {**extract_dispositions(before), **dict(baseline_dispositions or {})}
-    cand = extract_dispositions(candidate)
-    flips = [(s, base[s], cand[s]) for s in sorted(set(base) & set(cand)) if base[s] != cand[s]]
-    if check_removals:
-        flips.extend((s, base[s], "<removed>") for s in sorted(set(base) - set(cand)))
-    return flips
 
 
 def _check_patch_scope(patch: Mapping[str, Any], scope: PatchScope) -> list[str]:
@@ -560,40 +542,41 @@ def _apply_patch_core(
     patch: Mapping[str, Any],
     provenance: ProvenanceLedger,
     origin: CallOrigin,
-    auth: tuple[frozenset[str], frozenset[str], frozenset[str]],
+    removals: tuple[frozenset[str], frozenset[str], frozenset[str]],
 ) -> RepairPatchResult:
-    auth_flips, rm_keys, rm_entries = auth
+    rm_keys, rm_entries, rm_hist = removals
     rm_errs = [
         f"unauthorized {k}: {v!r}"
-        for k, ok in (("remove_record_keys", rm_keys), ("remove_entry_ids", rm_entries))
+        for k, ok in (
+            ("remove_record_keys", rm_keys),
+            ("remove_entry_ids", rm_entries),
+            ("remove_history_subjects", rm_hist),
+        )
         for v in (patch.get(k) or ())
         if isinstance(v, str) and v.strip() not in ok
     ]
     if errs := [*rm_errs, *_draft_owner_conflicts(draft, patch)]:
         return RepairPatchResult(False, schema_errors=errs)
     before, staged = draft.to_strict_dict(), _stage_patch(draft, patch)
-    base_d = provenance.baseline_dispositions
-    raw = detect_unauthorized_disposition_flips(
-        before, staged.to_strict_dict(), baseline_dispositions=base_d
-    )
-    flips = [f for f in raw if f[0] not in auth_flips]
     rejudges = [
         r for r in as_maps(patch.get("request_fresh_rejudgment_subjects")) if sval(r, "subject")
     ]
-    if flips:
-        return RepairPatchResult(False, flips, rejudges)
-    for subj, old_d, new_d in raw:
-        rec = DispositionFlipRecord(
-            origin.phase,
-            subj,
-            old_d,
-            new_d,
-            "authorized_directive",
-            origin.call_id,
-            origin.prompt_sha256,
-        )
-        provenance.record_flip(rec)
-        if new_d == "<removed>":
+    base_d = {**extract_dispositions(before), **dict(provenance.baseline_dispositions)}
+    cand_d = extract_dispositions(staged.to_strict_dict())
+    for subj in sorted(set(base_d) | set(cand_d)):
+        old_d, new_d = base_d.get(subj), cand_d.get(subj)
+        if old_d and new_d != old_d:
+            rec = DispositionFlipRecord(
+                origin.phase,
+                subj,
+                old_d,
+                new_d or "<removed>",
+                "repair_patch",
+                origin.call_id,
+                origin.prompt_sha256,
+            )
+            provenance.record_flip(rec)
+        if new_d is None:
             provenance.baseline_dispositions.pop(subj, None)
         else:
             provenance.baseline_dispositions[subj] = new_d
@@ -618,21 +601,32 @@ def apply_scoped_repair_patch(
         return RepairPatchResult(False, schema_errors=serrs)
     rm_k = scope.allowed_record_ids if scope.allow_removals else frozenset()
     rm_e = (scope.allowed_entry_ids or frozenset()) if scope.allow_removals else frozenset()
-    return _apply_patch_core(
-        draft, patch, provenance, origin, (scope.authorized_flip_subjects, rm_k, rm_e)
+    rm_h = (
+        scope.allowed_remove_history_subjects & scope.allowed_history_subjects
+        if scope.allowed_remove_history_subjects is not None
+        else (
+            scope.allowed_history_subjects
+            if scope.allow_removals
+            else frozenset(s for s in scope.allowed_history_subjects if not s.startswith("INV-"))
+        )
     )
+    return _apply_patch_core(draft, patch, provenance, origin, (rm_k, rm_e, rm_h))
 
 
-def apply_repair_patch_guarded(
+def apply_repair_patch(
     draft: HandoffDraft,
     patch: Mapping[str, Any],
     provenance: ProvenanceLedger,
     origin: CallOrigin,
     *,
-    authorized_flip_subjects: frozenset[str] = frozenset(),
+    allowed_remove_history_subjects: frozenset[str] = frozenset(),
 ) -> RepairPatchResult:
     return _apply_patch_core(
-        draft, patch, provenance, origin, (authorized_flip_subjects, frozenset(), frozenset())
+        draft,
+        patch,
+        provenance,
+        origin,
+        (frozenset(), frozenset(), allowed_remove_history_subjects),
     )
 
 

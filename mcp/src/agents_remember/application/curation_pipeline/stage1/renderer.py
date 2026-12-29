@@ -18,7 +18,6 @@ from agents_remember.memory_quality.knowledge_validator.rules_overviews import (
     scan_overview,
 )
 from agents_remember.memory_quality.style.citations import cells as _cit_cells
-from agents_remember.memory_quality.style.citations import model as _cit_model
 from agents_remember.memory_quality.style.document_shape import tables as md_tables
 from agents_remember.models.curation_pipeline.contracts import StructuredCitation
 from agents_remember.models.knowledge_files.documents import ONBOARDING_ROOT
@@ -54,6 +53,7 @@ class CardPlanScope:
     allowed_chunk_refs: frozenset[int] | None = None
     code_root: Path | None = None
     memory_root: Path | None = None
+    required_note_refs: frozenset[int] = frozenset()
 
 
 def as_onboarding_rel(doc: str) -> str:
@@ -291,17 +291,6 @@ class CardApplyPlan:
     note_only: bool = False
 
 
-def _check_sources(citations: Sequence[StructuredCitation], code_root: Path) -> None:
-    for cit in citations:
-        if not (src := cit.source.strip()) or src.lower() in _cit_model.NO_CITATION_MARKERS:
-            continue
-        claim = _cit_cells.parse_row(1, cit.anchor, src)
-        if bad := next((m for m in claim.malformed if _cit_model.local_path(m) is None), None):
-            raise ValueError(f"invalid citation source {src!r}: {bad}")
-        if miss := next((rel for rel in claim.source_paths if not (code_root / rel).exists()), ""):
-            raise ValueError(f"citation source path missing: {miss!r}")
-
-
 def _edit_one_section(lines: list[str], edit: SectionEdit) -> None:
     scan = scan_overview("\n".join(lines) + ("\n" if lines else ""))
     tkey, tlvl = _heading_name(edit.heading), _heading_level(edit.heading)
@@ -457,6 +446,18 @@ def _check_ref_bounds(card_rel: str, decision: CardDecision, scope: CardPlanScop
             raise ValueError(f"{card_rel} revise_notes outside allowed refNumbers: {extra}")
         if decision.withdraw_refs:
             raise ValueError(f"{card_rel} withdraw_refs forbidden under active revise_note scope")
+    if scope.required_note_refs:
+        note_only_refs = scope.required_note_refs - scope.required_stale_refs
+        if clash := sorted(
+            {c.reference_number for c in decision.add_citations if c.reference_number}
+            & note_only_refs
+        ):
+            raise ValueError(
+                f"{card_rel} add_citations cannot re-author note-revised refs {clash}; "
+                "use revise_notes instead"
+            )
+        if clash_wd := sorted(set(decision.withdraw_refs) & scope.required_note_refs):
+            raise ValueError(f"{card_rel} withdraw_refs cannot remove note-revised refs {clash_wd}")
     if scope.allowed_chunk_refs is not None:
         touched_r = (
             {e.ref for e in decision.revise_notes}
@@ -513,6 +514,7 @@ def _resolve_plan_scope(
         scope.allowed_chunk_refs,
         code_root or scope.code_root,
         scope.memory_root,
+        scope.required_note_refs,
     )
 
 
@@ -523,8 +525,6 @@ def _plan_mutate(
     sc_rel: str,
     eff: CardPlanScope,
 ) -> CardApplyPlan:
-    if eff.code_root is not None and decision.add_citations:
-        _check_sources(decision.add_citations, eff.code_root)
     cits, notes, wds = (
         tuple(decision.add_citations),
         tuple(decision.revise_notes),

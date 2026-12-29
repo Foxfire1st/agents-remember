@@ -578,8 +578,8 @@ def publish_staged_open_questions(
         )
     if refusal := live_port.append_many(list(staged.items())):
         raise HarnessAbort(
-            StopReason.MQC_REPAIR_EXHAUSTED,
-            f"post-promote openQuestions flush refused: {refusal}",
+            StopReason.GATE_FAILED,
+            f"publish_transaction: post-promote openQuestions flush refused: {refusal}",
         )
     ext = tuple(dict.fromkeys(str(p) for p in getattr(live_port, "written_paths", ()) if p))
     return OpenQuestionFlushResult(keys=tuple(staged), external_written=ext)

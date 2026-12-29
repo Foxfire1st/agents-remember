@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 from collections.abc import Sequence
 from typing import Any
 
 from .. import config as _cfg
-from ..draft import CallOrigin, apply_repair_patch_guarded, as_map, write_strict_handoff
+from ..draft import CallOrigin, apply_repair_patch, as_map, write_strict_handoff
 from ..prompts import build_stage3_repair_prompt
 from ..stage2 import closure as _cl
 from . import mqc as _mqc
@@ -32,6 +33,8 @@ def _run_writer_repair_round(ctx: Stage3Inputs, problems: Sequence[Any], rn: int
         "affected": aff,
     }
     call, patch, pre = None, {}, ["missing repair patch"]
+    seen_shas: set[str] = set()
+    seen_errs: set[tuple[str, ...]] = set()
     for att in (1, 2):
         phase = "stage3_writer_repair" if att == 1 else "stage3_writer_repair_reask"
         pr = build_stage3_repair_prompt(
@@ -40,6 +43,10 @@ def _run_writer_repair_round(ctx: Stage3Inputs, problems: Sequence[Any], rn: int
             payload=pay,
             strip_roots=ctx.strip_roots,
         )
+        pr_sha = hashlib.sha256(pr.encode("utf-8")).hexdigest()
+        if pr_sha in seen_shas:
+            break
+        seen_shas.add(pr_sha)
         call = ctx.client.call_json(
             phase=phase, slice_label=f"r{rn}_a{att}", user_prompt=pr, use_shared_prefix=False
         )
@@ -47,6 +54,10 @@ def _run_writer_repair_round(ctx: Stage3Inputs, problems: Sequence[Any], rn: int
         pre = _mqc._validate_patch_pre(patch, ctx.draft)
         if not pre:
             break
+        err_key = tuple(pre)
+        if err_key in seen_errs:
+            break
+        seen_errs.add(err_key)
         pay["previous_patch_errors"] = pre
     if pre or call is None:
         return pre
@@ -56,16 +67,13 @@ def _run_writer_repair_round(ctx: Stage3Inputs, problems: Sequence[Any], rn: int
         return [f"patch handle binding failed: {err}"]
     orig = CallOrigin(call.call_id, call.phase, call.prompt_sha256, call.reasoning_text)
     snap, psnap = copy.deepcopy(ctx.draft), copy.deepcopy(ctx.provenance)
-    res = apply_repair_patch_guarded(ctx.draft, bound, ctx.provenance, orig)
+    res = apply_repair_patch(ctx.draft, bound, ctx.provenance, orig)
     if not res.applied:
         ctx.draft.replace_from(snap)
         ctx.provenance = psnap
-        return [f"unauthorized disposition flips: {res.unauthorized_flips}"]
+        return list(res.schema_errors)
     _rej._execute_rejudgments(ctx, res.requested_rejudgments, rn)
-    if flips := _mqc._run_prewrite_alignments(ctx, ctx.draft, enforce_flip_ban=True):
-        ctx.draft.replace_from(snap)
-        ctx.provenance = psnap
-        return [f"post-alignment disposition flips: {flips}"]
+    _mqc._run_prewrite_alignments(ctx, ctx.draft)
     ctx.provenance.snapshot_baseline_dispositions(ctx.draft.to_strict_dict())
     return []
 
@@ -73,17 +81,20 @@ def _run_writer_repair_round(ctx: Stage3Inputs, problems: Sequence[Any], rn: int
 def _commit_with_bounded_repair(ctx: Stage3Inputs) -> None:
     hp = ctx.cfg.out_dir / "handoff.json"
     ctx.provenance.snapshot_baseline_dispositions(ctx.draft.to_strict_dict())
-    for rn in range(ctx.cfg.max_repair_rounds + 1):
-        ok, probs = _rej.commit_draft_with_align(ctx, ctx.draft, hp)
-        if ok:
-            return
-        if rn < ctx.cfg.max_repair_rounds:
-            ctx.result.writer_repair_rounds = rn + 1
-            if patch_errs := _run_writer_repair_round(ctx, probs, rn + 1):
-                msg = f"writer repair patch refused: {'; '.join(patch_errs)}"
-                _cfg.abort(_cfg.StopReason.REPAIR_EXHAUSTED, msg)
-    msg = f"handoff commit failed after {ctx.cfg.max_repair_rounds} rounds: {ctx.result.commit}"
-    _cfg.abort(_cfg.StopReason.REPAIR_EXHAUSTED, msg)
+    ok, probs = _rej.commit_draft_with_align(ctx, ctx.draft, hp)
+    if ok:
+        return
+    ctx.result.writer_repair_rounds = 1
+    if patch_errs := _run_writer_repair_round(ctx, probs, 1):
+        msg = f"stage3_publish: writer repair patch invalid: {'; '.join(patch_errs)}"
+        _cfg.abort(_cfg.StopReason.LLM_SCHEMA_INVALID, msg)
+    ok2, _ = _rej.commit_draft_with_align(ctx, ctx.draft, hp)
+    if ok2:
+        return
+    _cfg.abort(
+        _cfg.StopReason.GATE_FAILED,
+        f"stage3_publish: write_handoff refused commit: {ctx.result.commit}",
+    )
 
 
 def _run_pre_coherence_kic(ctx: Stage3Inputs) -> None:
@@ -101,13 +112,13 @@ def _run_pre_coherence_kic(ctx: Stage3Inputs) -> None:
     )
     if not ok:
         _cfg.abort(
-            _cfg.StopReason.MQC_REPAIR_EXHAUSTED,
-            f"pre-coherence KIC failed (refusals={refusals}): {kic}",
+            _cfg.StopReason.GATE_FAILED,
+            f"stage3_kic: pre-coherence knowledge_integrity_check failed (refusals={refusals}): {kic}",
         )
 
 
 def run_stage3(ctx: Stage3Inputs) -> Stage3Result:
-    _mqc._run_prewrite_alignments(ctx, ctx.draft, enforce_flip_ban=False)
+    _mqc._run_prewrite_alignments(ctx, ctx.draft)
     hp = ctx.cfg.out_dir / "handoff.json"
     write_strict_handoff(hp, ctx.draft, ctx.provenance, ctx.logged_ids)
     dry = ctx.bridge.write_handoff(hp, commit=False)

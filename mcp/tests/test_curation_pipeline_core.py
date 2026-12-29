@@ -43,8 +43,10 @@ from agents_remember.application.curation_pipeline.draft import (
     CallOrigin,
     EmittedBatch,
     HandoffDraft,
+    PatchScope,
     ProvenanceLedger,
-    apply_repair_patch_guarded,
+    apply_repair_patch,
+    apply_scoped_repair_patch,
     register_emitted,
     write_strict_handoff,
 )
@@ -227,13 +229,25 @@ def _kv_cache_prompt_cases() -> list[tuple[str, str, str, str]]:
             "stage1_clean",
             build_stage1_cards_prompt([{"card": "onboarding/a.md", "body": "alpha"}]),
             build_stage1_cards_prompt([{"card": "onboarding/b.md", "body": "beta"}]),
-            "Expected cards:",
+            "--- CARDS ---",
         ),
         (
             "stage1_stale",
             build_stage1_cards_prompt([{"card": "onboarding/a.md", "judgment_anchors": ["1"]}]),
             build_stage1_cards_prompt([{"card": "onboarding/b.md", "judgment_anchors": ["2"]}]),
-            "Expected cards:",
+            "--- CARDS ---",
+        ),
+        (
+            "stage1_retry_prefix",
+            build_stage1_cards_prompt(
+                [{"card": "onboarding/a.md", "existing_markdown": "# Stable\n"}],
+                retry_error="first error",
+            ),
+            build_stage1_cards_prompt(
+                [{"card": "onboarding/a.md", "existing_markdown": "# Stable\n"}],
+                retry_error="second error",
+            ),
+            "PREVIOUS ERROR:",
         ),
         *[
             (
@@ -663,6 +677,61 @@ def _assert_provider_reasoning_telemetry_only(tmp_path: Path) -> None:
         assert '"authored"' in ckpt_path.read_text(encoding="utf-8")
 
 
+def _assert_scoped_remove_history_authorization(
+    draft: HandoffDraft, prov: ProvenanceLedger
+) -> None:
+    draft.upsert_history({"subject": "onboarding:a.py", "disposition": "changed", "reason": "r1"})
+    prov.snapshot_baseline_dispositions(draft.to_strict_dict())
+    r_rm = apply_repair_patch(
+        draft,
+        {"remove_history_subjects": ["INV-1"]},
+        prov,
+        CallOrigin("call-0003", "stage3_writer_repair", "sha2"),
+    )
+    assert not r_rm.applied
+    assert any("unauthorized remove_history_subjects" in e for e in r_rm.schema_errors)
+
+    sc = PatchScope(frozenset(), frozenset({"onboarding:a.py", "INV-1"}))
+    r_inv_rm = apply_scoped_repair_patch(
+        draft,
+        {"remove_history_subjects": ["INV-1"]},
+        prov,
+        CallOrigin("call-0003b", "stage3_mqc_repair", "sha2b"),
+        sc,
+    )
+    assert not r_inv_rm.applied
+    assert any("unauthorized remove_history_subjects" in e for e in r_inv_rm.schema_errors)
+    r_out_rm = apply_scoped_repair_patch(
+        draft,
+        {"remove_history_subjects": ["onboarding:outside.py"]},
+        prov,
+        CallOrigin("call-0003c", "stage3_mqc_repair", "sha2c"),
+        sc,
+    )
+    assert not r_out_rm.applied
+    assert any("unauthorized remove_history_subjects" in e for e in r_out_rm.schema_errors)
+    r_ok_rm = apply_scoped_repair_patch(
+        draft,
+        {"remove_history_subjects": ["onboarding:a.py"]},
+        prov,
+        CallOrigin("call-0003d", "stage3_mqc_repair", "sha2d"),
+        sc,
+    )
+    assert r_ok_rm.applied
+    assert all(h["subject"] != "onboarding:a.py" for h in draft.history)
+    assert prov.disposition_flips[-1]["afterDisposition"] == "<removed>"
+    draft.upsert_history({"subject": "onboarding:b.py", "disposition": "changed", "reason": "r1"})
+    r_exp_rm = apply_repair_patch(
+        draft,
+        {"remove_history_subjects": ["onboarding:b.py"]},
+        prov,
+        CallOrigin("call-0003e", "stage3_writer_repair", "sha2e"),
+        allowed_remove_history_subjects=frozenset({"onboarding:b.py"}),
+    )
+    assert r_exp_rm.applied
+    assert all(h["subject"] != "onboarding:b.py" for h in draft.history)
+
+
 def test_assembler_strict_handoff_namespacing_and_flip_ban(tmp_path: Path) -> None:
     # Typed identifier DTOs & LocalHandleAllocator collision-freedom / stability across retries.
     assert StoredId(id="INV-123456").prefix == "INV"
@@ -734,42 +803,28 @@ def test_assembler_strict_handoff_namespacing_and_flip_ban(tmp_path: Path) -> No
         CallOrigin("call-0002", "stage2a_invariants", "sha"),
     )
     prov.snapshot_baseline_dispositions(draft.to_strict_dict())
-    # Round 1: direct flip blocked.
-    r1 = apply_repair_patch_guarded(
-        draft,
-        {"upsert_history": [{"subject": "INV-1", "disposition": "no_impact"}]},
-        prov,
-        CallOrigin("call-0003", "stage3_writer_repair", "sha2"),
-    )
-    assert not r1.applied
-    assert r1.unauthorized_flips == [("INV-1", "changed", "no_impact")]
+    # Unauthorized remove_history_subjects is still blocked cleanly by scope authorization.
+    _assert_scoped_remove_history_authorization(draft, prov)
 
-    # Round 2 + 3: removal and remove-then-reupsert flip are BOTH blocked against baseline_dispositions.
-    r2 = apply_repair_patch_guarded(
+    # Authorized disposition update applies cleanly without semantic flip-ban veto & logs telemetry.
+    r_upd = apply_repair_patch(
         draft,
-        {"remove_history_subjects": ["INV-1"]},
+        {
+            "upsert_history": [
+                {"subject": "INV-1", "disposition": "no_impact", "because": ["DEC-1"]}
+            ]
+        },
         prov,
         CallOrigin("call-0004", "stage3_writer_repair", "sha3"),
     )
-    assert not r2.applied
-    assert r2.unauthorized_flips == [("INV-1", "changed", "<removed>")]
-    r3 = apply_repair_patch_guarded(
-        draft,
-        {
-            "remove_history_subjects": ["INV-1"],
-            "upsert_history": [{"subject": "INV-1", "disposition": "moved"}],
-        },
-        prov,
-        CallOrigin("call-0005", "stage3_writer_repair", "sha4"),
-    )
-    assert not r3.applied
-    assert r3.unauthorized_flips == [("INV-1", "changed", "moved")]
+    assert r_upd.applied
+    assert prov.disposition_flips and prov.disposition_flips[-1]["afterDisposition"] == "no_impact"
 
     # Strict 3-key handoff output strips metadata.
     draft.upsert_history({"subject": "INV-1", "disposition": "changed", "because": ["DEC-1"]})
     handoff_path = tmp_path / "handoff.json"
     handoff = write_strict_handoff(
-        handoff_path, draft, prov, {"call-0002", "call-0003", "call-0004", "call-0005"}
+        handoff_path, draft, prov, {"call-0002", "call-0003", "call-0004"}
     )
     assert set(handoff) == {"entries", "records", "history"}
     assert "source_call_id" not in handoff["entries"][0]

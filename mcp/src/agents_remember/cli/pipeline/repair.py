@@ -2,9 +2,9 @@
 
 Authenticates Reviewer BLOCK wake-up notices strictly against canonical task JSON
 ``memoryReviewState``, enforces non-empty structured ``RepairDirective``s on every open
-blocking finding before spawning any repair worker, checks review-round budget and exact
-memory tree SHAs, writes the repair verdict artifact atomically, updates the receipt through
-``PipelineSeatStore``, and spawns scoped repair through ``process_control``.
+blocking finding before spawning any repair worker, checks exact memory tree SHAs, writes the
+repair verdict artifact atomically, updates the receipt through ``PipelineSeatStore``, and
+spawns scoped repair through ``process_control``.
 """
 
 from __future__ import annotations
@@ -19,10 +19,6 @@ from typing import Any
 
 from agents_remember.application.curation_pipeline.config import StopReason
 from agents_remember.application.curation_pipeline.post_mqc_checkpoint import CHECKPOINT_FILENAME
-from agents_remember.application.task_docs.task_doc_route_review import (
-    TaskDocError,
-    review_settings_limit,
-)
 from agents_remember.cli.paseo_launch import StartingAgent
 from agents_remember.cli.pipeline.formal_routing import (
     FormalRefusalCommitOptions,
@@ -108,55 +104,6 @@ class _CompletedMessageCtx:
     sender_id: str
 
 
-def _check_review_round_budget(
-    config: McpRuntimeConfig, mem_state: MemoryReviewState, latest: ReviewRound, agent_id: str
-) -> None:
-    try:
-        settings_limit = review_settings_limit(config.coordination_root)
-    except TaskDocError as error:
-        refuse_pipeline_message(
-            agent_id,
-            f"Cannot verify review-round budget: {error}",
-            "Repair unreadable agentic settings before triggering memory repair.",
-        )
-    extra = mem_state.additionalRounds or 0
-    task_limit = settings_limit + extra
-    if len(mem_state.recordedRounds) != latest.round:
-        refuse_pipeline_message(
-            agent_id,
-            "Canonical memoryReviewState recordedRounds history is incomplete.",
-            "Inspect canonical memoryReviewState before triggering repair.",
-        )
-    if mem_state.pending:
-        approved_extra = (
-            mem_state.round == latest.round + 1 and extra > 0 and mem_state.round <= task_limit
-        )
-        if not approved_extra:
-            refuse_pipeline_message(
-                agent_id,
-                f"Canonical memoryReviewState round {mem_state.round} is pending without an "
-                "approved extra-round transition; close the pending round first.",
-                "Record the active memory review round before waking Curator.",
-            )
-        return
-    if mem_state.round != latest.round:
-        refuse_pipeline_message(
-            agent_id,
-            f"Canonical memoryReviewState round ({mem_state.round}) disagrees with latest "
-            f"recorded round ({latest.round}).",
-            "Reconcile memoryReviewState before triggering repair.",
-        )
-    if latest.round >= task_limit:
-        refuse_pipeline_message(
-            agent_id,
-            f"review-budget-exhausted: count={latest.round}, limit={task_limit} "
-            f"(settings={settings_limit}, additionalRounds={mem_state.additionalRounds}). "
-            "Replacing the Curator seat does not reset canonical memoryReviewState.",
-            "Obtain an Architect or developer extra-round approval and record it via "
-            "task_doc(begin_review) with reviewKind='memory' before retrying.",
-        )
-
-
 def _parse_finding_directives(raw_dirs: object) -> tuple[RepairDirective, ...] | None:
     if raw_dirs is None or isinstance(raw_dirs, (str, bytes)) or not isinstance(raw_dirs, Sequence):
         return None
@@ -232,25 +179,6 @@ def _extract_sealed_findings(
             "step_up via Manager before retrying.",
         )
     return tuple(remaining), tuple(sealed), all_sealed_ids
-
-
-def _read_admitted_verdict_markdown(verdict_file: Path, agent_id: str) -> tuple[str, str]:
-    try:
-        raw_bytes = verdict_file.read_bytes()
-        text = raw_bytes.decode("utf-8")
-    except (OSError, UnicodeDecodeError) as error:
-        refuse_pipeline_message(
-            agent_id,
-            f"Cannot read admitted verdict file {verdict_file.name}: {error}",
-            "Ensure the verdict Markdown file is readable UTF-8 before waking Curator.",
-        )
-    if not text.strip():
-        refuse_pipeline_message(
-            agent_id,
-            f"Admitted verdict file {verdict_file.name} is empty; refusing repair.",
-            "Write the BLOCK findings to the verdict file before waking Curator.",
-        )
-    return hashlib.sha256(raw_bytes).hexdigest(), text
 
 
 def _resolve_block_verdict_and_checkpoint(
@@ -334,7 +262,8 @@ def verify_memory_block_trigger(
     agent_id: str,
     sender_id: str,
 ) -> VerifiedBlockTrigger:
-    """Authenticate canonical BLOCK against memoryReviewState, directives, tree SHA, and budget."""
+    """Authenticate canonical BLOCK against memoryReviewState, directives, and tree SHA."""
+    del config
     mem_state = resolved.document.memoryReviewState
     if mem_state is None or not mem_state.recordedRounds:
         refuse_pipeline_message(
@@ -353,12 +282,10 @@ def verify_memory_block_trigger(
     remaining_ids, sealed_findings, all_sealed_ids = _extract_sealed_findings(
         mem_state, latest, agent_id
     )
-    _check_review_round_budget(config, mem_state, latest, agent_id)
     verify_memory_tree_match(recipient_receipt, latest, agent_id, label="BLOCK")
     contract, verdict_ref, verdict_file, ckpt_path = _resolve_block_verdict_and_checkpoint(
         recipient_receipt, latest, resolved.path.parent, agent_id
     )
-    verdict_sha256, verdict_text = _read_admitted_verdict_markdown(verdict_file, agent_id)
     outcome = recipient_receipt.get("pipelineOutcome") or {}
     return VerifiedBlockTrigger(
         agent_id=agent_id,
@@ -374,8 +301,6 @@ def verify_memory_block_trigger(
         sealed_findings=sealed_findings,
         contract=contract,
         all_sealed_finding_ids=all_sealed_ids,
-        verdict_file_sha256=verdict_sha256,
-        verdict_file_text=verdict_text,
     )
 
 

@@ -37,9 +37,6 @@ from agents_remember.application.curation_pipeline.orchestrator import (
 from agents_remember.application.curation_pipeline.repair.scoped_repair import (
     run_scoped_review_repair,
 )
-from agents_remember.application.task_docs.task_doc_route_review import (
-    candidate_identity_for_review,
-)
 from agents_remember.application.worktree_services import build_default_worktree_services
 from agents_remember.canvas.explainer_binding import EXPLAINER_BINDING_ENV
 from agents_remember.cli.paseo_role_recipients import is_minted_agent_id
@@ -58,10 +55,6 @@ from agents_remember.cli.pipeline.formal_routing import (
     check_formal_preflight_for_receipt,
     directives_from_repair_verdict,
 )
-from agents_remember.cli.pipeline.intake import (
-    INTAKE_REVIEWER_CHECKED,
-    validate_canonical_code_pass_state,
-)
 from agents_remember.cli.pipeline.observer_journal import journal_writer_for_receipt
 from agents_remember.cli.pipeline.process_control import (
     RELEASE_BYTE,
@@ -78,19 +71,16 @@ from agents_remember.cli.pipeline.seat_store import (
     is_guided_pipeline_receipt,
     now_iso,
     pipeline_inner_seat_ids,
-    pipeline_profile_observed_effort,
     record_pipeline_inner_seat_event,
     same_live_pipeline_execution,
 )
-from agents_remember.kernel.agentic_settings import CuratorProfileSettings, load_agentic_settings
+from agents_remember.kernel.agentic_settings import load_agentic_settings
 from agents_remember.kernel.file_lock import FileLease
 from agents_remember.kernel.primitives.checkout_coordination import (
     declare_lifecycle_operation_process,
     declared_execution_mode,
 )
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig, load_config
-from agents_remember.models.task_doc import TaskDocumentRef
-from agents_remember.tasks.document_refs import TaskDocumentTopology
 from agents_remember.worktrees.services import bind_worktree_services
 from agents_remember.worktrees.worktree_contract import WorktreeContract, load_contract
 
@@ -200,36 +190,6 @@ def _has_authority_mismatch(
     )
 
 
-def _verify_checked_code_lane(
-    receipt: Mapping[str, Any], runtime: McpRuntimeConfig, contract: WorktreeContract
-) -> None:
-    ev = receipt.get("intakeEvidence")
-    rec_id = ev.get("candidateIdentity") if isinstance(ev, Mapping) else None
-    live_id = candidate_identity_for_review(
-        runtime, contract, contract.repo_name, {"reviewKind": "code"}
-    )
-    if not rec_id or not live_id or live_id != rec_id:
-        raise PipelineExecutionError(
-            f"Candidate code identity drifted (checked={rec_id!r}, live={live_id!r})."
-        )
-    sel = receipt.get("selection")
-    raw_ref = sel.get("taskDocumentRef") if isinstance(sel, Mapping) else None
-    if not isinstance(raw_ref, Mapping):
-        raise PipelineExecutionError("Checked code review lane requires selection.taskDocumentRef.")
-    doc = (
-        TaskDocumentTopology(Path(runtime.coordination_root))
-        .resolve(TaskDocumentRef.model_validate(raw_ref))
-        .document
-    )
-    validate_canonical_code_pass_state(
-        doc.reviewState, doc.routeReview, worker_assumptions=doc.workerAssumptions
-    )
-    if doc.reviewState is None or doc.reviewState.candidateIdentity != str(rec_id):
-        raise PipelineExecutionError(
-            "Code review candidateIdentity drifted from checked intake evidence before Stage 0."
-        )
-
-
 def _verify_execution_authority(
     receipt_path: Path,
     receipt: Mapping[str, Any],
@@ -249,28 +209,6 @@ def _verify_execution_authority(
         raise PipelineExecutionError(
             "Reloaded series contract repoId/leafId drifted from launch spec."
         )
-    if receipt.get("intakeMode") == INTAKE_REVIEWER_CHECKED:
-        _verify_checked_code_lane(receipt, runtime, contract)
-
-
-def _verify_profile_identity(
-    profile_name: str, profile: CuratorProfileSettings | None, spec: Mapping[str, Any]
-) -> None:
-    if profile is None or profile.kind != spec.get("profileKind"):
-        raise PipelineExecutionError(f"Profile {profile_name!r} drifted from launch spec kind.")
-    expected_target = spec.get("profileTarget")
-    actual_target = profile.base_url if profile.kind == "openai_compatible" else profile.harness
-    if expected_target is not None and actual_target != expected_target:
-        raise PipelineExecutionError(f"Profile {profile_name!r} endpoint/harness drifted.")
-    if "profileModel" in spec and profile.model != spec.get("profileModel"):
-        raise PipelineExecutionError(f"Profile {profile_name!r} model drifted.")
-    actual_effort = pipeline_profile_observed_effort(profile)
-    if "profileEffort" in spec:
-        exp_effort = spec.get("profileEffort")
-        if not isinstance(exp_effort, str) or actual_effort != exp_effort:
-            raise PipelineExecutionError(f"Profile {profile_name!r} effort drifted.")
-    elif "profileModel" in spec and actual_effort is not None:
-        raise PipelineExecutionError(f"Profile {profile_name!r} effort drifted (expected=None).")
 
 
 def _validate_authorized_receipt_identity(
@@ -354,9 +292,6 @@ def _run_bound_pipeline(
     runtime, contract, mem_root = loaded.runtime, loaded.contract, loaded.memory_root
     _verify_execution_authority(receipt_path, receipt, runtime, contract)
     settings = load_agentic_settings(runtime.coordination_root, contract.code_worktree)
-    _verify_profile_identity(
-        profile_name, settings.curator_pipeline.profiles.get(profile_name), spec
-    )
     preflight = check_formal_preflight_for_receipt(
         runtime,
         receipt,

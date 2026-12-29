@@ -204,6 +204,8 @@ def _attach_terminal_outcome_intents(
         current["supervisorReconcilePending"] = True
     else:
         stop = str(outcome.get("stopReason") or "failed")
+        raw_rr = outcome.get("reviewRound")
+        rev_round = raw_rr if isinstance(raw_rr, int) and not isinstance(raw_rr, bool) else None
         attach_terminal_failure_intents(
             current,
             FailureIntentSpec(
@@ -212,6 +214,8 @@ def _attach_terminal_outcome_intents(
                 last_stage=str(outcome.get("lastStage") or ""),
                 detail=str(outcome.get("detail") or ""),
                 report_path=report_path.as_posix(),
+                review_round=rev_round,
+                surviving_work=str(outcome.get("survivingWork") or ""),
             ),
         )
 
@@ -277,6 +281,38 @@ def _commit_terminal_receipt(
     return res.receipt if res.committed else None
 
 
+def _outcome_review_round(
+    phases: Mapping[str, Any], latest: Mapping[str, Any] | None
+) -> int | None:
+    rev_ctx = phases.get("review_context")
+    raw = rev_ctx.get("reviewRound") if isinstance(rev_ctx, Mapping) else None
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    handled = latest.get("repairTriggersHandled") if latest is not None else None
+    if isinstance(handled, list) and handled and isinstance(handled[-1], Mapping):
+        raw_r = handled[-1].get("reviewRound")
+        if isinstance(raw_r, int) and not isinstance(raw_r, bool):
+            return raw_r
+    return None
+
+
+def _outcome_surviving_work(phases: Mapping[str, Any], *, overall_ok: bool) -> str:
+    if overall_ok:
+        return ""
+    parts: list[str] = []
+    for sk in ("stage1_scoped_repair", "stage1_cards"):
+        if not isinstance(sp := phases.get(sk), Mapping):
+            continue
+        for lbl, key in (
+            ("edited", "editedCards"),
+            ("created", "createdCards"),
+            ("deleted", "deletedCards"),
+        ):
+            if vals := sp.get(key):
+                parts.append(f"{lbl}={list(vals)}")
+    return ", ".join(parts)
+
+
 def _build_completed_outcome(
     receipt_path: Path, result: CurationRunResult, code_tree: str, memory_tree: str
 ) -> tuple[dict[str, Any], bool]:
@@ -297,14 +333,16 @@ def _build_completed_outcome(
     phases = raw_phases if isinstance(raw_phases, Mapping) else {}
     stop_p = phases.get("stop") if isinstance(phases.get("stop"), Mapping) else {}
     internal = str(stop_p.get("reason") or getattr(result, "stop_reason", "") or "") or stop
-    stages = [k for k in phases if k != "stop"]
+    stages = [k for k in phases if k not in ("stop", "review_context")]
+    rev_round = _outcome_review_round(phases, latest)
+    surviving_work = _outcome_surviving_work(phases, overall_ok=overall_ok)
     default_msg = "Guided curation completed." if overall_ok else "Guided curation failed."
     detail = (
         f"Candidate tree capture failed (codeTree={code_tree}, memoryTree={memory_tree})."
         if not trees_ok
         else (result.detail or default_msg)
     )
-    outcome = {
+    outcome: dict[str, Any] = {
         "status": "completed" if overall_ok else "failed",
         "stopReason": stop,
         "internalReason": internal,
@@ -321,6 +359,10 @@ def _build_completed_outcome(
         "pendingDelivery": None,
         "counts": dict(result.counts),
     }
+    if rev_round is not None:
+        outcome["reviewRound"] = rev_round
+    if surviving_work:
+        outcome["survivingWork"] = surviving_work
     return outcome, overall_ok
 
 

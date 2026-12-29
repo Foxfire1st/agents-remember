@@ -273,6 +273,7 @@ consumers = [
   "mcp/tests/test_curator_pipeline_routing.py",
   "mcp/tests/test_curator_realization_refusals.py",
   "mcp/tests/test_curator_review_assessment_publication.py",
+  "mcp/tests/test_curator_reviewer_replay_integration.py",
   "mcp/tests/test_dagger_registry_lock.py",
   "mcp/tests/test_dagger_runtime_authority.py",
   "mcp/tests/test_dashboard_autostart_after_discovery.py",
@@ -1341,6 +1342,7 @@ consumers = [
   "mcp/tests/test_curator_pipeline_observer_integration.py",
   "mcp/tests/test_curator_pipeline_r100_edge_integration.py",
   "mcp/tests/test_curator_pipeline_r100_integration.py",
+  "mcp/tests/test_curator_reviewer_replay_integration.py",
 ]
 
 [[artifact]]
@@ -3077,6 +3079,7 @@ consumers = [
   "mcp/tests/test_curator_pipeline_routing.py",
   "mcp/tests/test_curator_realization_refusals.py",
   "mcp/tests/test_curator_review_assessment_publication.py",
+  "mcp/tests/test_curator_reviewer_replay_integration.py",
   "mcp/tests/test_dagger_registry_lock.py",
   "mcp/tests/test_dagger_runtime_authority.py",
   "mcp/tests/test_dashboard_autostart_after_discovery.py",

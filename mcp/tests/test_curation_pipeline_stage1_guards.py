@@ -60,7 +60,7 @@ def test_citation_source_guard_and_unresolved_rollback(tmp_path: Path) -> None:
             ],
         )
 
-    # Nonexistent file rejected when code_root supplied.
+    # Missing source paths are not pre-policed in renderer; card_authoring owns real resolution.
     missing_dec = stage1_renderer.CardDecision(
         card=card_rel,
         action="update",
@@ -73,8 +73,7 @@ def test_citation_source_guard_and_unresolved_rollback(tmp_path: Path) -> None:
             )
         ],
     )
-    with pytest.raises(ValueError, match="citation source path missing"):
-        stage1_renderer.plan_card_decision(orig, missing_dec, code_root=code_root)
+    assert stage1_renderer.plan_card_decision(orig, missing_dec, code_root=code_root).changed
 
     # Semicolon-separated backtick-stripped bare paths pass with code_root.
     good_dec = stage1_renderer.CardDecision(

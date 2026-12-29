@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -18,7 +19,15 @@ from agents_remember.worktrees.modules import onboarding_trace as _ot
 from .. import batching as _batch
 from .. import config as _cfg
 from .. import draft as _d
-from ..apply import apply_card_plan, read_card_pair_bytes, shared_card_authoring_scope
+from ..apply import (
+    abort_on_card_failures,
+    apply_card_plan,
+    collect_card_source_diffs,
+    is_counted_card_change,
+    read_card_pair_bytes,
+    shared_card_authoring_scope,
+    summarize_oversized_diff,
+)
 from ..ar_bridge import InProcessARBridge
 from ..prompts import build_stage1_cards_prompt
 from ..stage0.prep import Stage0State, validate_bundle_worklist_kinds
@@ -31,6 +40,8 @@ class Stage1Result:
     edited_cards: list[str] = field(default_factory=list)
     created_cards: list[str] = field(default_factory=list)
     deleted_cards: list[str] = field(default_factory=list)
+    card_failures: dict[str, str] = field(default_factory=dict)
+    card_failure_kinds: dict[str, str] = field(default_factory=dict)
     post_stage1_bundle: _d.Row = field(default_factory=dict)
     pass2_citation_fix: _d.Row = field(default_factory=dict)
 
@@ -64,6 +75,7 @@ class _CardWork:
     allowed_actions: tuple[str, ...] | None = None
     note_only: bool = False
     repair_reasons: tuple[str, ...] = ()
+    required_note_refs: tuple[int, ...] = ()
 
     def to_item(self, shared: frozenset[str] = frozenset()) -> _d.Row:
         sd = {
@@ -82,8 +94,8 @@ class _CardWork:
         }
         if self.judgment_refs and not self.note_only:
             it["required_stale_refs"] = [int(r) for r in self.judgment_refs if r.isdigit()]
-        if self.allowed_note_refs is not None:
-            it["required_note_revisions"] = list(self.allowed_note_refs)
+        if note_reqs := (self.required_note_refs or (self.allowed_note_refs or ())):
+            it["required_note_revisions"] = list(note_reqs)
         if self.allowed_actions is not None:
             it["allowed_actions"] = list(self.allowed_actions)
         if self.repair_reasons:
@@ -195,22 +207,15 @@ def _load_sidecar_refs(mem: Path, crel: str, nums: Sequence[str]) -> _d.Row:
 def _card_source_diffs(
     crel: str, tr: Mapping[str, Any] | None, ref: Mapping[str, Any] | None, s0: Stage0State
 ) -> dict[str, str]:
-    cands: set[str] = set() if is_overview(crel) else {_r.card_to_source_path(crel)}
-    facts = _d.as_map(_d.as_map(tr).get("facts"))
-    if src := _d.sval(facts, "sourcePath"):
-        cands.add(src)
-    raw_srcs = (*(facts.get("sources") or ()), *_d.as_map(facts.get("sourceBlobs")))
-    cands.update(s.strip() for s in raw_srcs if isinstance(s, str) and s.strip())
-    cands.update(
-        p for a in _d.as_maps(_d.as_map(ref).get("judgmentAnchors")) if (p := _d.sval(a, "path"))
+    is_ov = is_overview(crel)
+    return collect_card_source_diffs(
+        tr, ref, s0.file_diffs, is_ov=is_ov, src_path="" if is_ov else _r.card_to_source_path(crel)
     )
-    return {p: s0.file_diffs[p] for p in sorted(cands) if p in s0.file_diffs}
 
 
 def _fit_card_diffs(ctx: Stage1Inputs, work: _CardWork) -> _CardWork:
-    bud = ctx.client.prompt_budget
+    bud, diffs = ctx.client.prompt_budget, dict(work.source_diffs)
     stok = count_tokens(str(getattr(ctx.client, "system_prompt", "") or ""))
-    diffs = dict(work.source_diffs)
     while diffs:
         pr = build_stage1_cards_prompt(
             [replace(work, source_diffs=diffs).to_item()], strip_roots=ctx.strip_roots
@@ -218,28 +223,22 @@ def _fit_card_diffs(ctx: Stage1Inputs, work: _CardWork) -> _CardWork:
         if stok + count_tokens(pr) + 256 <= bud:
             break
         big = max(diffs, key=lambda p: len(diffs[p]))
-        lns = diffs[big].splitlines()
-        add = sum(1 for x in lns if x.startswith("+") and not x.startswith("+++ "))
-        rem = sum(1 for x in lns if x.startswith("-") and not x.startswith("--- "))
-        hdr = "\n".join([x for x in lns if x.startswith(("+++ ", "--- ", "@@ "))][:20])
-        summ = f"[oversized diff summarized for {big}: +{add}/-{rem} lines]\n{hdr}"
-        if summ == diffs[big]:
+        if (summ := summarize_oversized_diff(big, diffs[big])) == diffs[big]:
             break
         diffs[big] = summ
-        al = {"kind": "oversized_card_diff_summarized", "card": work.card_rel, "path": big}
-        ctx.provenance.deterministic_alignments.append(al)
+        ctx.provenance.deterministic_alignments.append(
+            {"kind": "oversized_card_diff_summarized", "card": work.card_rel, "path": big}
+        )
     return replace(work, source_diffs=diffs)
 
 
 def _check_target_identity(work: _CardWork, raw: Mapping[str, Any]) -> str | None:
-    raw_id = _d.sval(raw, "id")
-    raw_card = _d.sval(raw, "card")
+    raw_id, raw_card = _d.sval(raw, "id"), _d.sval(raw, "card")
     if not raw_id and not raw_card:
         return f"card decision missing target card/id for {work.card_rel!r}"
-    if raw_id and _r.as_onboarding_rel(raw_id) != work.card_rel:
-        return f"id mismatch: expected {work.card_rel!r}, got {raw_id!r}"
-    if raw_card and _r.as_onboarding_rel(raw_card) != work.card_rel:
-        return f"card mismatch: expected {work.card_rel!r}, got {raw_card!r}"
+    for lbl, val in (("id", raw_id), ("card", raw_card)):
+        if val and _r.as_onboarding_rel(val) != work.card_rel:
+            return f"{lbl} mismatch: expected {work.card_rel!r}, got {val!r}"
     return None
 
 
@@ -264,37 +263,27 @@ def _parse_and_plan(
     if work.allowed_actions is not None and dec.action not in work.allowed_actions:
         return None, None, f"action {dec.action!r} not in {list(work.allowed_actions)}"
     nrefs = work.allowed_note_refs
-    note_only = work.note_only or (nrefs is not None and work.allowed_actions == ("update",))
-    stale = set(nrefs) if nrefs is not None else {int(r) for r in work.judgment_refs if r.isdigit()}
-    allowed_headings, allowed_chunk_refs = chunk_bounds
+    req_notes = frozenset(work.required_note_refs or (nrefs or ()))
+    stale = frozenset(int(r) for r in work.judgment_refs if r.isdigit())
+    an = frozenset(nrefs) if nrefs is not None else None
     scope = _r.CardPlanScope(
-        frozenset(stale),
-        frozenset(nrefs) if nrefs is not None else None,
-        note_only,
-        allowed_headings,
-        allowed_chunk_refs,
-        code_root,
-        memory_root,
+        stale, an, work.note_only, *chunk_bounds, code_root, memory_root, req_notes
     )
     try:
-        plan = _r.plan_card_decision(work.existing, dec, scope=scope)
+        return dec, _r.plan_card_decision(work.existing, dec, scope=scope), None
     except ValueError as err:
         return None, None, str(err)
-    return dec, plan, None
 
 
 def _apply_and_record(
-    ctx: Stage1Inputs,
-    dec: _r.CardDecision,
-    plan: _r.CardApplyPlan,
-    call: _batch.CallRecord | None,
-) -> str | None:
+    ctx: Stage1Inputs, dec: _r.CardDecision, plan: _r.CardApplyPlan, call: _batch.CallRecord | None
+) -> tuple[str | None, str]:
     author, c = ctx.stage0.leaf_id or "curation-pipeline", ctx.cfg
     app = apply_card_plan(
         c.memory_root, c.code_root, plan, author=author, tx=ctx.bridge.transaction
     )
     if not app.ok:
-        return app.error or "card apply failed"
+        return app.error or "card apply failed", app.error_kind or "mcp_refusal"
     if call is not None:
         ctx.card_calls[plan.card_rel] = call
         ctx.card_call_history.setdefault(plan.card_rel, []).append(call)
@@ -315,27 +304,46 @@ def _apply_and_record(
     )
     if bkt is not None and plan.card_rel not in bkt:
         bkt.append(plan.card_rel)
-    return None
+    return None, ""
 
 
 def _build_single_prompt(
-    ctx: Stage1Inputs,
-    work: _CardWork,
-    hrange: Any,
-    crefs: Any,
-    last_err: str | None,
+    ctx: Stage1Inputs, work: _CardWork, hrange: Any, crefs: Any, last_err: str | None
 ) -> tuple[str, bool]:
     kw: _d.Row = {"heading_range": hrange, "chunk_refs": crefs, "retry_error": last_err}
-    use_sh = bool(ctx.stage0.shared_prefix) and not hrange
-    if use_sh:
+    if bool(ctx.stage0.shared_prefix) and not hrange:
         pr = build_stage1_cards_prompt(
             [work.to_item(ctx.stage0.shared_diff_files)], **kw, strip_roots=ctx.strip_roots
         )
         stok = count_tokens(str(getattr(ctx.client, "system_prompt", "") or ""))
-        ptok = count_tokens(ctx.stage0.shared_prefix)
-        if stok + ptok + count_tokens(pr) + 256 <= ctx.client.prompt_budget:
+        if (
+            stok + count_tokens(ctx.stage0.shared_prefix) + count_tokens(pr) + 256
+            <= ctx.client.prompt_budget
+        ):
             return pr, True
     return build_stage1_cards_prompt([work.to_item()], **kw, strip_roots=ctx.strip_roots), False
+
+
+def _eval_single_call(
+    ctx: Stage1Inputs,
+    work: _CardWork,
+    call: _batch.CallRecord,
+    cb: tuple[frozenset[str] | None, frozenset[int] | None],
+) -> tuple[tuple[_r.CardDecision, _r.CardApplyPlan] | None, str, str]:
+    raw_items = _d.as_maps(_d.as_map(call.parsed_json).get("items"))
+    if len(raw_items) != 1:
+        return (
+            None,
+            f"expected 1 CardDecision item for {work.card_rel!r}, got {len(raw_items)}",
+            "schema",
+        )
+    dec, plan, perr = _parse_and_plan(
+        work, raw_items[0], ctx.cfg.code_root, chunk_bounds=cb, memory_root=ctx.cfg.memory_root
+    )
+    if perr or dec is None or plan is None:
+        return None, perr or "missing CardDecision item", "schema"
+    aerr, akind = _apply_and_record(ctx, dec, plan, call)
+    return ((dec, plan), "", "") if aerr is None else (None, aerr, akind or "mcp_refusal")
 
 
 def _execute_work(
@@ -345,48 +353,42 @@ def _execute_work(
     phase: str = "stage1_cards",
     scope: tuple[Any, Any] = (None, None),
     retry_err: str | None = None,
-) -> tuple[_r.CardDecision, _r.CardApplyPlan]:
+) -> tuple[_r.CardDecision, _r.CardApplyPlan] | None:
     hrange, crefs = scope
     cb = (
         frozenset(sec.heading for sec in hrange) if hrange else None,
         frozenset(int(r) for r in crefs if str(r).isdigit()) if crefs else None,
     )
     schema = response_schema_for_model(_r.Stage1BatchResponse)
-    errs: list[str] = [retry_err] if retry_err else []
-    attempts = max(1, ctx.cfg.max_card_repair_rounds + 1)
-    for att in range(1, attempts + 1):
-        if att > 1:
+    seen_shas, seen_errs = set[str](), ({retry_err} if retry_err else set[str]())
+    last_err, last_kind = retry_err or "", "schema"
+    for att in range(1, (2 if retry_err else 3)):
+        if att > 1 or retry_err:
             ctx.client.telemetry.item_reasks += 1
-        pr, use_sh = _build_single_prompt(
-            ctx, work, hrange, crefs, " | ".join(errs[-3:]) if errs else None
-        )
-        ph = phase if att == 1 else f"{phase}_reask"
+        pr, use_sh = _build_single_prompt(ctx, work, hrange, crefs, last_err or None)
+        pr_sha = hashlib.sha256(pr.encode("utf-8")).hexdigest()
+        if pr_sha in seen_shas:
+            break
+        seen_shas.add(pr_sha)
+        ph = phase if att == 1 and not retry_err else f"{phase}_reask"
         ckw: _d.Row = {"phase": ph, "slice_label": f"{work.card_rel}_a{att}", "user_prompt": pr}
-        call = ctx.client.call_json(**ckw, use_shared_prefix=use_sh, response_schema=schema)
-        raw_items = _d.as_maps(_d.as_map(call.parsed_json).get("items"))
-        if len(raw_items) != 1:
-            err = f"expected 1 CardDecision item for {work.card_rel!r}, got {len(raw_items)}"
+        try:
+            call = ctx.client.call_json(**ckw, use_shared_prefix=use_sh, response_schema=schema)
+        except _cfg.HarnessAbort as ab:
+            if ab.stop_reason is not _cfg.StopReason.LLM_SCHEMA_INVALID:
+                raise
+            err, kind = ab.detail, "schema"
         else:
-            dec, plan, err = _parse_and_plan(
-                work,
-                raw_items[0],
-                ctx.cfg.code_root,
-                chunk_bounds=cb,
-                memory_root=ctx.cfg.memory_root,
-            )
-            if (
-                not err
-                and dec
-                and plan
-                and (err := _apply_and_record(ctx, dec, plan, call)) is None
-            ):
-                return dec, plan
-        if (e := err or "missing CardDecision item") not in errs:
-            errs.append(e)
-    _cfg.abort(
-        _cfg.StopReason.ANCHOR_RETRY_EXHAUSTED,
-        f"{work.card_rel} failed after {attempts} attempts: {errs[-1] if errs else ''}",
-    )
+            applied, err, kind = _eval_single_call(ctx, work, call, cb)
+            if applied is not None:
+                return applied
+        last_err, last_kind = err, kind
+        if kind == "io" or err in seen_errs:
+            break
+        seen_errs.add(err)
+    ctx.result.card_failures[work.card_rel] = last_err or "card update failed"
+    ctx.result.card_failure_kinds[work.card_rel] = last_kind
+    return None
 
 
 def _process_small_cards(ctx: Stage1Inputs, works: Sequence[_CardWork]) -> None:
@@ -411,16 +413,20 @@ def _process_small_cards(ctx: Stage1Inputs, works: Sequence[_CardWork]) -> None:
         w = by_id[str(item["id"])]
         dec, plan, _ = _parse_and_plan(w, ans, code, memory_root=mem)
         assert dec is not None and plan is not None
-        if err := _apply_and_record(ctx, dec, plan, call):
-            _execute_work(ctx, w, retry_err=err)
+        aerr, akind = _apply_and_record(ctx, dec, plan, call)
+        if not aerr:
+            continue
+        if akind == "io":
+            ctx.result.card_failures[w.card_rel] = aerr
+            ctx.result.card_failure_kinds[w.card_rel] = akind
+        else:
+            _execute_work(ctx, w, retry_err=aerr)
 
 
 def _finalize_chunked_judgment(
     ctx: Stage1Inputs, card_rel: str, decs: Sequence[tuple[_r.CardDecision, _r.CardApplyPlan]]
 ) -> None:
-    if not decs:
-        return
-    if any(p.action == "delete" for _, p in decs):
+    if not decs or any(p.action == "delete" for _, p in decs):
         return
     if any(p.changed or d.action in ("update", "create") for d, p in decs):
         sums = [d.summary for d, _ in decs if d.summary.strip()]
@@ -445,65 +451,59 @@ def _chunk_work(mem: Path, cp: Path, work: _CardWork, refs: Sequence[str]) -> _C
     )
 
 
+def _run_large_chunks(
+    ctx: Stage1Inputs,
+    work: _CardWork,
+    cp: Path,
+    chunks: Sequence[tuple[Sequence[str], tuple[Any, Any]]],
+) -> None:
+    decs: list[tuple[_r.CardDecision, _r.CardApplyPlan]] = []
+    for refs, scope in chunks:
+        if not cp.is_file():
+            break
+        res = _execute_work(ctx, _chunk_work(ctx.cfg.memory_root, cp, work, refs), scope=scope)
+        if res is None:
+            return
+        decs.append(res)
+        if res[1].action == "delete":
+            return
+    _finalize_chunked_judgment(ctx, work.card_rel, decs)
+
+
 def _process_large_card(ctx: Stage1Inputs, work: _CardWork) -> None:
     mem, mtok = ctx.cfg.memory_root, ctx.client.default_max_tokens
     cp = _r.resolve_confined_card_path(mem, work.card_rel)
-    cap = _batch.max_stale_refs_per_chunk(mtok)
-    secs = _r.index_heading_sections(work.existing or "")
+    cap, secs = (
+        _batch.max_stale_refs_per_chunk(mtok),
+        _r.index_heading_sections(work.existing or ""),
+    )
     need_ref_chunks = bool(work.judgment_refs) and (
         not secs
         or len(work.judgment_refs) > cap
         or any(sum(1 for n in sec.marker_numbers if n in work.judgment_refs) > cap for sec in secs)
     )
-    decs: list[tuple[_r.CardDecision, _r.CardApplyPlan]] = []
     if need_ref_chunks:
-        for ch in _batch.chunk_stale_refs(work.judgment_refs, max_output_tokens=mtok):
-            if not cp.is_file():
-                break
-            dec, plan = _execute_work(ctx, _chunk_work(mem, cp, work, ch), scope=(None, ch))
-            decs.append((dec, plan))
-            if plan.action == "delete":
-                return
-        _finalize_chunked_judgment(ctx, work.card_rel, decs)
-        return
-    if not secs:
+        chs = [
+            (ch, (None, ch))
+            for ch in _batch.chunk_stale_refs(work.judgment_refs, max_output_tokens=mtok)
+        ]
+        _run_large_chunks(ctx, work, cp, chs)
+    elif not secs:
         _execute_work(ctx, work)
-        return
-    for grp in _batch.pack_heading_ranges(secs, max_output_tokens=mtok):
-        if not cp.is_file():
-            break
-        br = tuple(n for sec in grp for n in sec.marker_numbers if n in work.judgment_refs)
-        dec, plan = _execute_work(ctx, _chunk_work(mem, cp, work, br), scope=(grp, None))
-        decs.append((dec, plan))
-        if plan.action == "delete":
-            return
-    _finalize_chunked_judgment(ctx, work.card_rel, decs)
-
-
-def _git_show(mem: Path, rel: str) -> bytes | None:
-    p = _d.git_run(mem, "show", f"HEAD:{rel}", timeout=15)
-    return p.stdout if p.returncode == 0 else None
-
-
-def _is_counted(
-    mem: Path,
-    crel: str,
-    pre_b: Mapping[str, tuple[bytes | None, bytes | None]],
-    facts: Mapping[str, Any],
-) -> bool:
-    if "countedChange" in facts:
-        return bool(facts["countedChange"])
-    sc = card_sidecar_path(crel)
-    bm, bs = (_git_show(mem, crel), _git_show(mem, sc)) if (mem / ".git").exists() else (None, None)
-    if bm is None and bs is None:
-        bm, bs = pre_b.get(crel, (None, None))
-    cm, cs = read_card_pair_bytes(mem, crel)
-    return _ot.counted_change({crel: bm, sc: bs}, {crel: cm, sc: cs}, crel, sc)
+    else:
+        grps = [
+            (
+                tuple(n for sec in grp for n in sec.marker_numbers if n in work.judgment_refs),
+                (grp, None),
+            )
+            for grp in _batch.pack_heading_ranges(secs, max_output_tokens=mtok)
+        ]
+        _run_large_chunks(ctx, work, cp, grps)
 
 
 def _emit_onboarding_traces(
     ctx: Stage1Inputs,
-    pre_b: Mapping[str, tuple[bytes | None, bytes | None]],
+    pre_b: dict[str, tuple[bytes | None, bytes | None]],
     traces: Mapping[str, Mapping[str, Any]],
 ) -> None:
     obs = _d.as_map(ctx.result.post_stage1_bundle.get("obligations"))
@@ -522,7 +522,9 @@ def _emit_onboarding_traces(
         act = _d.sval(judg, "action", "unchanged")
         disp = "updated" if act in ("update", "create", "delete") else "no_impact"
         facts = _d.as_map(_d.as_map(post_t.get(subj)).get("facts"))
-        if disp == "updated" and not _is_counted(ctx.cfg.memory_root, crel, pre_b, facts):
+        if disp == "updated" and not is_counted_card_change(
+            ctx.cfg.memory_root, crel, pre_b, facts
+        ):
             disp = "no_impact"
             al = {"kind": "uncounted_card_edit_to_no_impact", "subject": subj}
             ctx.provenance.deterministic_alignments.append(al)
@@ -545,8 +547,7 @@ def _pass2_bad_cards(reply: Mapping[str, Any], fallback_cards: Sequence[str]) ->
                 else (_d.sval(m, "document") or _d.sval(m, "card") or _d.sval(m, "path"))
             )
             rel = _r.as_onboarding_rel(raw) if raw else ""
-            rel = f"{rel[:-5]}.md" if rel.endswith(".json") else rel
-            if rel.endswith(".md"):
+            if (rel := f"{rel[:-5]}.md" if rel.endswith(".json") else rel).endswith(".md"):
                 out.add(rel)
     return sorted(out) if out else list(fallback_cards)
 
@@ -564,37 +565,39 @@ def _build_card_work(
     p = _r.resolve_confined_card_path(mem, c)
     ex_t = p.read_text(encoding="utf-8") if p.is_file() else None
     ancs, jrefs = _resolve_anchors(ctx, c, ref)
-    diffs = _card_source_diffs(c, tr, ref, ctx.stage0)
-    sc = _load_sidecar_refs(mem, c, jrefs)
+    diffs, sc = _card_source_diffs(c, tr, ref, ctx.stage0), _load_sidecar_refs(mem, c, jrefs)
     return _fit_card_diffs(ctx, _CardWork(c, ex_t, diffs, ancs, sc, jrefs))
 
 
-def _verify_pass2_citations(
-    ctx: Stage1Inputs,
-    mut_cards: Sequence[str],
-    traces: Mapping[str, Mapping[str, Any]],
-    refs: Mapping[str, Mapping[str, Any]],
-) -> None:
-    docs = [c.removeprefix("onboarding/") for c in mut_cards]
-    rep = ctx.bridge.citation_fix(documents=docs, dry_run=False)
+def _verify_pass2_citations(ctx: Stage1Inputs, mut_cards: Sequence[str]) -> None:
+    rep = ctx.bridge.citation_fix(
+        documents=[c.removeprefix("onboarding/") for c in mut_cards], dry_run=False
+    )
     ctx.result.pass2_citation_fix = rep
-    if citation_fix_clean(rep):
-        return
-    mtok = ctx.client.default_max_tokens
-    for _ in range(max(0, ctx.cfg.max_card_repair_rounds)):
-        for c in _pass2_bad_cards(rep, mut_cards):
-            w = _build_card_work(ctx, c, traces.get(c), refs.get(c))
-            if _needs_chunked(w, mtok):
-                _process_large_card(ctx, w)
-            else:
-                _execute_work(
-                    ctx, w, phase="stage1_pass2_repair", retry_err=f"Pass-2 citation_fix: {rep}"
-                )
-        rep = ctx.bridge.citation_fix(documents=docs, dry_run=False)
-        ctx.result.pass2_citation_fix = rep
-        if citation_fix_clean(rep):
-            return
-    _cfg.abort(_cfg.StopReason.ANCHOR_RETRY_EXHAUSTED, f"Pass-2 citation_fix unclean: {rep}")
+    if not citation_fix_clean(rep):
+        bad = _pass2_bad_cards(rep, mut_cards)
+        _cfg.abort(
+            _cfg.StopReason.GATE_FAILED,
+            f"stage1_cards: citation_fix reported unclean cards {bad}: {rep}",
+        )
+
+
+def _apply_scoped_deletes(ctx: Stage1Inputs, delete_cards: Sequence[str]) -> None:
+    mem, code = ctx.cfg.memory_root, ctx.cfg.code_root
+    for c in sorted(set(delete_cards)):
+        ex = read_card_pair_bytes(mem, c)[0]
+        dec = _r.CardDecision(card=c, action="delete", summary=f"Delete {c}")
+        try:
+            plan = _r.plan_card_decision(ex.decode("utf-8") if ex else None, dec, code_root=code)
+        except ValueError as err:
+            ctx.result.card_failures[c], ctx.result.card_failure_kinds[c] = str(err), "plan"
+            continue
+        aerr, akind = _apply_and_record(ctx, dec, plan, None)
+        if aerr is not None:
+            ctx.result.card_failures[c], ctx.result.card_failure_kinds[c] = (
+                aerr,
+                akind or "mcp_refusal",
+            )
 
 
 def run_scoped_card_directives(
@@ -605,27 +608,19 @@ def run_scoped_card_directives(
     revise_notes: Mapping[str, Sequence[int]] | None = None,
     directive_reasons: Mapping[str, Sequence[str]] | None = None,
 ) -> Stage1Result:
-    nmap, mem, code = dict(revise_notes or {}), ctx.cfg.memory_root, ctx.cfg.code_root
-    rmap = dict(directive_reasons or {})
-    with shared_card_authoring_scope(code):
-        for c in sorted(set(delete_cards)):
-            ex = read_card_pair_bytes(mem, c)[0]
-            dec = _r.CardDecision(card=c, action="delete", summary=f"Delete {c}")
-            ex_s = ex.decode("utf-8") if ex is not None else None
-            plan = _r.plan_card_decision(ex_s, dec, code_root=code)
-            if err := _apply_and_record(ctx, dec, plan, None):
-                _cfg.abort(_cfg.StopReason.REPAIR_EXHAUSTED, err)
+    nmap, rmap, mem = dict(revise_notes or {}), dict(directive_reasons or {}), ctx.cfg.memory_root
+    with shared_card_authoring_scope(ctx.cfg.code_root):
+        _apply_scoped_deletes(ctx, delete_cards)
         for c in sorted((set(edit_cards) | set(nmap)) - set(delete_cards)):
             p = _r.resolve_confined_card_path(mem, c)
             ex_t = p.read_text(encoding="utf-8") if p.is_file() else None
             no = c in nmap and c not in edit_cards
-            nrefs = tuple(sorted(set(nmap.get(c, ())))) if c in nmap else None
-            sc = _load_sidecar_refs(mem, c, [str(n) for n in nrefs] if no and nrefs else [])
+            nrefs = tuple(sorted(set(nmap.get(c, ())))) if c in nmap else ()
+            sc = _load_sidecar_refs(mem, c, [str(n) for n in nrefs] if nrefs else [])
             diffs = _card_source_diffs(c, None, None, ctx.stage0)
-            jrefs = tuple(str(n) for n in (nrefs or ()))
-            acts = ("update",) if no else ("update", "create")
-            reasons = tuple(r for r in rmap.get(c, ()) if r.strip())
-            w = _CardWork(c, ex_t, diffs, [], sc, jrefs, nrefs, acts, no, reasons)
+            acts = ("update", "unchanged") if no else ("update", "create", "unchanged")
+            rsns = tuple(r for r in rmap.get(c, ()) if r.strip())
+            w = _CardWork(c, ex_t, diffs, [], sc, (), nrefs if no else None, acts, no, rsns, nrefs)
             _execute_work(ctx, _fit_card_diffs(ctx, w), phase="stage1_scoped_repair")
     return ctx.result
 
@@ -642,8 +637,10 @@ def run_stage1(ctx: Stage1Inputs) -> Stage1Result:
         for w in large:
             _process_large_card(ctx, w)
         _process_small_cards(ctx, small)
+        if ctx.result.card_failures:
+            abort_on_card_failures("stage1_cards", ctx.result)
         if mut := sorted(set(ctx.result.edited_cards) | set(ctx.result.created_cards)):
-            _verify_pass2_citations(ctx, mut, traces, refs)
+            _verify_pass2_citations(ctx, mut)
     ctx.result.post_stage1_bundle = ctx.bridge.build_bundle()
     validate_bundle_worklist_kinds(ctx.result.post_stage1_bundle)
     _emit_onboarding_traces(ctx, pre_b, traces)
