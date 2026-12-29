@@ -33,13 +33,14 @@ import subprocess
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Final
 
 from agents_remember.kernel.git_command import (
     GIT_METADATA_TIMEOUT_SECONDS,
     GitRunnerOptions,
     run_git,
+    run_git_bytes,
 )
 from agents_remember.memory_quality.knowledge_validator.trees import (
     CodeDirectory,
@@ -61,6 +62,7 @@ CUT_REMOVED_TO_ADDED_FACTOR: Final = 2
 CUT_CARDS_CHECK: Final = "knowledge.landing.cut_cards"
 ADDED_FILES_CHECK: Final = "knowledge.landing.added_files"
 BASE_UNREADABLE_CODE: Final = "landing-base-unreadable"
+CANDIDATE_INVENTORY_UNREADABLE_CODE: Final = "landing-candidate-inventory-unreadable"
 
 #: Tops of the memory tree a landing may never grow: a path the candidate
 #: adds under one of these is knowledge, not a file beside it (MIK-R120
@@ -401,15 +403,7 @@ def check_landing_report(inputs: LandingReportInputs) -> dict[str, Any]:
     }
 
 
-def walk_candidate_listing(memory_root: Path) -> dict[str, int]:
-    """Every file entry of the candidate working tree, by repo-relative path.
-
-    Entries are inventoried without following symlink targets, so a dangling
-    link is still an addition; its size is its own lstat size, the same
-    measure the Git tree reports for a stored link. Git administrative
-    metadata (any ``.git`` path part) is not candidate content.
-    """
-
+def _walk_raw_candidate_listing(memory_root: Path) -> dict[str, int]:
     listing: dict[str, int] = {}
     for directory, directories, names in os.walk(memory_root, followlinks=False):
         directories[:] = sorted(name for name in directories if name != ".git")
@@ -417,18 +411,96 @@ def walk_candidate_listing(memory_root: Path) -> dict[str, int]:
             full = Path(directory) / name
             try:
                 relative = full.relative_to(memory_root)
-            except ValueError:
-                continue
-            if ".git" in relative.parts:
-                continue
-            try:
+                if ".git" in relative.parts:
+                    continue
                 entry_stat = full.lstat()
-            except OSError:
+            except (ValueError, OSError):
                 continue
-            if not (stat.S_ISREG(entry_stat.st_mode) or stat.S_ISLNK(entry_stat.st_mode)):
-                continue
-            listing[relative.as_posix()] = entry_stat.st_size
+            if stat.S_ISREG(entry_stat.st_mode) or stat.S_ISLNK(entry_stat.st_mode):
+                listing[relative.as_posix()] = entry_stat.st_size
     return listing
+
+
+def _is_valid_relative_entry(pure: PurePosixPath) -> bool:
+    parts = pure.parts
+    return bool(parts) and not pure.is_absolute() and ".." not in parts and ".git" not in parts
+
+
+def _has_real_parent_dirs(
+    root: Path, parent_parts: tuple[str, ...], cache: dict[tuple[str, ...], bool]
+) -> bool:
+    if (cached := cache.get(parent_parts)) is not None:
+        return cached
+    current = root
+    for depth, part in enumerate(parent_parts, start=1):
+        prefix, current = parent_parts[:depth], current / part
+        if (prefix_ok := cache.get(prefix)) is None:
+            try:
+                prefix_ok = stat.S_ISDIR(current.lstat().st_mode)
+            except OSError:
+                prefix_ok = False
+            cache[prefix] = prefix_ok
+        if not prefix_ok:
+            cache[parent_parts] = False
+            return False
+    return True
+
+
+def _git_ls_files_paths(repo_root: Path, display_root: Path) -> list[str]:
+    try:
+        result = run_git_bytes(
+            repo_root,
+            ["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+            GitRunnerOptions(timeout=GIT_METADATA_TIMEOUT_SECONDS),
+        )
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        raise KnowledgeTreeReadError(f"git ls-files failed in {display_root}: {error}") from error
+    if result.returncode != 0:
+        detail = " ".join(result.stderr.decode("utf-8", errors="replace").split())
+        raise KnowledgeTreeReadError(
+            f"git ls-files failed in {display_root}: {detail or f'exit status {result.returncode}'}"
+        )
+    return sorted(
+        {
+            raw.decode("utf-8", errors="surrogateescape")
+            for raw in result.stdout.split(b"\0")
+            if raw and not raw.endswith(b"/")
+        }
+    )
+
+
+def _git_visible_candidate_listing(memory_root: Path) -> dict[str, int]:
+    repo_root = memory_root if memory_root.is_absolute() else Path(os.path.abspath(memory_root))
+    listing: dict[str, int] = {}
+    parent_cache: dict[tuple[str, ...], bool] = {(): True}
+    for path in _git_ls_files_paths(repo_root, memory_root):
+        pure = PurePosixPath(path)
+        if not _is_valid_relative_entry(pure):
+            continue
+        if not _has_real_parent_dirs(repo_root, pure.parts[:-1], parent_cache):
+            continue
+        try:
+            entry_stat = repo_root.joinpath(*pure.parts).lstat()
+        except OSError:
+            continue
+        if stat.S_ISREG(entry_stat.st_mode) or stat.S_ISLNK(entry_stat.st_mode):
+            listing[pure.as_posix()] = entry_stat.st_size
+    return listing
+
+
+def walk_candidate_listing(memory_root: Path) -> dict[str, int]:
+    """Every candidate working-tree file entry by repo-relative POSIX path.
+
+    When ``(memory_root / ".git").exists()``, lists ``git ls-files --cached --others
+    --exclude-standard -z`` intersected with no-follow ``lstat`` (dropping ignored untracked
+    files, deleted tracked files, directories, gitlinks, FIFOs, and symlink-parent children;
+    keeping tracked/force-added files and non-ignored additions). Git errors raise
+    :class:`KnowledgeTreeReadError` (no raw-walk fallback); non-Git directories use no-follow
+    ``os.walk``. Sizes are working-tree ``lstat().st_size`` (not clean-filtered/LFS blob size).
+    """
+    if (memory_root / ".git").exists():
+        return _git_visible_candidate_listing(memory_root)
+    return _walk_raw_candidate_listing(memory_root)
 
 
 def _resolve_git_tree(repository: Path, treeish: str) -> str:
@@ -714,6 +786,83 @@ class CheckLandingScope:
     leaf_base: ResolvedLeafBase | None = None
 
 
+def _added_files_gap_row(code: str, message: str) -> dict[str, Any]:
+    return {"check": ADDED_FILES_CHECK, "path": ".", "code": code, "message": message}
+
+
+def _leaf_landing_report(
+    leaf_base: ResolvedLeafBase,
+    candidate_cards: Mapping[str, bytes],
+    candidate_listing: Mapping[str, int] | None,
+    code_has_file: Callable[[str], bool],
+) -> dict[str, Any]:
+    if leaf_base.cards is None:
+        return check_landing_report(
+            LandingReportInputs(
+                candidate_cards=candidate_cards,
+                base_cards=None,
+                base_problem=leaf_base.problem or "the leaf's admitted memory base cannot be read",
+                code_has_file=code_has_file,
+                candidate_listing=candidate_listing,
+                base_paths=leaf_base.paths or None,
+            )
+        )
+    base_cards = {p: d for p, d in leaf_base.cards.files.items() if is_landing_card(p)}
+    base_code = None if leaf_base.code_paths is None else leaf_base.code_paths.__contains__
+    return check_landing_report(
+        LandingReportInputs(
+            candidate_cards=candidate_cards,
+            base_cards=base_cards,
+            code_has_file=code_has_file,
+            base_code_has_file=base_code,
+            renames=leaf_base.renames,
+            candidate_listing=candidate_listing,
+            base_paths=leaf_base.paths,
+        )
+    )
+
+
+def _head_landing_report(
+    scope: CheckLandingScope,
+    candidate_cards: Mapping[str, bytes],
+    candidate_listing: Mapping[str, int] | None,
+    code_has_file: Callable[[str], bool],
+) -> dict[str, Any]:
+    base = scope.bases[0] if scope.bases else None
+    if base is None:
+        return check_landing_report(
+            LandingReportInputs(
+                candidate_cards={},
+                base_cards=None,
+                base_problem=scope.base_problem
+                or "the memory worktree's HEAD cannot be read as a comparison base",
+            )
+        )
+    base_cards = {p: d for p, d in base.files.items() if is_landing_card(p)}
+    try:
+        head_paths: Collection[str] | None = set(git_tree_entries(scope.memory_root, "HEAD"))
+    except (KnowledgeTreeReadError, ValueError, OSError, subprocess.SubprocessError):
+        head_paths = None  # A listing Git cannot read is a named gap, never a failure.
+    report = check_landing_report(
+        LandingReportInputs(
+            candidate_cards=candidate_cards,
+            base_cards=base_cards,
+            code_has_file=code_has_file,
+            candidate_listing=candidate_listing,
+            base_paths=head_paths,
+        )
+    )
+    if head_paths is None:
+        report["reportOnlyFindings"].append(
+            _added_files_gap_row(
+                BASE_UNREADABLE_CODE,
+                "the added-file base listing cannot be read from the memory"
+                " worktree's HEAD; no added file is reported as none",
+            )
+        )
+    return report
+
+
 def landing_report_for_check(scope: CheckLandingScope) -> dict[str, Any]:
     """The landing report inside a quality run: the working tree vs the base.
 
@@ -726,85 +875,24 @@ def landing_report_for_check(scope: CheckLandingScope) -> dict[str, Any]:
     Anything Git cannot read names that beside an empty section instead of
     failing the run.
     """
-
-    candidate = scope.candidate
-    memory_root = scope.memory_root
-    code_root = scope.code_root
-    leaf_base = scope.leaf_base
-    candidate_cards = {
-        path: data for path, data in candidate.files.items() if is_landing_card(path)
-    }
-    candidate_listing = walk_candidate_listing(memory_root)
-    code_has_file = CodeDirectory(label="landing code", root=code_root).has_file
-    if leaf_base is not None:
-        if leaf_base.cards is None:
-            return check_landing_report(
-                LandingReportInputs(
-                    candidate_cards=candidate_cards,
-                    base_cards=None,
-                    base_problem=leaf_base.problem
-                    or "the leaf's admitted memory base cannot be read",
-                    code_has_file=code_has_file,
-                    candidate_listing=candidate_listing,
-                    base_paths=leaf_base.paths or None,
-                )
-            )
-        base_cards = {
-            path: data for path, data in leaf_base.cards.files.items() if is_landing_card(path)
-        }
-        return check_landing_report(
-            LandingReportInputs(
-                candidate_cards=candidate_cards,
-                base_cards=base_cards,
-                code_has_file=code_has_file,
-                base_code_has_file=(
-                    None if leaf_base.code_paths is None else leaf_base.code_paths.__contains__
-                ),
-                renames=leaf_base.renames,
-                candidate_listing=candidate_listing,
-                base_paths=leaf_base.paths,
-            )
-        )
-    base = scope.bases[0] if scope.bases else None
-    if base is None:
-        return check_landing_report(
-            LandingReportInputs(
-                candidate_cards={},
-                base_cards=None,
-                base_problem=scope.base_problem
-                or "the memory worktree's HEAD cannot be read as a comparison base",
-            )
-        )
-    base_cards = {path: data for path, data in base.files.items() if is_landing_card(path)}
+    candidate_cards = {p: d for p, d in scope.candidate.files.items() if is_landing_card(p)}
     try:
-        head_paths: Collection[str] | None = set(git_tree_entries(memory_root, "HEAD"))
-    except (
-        KnowledgeTreeReadError,
-        ValueError,
-        OSError,
-        subprocess.SubprocessError,
-    ):
-        # A listing Git cannot read is a named gap, never a failure.
-        head_paths = None
-    report = check_landing_report(
-        LandingReportInputs(
-            candidate_cards=candidate_cards,
-            base_cards=base_cards,
-            code_has_file=code_has_file,
-            candidate_listing=candidate_listing,
-            base_paths=head_paths,
-        )
+        candidate_listing: dict[str, int] | None = walk_candidate_listing(scope.memory_root)
+        listing_problem: str | None = None
+    except (KnowledgeTreeReadError, ValueError, OSError, subprocess.SubprocessError) as error:
+        candidate_listing, listing_problem = None, " ".join(str(error).split())
+    code_has_file = CodeDirectory(label="landing code", root=scope.code_root).has_file
+    report = (
+        _leaf_landing_report(scope.leaf_base, candidate_cards, candidate_listing, code_has_file)
+        if scope.leaf_base is not None
+        else _head_landing_report(scope, candidate_cards, candidate_listing, code_has_file)
     )
-    if head_paths is None:
+    if listing_problem is not None:
         report["reportOnlyFindings"].append(
-            {
-                "check": ADDED_FILES_CHECK,
-                "path": ".",
-                "code": BASE_UNREADABLE_CODE,
-                "message": (
-                    "the added-file base listing cannot be read from the memory"
-                    " worktree's HEAD; no added file is reported as none"
-                ),
-            }
+            _added_files_gap_row(
+                CANDIDATE_INVENTORY_UNREADABLE_CODE,
+                "the Git-visible candidate file listing cannot be read from the memory"
+                f" worktree ({listing_problem}); no added file is reported as none",
+            )
         )
     return report

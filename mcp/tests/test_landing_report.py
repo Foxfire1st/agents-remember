@@ -11,12 +11,15 @@ every harness.
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -43,6 +46,7 @@ from agents_remember.memory_quality.converted_check import converted_knowledge_c
 from agents_remember.memory_quality.curator_checklist import (
     write_curator_checklist,
 )
+from agents_remember.memory_quality.knowledge_validator.trees import KnowledgeTreeReadError
 from agents_remember.models.role_capsules.contracts import strip_contract_markers
 from agents_remember.models.role_capsules.manifest import parse_composition_manifest
 from agents_remember.models.role_capsules.sources import strip_frontmatter
@@ -64,6 +68,7 @@ from landing_report_test_support import (
     REVIEWER_SENTENCES,
     SIDECAR,
     _checklist,
+    _clean_pair,
     _commit_all,
     _curator_landing_missing,
     _landing_counts,
@@ -771,3 +776,185 @@ def test_line_delta_work_is_linear_in_card_size() -> None:
     assert large == (8, 0)
     assert landing_report.is_cut_card(*small)
     assert large_ops < small_ops * 2.5
+
+
+def _write_files(root: Path, files: dict[str, str]) -> None:
+    for rel, content in files.items():
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+
+def test_git_ignored_artifacts_excluded_while_unignored_and_force_added_stay(
+    tmp_path: Path,
+) -> None:
+    """Git ignore rules exclude derived artifacts while keeping unignored and force-added files."""
+    pair = _clean_pair(tmp_path / "ignored")
+    memory = pair["memory"]
+    (memory / ".gitignore").write_text(
+        ".grepai/\nonboarding/**/overview.index.json\n/memory.md\n/briefs/\n", encoding="utf-8"
+    )
+    pair["memory_base"] = _commit_all(memory, "add memory gitignore")
+    (memory / ".git" / "info" / "exclude").write_text("info-excluded.txt\n", encoding="utf-8")
+    global_ignore = tmp_path / "global.ignore"
+    global_ignore.write_text("global-excluded.txt\n", encoding="utf-8")
+    git(memory, "config", "core.excludesFile", global_ignore.as_posix())
+    git(memory, "config", "core.quotePath", "true")
+    ignored = (
+        "briefs/INDEX.md",
+        "briefs/_task/review-start.md",
+        "memory.md",
+        ".grepai/index.bin",
+        "onboarding/overview.index.json",
+        "onboarding/sub/overview.index.json",
+        "info-excluded.txt",
+        "global-excluded.txt",
+    )
+    _write_files(
+        memory,
+        {
+            **{p: "ignored\n" for p in ignored},
+            "notes/café.md": "scratch note\n",
+            "briefs/tracked.md": "tracked brief\n",
+        },
+    )
+    git(memory, "add", "-f", "briefs/tracked.md")
+
+    listing = landing_report.walk_candidate_listing(memory)
+    assert all(path not in listing for path in ignored)
+    assert listing["notes/café.md"] == len(b"scratch note\n")
+    assert listing["briefs/tracked.md"] == len(b"tracked brief\n")
+    result = converted_knowledge_check(memory, pair["code"], landing_base=_leaf_port(pair))
+    assert result["ok"] is True and result["findingCount"] == 0
+    assert sorted(row["path"] for row in result["addedFiles"]) == [
+        "briefs/tracked.md",
+        "notes/café.md",
+    ]
+    assert result["addedFileBytes"] == len(b"scratch note\n") + len(b"tracked brief\n")
+
+    # Without a .gitignore rule, briefs/ is NOT hardcoded out.
+    plain_pair = _clean_pair(tmp_path / "no-ignore")
+    _write_files(plain_pair["memory"], {"briefs/unignored.md": "visible\n"})
+    plain = converted_knowledge_check(
+        plain_pair["memory"], plain_pair["code"], landing_base=_leaf_port(plain_pair)
+    )
+    assert [row["path"] for row in plain["addedFiles"]] == ["briefs/unignored.md"]
+
+
+def test_deleted_tracked_files_and_non_file_git_entries_are_excluded(tmp_path: Path) -> None:
+    """Deleted tracked files, symlink-parent children, gitlinks, FIFOs, and stage dups stay clean."""
+    pair = _leaf_pair(tmp_path)
+    memory = pair["memory"]
+    _write_files(memory, {"notes/mid-leaf.txt": "mid\n", "notes/sub/secret.txt": "inside\n"})
+    _commit_all(memory, "add mid-leaf and subdir")
+    for gone in ("notes/kept.txt", "notes/mid-leaf.txt", "notes/sub/secret.txt"):
+        (memory / gone).unlink()
+    (memory / "notes" / "sub").rmdir()
+    outside = tmp_path / "outside"
+    _write_files(outside, {"secret.txt": "outside secret\n"})
+    try:
+        (memory / "notes" / "sub").symlink_to(outside)
+    except OSError:
+        pytest.skip("the fixture cannot create symlinks here")
+    git(memory, "update-index", "--add", "--cacheinfo", f"160000,{pair['code_base']},submod")
+    _write_files(memory, {"submod/inside.txt": "nested\n"})
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(memory / "notes" / "pipe.fifo")
+    try:
+        (memory / "notes" / "cr\rname.txt").write_bytes(b"cr\n")
+        has_cr_file = True
+    except OSError:
+        has_cr_file = False
+
+    listing = landing_report.walk_candidate_listing(memory)
+    for absent in (
+        "notes/kept.txt",
+        "notes/mid-leaf.txt",
+        "notes/sub/secret.txt",
+        "submod",
+        "submod/inside.txt",
+        "notes/pipe.fifo",
+    ):
+        assert absent not in listing
+    if has_cr_file:
+        assert listing["notes/cr\rname.txt"] == 3
+    # Duplicate unmerged stage entries deduplicate and .git parts stay blocked by defense-in-depth.
+    dup = subprocess.CompletedProcess(
+        ["git"], 0, b"onboarding/a.py.md\0onboarding/a.py.md\0.git/config\0", b""
+    )
+    with patch.object(landing_report, "run_git_bytes", return_value=dup):
+        deduped = landing_report.walk_candidate_listing(memory)
+    assert list(deduped) == ["onboarding/a.py.md"]
+
+
+def test_linked_worktree_gitignore_and_non_git_inside_enclosing_repo(tmp_path: Path) -> None:
+    """Linked worktrees respect .gitignore; non-Git dirs inside a repo keep raw no-follow walk."""
+    pair = _clean_pair(tmp_path / "worktree")
+    memory = pair["memory"]
+    (memory / ".gitignore").write_text("/briefs/\n*.ignored\n", encoding="utf-8")
+    pair["memory_base"] = _commit_all(memory, "add gitignore")
+    linked = tmp_path / "linked"
+    git(memory, "worktree", "add", "--detach", str(linked), pair["memory_base"])
+    try:
+        assert (linked / ".git").is_file()
+        _write_files(linked, {"briefs/_task/review-start.md": "ignored\n", "notes/scratch.md": "k"})
+        result = converted_knowledge_check(linked, pair["code"], landing_base=_leaf_port(pair))
+        assert [row["path"] for row in result["addedFiles"]] == ["notes/scratch.md"]
+    finally:
+        git(memory, "worktree", "remove", "--force", str(linked))
+
+    plain = memory / "plain-non-git"
+    _write_files(plain, {"briefs/review-start.md": "plain\n", "drop.ignored": "kept\n"})
+    try:
+        (plain / "dangling").symlink_to("missing.txt")
+        has_symlink = True
+    except OSError:
+        has_symlink = False
+    listing = landing_report.walk_candidate_listing(plain)
+    assert listing["briefs/review-start.md"] == len(b"plain\n")
+    assert listing["drop.ignored"] == len(b"kept\n")
+    if has_symlink:
+        assert listing["dangling"] == len(b"missing.txt")
+
+
+def test_git_ls_files_failure_reports_named_gap_without_raw_walk(tmp_path: Path) -> None:
+    """Git listing failure inside a .git worktree emits a report-only gap, never raw os.walk."""
+    broken = tmp_path / "broken-worktree"
+    _write_files(broken, {".git": "gitdir: /nonexistent/ar-missing\n", "briefs/x.md": "ignored\n"})
+    with pytest.raises(KnowledgeTreeReadError):
+        landing_report.walk_candidate_listing(broken)
+
+    pair = _clean_pair(tmp_path / "real")
+    memory = pair["memory"]
+    (memory / ".gitignore").write_text("/briefs/\n", encoding="utf-8")
+    pair["memory_base"] = _commit_all(memory, "add gitignore")
+    _write_files(
+        memory, {"briefs/_task/review-start.md": "ignored\n", "onboarding/a.py.md": "# Card\n\ns\n"}
+    )
+    failed = subprocess.CompletedProcess(["git"], 128, b"", b"fatal: simulated index failure\n")
+    with patch.object(landing_report, "run_git_bytes", return_value=failed):
+        with pytest.raises(KnowledgeTreeReadError, match="simulated index failure"):
+            landing_report.walk_candidate_listing(memory)
+        result = converted_knowledge_check(memory, pair["code"], landing_base=_leaf_port(pair))
+    assert result["ok"] is True and result["findingCount"] == 0 and result["findings"] == []
+    assert result["cutCardCount"] == 1 and result["addedFileCount"] == 0
+    assert result["addedFileBytes"] == 0 and result["addedFiles"] == []
+    gaps = [
+        row
+        for row in result["reportOnlyFindings"]
+        if row.get("code") == landing_report.CANDIDATE_INVENTORY_UNREADABLE_CODE
+    ]
+    assert len(gaps) == 1 and gaps[0]["check"] == landing_report.ADDED_FILES_CHECK
+    assert gaps[0]["path"] == "." and "no added file is reported as none" in gaps[0]["message"]
+    summary = write_curator_checklist(
+        _checklist(tmp_path / "curator-memory-quality.md", result["reportOnlyFindings"])
+    )
+    assert summary["checklistStatus"] == "ready-for-closeout"
+    assert summary["curatorActionableCount"] == 0
+    with (
+        patch.object(
+            landing_report, "run_git_bytes", side_effect=subprocess.TimeoutExpired(["git"], 30)
+        ),
+        pytest.raises(KnowledgeTreeReadError),
+    ):
+        landing_report.walk_candidate_listing(memory)
