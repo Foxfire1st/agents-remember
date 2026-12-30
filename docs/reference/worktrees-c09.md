@@ -273,10 +273,22 @@ same-target protected-ref serialization, current code+memory base-pair admission
 refuse only the conflicting landing edge; they never veto task authoring.
 
 `worktree_integrate` runs the landing inside the call and leaves no record in the operation
-journal. The closeout queue is not involved. After a leaf landing it also asks, out of band, for
-the master's new memory tip -- the next leaf's base -- to be built as a knowledge index; the
-request runs in a bounded child, writes no operation-journal record, and never delays the landing
-or changes its answer (see [the knowledge index](../concepts.md#knowledge-index)).
+journal. The closeout queue is not involved. Clean final local `worktree_integrate` clears any
+staged `.ar-sidecars/post-landing-debt.json` (and legacy copies) legacy-first and clears
+`contract.stale_entries` before publishing `completed`. Both `worktree_integrate` and
+`worktree_checkpoint_landing` advance protected branches via `refs/heads/`-qualified expected-old
+compare-and-swap, refreshing any owned code checkout immediately after the code ref moves and
+before the memory compare-and-swap runs (preserving unrelated edits or untracked files, failing
+closed on Git diff/status errors, and never reverse-CASing a landed code ref if memory CAS fails).
+On a failed ref move, live protected refs are re-read (failing closed on unreadable refs) to
+classify `integration-ref-race` (`failureKind: "ref-moved"`, only when the failed ref actually
+moved) separately from `integration-ref-update-refused` (`failureKind: "git-refusal"`, carrying
+verbatim `gitError` without claiming movement); both answers keep `failureKind`, `codeRefLanded`,
+`codeCheckoutRefreshed`, and `gitError` inline while placing `expected`, `observed`, `recovery`,
+and optional `codeCheckoutRefreshError` in the detail log. After a leaf landing it also asks, out
+of band, for the master's new memory tip -- the next leaf's base -- to be built as a knowledge
+index; the request runs in a bounded child, writes no operation-journal record, and never delays
+the landing or changes its answer (see [the knowledge index](../concepts.md#knowledge-index)).
 
 A task can land no commit: its landing equals the code and memory pair it started from or was
 last synced to. Such a task keeps its place on the master's line. The answer of
@@ -295,7 +307,10 @@ describes how a repository lands by pull request.
 When a landing makes documents stale, the answer of `worktree_integrate`,
 `worktree_checkpoint_landing`, `worktree_record_landing` or `direct_landing` carries
 `staleDocuments`: the `count`, the `documents` and the `knowledge_read` call that lists them
-(`view: "dependent"` with `staleOnly: true`). When the staleness cannot be computed at all, the
+(`view: "dependent"` with `staleOnly: true`). Resolving the standing base from `contract.sync_log`
+verifies synced base commits with strict ancestry probes, so an unreadable synced base commit
+yields `state: "uncomputable"` (and refuses master-ending and recorded landings) instead of falling
+back silently to the original base pair. When the staleness cannot be computed at all, the
 field holds `state` (`uncomputable`) and `detail` instead. When the state of some documents cannot
 be established, it holds `state` (`unverifiable`) and `detail` beside `count` and `documents`. An
 ordinary landing is not refused for stale documents or for a state it could not read. Only the
@@ -304,24 +319,39 @@ pre-merge landing (`worktree_integrate`) that finishes a master is refused with
 stale, and every master-ending landing is refused with `knowledge-worklist-incomplete` or
 `knowledge-unverifiable-at-landing` when that state could not be computed or established.
 
-A master's recorded landing (`worktree_record_landing`) verifies reachability on both the code
-landing target and, when external memory is configured, the external-memory landing target.
-Pre-merge `worktree_integrate` and leaf `worktree_record_landing` hard-refuse every knowledge-gate
-finding. On a final master's recorded landing, when the knowledge validator, the landing chain's
-own proof, and both target reachabilities pass and every remaining finding is post-landing debt
-(stale knowledge entries and/or stale dependent documents), `worktree_record_landing` stages a
-durable debt file (`.ar-sidecars/post-landing-debt.json`, recording whether a pre-PR attestation matched and
-naming the repair route) beside the contract before publishing `completed` status. The whole answer
-carries both `staleEntries` and `staleDocuments` consistently across preview, apply, and
+A master's recorded landing (`worktree_record_landing`) evaluates disabled-mode and
+`contract-abandoned` checks first, then requires both non-empty commit arguments to be strict
+7–64 hex commit OIDs (rejecting refs, revision syntax, hex-named ref collisions, ambiguous
+prefixes, and non-commit objects with `invalid-commit-oid`) and canonicalizes them to full
+lowercase hex. It verifies reachability on `refs/heads/`-qualified local target branches for both
+the code landing target and, when external memory is configured, the external-memory landing
+target (failing closed on Git ancestry errors). Recorded pull-request landings
+(`integration_strategy: "pr"`) share default-branch target fallback across `carryover_done` and
+`lifecycle_finalize_task`, admitting closed sprint-commanded masters whose PR bypassed the sprint
+branch directly onto the repository default branch and reporting the matched `targetBranch` on
+finalize (while non-PR local merges remain strictly bound to `source_branch`). Judged code never
+regresses to a prior checkpoint: `checkpoint: true` always judges the canonical incoming landed
+code directly, and final `checkpoint: false` never substitutes a prior checkpoint's
+`integrated_code_commit` (using `contract.code_commit` only for a completed, pair-matched closeout
+strictly past any prior checkpoint across all integration states). Pre-merge `worktree_integrate`
+and leaf `worktree_record_landing` hard-refuse every knowledge-gate finding. On a final master's
+recorded landing, when the knowledge validator, the landing chain's own proof, and both target
+reachabilities pass and every remaining finding is post-landing debt (stale knowledge entries
+and/or stale dependent documents), `worktree_record_landing` stages a durable debt file
+(`.ar-sidecars/post-landing-debt.json`, recording whether a pre-PR attestation matched and naming
+the repair route) beside the contract before publishing `completed` status; clean final recordings
+clear staged `post-landing-debt.json` legacy-first and clear `contract.stale_entries`. The whole
+answer carries both `staleEntries` and `staleDocuments` consistently across preview, apply, and
 `already-recorded` retries. A cut answer considers the landing state, the next step's sentence and
 tool, `staleEntries.count`, `staleDocuments.count` and up to 20 IDs in `staleEntries.record` in
 that order, keeping each as it fits. If the IDs do not fit, the answer names `staleEntries.record`
 in `cut.omittedFields` when the omission fits. Otherwise, the omitted field contributes only to
 `droppedFields`. The named detail file keeps the complete debt record and findings. The worktree
-contract keeps the stale entry keys, and `task_doc` `retire_master` carries structured
-`postLandingDebt` unchanged into the retirement proof and answer; retirement never clears or
-forgives debt. A cleanup that refuses because the integration is incomplete names
-`worktree_record_landing` as its next step.
+contract keeps the stale entry keys, and `task_doc` `retire_master` matches `post-landing-debt.json`
+(or falls back to `contract.stale_entries`) only when `integration_status` is `completed` and
+`integrated_code_commit` is non-empty, carrying structured `postLandingDebt` unchanged into the
+retirement proof and answer; retirement never clears or forgives debt. A cleanup that refuses
+because the integration is incomplete names `worktree_record_landing` as its next step.
 
 Knowledge-gate refusals group findings by rule code instead of silently truncating the tail: the
 header states the total count and each rule code's count (including stale document counts),
@@ -331,13 +361,36 @@ findings in the log file. Untouched open history files already byte-identical in
 are surfaced in non-refusing `inheritedOpenHistory` rather than causing a refusal.
 
 When a completed master's paired code and memory branches are strictly ahead of their recorded base
-and already reachable from the remote default branch while the contract is not yet recorded as
-`completed`, subsequent `worktree_sync`, `worktree_start`, and `worktree_integrate` calls refuse
-with `landing-unrecorded` and point to `worktree_record_landing`. An ongoing standing master that
-still has non-abandoned planned or in-progress leaves never requires a terminal `completed` record:
-`worktree_sync` remains allowed to advance its base, and `worktree_record_landing` with
-`checkpoint: true` records a durable nonterminal partial-landing acknowledgement while keeping the
-master open for later leaves; starting or integrating a new leaf refuses with `landing-unrecorded`
+and already reachable from either `refs/remotes/origin/<source_branch>` or the remote default
+branch (`refs/remotes/origin/<default>` via `refs/remotes/origin/HEAD`, checked in that order per
+leg and failing closed on unreadable refs or Git ancestry errors) while the contract is not yet
+recorded as `completed`, subsequent `worktree_sync`, `worktree_start`, and `worktree_integrate`
+calls refuse with `landing-unrecorded` and point to `worktree_record_landing`. A master counts as
+final-completed only when its `task.json` is readable and zero open (`planning` or `inProgress`)
+non-abandoned leaves remain (a contradictory `Completed` master that still lists open leaves is
+not final-completed). Non-empty `worktree_record_landing` with `checkpoint: false` on an open
+series master refuses with `master-not-completed` from `not-started`, `blocked`, or `checkpointed`
+states (pointing to `checkpoint: true`), while valid empty, all-abandoned, and fully completed
+standalone PR masters pass and empty-commit queries on `checkpointed` contracts remain idempotent
+`already-recorded`. An ongoing standing master that still has non-abandoned planned or in-progress
+leaves never requires a terminal `completed` record: `worktree_sync` remains allowed to advance its
+base, and `worktree_record_landing` with `checkpoint: true` (series contracts only; leaves refuse
+`contract-not-a-series`) stages a durable nonterminal partial-landing acknowledgement in
+`<contract_dir>/.ar-sidecars/partial-landings.json` (bounded to 32 ancestor-pruned entries,
+stamping live work-branch tips as `codeTip`/`memoryTip` only when contained in the landed commit
+and rejecting uncontained rows on read) before publishing `checkpointed` while keeping the master
+open for later leaves. Repeat checkpoints replay idempotently (`already-recorded`) on the exact
+same pair, refuse non-monotonic rewinds or divergences on either leg with `checkpoint-not-monotonic`
+without mutating `partial-landings.json`, surface `staleEntries` without reading or clearing final
+`post-landing-debt.json`, clear `contract.stale_entries` on clean checkpoints, and permit monotonic
+(including same-pair) promotion to `completed` once no open non-abandoned leaves remain. A
+checkpointed series retains `integration_status: "checkpointed"` across a subsequent final
+closeout while lifecycle guidance (`worktree_status`) routes an advancing completed closeout to
+`integration-pending` and `carryover_done` checks the current closeout pair. Once a series contract
+records `integration_status` `completed` or `checkpointed` (or a leaf records `completed`),
+`worktree_abandon` unconditionally refuses (`abandon-landed-master` or `abandon-landed-leaf`, even
+with `force: true` or `Completed` task status) and directs the caller to `worktree_cleanup` or
+`lifecycle_finalize_task`. Starting or integrating a new leaf refuses with `landing-unrecorded`
 until the merged partial increment is synced or acknowledged. A leaf closeout and an ordinary
 landing still refuse stale entries; see
 [Knowledge System](knowledge-system.md#worklist-validator-and-gate).
@@ -346,7 +399,10 @@ landing still refuse stale entries; see
 
 On a standalone `pull-request` series, `worktree_integrate` with `dry_run: true` runs a pure
 read-only pre-PR check without writing to the worktree, contract, or scratch. It requires clean
-series worktrees and zero active unintegrated leaf enclosures, resolves `releaseIntent` (`final`
+series worktrees (checked with `--untracked-files=all` across `master_full_check`, `worktree_sync`,
+and worktree cleanliness probes while preserving `memory.md` exclusions so
+`status.showUntrackedFiles=no` cannot hide untracked files) and zero active unintegrated leaf
+enclosures, resolves `releaseIntent` (`final`
 when every non-abandoned leaf is integrated, otherwise `checkpoint`), validates paired code and
 memory ancestry without running `git fetch`, runs the knowledge gate, and checks whether user-layer
 `orchestration.qualityGate.masterFullCheck` is enabled. When disabled, it returns
@@ -376,7 +432,11 @@ When `worktree_sync` targets a repository's default branch (either `sync_source=
 or a contract-line sync whose source branch is the repository default) and that branch configures a
 Git upstream, local commits ahead of or diverged from upstream on either the code or memory side
 refuse before mutating the worktree with `sync-source-unpushed`. Repositories without a configured
-upstream remain allowed.
+upstream remain allowed. A `sync_source="repository-default"` pass leaves the contract's recorded
+base pair unchanged by design; on an atomic series, `atomic-series-source-pair-incomplete` names
+the exact lagging leg(s) and emits follow-up `nextArgs` without `sync_source`. See
+[Worktrees](mcp-tools.md#worktrees) for atomic-series cancel release (`reconciling` to `vacant`),
+adopted already-committed merge validation, and ref-based cancel recovery rules.
 
 After a sync completes, `worktree_sync` evaluates code and memory-only (`onboarding/<path>.json`)
 changes against the synced base for stale realization and proof entries, persists unresolved entries
@@ -395,7 +455,10 @@ because task status says completed. The terminal operation must:
 3. read back and verify the exact archive bytes;
 4. publish the [archive record](../concepts.md#archive-record), the receipt that the archive was
    read back, and move the enclosure locator to its terminal state;
-5. only then delete worktrees, merged branches, disposable reports, and the enclosure.
+5. only then delete worktrees, merged branches (proving each branch's exact OID against
+   `refs/heads/`-qualified target or kept-line refs and deleting via checked-out-guarded,
+   OID-bound `git update-ref -d` so concurrently moved or checked-out branches are refused rather
+   than force-deleted), disposable reports, and the enclosure.
 
 Publishing and reading back the bytes of the archive and of its record does not switch routes by
 itself. Until the enclosure locator advances, the live enclosure locator remains authoritative and
@@ -412,8 +475,24 @@ and surviving contract truth prove deliberate deletion.
 A task can get a successor at the same address: `task_reopen` reopens it, or an abandoned task is
 started again. The worktree contract of the ended task is then the predecessor: `task_reopen` or
 `worktree_abandon` left it in a state that admits a restart, and its bytes at the contract's
-address are its tombstone. The successor needs the terminal proof above and that exact predecessor
-contract, both checked under one short compare-and-swap. The manifest of the successor's enclosure
+address are its tombstone. `task_reopen` resets `stale_entries` on the contract. On an atomic
+series reopen, it also validates prior-generation `post-landing-debt.json` and
+`partial-landings.json` sidecars under CAS (refusing invalid sidecars), archives their exact bytes
+under `<task_root>/notes/reopen-sidecars/<timestamp>/`, and clears them legacy-first before
+publishing the tombstone contract. When a cleaned series re-cuts a retired branch onto an advanced
+source tip, `task_reopen` advances that leg's base commit and appends one deterministic
+`reopen-recut` `sync_log` step for re-cut legs only (never reconstructed or retained legs),
+creating branches via zero-old CAS `update-ref` on `refs/heads/<branch>` and rolling back on
+failure via atomic sidecar restoration plus checked-out-guarded, OID-bound branch deletion
+(preserving concurrently moved refs and reporting incomplete rollback explicitly). Uncleaned
+completed masters — including uncleaned standalone PR-landed masters (`integration_strategy: "pr"`,
+`integration_status: "completed"`, no commanding sprint) — are collected through cleanup before
+reopening, and `dry_run: true` propagates cleanup-preview refusals while planning retiring sides.
+The successor needs the terminal proof above and that exact predecessor contract, both checked
+under one short compare-and-swap; for an advancing re-cut series tombstone, terminal archive
+authority verifies the tombstone deterministically by exact recomputation and immutable
+archived-landing-to-new-base commit ancestry without reading live refs, so later source-branch
+drift never causes `terminal-archive-contract-mismatch`. The manifest of the successor's enclosure
 keeps the link to the archive of the predecessor. Once the successor is reserved, its publication
 replaces, in one step, exactly the accepted tombstone bytes at the stable contract address. A
 repeat that finds the successor's accepted bytes already there changes nothing; any other bytes

@@ -243,11 +243,21 @@ Start, closeout and landing keep code and memory paired:
   before either commit. Code commits first; the exact prepared memory tree is
   checked again before the memory-content commit, which carries its code
   attribution. `memory.md` is refreshed as an ignored cache after the memory commit.
-- **Landing moves both branches to exact commits.** `worktree_integrate` judges the closed-out
-  pair again. It then moves the target branch of the code repository and the target branch of the
-  memory repository, each only while the branch still stands at the commit the call read before.
-  When a branch moved in between, the call answers `integration-ref-race` and names the call to
-  repeat.
+- **Landing moves both branches to exact commits.** `worktree_integrate` (and
+  `worktree_checkpoint_landing` for open atomic masters) judges the closed-out pair again and moves
+  the target branch of the code repository and then the target branch of the memory repository, each
+  with an expected-old compare-and-swap on `refs/heads/`. Immediately after the code ref moves, any
+  owned code checkout is refreshed before the memory compare-and-swap runs, preserving unrelated
+  edits or untracked files and retaining the landed code ref without reverse compare-and-swap if the
+  memory update fails. On a failed ref move, the call re-reads the live protected refs: it answers
+  `integration-ref-race` (`failureKind: "ref-moved"`) only when the failed ref actually moved, and
+  otherwise answers `integration-ref-update-refused` (`failureKind: "git-refusal"`) with the
+  verbatim Git error (`gitError`) without claiming movement; both answers report `codeRefLanded`
+  and `codeCheckoutRefreshed` and name the call to repeat. Recorded landings
+  (`worktree_record_landing`), atomic-series sync (`worktree_sync`), and series reopen
+  (`task_reopen`) enforce matching monotonic checkpoint, validation, and ref-qualification rules;
+  see [Worktrees And Closeout](reference/worktrees-c09.md) and the
+  [MCP tool reference](reference/mcp-tools.md).
 
 Memory is protected by the same branch, review and fast-forward machinery as
 code: versioned Markdown and JSON moving through Git. [Workflows](workflows.md) tells the steps from
