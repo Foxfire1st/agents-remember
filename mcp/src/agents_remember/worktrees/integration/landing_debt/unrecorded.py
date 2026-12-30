@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +24,8 @@ from agents_remember.worktrees.integration.landing_debt.landing_policy import (
 from agents_remember.worktrees.integration.landing_debt.sidecar import (
     is_partial_landing_acknowledged,
 )
-from agents_remember.worktrees.modules.git import branch_commit, is_ancestor
+from agents_remember.worktrees.modules.git import local_branch_ref, require_ancestor
+from agents_remember.worktrees.modules.git_text import _transport_safe_git_diagnostic
 from agents_remember.worktrees.modules.models import WorktreeCommandResult
 from agents_remember.worktrees.modules.state_refusals import RefusalNext, state_refusal_result
 from agents_remember.worktrees.sync_transaction_state import (
@@ -72,26 +72,82 @@ def _has_active_sync(contract: WorktreeContract) -> bool:
     return isinstance(record, SyncOperationRecord) and record.phase in _ACTIVE_SYNC_PHASES
 
 
-def _upstream_ref(repository: Path, source_branch: str) -> str | None:
-    """Resolve ``origin/<default>`` (via ``origin/HEAD``, else ``origin/<source_branch>``)."""
+def _resolve_optional_commit_ref(repository: Path, ref: str, *, what: str) -> str | None:
+    """Resolve ``ref`` to its commit OID, returning ``None`` only when genuinely absent."""
+
+    check = run_git(
+        repository,
+        ["rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}"],
+        GitRunnerOptions(timeout=GIT_METADATA_TIMEOUT_SECONDS),
+    )
+    if check.returncode == 0 and check.stdout.strip():
+        return check.stdout.strip()
+    if check.returncode == 1 and not check.stderr.strip():
+        present = run_git(
+            repository,
+            ["show-ref", "--verify", "--quiet", "--", ref],
+            GitRunnerOptions(timeout=GIT_METADATA_TIMEOUT_SECONDS),
+        )
+        if present.returncode == 1 and not present.stderr.strip():
+            return None
+        if present.returncode == 0:
+            raise RuntimeError(f"{what} ({ref}) exists but does not resolve to a readable commit")
+        detail = _transport_safe_git_diagnostic(present.stderr.strip())
+        raise RuntimeError(
+            f"{what} ({ref}) cannot be checked (git show-ref rc {present.returncode}"
+            + (f": {detail}" if detail else "")
+            + ")"
+        )
+    detail = _transport_safe_git_diagnostic(check.stderr.strip())
+    raise RuntimeError(
+        f"{what} ({ref}) cannot be read (git rev-parse rc {check.returncode}"
+        + (f": {detail}" if detail else "")
+        + ")"
+    )
+
+
+def _upstream_ref_candidates(repository: Path, source_branch: str) -> tuple[str, ...]:
+    """Return ordered deduplicated remote-tracking refs covering source and repository default."""
 
     sym = run_git(
         repository,
         ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
         GitRunnerOptions(timeout=GIT_METADATA_TIMEOUT_SECONDS),
     )
-    candidates: list[str] = []
-    if sym.returncode == 0 and sym.stdout.strip().startswith("refs/remotes/origin/"):
-        candidates.append(sym.stdout.strip())
-    if source_branch:
-        candidates.append(f"refs/remotes/origin/{source_branch}")
-    for ref in candidates:
-        check = run_git(
-            repository,
-            ["rev-parse", "--verify", "--quiet", ref],
-            GitRunnerOptions(timeout=GIT_METADATA_TIMEOUT_SECONDS),
+    if sym.returncode not in (0, 1) or sym.stderr.strip():
+        detail = _transport_safe_git_diagnostic(sym.stderr.strip())
+        raise RuntimeError(
+            f"remote default-branch authority (refs/remotes/origin/HEAD) is unreadable in "
+            f"{repository}" + (f": {detail}" if detail else "")
         )
-        if check.returncode == 0 and check.stdout.strip():
+    candidates: list[str] = []
+    normalized = source_branch.strip().removeprefix("refs/heads/")
+    if normalized:
+        candidates.append(f"refs/remotes/origin/{normalized}")
+    if sym.returncode == 0:
+        default_ref = sym.stdout.strip()
+        if (
+            default_ref.startswith("refs/remotes/origin/")
+            and len(default_ref) > len("refs/remotes/origin/")
+            and default_ref not in candidates
+        ):
+            candidates.append(default_ref)
+    return tuple(candidates)
+
+
+def _matching_upstream_ref(repository: Path, tip: str, source_branch: str) -> str | None:
+    """Return the first existing remote ref among source and default that contains ``tip``."""
+
+    for ref in _upstream_ref_candidates(repository, source_branch):
+        resolved = _resolve_optional_commit_ref(repository, ref, what=f"remote landing ref {ref!r}")
+        if resolved is None:
+            continue
+        if require_ancestor(
+            repository,
+            tip,
+            resolved,
+            what=f"work branch tip ({tip}) against {ref}",
+        ):
             return ref
     return None
 
@@ -99,10 +155,11 @@ def _upstream_ref(repository: Path, source_branch: str) -> str | None:
 def _branch_tip(repository: Path, branch: str) -> str | None:
     if not branch:
         return None
-    try:
-        return branch_commit(repository, branch)
-    except (RuntimeError, subprocess.SubprocessError, OSError):
-        return None
+    return _resolve_optional_commit_ref(
+        repository,
+        local_branch_ref(branch),
+        what=f"local branch {branch!r}",
+    )
 
 
 def _sync_log_refs(entry: dict[str, str]) -> tuple[str, str]:
@@ -122,10 +179,20 @@ def _entry_covers_pair(
     memory_tip: str,
 ) -> bool:
     c_ref, m_ref = _sync_log_refs(entry)
-    if not c_ref or not is_ancestor(series.code_repo_path, code_tip, c_ref):
+    if not c_ref or not require_ancestor(
+        series.code_repo_path,
+        code_tip,
+        c_ref,
+        what=f"code work tip ({code_tip}) against recorded sync position ({c_ref})",
+    ):
         return False
     if series.memory_mode == "external" and series.memory_repo_path is not None:
-        return bool(m_ref) and is_ancestor(series.memory_repo_path, memory_tip, m_ref)
+        return bool(m_ref) and require_ancestor(
+            series.memory_repo_path,
+            memory_tip,
+            m_ref,
+            what=f"memory work tip ({memory_tip}) against recorded sync position ({m_ref})",
+        )
     return True
 
 
@@ -206,16 +273,19 @@ def _upstream_pair_ahead(
     if tips is None:
         return None
     code_tip, memory_tip = tips
-    code_upstream = _upstream_ref(series.code_repo_path, series.code_source_branch)
-    if code_upstream is None or not is_ancestor(series.code_repo_path, code_tip, code_upstream):
+    code_upstream = _matching_upstream_ref(
+        series.code_repo_path, code_tip, series.code_source_branch
+    )
+    if code_upstream is None:
         return None
     memory_upstream = ""
     if external:
         assert series.memory_repo_path is not None
-        memory_upstream = _upstream_ref(series.memory_repo_path, series.memory_source_branch) or ""
-        if not memory_upstream or not is_ancestor(
-            series.memory_repo_path, memory_tip, memory_upstream
-        ):
+        memory_upstream = (
+            _matching_upstream_ref(series.memory_repo_path, memory_tip, series.memory_source_branch)
+            or ""
+        )
+        if not memory_upstream:
             return None
     if _covered_by_sync_log(series, code_tip=code_tip, memory_tip=memory_tip):
         return None
@@ -332,12 +402,16 @@ def unrecorded_landing_refusal(
 def contained_work_tip(repo: Path, branch: str, landed_commit: str) -> str:
     """Return the live work-branch tip ONLY when contained in ``landed_commit``."""
 
-    try:
-        raw_tip = branch_commit(repo, branch)
-    except RuntimeError:
+    raw_tip = _branch_tip(repo, branch)
+    if raw_tip is None:
         return landed_commit
     source = select_partial_landing_tip(
-        work_tip_is_ancestor_of_landed=is_ancestor(repo, raw_tip, landed_commit)
+        work_tip_is_ancestor_of_landed=require_ancestor(
+            repo,
+            raw_tip,
+            landed_commit,
+            what=f"work branch {branch!r} tip ({raw_tip}) against landed commit ({landed_commit})",
+        )
     )
     return raw_tip if source is TipContainmentSource.WORK_BRANCH_TIP else landed_commit
 
@@ -376,7 +450,15 @@ def evaluate_record_landing_transition(
     prior_code_ok = (
         True
         if not code_exists_locally or not contract.integrated_code_commit
-        else is_ancestor(contract.code_repo_path, contract.integrated_code_commit, code_oid)
+        else require_ancestor(
+            contract.code_repo_path,
+            contract.integrated_code_commit,
+            code_oid,
+            what=(
+                f"prior recorded code commit ({contract.integrated_code_commit}) "
+                f"against incoming commit ({code_oid})"
+            ),
+        )
     )
     prior_mem_ok = (
         True
@@ -386,8 +468,14 @@ def evaluate_record_landing_transition(
             or not contract.integrated_memory_content_commit
             or contract.memory_repo_path is None
         )
-        else is_ancestor(
-            contract.memory_repo_path, contract.integrated_memory_content_commit, memory_oid
+        else require_ancestor(
+            contract.memory_repo_path,
+            contract.integrated_memory_content_commit,
+            memory_oid,
+            what=(
+                f"prior recorded memory commit ({contract.integrated_memory_content_commit}) "
+                f"against incoming commit ({memory_oid})"
+            ),
         )
     )
     return evaluate_checkpoint_record_transition(

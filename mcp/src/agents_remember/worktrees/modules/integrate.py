@@ -1034,20 +1034,9 @@ def _publish_integration_edge(
     try:
         merge_integrated_commits(current, publication.commits, snapshot)
     except IntegrationRefRace as race:
-        # A named ref moved between the exact read and the compare-and-swap. Git
-        # reports what is true and the operator re-runs the integration -- the SAME
-        # operation that was attempting it, which is why the name is the route's own
-        # and not a fixed literal: telling a checkpoint operator to re-run
-        # worktree_integrate would route them at the wrong tool for their master.
         return WorktreeCommandResult(
             2,
-            {
-                "state": "integration-ref-race",
-                "summary": "a protected integration ref moved during the exact ref move",
-                "detail": str(race),
-                "nextTool": operation,
-                "nextArgs": {"contract_path": current.contract_path.as_posix()},
-            },
+            race.command_payload(operation=operation, contract_path=current.contract_path),
         )
     report_operation_progress(
         publication.locked_args,

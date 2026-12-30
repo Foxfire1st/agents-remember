@@ -6,6 +6,7 @@ from pathlib import Path
 
 from agents_remember.errors import AgentsRememberError
 from agents_remember.kernel.git_command import run_git
+from agents_remember.worktrees.modules.git_text import _transport_safe_git_diagnostic
 
 
 class BranchAuthorityUnavailable(AgentsRememberError):
@@ -84,6 +85,12 @@ def memory_repository_default_branch(repository: Path) -> str:
         repository,
         ["config", "--get", "agents-remember.defaultBranch"],
     )
+    if local.returncode not in (0, 1) or local.stderr.strip():
+        detail = _transport_safe_git_diagnostic(local.stderr.strip())
+        raise RuntimeError(
+            f"memory repository default-branch authority is unreadable for {repository}"
+            + (f": {detail}" if detail else "")
+        )
     branch = local.stdout.strip()
     if local.returncode != 0 or not branch:
         raise BranchAuthorityUnavailable(
@@ -110,6 +117,12 @@ def _remote_repository_default_branch(repository: Path) -> str | None:
         repository,
         ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
     )
+    if result.returncode not in (0, 1) or result.stderr.strip():
+        detail = _transport_safe_git_diagnostic(result.stderr.strip())
+        raise RuntimeError(
+            f"repository default-branch authority is unreadable for {repository}"
+            + (f": {detail}" if detail else "")
+        )
     if result.returncode != 0 or not result.stdout.strip():
         present = run_git(
             repository,
@@ -119,6 +132,12 @@ def _remote_repository_default_branch(repository: Path) -> str | None:
             raise RuntimeError(
                 f"repository default-branch authority is malformed for {repository}: "
                 "origin/HEAD is not symbolic"
+            )
+        if present.returncode != 1 or present.stderr.strip():
+            detail = _transport_safe_git_diagnostic(present.stderr.strip())
+            raise RuntimeError(
+                f"repository default-branch authority is unreadable for {repository}"
+                + (f": {detail}" if detail else "")
             )
         return None
     target = result.stdout.strip()

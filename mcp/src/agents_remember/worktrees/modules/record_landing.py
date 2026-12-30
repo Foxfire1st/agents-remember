@@ -713,7 +713,9 @@ def _reachability_refusal(
             ),
             (),
         )
-    if not any(is_ancestor(contract.code_repo_path, commit, target) for target in targets):
+    if not any(
+        is_ancestor(contract.code_repo_path, commit, local_branch_ref(target)) for target in targets
+    ):
         return (
             state_refusal_result(
                 contract,
@@ -748,7 +750,8 @@ def _reachability_refusal(
                 (),
             )
         if not any(
-            is_ancestor(contract.memory_repo_path, memory_commit, target) for target in mem_targets
+            is_ancestor(contract.memory_repo_path, memory_commit, local_branch_ref(target))
+            for target in mem_targets
         ):
             return (
                 state_refusal_result(

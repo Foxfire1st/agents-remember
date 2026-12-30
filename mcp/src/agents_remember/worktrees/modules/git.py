@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
@@ -157,6 +158,125 @@ def branch_exists(repo: Path, branch: str) -> bool:
     )
 
 
+def require_branch_exists(repo: Path, branch: str, *, what: str = "local branch") -> bool:
+    """Return whether ``branch`` exists under ``refs/heads/``, failing closed on Git errors."""
+
+    ref = local_branch_ref(branch)
+    result = run_git(repo, ["show-ref", "--verify", "--quiet", ref])
+    if result.returncode == 0:
+        return True
+    if result.returncode == 1 and not result.stderr.strip():
+        return False
+    detail = _transport_safe_git_diagnostic(result.stderr.strip())
+    raise RuntimeError(
+        f"{what} ({ref}) cannot be checked (git show-ref rc {result.returncode}"
+        + (f": {detail}" if detail else "")
+        + ")"
+    )
+
+
+@dataclass(frozen=True)
+class BranchDeleteResult:
+    """Outcome of an OID-bound, checked-out-guarded local branch deletion."""
+
+    deleted: bool
+    reason: str = ""
+    already_absent: bool = False
+    moved_to: str = ""
+    checked_out_at: Path | None = None
+
+
+def _checked_out_worktree_strict(repo: Path, ref: str) -> Path | None:
+    """Return the non-bare checkout currently holding ``ref``, failing closed on Git errors."""
+
+    listing = _nul_git(repo, ["worktree", "list", "--porcelain", "-z"])
+    path: str | None = None
+    current: str | None = None
+    detached = False
+    bare = False
+    for entry in listing.split("\0"):
+        if not entry:
+            if path is not None and current == ref and not detached and not bare:
+                return Path(path)
+            path, current, detached, bare = None, None, False, False
+            continue
+        key, _, value = entry.partition(" ")
+        if key == "worktree":
+            path = value
+        elif key == "branch":
+            current = value
+        elif key == "detached":
+            detached = True
+        elif key == "bare":
+            bare = True
+    if path is not None and current == ref and not detached and not bare:
+        return Path(path)
+    return None
+
+
+def _classify_branch_delete_failure(
+    repo: Path,
+    branch: str,
+    ref: str,
+    expected: str,
+    result: subprocess.CompletedProcess[str],
+) -> BranchDeleteResult:
+    detail = _transport_safe_git_diagnostic(result.stderr.strip())
+    try:
+        exists = require_branch_exists(repo, branch, what=f"local branch {branch!r}")
+    except RuntimeError as probe_error:
+        return BranchDeleteResult(deleted=False, reason=detail or str(probe_error))
+    if not exists:
+        return BranchDeleteResult(deleted=False, reason="already-absent", already_absent=True)
+    current = _ref_commit(repo, ref)
+    if current and current != expected:
+        return BranchDeleteResult(
+            deleted=False,
+            reason=(
+                f"{ref} moved from {expected} to {current} before deletion"
+                + (f" ({detail})" if detail else "")
+            ),
+            moved_to=current,
+        )
+    return BranchDeleteResult(
+        deleted=False,
+        reason=detail or f"git update-ref -d {ref} failed (rc {result.returncode})",
+    )
+
+
+def delete_local_branch_at_oid(
+    repo: Path,
+    branch: str,
+    expected_oid: str,
+    *,
+    reason: str | None = None,
+) -> BranchDeleteResult:
+    """Delete ``refs/heads/<branch>`` only while it still names ``expected_oid`` and is unchecked."""
+
+    ref = local_branch_ref(branch)
+    expected = expected_oid.strip()
+    if not expected:
+        return BranchDeleteResult(
+            deleted=False,
+            reason=f"cannot delete {ref} without an expected commit OID",
+        )
+    try:
+        holder = _checked_out_worktree_strict(repo, ref)
+    except RuntimeError as error:
+        return BranchDeleteResult(deleted=False, reason=str(error))
+    if holder is not None:
+        return BranchDeleteResult(
+            deleted=False,
+            reason=f"cannot delete branch {branch!r} used by worktree at {holder}",
+            checked_out_at=holder,
+        )
+    args = ["update-ref", *(() if reason is None else ("-m", reason)), "-d", ref, expected]
+    result = run_git(repo, args)
+    if result.returncode == 0:
+        return BranchDeleteResult(deleted=True)
+    return _classify_branch_delete_failure(repo, branch, ref, expected, result)
+
+
 def checkout_holding_branch(repo_path: Path, branch: str) -> Path | None:
     """The checkout whose HEAD is the named branch, if any holds it (F01).
 
@@ -213,7 +333,7 @@ def repository_identity(repo: Path | None) -> Path | None:
 
 
 def _status_args(exclude_paths: tuple[str, ...]) -> list[str]:
-    args = ["status", "--porcelain"]
+    args = ["status", "--porcelain", "--untracked-files=all"]
     if exclude_paths:
         args.extend(["--", ".", *map(capture_index._excluded_pathspec, exclude_paths)])
     return args
@@ -328,10 +448,13 @@ def ensure_worktree(
     if dry_run:
         return "would-create"
     worktree.parent.mkdir(parents=True, exist_ok=True)
-    if branch_exists(repo, branch):
+    if require_branch_exists(repo, branch, what=f"{side} work branch {branch!r}"):
         require_git(repo, ["worktree", "add", str(worktree), branch])
     else:
-        require_git(repo, ["worktree", "add", "-b", branch, str(worktree), source_branch])
+        require_git(
+            repo,
+            ["worktree", "add", "-b", branch, str(worktree), local_branch_ref(source_branch)],
+        )
     return "created"
 
 

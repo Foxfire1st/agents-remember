@@ -882,6 +882,7 @@ integration = [
   "mcp/tests/test_reference_anchor_integration_owners.py",
   "mcp/tests/test_reference_anchor_owner_ledger.py",
   "mcp/tests/test_reference_anchor_publication_owners.py",
+  "mcp/tests/test_reopen_spine_ref_qualification_cas_checkout_integration.py",
   "mcp/tests/test_repeat_checkpoint_landing_integration.py",
   "mcp/tests/test_review_block_state_values_through_real_tools.py",
   "mcp/tests/test_review_closeout_result_block_through_real_tool.py",

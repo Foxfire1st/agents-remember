@@ -21,7 +21,7 @@ from agents_remember.worktrees.integration.lifecycle.lifecycle_operation_locatio
     location_path_presence,
     read_location_bytes,
 )
-from agents_remember.worktrees.reopen_reset import _reopened_contract
+from agents_remember.worktrees.reopen_reset import _is_sanctioned_reopen_reset
 from agents_remember.worktrees.worktree_contract import (
     ContractCells,
     ContractError,
@@ -234,8 +234,8 @@ def terminal_cleanup_contract_authority(
         state: TerminalCleanupContractState = "archive-ready"
     elif current_contract == completed_contract:
         state = "cleanup-completed"
-    elif completed_contract.cleanup == "completed" and current_contract == _reopened_contract(
-        completed_contract
+    elif completed_contract.cleanup == "completed" and _is_sanctioned_reopen_reset(
+        completed_contract, current_contract
     ):
         # A reopen resets the collected generation's own contract and restarts the task under
         # the same id: the archived bytes stay the authority, and the reset is the sanctioned

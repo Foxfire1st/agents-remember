@@ -11,7 +11,7 @@ from agents_remember.models.worktree import SyncPhase, SyncSide
 from agents_remember.worktrees.modules.git import (
     branch_commit,
     head_commit,
-    is_ancestor,
+    require_ancestor,
     require_git,
 )
 from agents_remember.worktrees.modules.models import WorktreeCommandResult
@@ -67,6 +67,13 @@ from agents_remember.worktrees.worktree_contract import (
 logger = logging.getLogger(__name__)
 
 
+def _require_sync_ancestor(repository: Path, ancestor: str, descendant: str, *, what: str) -> bool:
+    try:
+        return require_ancestor(repository, ancestor, descendant, what=what)
+    except RuntimeError as error:
+        raise SyncGitProofError(str(error)) from error
+
+
 def side_record(
     contract: WorktreeContract,
     side_name: SyncSide,
@@ -80,9 +87,13 @@ def side_record(
         if contract.kind == "series"
         else head_commit(worktree)
     )
-    if source_commit == pre_head or is_ancestor(repository, source_commit, pre_head):
+    if source_commit == pre_head or _require_sync_ancestor(
+        repository, source_commit, pre_head, what=f"{side_name} sync source against work head"
+    ):
         plan: SyncSidePlan = "already-current"
-    elif is_ancestor(repository, pre_head, source_commit):
+    elif _require_sync_ancestor(
+        repository, pre_head, source_commit, what=f"{side_name} work head against sync source"
+    ):
         plan = "fast-forward"
     else:
         plan = "merge"
@@ -214,9 +225,19 @@ def complete_side_from_refs(
     if pre_head is None or source_head is None or base_commit is None:
         raise SyncGitProofError(f"{side_name} sync recovery refs are incomplete")
     pinned = recovered_default_branch(repository, contract.contract_path, side_name, source_head)
-    if source_head == pre_head or is_ancestor(repository, source_head, pre_head):
+    if source_head == pre_head or _require_sync_ancestor(
+        repository,
+        source_head,
+        pre_head,
+        what=f"{side_name} recovered sync source against pre-sync head",
+    ):
         plan: SyncSidePlan = "already-current"
-    elif is_ancestor(repository, pre_head, source_head):
+    elif _require_sync_ancestor(
+        repository,
+        pre_head,
+        source_head,
+        what=f"{side_name} recovered pre-sync head against sync source",
+    ):
         plan = "fast-forward"
     else:
         plan = "merge"

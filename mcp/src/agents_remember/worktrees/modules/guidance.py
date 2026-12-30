@@ -15,6 +15,11 @@ from agents_remember.models.worktree import (
 from agents_remember.worktrees.integration.closeout.curator_coherence import (
     current_curator_coherence_predecessor,
 )
+from agents_remember.worktrees.integration.integration_branch_repository import (
+    BranchAuthorityUnavailable,
+    memory_repository_default_branch,
+    repository_default_branch,
+)
 from agents_remember.worktrees.integration.landing_debt.landing_policy import (
     CarryoverCommitSource,
     CheckpointGuidanceObservation,
@@ -25,7 +30,7 @@ from agents_remember.worktrees.integration.landing_debt.landing_policy import (
     select_carryover_commit_source,
 )
 from agents_remember.worktrees.modules.git import branch_commit, is_ancestor, worktree_dirty
-from agents_remember.worktrees.modules.landing import landing_refs
+from agents_remember.worktrees.modules.landing import PULL_REQUEST_STRATEGY, landing_refs
 from agents_remember.worktrees.source_lineage import source_lineage_for_contract
 from agents_remember.worktrees.task_document_copies import stale_copy_line
 from agents_remember.worktrees.worktree_contract import (
@@ -244,6 +249,48 @@ def _checkpoint_guidance_observation(
     )
 
 
+def matched_landing_target_branch(
+    repo: Path,
+    commit: str,
+    *,
+    source_branch: str,
+    allow_default_fallback: bool,
+    is_memory: bool,
+) -> str | None:
+    """Return the qualified local target branch containing ``commit``, or ``None``.
+
+    Checks ``source_branch`` first; when ``allow_default_fallback`` is set (for recorded PR
+    landings that bypassed a sprint integration branch straight onto the repository default),
+    also checks the repository's local default branch. Each candidate resolves through
+    :func:`branch_commit` (``refs/heads/<name>``) so colliding tags cannot match.
+    """
+
+    if not commit:
+        return None
+    candidates: list[str] = [source_branch] if source_branch else []
+    if allow_default_fallback:
+        try:
+            default_branch = (
+                memory_repository_default_branch(repo)
+                if is_memory
+                else repository_default_branch(repo)
+            )
+        except BranchAuthorityUnavailable:
+            default_branch = "main"
+        except RuntimeError:
+            default_branch = ""
+        if default_branch and default_branch not in candidates:
+            candidates.append(default_branch)
+    for target in candidates:
+        try:
+            tip = branch_commit(repo, target)
+        except RuntimeError:
+            continue
+        if is_ancestor(repo, commit, tip):
+            return target
+    return None
+
+
 def carryover_done(contract: WorktreeContract) -> tuple[bool, str]:
     """Prove the accepted code and memory commits reached their named integration refs."""
     if contract.memory_mode != "external":
@@ -261,17 +308,25 @@ def carryover_done(contract: WorktreeContract) -> tuple[bool, str]:
         )
     if not landed or not expected_memory:
         return (False, "")
-    try:
-        memory_tip = branch_commit(
-            contract.memory_repo_path,
-            contract.memory_source_branch,
-        )
-        code_tip = branch_commit(contract.code_repo_path, contract.code_source_branch)
-    except RuntimeError:
-        return (False, "")
-    if not is_ancestor(contract.code_repo_path, landed, code_tip) or not is_ancestor(
-        contract.memory_repo_path, expected_memory, memory_tip
-    ):
+    allow_pr_default = (
+        source is CarryoverCommitSource.INTEGRATED_OR_CLOSEOUT
+        and contract.integration_strategy == PULL_REQUEST_STRATEGY
+    )
+    code_target = matched_landing_target_branch(
+        contract.code_repo_path,
+        landed,
+        source_branch=contract.code_source_branch,
+        allow_default_fallback=allow_pr_default,
+        is_memory=False,
+    )
+    memory_target = matched_landing_target_branch(
+        contract.memory_repo_path,
+        expected_memory,
+        source_branch=contract.memory_source_branch,
+        allow_default_fallback=allow_pr_default,
+        is_memory=True,
+    )
+    if code_target is None or memory_target is None:
         return (False, "")
     dated = run_git(contract.memory_repo_path, ["show", "-s", "--format=%cI", expected_memory])
     return (True, dated.stdout.strip() if dated.returncode == 0 else "")

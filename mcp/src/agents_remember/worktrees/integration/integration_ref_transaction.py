@@ -19,14 +19,20 @@ from agents_remember.worktrees.integration.integration_branch_authority import (
 from agents_remember.worktrees.integration.integration_operation_authority import (
     require_authorized_integration_commits,
 )
+from agents_remember.worktrees.integration.integration_ref_state import (
+    IntegrationCasFailureContext,
+    IntegrationCasRecoveryFacts,
+    classify_integration_cas_failure,
+)
 from agents_remember.worktrees.modules.args import WorktreeArgs
 from agents_remember.worktrees.modules.git import (
     branch_commit,
     head_commit,
-    is_ancestor,
+    require_ancestor,
     require_clean,
     require_git,
 )
+from agents_remember.worktrees.modules.git_text import _transport_safe_git_diagnostic
 from agents_remember.worktrees.modules.landing_commit_check import (
     commit_check_fact,
     run_landing_commit_check,
@@ -57,10 +63,35 @@ class IntegrationRefRace(RuntimeError):
         *,
         expected: dict[str, dict[str, str]],
         observed: dict[str, str],
+        code_ref_landed: bool = False,
+        recovery: IntegrationCasRecoveryFacts | None = None,
     ) -> None:
         super().__init__(message)
         self.expected = expected
         self.observed = observed
+        self.code_ref_landed = code_ref_landed
+        self.recovery = recovery
+
+    def command_payload(self, *, operation: str, contract_path: Path) -> dict[str, object]:
+        if self.recovery is not None:
+            return self.recovery.command_payload(operation=operation, contract_path=contract_path)
+        return {
+            "state": "integration-ref-race",
+            "summary": "a protected integration ref moved during the exact ref move",
+            "detail": str(self),
+            "codeRefLanded": self.code_ref_landed,
+            "nextTool": operation,
+            "nextArgs": {"contract_path": contract_path.as_posix()},
+        }
+
+
+class _RefUpdateFailure(Exception):
+    """Internal carrier preserving Git exit status and stderr across bool-typed CAS wrappers."""
+
+    def __init__(self, *, returncode: int, stderr: str) -> None:
+        super().__init__(stderr)
+        self.returncode = returncode
+        self.stderr = stderr
 
 
 _PREPARED_MOVE_AUTHORITY = object()
@@ -166,7 +197,12 @@ def prepare_integration_ref_move(
     code_head_before = branch_commit(contract.code_repo_path, code_target.branch)
     if code_head_before != sources.current_code_source:
         raise RuntimeError("code integration source moved at the protected-ref boundary")
-    if not is_ancestor(contract.code_repo_path, code_head_before, commits.code):
+    if not require_ancestor(
+        contract.code_repo_path,
+        code_head_before,
+        commits.code,
+        what="current code branch against integrated code commit",
+    ):
         raise RuntimeError(
             "integrated code commit is not a fast-forward from the current code branch"
         )
@@ -179,7 +215,12 @@ def prepare_integration_ref_move(
         memory_head_before = branch_commit(contract.memory_repo_path, memory_target.branch)
         if memory_head_before != sources.current_memory_source:
             raise RuntimeError("memory integration source moved at the protected-ref boundary")
-        if not is_ancestor(contract.memory_repo_path, memory_head_before, commits.memory_content):
+        if not require_ancestor(
+            contract.memory_repo_path,
+            memory_head_before,
+            commits.memory_content,
+            what="current memory branch against integrated memory commit",
+        ):
             raise RuntimeError(
                 "integrated memory commit is not a fast-forward from the current memory branch"
             )
@@ -228,76 +269,130 @@ def prepare_integration_ref_move(
     )
 
 
-def merge_integrated_commits(
-    contract: WorktreeContract,
-    commits: IntegratedCommits,
-    snapshot: IntegrationRefSnapshot,
-) -> None:
-    """CAS the already-validated named refs; no fresh refusing reads occur here."""
+def _execute_cas(
+    repo: Path,
+    branch: str,
+    expected: str,
+    target: str,
+) -> tuple[bool, str | None]:
+    try:
+        updated = _compare_and_swap_ref(
+            repo,
+            branch,
+            expected,
+            target,
+            authority=_PREPARED_MOVE_AUTHORITY,
+        )
+    except _RefUpdateFailure as failure:
+        return False, failure.stderr
+    return updated, None
 
-    if snapshot._authority is not _PREPARED_MOVE_AUTHORITY:
-        raise RuntimeError(
-            "protected-ref movement requires the plane-prepared integration capability"
-        )
-    if not _compare_and_swap_ref(
-        contract.code_repo_path,
-        snapshot.code_branch,
-        snapshot.code_before,
-        commits.code,
-        authority=_PREPARED_MOVE_AUTHORITY,
-    ):
-        raise IntegrationRefRace(
-            "code integration ref moved before its compare-and-swap",
-            expected={
-                "before": {"codeRef": snapshot.code_before},
-                "intended": {"codeRef": commits.code},
-            },
-            observed={},
-        )
-    if contract.memory_mode != "external":
+
+def _try_refresh_code_checkout(
+    contract: WorktreeContract,
+    snapshot: IntegrationRefSnapshot,
+    commits: IntegratedCommits,
+) -> tuple[bool, RuntimeError | None]:
+    try:
         refresh_owned_checkout(
             contract.code_repo_path,
             snapshot.code_branch,
             CheckoutRefresh("code", snapshot.code_before, commits.code),
             authority=_PREPARED_MOVE_AUTHORITY,
         )
+    except RuntimeError as error:
+        text = str(error)
+        if "contains unrelated changes" in text or "contains untracked files" in text:
+            return False, error
+        raise
+    return True, None
+
+
+def merge_integrated_commits(
+    contract: WorktreeContract,
+    commits: IntegratedCommits,
+    snapshot: IntegrationRefSnapshot,
+) -> None:
+    """CAS the already-validated named refs; refresh owned code checkout before memory CAS."""
+
+    if snapshot._authority is not _PREPARED_MOVE_AUTHORITY:
+        raise RuntimeError(
+            "protected-ref movement requires the plane-prepared integration capability"
+        )
+    code_ok, code_git_error = _execute_cas(
+        contract.code_repo_path,
+        snapshot.code_branch,
+        snapshot.code_before,
+        commits.code,
+    )
+    if not code_ok:
+        facts = classify_integration_cas_failure(
+            IntegrationCasFailureContext(
+                failed_side="code",
+                code_repo=contract.code_repo_path,
+                code_branch=snapshot.code_branch,
+                code_before=snapshot.code_before,
+                code_intended=commits.code,
+                code_ref_landed=False,
+                code_checkout_refreshed=False,
+                git_error=code_git_error,
+            )
+        )
+        raise IntegrationRefRace(
+            facts.message(),
+            expected=facts.expected,
+            observed={},
+            code_ref_landed=False,
+            recovery=facts,
+        )
+    code_refreshed, code_refresh_error = _try_refresh_code_checkout(contract, snapshot, commits)
+    if contract.memory_mode != "external":
+        if code_refresh_error is not None:
+            raise code_refresh_error
         return
 
     assert contract.memory_repo_path is not None
-    if not _compare_and_swap_ref(
+    memory_ok, memory_git_error = _execute_cas(
         contract.memory_repo_path,
         snapshot.memory_branch,
         snapshot.memory_before,
         commits.memory_content,
-        authority=_PREPARED_MOVE_AUTHORITY,
-    ):
-        raise IntegrationRefRace(
-            "memory integration ref moved before its compare-and-swap; retain the landed "
-            "code ref as same-generation recovery evidence",
-            expected={
-                "before": {
-                    "codeRef": snapshot.code_before,
-                    "memoryRef": snapshot.memory_before,
-                },
-                "intended": {
-                    "codeRef": commits.code,
-                    "memoryRef": commits.memory_content,
-                },
-            },
-            observed={},
-        )
-    refresh_owned_checkout(
-        contract.code_repo_path,
-        snapshot.code_branch,
-        CheckoutRefresh("code", snapshot.code_before, commits.code),
-        authority=_PREPARED_MOVE_AUTHORITY,
     )
+    if not memory_ok:
+        facts = classify_integration_cas_failure(
+            IntegrationCasFailureContext(
+                failed_side="memory",
+                code_repo=contract.code_repo_path,
+                code_branch=snapshot.code_branch,
+                code_before=snapshot.code_before,
+                code_intended=commits.code,
+                memory_repo=contract.memory_repo_path,
+                memory_branch=snapshot.memory_branch,
+                memory_before=snapshot.memory_before,
+                memory_intended=commits.memory_content,
+                code_ref_landed=True,
+                code_checkout_refreshed=code_refreshed,
+                git_error=memory_git_error,
+                code_checkout_refresh_error=(
+                    str(code_refresh_error) if code_refresh_error is not None else None
+                ),
+            )
+        )
+        raise IntegrationRefRace(
+            facts.message(),
+            expected=facts.expected,
+            observed={},
+            code_ref_landed=True,
+            recovery=facts,
+        )
     refresh_owned_checkout(
         contract.memory_repo_path,
         snapshot.memory_branch,
         CheckoutRefresh("memory", snapshot.memory_before, commits.memory_content),
         authority=_PREPARED_MOVE_AUTHORITY,
     )
+    if code_refresh_error is not None:
+        raise code_refresh_error
 
 
 def require_integrated_memory_ancestry(
@@ -314,7 +409,12 @@ def require_integrated_memory_ancestry(
         raise RuntimeError("integrated memory requires its repository")
     if not code_commit_exists(contract.code_repo_path, commits.code):
         raise RuntimeError("integrated code commit does not exist in its repository")
-    if not is_ancestor(contract.memory_repo_path, memory_source_commit, commits.memory_content):
+    if not require_ancestor(
+        contract.memory_repo_path,
+        memory_source_commit,
+        commits.memory_content,
+        what="memory source commit against integrated memory commit",
+    ):
         raise RuntimeError("integrated memory commit is not based on the exact memory source")
 
 
@@ -362,7 +462,27 @@ def _compare_and_swap_ref(
     if authority is not _PREPARED_MOVE_AUTHORITY:
         raise RuntimeError("protected-ref compare-and-swap requires journaled authority")
     result = run_git(repo, ["update-ref", f"refs/heads/{branch}", target, expected])
-    return result.returncode == 0
+    if result.returncode == 0:
+        return True
+    detail = _transport_safe_git_diagnostic(result.stderr.strip() or result.stdout.strip())
+    raise _RefUpdateFailure(
+        returncode=result.returncode,
+        stderr=detail or f"git update-ref refs/heads/{branch} failed (rc {result.returncode})",
+    )
+
+
+def _diff_quiet_matches(checkout: Path, args: list[str], *, branch: str) -> bool:
+    result = run_git(checkout, args)
+    if result.returncode == 0:
+        return True
+    if result.returncode == 1 and not result.stderr.strip():
+        return False
+    detail = _transport_safe_git_diagnostic(result.stderr.strip())
+    raise RuntimeError(
+        f"protected ref {branch!r} checkout diff check failed (rc {result.returncode}"
+        + (f": {detail}" if detail else "")
+        + ")"
+    )
 
 
 def refresh_owned_checkout(
@@ -381,19 +501,29 @@ def refresh_owned_checkout(
     paths = ["--", ".", *(f":(top,exclude){path}" for path in exclude_paths)]
     for checkout in branch_worktree_owners(repo, branch):
         untracked = run_git(checkout, ["ls-files", "--others", "--exclude-standard", *paths])
-        if untracked.returncode != 0 or untracked.stdout.strip():
+        if untracked.returncode != 0:
+            detail = _transport_safe_git_diagnostic(untracked.stderr.strip())
+            raise RuntimeError(
+                f"protected ref {branch!r} checkout untracked-file check failed "
+                f"(rc {untracked.returncode}" + (f": {detail}" if detail else "") + ")"
+            )
+        if untracked.stdout.strip():
             raise RuntimeError(
                 f"protected ref {branch!r} landed, but its checkout contains untracked files"
             )
-        worktree_at_new = run_git(checkout, ["diff", "--quiet", new, *paths]).returncode == 0
-        index_at_new = (
-            run_git(checkout, ["diff", "--cached", "--quiet", new, *paths]).returncode == 0
+        worktree_at_new = _diff_quiet_matches(
+            checkout, ["diff", "--quiet", new, *paths], branch=branch
+        )
+        index_at_new = _diff_quiet_matches(
+            checkout, ["diff", "--cached", "--quiet", new, *paths], branch=branch
         )
         if worktree_at_new and index_at_new:
             continue
-        worktree_at_old = run_git(checkout, ["diff", "--quiet", old, *paths]).returncode == 0
-        index_at_old = (
-            run_git(checkout, ["diff", "--cached", "--quiet", old, *paths]).returncode == 0
+        worktree_at_old = _diff_quiet_matches(
+            checkout, ["diff", "--quiet", old, *paths], branch=branch
+        )
+        index_at_old = _diff_quiet_matches(
+            checkout, ["diff", "--cached", "--quiet", old, *paths], branch=branch
         )
         if not worktree_at_old or not index_at_old:
             raise RuntimeError(

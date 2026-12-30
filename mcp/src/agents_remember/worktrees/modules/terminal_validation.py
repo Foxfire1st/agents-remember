@@ -502,7 +502,7 @@ def _cleanup_branch_preflight(
     if merge.returncode == 1:
         proof = _kept_line_branch_proof(
             target.repo,
-            target.branch,
+            local_branch_ref(target.branch),
             target.source,
             _preflight_default_branch(target),
         )

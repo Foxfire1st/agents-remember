@@ -6,6 +6,7 @@ from agents_remember.worktrees.modules.git import (
     branch_commit,
     head_commit,
     is_ancestor,
+    local_branch_ref,
 )
 from agents_remember.worktrees.worktree_contract import WorktreeContract
 
@@ -77,7 +78,9 @@ def completed_integration_reopen(
 
 
 def _commit_missing_from_source(repo, commit: str, source_branch: str) -> bool:
-    return bool(commit) and not is_ancestor(repo, commit, source_branch)
+    return bool(commit) and (
+        not source_branch or not is_ancestor(repo, commit, local_branch_ref(source_branch))
+    )
 
 
 def _completed_code_is_unlanded(

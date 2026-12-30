@@ -24,7 +24,7 @@ from agents_remember.kernel.git_command import (
 )
 from agents_remember.tasks.leaf_doc import find_leaf_doc
 from agents_remember.tasks.store import read_task_doc
-from agents_remember.worktrees.modules.git import is_ancestor
+from agents_remember.worktrees.modules.git import is_ancestor, local_branch_ref
 from agents_remember.worktrees.modules.guidance import carryover_done
 from agents_remember.worktrees.worktree_contract import WorktreeContract
 
@@ -171,10 +171,10 @@ def pr_landed_standalone_blockers(
         blockers.append("master-abandoned")
     if not contract.integrated_code_commit:
         blockers.append("landed-commit-missing")
-    elif not is_ancestor(
+    elif not contract.code_source_branch or not is_ancestor(
         contract.code_repo_path,
         contract.integrated_code_commit,
-        contract.code_source_branch,
+        local_branch_ref(contract.code_source_branch),
     ):
         blockers.append("not-landed-on-target-branch")
     if (
@@ -194,7 +194,11 @@ def _external_memory_landed(contract: WorktreeContract) -> bool:
     memory_commit = contract.integrated_memory_content_commit
     if not memory_commit or contract.memory_repo_path is None or not contract.memory_source_branch:
         return False
-    return is_ancestor(contract.memory_repo_path, memory_commit, contract.memory_source_branch)
+    return is_ancestor(
+        contract.memory_repo_path,
+        memory_commit,
+        local_branch_ref(contract.memory_source_branch),
+    )
 
 
 def abandoned_contract_reason(contract: WorktreeContract) -> str | None:

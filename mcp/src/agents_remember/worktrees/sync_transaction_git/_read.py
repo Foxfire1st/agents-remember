@@ -59,7 +59,10 @@ def delete_pinned_ref(repository: Path, ref: str, expected: str) -> None:
 
 
 def git_status(side: SyncSideRecord) -> str:
-    result = run_git(Path(side.worktree), ["status", "--porcelain", *_content_pathspec(side)])
+    result = run_git(
+        Path(side.worktree),
+        ["status", "--porcelain", "--untracked-files=all", *_content_pathspec(side)],
+    )
     if result.returncode != 0:
         raise SyncGitProofError(result.stderr.strip() or "could not read sync worktree status")
     return result.stdout.strip()
@@ -75,7 +78,7 @@ def _dirty_names(worktree: Path, side_name: str) -> tuple[str, ...]:
     """Every dirty path one worktree holds, untracked included, NUL-parsed."""
 
     result = run_git(
-        worktree, ["status", "--porcelain", "-z", "-uall", *_content_spec_paths(side_name)]
+        worktree, ["status", "--porcelain", "-z", "-uall", "--", *_content_spec_paths(side_name)]
     )
     if result.returncode != 0:
         raise SyncGitProofError(result.stderr.strip() or "could not read sync worktree status")

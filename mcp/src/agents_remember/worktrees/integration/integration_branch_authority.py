@@ -45,9 +45,9 @@ from agents_remember.worktrees.integration.standalone_pr_landing import (
     pr_landed_standalone_blockers,
 )
 from agents_remember.worktrees.modules.git import (
-    branch_exists,
     current_branch,
     repository_identity,
+    require_branch_exists,
 )
 from agents_remember.worktrees.scheduling_mode import (
     TERMINAL_SERIES_CLEANUP,
@@ -557,10 +557,10 @@ def _publication_scope(
     memory_repository: Path | None,
 ) -> _BranchScope:
     sides = [_RepositorySide("code", code_repository, code_repository, "", "")]
-    if memory_repository is not None:
+    if memory_repository is not None and memory_repository.exists():
         code_identity = _repository_identity(code_repository, "code")
-        memory_identity = repository_identity(memory_repository)
-        if memory_identity is not None and memory_identity != code_identity:
+        memory_identity = _repository_identity(memory_repository, "memory")
+        if memory_identity != code_identity:
             sides.append(_RepositorySide("memory", memory_repository, memory_repository, "", ""))
     return _BranchScope(
         coordination_root,
@@ -599,14 +599,13 @@ def _require_atomic_surface_available(
     scope: _BranchScope,
     surface: IntegrationSurface,
 ) -> None:
-    collision = all(
-        (
-            surface.kind == "atomic-integration",
-            branch_exists(surface.repository, surface.branch),
-            not _atomic_surface_has_series(scope, surface),
-        )
-    )
-    if collision:
+    if surface.kind != "atomic-integration":
+        return
+    if require_branch_exists(
+        surface.repository,
+        surface.branch,
+        what=f"atomic integration branch {surface.branch!r}",
+    ) and not _atomic_surface_has_series(scope, surface):
         raise RuntimeError(
             "task topology publication refused: proposed atomic branch already exists "
             f"without its exact task-owned series contract: {surface.branch!r}"
