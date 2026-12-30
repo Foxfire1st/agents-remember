@@ -39,14 +39,15 @@ from agents_remember.worktrees.integration.integration_topology_collisions impor
 from agents_remember.worktrees.integration.integration_topology_repair import (
     current_surfaces_for_publication,
 )
+from agents_remember.worktrees.integration.landing_debt import landing_policy
 from agents_remember.worktrees.integration.standalone_pr_landing import (
     is_pr_landed_standalone_candidate,
     pr_landed_standalone_blockers,
 )
 from agents_remember.worktrees.modules.git import (
-    branch_exists,
     current_branch,
     repository_identity,
+    require_branch_exists,
 )
 from agents_remember.worktrees.scheduling_mode import (
     TERMINAL_SERIES_CLEANUP,
@@ -215,6 +216,15 @@ def require_terminal_worktree(contract: WorktreeContract, *, operation: str) -> 
     """Refuse terminal deletion when a contract names another owner's protected ref."""
 
     if contract.kind == "leaf":
+        if (
+            operation == "worktree_abandon"
+            and landing_policy.abandon_guard_action_for(contract.kind, contract.integration_status)
+            is landing_policy.AbandonGuardAction.REFUSE_LEAF_LANDED
+        ):
+            raise RuntimeError(
+                "worktree_abandon refused: this leaf already landed work into its source branch, "
+                "so it cannot be abandoned; use worktree_cleanup or lifecycle_finalize_task instead"
+            )
         require_ordinary_worktree(contract, operation=operation)
         return
     if contract.kind != "series":
@@ -296,22 +306,18 @@ def _require_series_task_terminal(
                     "integration branch can retire"
                 )
         return
+    if (
+        landing_policy.abandon_guard_action_for(contract.kind, contract.integration_status)
+        is landing_policy.AbandonGuardAction.REFUSE_SERIES_LANDED
+    ):
+        raise RuntimeError(
+            "worktree_abandon refused: this master already landed work into its source branch, so "
+            "its work cannot be abandoned; use worktree_cleanup or lifecycle_finalize_task instead"
+        )
     if status not in {"Completed", "abandoned"}:
         raise RuntimeError(
             "worktree_abandon refused: an atomic master must be declared abandoned (or "
             f"Completed) before its integration branch can retire; it is {status!r}"
-        )
-    if status == "abandoned" and contract.integration_status in {"completed", "checkpointed"}:
-        # Abandoning a master asserts that none of its work was taken. Once part of it landed --
-        # whether finally (``completed``) or at a checkpoint of a master that is still open
-        # (``checkpointed``) -- that assertion is false, and the honest terminal route is
-        # completion: set the rows that never integrated to ``abandoned`` and complete the master.
-        # ``checkpointed`` is precisely the case a partial landing used to hide: the master's line
-        # was already upstream while the contract still read ``not-started``.
-        raise RuntimeError(
-            "worktree_abandon refused: this master already landed work into its source branch, so "
-            "its work cannot be abandoned as a whole; mark the rows that never integrated abandoned "
-            "and complete the master instead"
         )
 
 
@@ -551,10 +557,10 @@ def _publication_scope(
     memory_repository: Path | None,
 ) -> _BranchScope:
     sides = [_RepositorySide("code", code_repository, code_repository, "", "")]
-    if memory_repository is not None:
+    if memory_repository is not None and memory_repository.exists():
         code_identity = _repository_identity(code_repository, "code")
-        memory_identity = repository_identity(memory_repository)
-        if memory_identity is not None and memory_identity != code_identity:
+        memory_identity = _repository_identity(memory_repository, "memory")
+        if memory_identity != code_identity:
             sides.append(_RepositorySide("memory", memory_repository, memory_repository, "", ""))
     return _BranchScope(
         coordination_root,
@@ -593,14 +599,13 @@ def _require_atomic_surface_available(
     scope: _BranchScope,
     surface: IntegrationSurface,
 ) -> None:
-    collision = all(
-        (
-            surface.kind == "atomic-integration",
-            branch_exists(surface.repository, surface.branch),
-            not _atomic_surface_has_series(scope, surface),
-        )
-    )
-    if collision:
+    if surface.kind != "atomic-integration":
+        return
+    if require_branch_exists(
+        surface.repository,
+        surface.branch,
+        what=f"atomic integration branch {surface.branch!r}",
+    ) and not _atomic_surface_has_series(scope, surface):
         raise RuntimeError(
             "task topology publication refused: proposed atomic branch already exists "
             f"without its exact task-owned series contract: {surface.branch!r}"

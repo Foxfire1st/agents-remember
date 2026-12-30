@@ -23,7 +23,9 @@ from agents_remember.kernel.git_command import (
 )
 from agents_remember.worktrees.modules.git import (
     branch_commit,
+    delete_local_branch_at_oid,
     is_ancestor,
+    local_branch_ref,
     repository_identity,
 )
 from agents_remember.worktrees.modules.terminal_inventory import local_branch_presence
@@ -138,11 +140,12 @@ def _kept_line_branch_proof(
     if default_branch and default_branch not in candidates:
         candidates.append(default_branch)
     for line in candidates:
-        if is_ancestor(repo, branch, line):
-            try:
-                return (line, branch_commit(repo, line))
-            except RuntimeError:
-                continue
+        try:
+            line_oid = branch_commit(repo, line)
+        except RuntimeError:
+            continue
+        if is_ancestor(repo, branch, line_oid):
+            return (line, line_oid)
     return None
 
 
@@ -161,8 +164,19 @@ def delete_branch_if_merged_into(  # noqa: PLR0913, PLR0911 -- kept-line proof a
         return {"branch": branch, "deleted": False, "reason": presence.reason}
     if presence.state == "absent":
         return {"branch": branch, "deleted": False, "reason": "already-absent"}
-    if not is_ancestor(repo, branch, target_ref):
-        proof = _kept_line_branch_proof(repo, branch, target_ref, default_branch)
+    try:
+        proven_oid = branch_commit(repo, branch)
+    except RuntimeError as error:
+        return {"branch": branch, "deleted": False, "reason": str(error), "target": target_ref}
+    try:
+        qualified_target = local_branch_ref(target_ref)
+    except RuntimeError:
+        merged_into_target = False
+    else:
+        merged_into_target = is_ancestor(repo, proven_oid, qualified_target)
+    extra: dict[str, object] = {}
+    if not merged_into_target:
+        proof = _kept_line_branch_proof(repo, proven_oid, target_ref, default_branch)
         if proof is None:
             return {
                 "branch": branch,
@@ -170,48 +184,25 @@ def delete_branch_if_merged_into(  # noqa: PLR0913, PLR0911 -- kept-line proof a
                 "reason": "not-merged-into-source",
                 "target": target_ref,
             }
-        if dry_run:
-            return {
-                "branch": branch,
-                "deleted": False,
-                "would_delete": True,
-                "target": target_ref,
-                "keptLine": proof[0],
-                "foundIn": proof[1],
-            }
-        result = run_git(repo, ["branch", "-D", branch])
-        if result.returncode != 0:
-            return {
-                "branch": branch,
-                "deleted": False,
-                "reason": result.stderr.strip() or "git branch -D failed",
-                "target": target_ref,
-                "keptLine": proof[0],
-                "foundIn": proof[1],
-            }
-        return {
-            "branch": branch,
-            "deleted": True,
-            "target": target_ref,
-            "keptLine": proof[0],
-            "foundIn": proof[1],
-        }
+        extra = {"keptLine": proof[0], "foundIn": proof[1]}
     if dry_run:
         return {
             "branch": branch,
             "deleted": False,
             "would_delete": True,
             "target": target_ref,
+            **extra,
         }
-    result = run_git(repo, ["branch", "-D", branch])
-    if result.returncode != 0:
+    outcome = delete_local_branch_at_oid(repo, branch, proven_oid)
+    if not outcome.deleted:
         return {
             "branch": branch,
             "deleted": False,
-            "reason": result.stderr.strip() or "git branch -D failed",
+            "reason": outcome.reason,
             "target": target_ref,
+            **extra,
         }
-    return {"branch": branch, "deleted": True, "target": target_ref}
+    return {"branch": branch, "deleted": True, "target": target_ref, **extra}
 
 
 def delete_branch_force(

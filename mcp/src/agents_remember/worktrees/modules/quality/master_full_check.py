@@ -189,7 +189,7 @@ def dirty_series_worktrees(contract: WorktreeContract) -> list[str]:
         for owner in branch_worktree_owners(repo, branch):
             status = run_git(
                 owner,
-                ["status", "--porcelain"],
+                ["status", "--porcelain", "--untracked-files=all"],
                 GitRunnerOptions(timeout=GIT_METADATA_TIMEOUT_SECONDS),
             )
             if status.returncode != 0:

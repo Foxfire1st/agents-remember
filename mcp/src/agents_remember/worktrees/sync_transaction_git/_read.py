@@ -59,7 +59,10 @@ def delete_pinned_ref(repository: Path, ref: str, expected: str) -> None:
 
 
 def git_status(side: SyncSideRecord) -> str:
-    result = run_git(Path(side.worktree), ["status", "--porcelain", *_content_pathspec(side)])
+    result = run_git(
+        Path(side.worktree),
+        ["status", "--porcelain", "--untracked-files=all", *_content_pathspec(side)],
+    )
     if result.returncode != 0:
         raise SyncGitProofError(result.stderr.strip() or "could not read sync worktree status")
     return result.stdout.strip()
@@ -75,7 +78,7 @@ def _dirty_names(worktree: Path, side_name: str) -> tuple[str, ...]:
     """Every dirty path one worktree holds, untracked included, NUL-parsed."""
 
     result = run_git(
-        worktree, ["status", "--porcelain", "-z", "-uall", *_content_spec_paths(side_name)]
+        worktree, ["status", "--porcelain", "-z", "-uall", "--", *_content_spec_paths(side_name)]
     )
     if result.returncode != 0:
         raise SyncGitProofError(result.stderr.strip() or "could not read sync worktree status")
@@ -88,9 +91,19 @@ def _dirty_names(worktree: Path, side_name: str) -> tuple[str, ...]:
         if not entry:
             continue
         status = entry[:2]
-        paths.append(entry[3:])
-        if "R" in status or "C" in status:
+        path = entry[3:]
+        if path and path not in paths:
+            paths.append(path)
+        if ("R" in status or "C" in status) and index < len(entries):
+            source_path = entries[index]
             index += 1
+            if (
+                "R" in status
+                and source_path
+                and not (side_name == "memory" and source_path == "memory.md")
+                and source_path not in paths
+            ):
+                paths.append(source_path)
     return tuple(paths)
 
 
@@ -167,7 +180,8 @@ def stashed_parked_paths(side: SyncSideRecord) -> tuple[str, ...]:
         return ()
     repository = Path(side.repository)
     tracked = run_git(
-        repository, ["diff", "--name-only", "-z", f"{side.wipStash}^1", side.wipStash]
+        repository,
+        ["diff", "--name-only", "--no-renames", "-z", f"{side.wipStash}^1", side.wipStash],
     )
     if tracked.returncode != 0:
         raise SyncGitProofError("could not read the parked worktree WIP paths")
@@ -364,14 +378,24 @@ def content_conflicts(side: SyncSideRecord) -> tuple[str, ...]:
 
 
 def exact_created_head(side: SyncSideRecord, current: str) -> bool:
-    """Prove the only two heads the admitted merge can create."""
-    if current == side.sourceCommit and is_ancestor(
-        Path(side.repository), side.preSyncHead, side.sourceCommit
-    ):
-        return True
-    parents = run_git(Path(side.repository), ["rev-list", "--parents", "-n", "1", current])
-    cells = parents.stdout.split()
-    return parents.returncode == 0 and cells[1:] == [side.preSyncHead, side.sourceCommit]
+    """Prove the exact head shape the admitted sync plan can create."""
+    repository = Path(side.repository)
+    if side.plan == "fast-forward":
+        # An exact fast-forward target commit may itself be a merge commit.
+        return current == side.sourceCommit and is_ancestor(
+            repository, side.preSyncHead, side.sourceCommit
+        )
+    if side.plan == "merge":
+        parents = run_git(repository, ["rev-list", "--parents", "-n", "1", current])
+        cells = parents.stdout.split()
+        return (
+            parents.returncode == 0
+            and len(cells) == 3
+            and cells[1:] == [side.preSyncHead, side.sourceCommit]
+        )
+    if side.plan in {"already-current", "skip"}:
+        return current == side.preSyncHead
+    return False
 
 
 def side_branch_head(side: SyncSideRecord) -> str:

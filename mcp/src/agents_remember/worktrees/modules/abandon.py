@@ -52,7 +52,7 @@ from agents_remember.worktrees.modules.cleanup import (
     remove_registered_worktree,
 )
 from agents_remember.worktrees.modules.filesystem import remove_tree
-from agents_remember.worktrees.modules.git import branch_exists, is_ancestor
+from agents_remember.worktrees.modules.git import branch_exists, is_ancestor, local_branch_ref
 from agents_remember.worktrees.modules.guidance import status_payload
 from agents_remember.worktrees.modules.kept_tool_calls import removal_after_keep
 from agents_remember.worktrees.modules.models import WorktreeCommandResult
@@ -187,7 +187,9 @@ def _landed_work_fact(args: WorktreeArgs) -> dict[str, object] | None:
     if not work or not line or work == line:
         return None
     repo = contract.code_repo_path
-    if not branch_exists(repo, work) or not is_ancestor(repo, work, line):
+    if not branch_exists(repo, work) or not is_ancestor(
+        repo, local_branch_ref(work), local_branch_ref(line)
+    ):
         return None
     return {"state": "on-source-line", "branch": work, "line": line}
 

@@ -5,11 +5,13 @@ from __future__ import annotations
 import re
 import subprocess
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 from agents_remember.kernel.agentic_settings import load_agentic_settings
+from agents_remember.kernel.atomic_write import atomic_write_bytes
 from agents_remember.kernel.coordination_context.contract_sidecars import (
     PARTIAL_LANDINGS_FILENAME,
     PARTIAL_LANDINGS_SCHEMA,
@@ -19,6 +21,8 @@ from agents_remember.kernel.coordination_context.contract_sidecars import (
     PRE_PR_ATTESTATION_SCHEMA,
     canonical_sidecar_path,
     clear_contract_sidecar,
+    fsync_directory,
+    legacy_sidecar_path,
     read_contract_sidecar,
     read_contract_sidecar_with_bytes,
     read_single_sidecar_with_bytes,
@@ -31,6 +35,14 @@ from agents_remember.kernel.git_command import (
 )
 from agents_remember.models.task_retirement import PostLandingDebt
 from agents_remember.worktrees.integration.landing_debt.format import stale_entries_answer
+from agents_remember.worktrees.integration.landing_debt.landing_policy import (
+    DebtSidecarMatchObservation,
+    PartialLandingRowObservation,
+    integration_state_from_str,
+    partial_landing_row_acknowledges_tips,
+    retirement_allows_contract_stale_entries_fallback,
+    sidecar_matches_contract_landing,
+)
 from agents_remember.worktrees.modules.git import is_ancestor
 from agents_remember.worktrees.modules.quality.master_full_check_attestation import (
     MASTER_FULL_CHECK_ATTESTATION_SCHEMA,
@@ -323,6 +335,115 @@ def clear_post_landing_debt(contract: WorktreeContract) -> None:
     )
 
 
+def clear_partial_landings(contract: WorktreeContract) -> None:
+    """Remove legacy partial-landings copies BEFORE clearing the canonical sidecar."""
+
+    clear_contract_sidecar(
+        contract.contract_path,
+        PARTIAL_LANDINGS_FILENAME,
+        PARTIAL_LANDINGS_SCHEMA,
+        identity_check=_partial_landings_identity_matches(contract),
+    )
+
+
+@dataclass(frozen=True)
+class ReopenSidecarBackup:
+    """Exact original sidecar bytes and archive paths captured during ``task_reopen``."""
+
+    originals: tuple[tuple[Path, bytes], ...]
+    archived: tuple[Path, ...]
+    archive_dir: Path | None = None
+
+
+def _reopen_sidecar_targets(contract: WorktreeContract) -> tuple[tuple[str, Path, str], ...]:
+    """Exact legacy and canonical paths for ``post-landing-debt.json`` and ``partial-landings.json``."""
+
+    debt_canonical = canonical_sidecar_path(contract.contract_path, POST_LANDING_DEBT_FILENAME)
+    debt_legacy = legacy_sidecar_path(contract.contract_path, POST_LANDING_DEBT_FILENAME)
+    debt_group = contract.worktree_group / POST_LANDING_DEBT_FILENAME
+    partial_canonical = canonical_sidecar_path(contract.contract_path, PARTIAL_LANDINGS_FILENAME)
+    partial_legacy = legacy_sidecar_path(contract.contract_path, PARTIAL_LANDINGS_FILENAME)
+    candidates = [
+        ("legacy-post-landing-debt.json", debt_legacy, POST_LANDING_DEBT_SCHEMA),
+        ("worktree-group-post-landing-debt.json", debt_group, POST_LANDING_DEBT_SCHEMA),
+        ("canonical-post-landing-debt.json", debt_canonical, POST_LANDING_DEBT_SCHEMA),
+        ("legacy-partial-landings.json", partial_legacy, PARTIAL_LANDINGS_SCHEMA),
+        ("canonical-partial-landings.json", partial_canonical, PARTIAL_LANDINGS_SCHEMA),
+    ]
+    seen: set[Path] = set()
+    ordered: list[tuple[str, Path, str]] = []
+    for archive_name, path, schema in candidates:
+        if path in seen:
+            continue
+        seen.add(path)
+        ordered.append((archive_name, path, schema))
+    return tuple(ordered)
+
+
+def inspect_reopen_sidecars(contract: WorktreeContract) -> tuple[tuple[str, Path, bytes], ...]:
+    """Validate and snapshot prior-generation debt/partial-landing sidecars (ENOENT-only absent)."""
+
+    captured: list[tuple[str, Path, bytes]] = []
+    for archive_name, path, schema in _reopen_sidecar_targets(contract):
+        found = read_single_sidecar_with_bytes(path, schema, label=archive_name)
+        if found is not None:
+            captured.append((archive_name, found[0], found[1]))
+    return tuple(captured)
+
+
+def archive_and_clear_reopen_sidecars(
+    contract: WorktreeContract, *, archive_dir: Path
+) -> ReopenSidecarBackup:
+    """Back up prior-generation debt/partial-landing sidecars, then remove them legacy-first."""
+
+    captured = inspect_reopen_sidecars(contract)
+    if not captured:
+        return ReopenSidecarBackup(originals=(), archived=(), archive_dir=None)
+    originals = tuple((path, raw_bytes) for _, path, raw_bytes in captured)
+    archived: list[Path] = []
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        for archive_name, _path, raw_bytes in captured:
+            dest = archive_dir / archive_name
+            atomic_write_bytes(dest, raw_bytes)
+            archived.append(dest)
+        fsync_directory(archive_dir)
+        clear_post_landing_debt(contract)
+        clear_partial_landings(contract)
+    except BaseException:
+        restore_reopen_sidecars(
+            ReopenSidecarBackup(
+                originals=originals,
+                archived=tuple(archived),
+                archive_dir=archive_dir,
+            )
+        )
+        raise
+    return ReopenSidecarBackup(
+        originals=originals,
+        archived=tuple(archived),
+        archive_dir=archive_dir,
+    )
+
+
+def restore_reopen_sidecars(backup: ReopenSidecarBackup) -> None:
+    """Restore exact original sidecar bytes and clean up failed backup files on reopen rollback."""
+
+    parents: set[Path] = set()
+    for original_path, raw_bytes in backup.originals:
+        original_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_bytes(original_path, raw_bytes)
+        parents.add(original_path.parent)
+    for parent in parents:
+        fsync_directory(parent)
+    for archived_path in backup.archived:
+        with suppress(OSError):
+            archived_path.unlink(missing_ok=True)
+    if backup.archive_dir is not None:
+        with suppress(OSError):
+            backup.archive_dir.rmdir()
+
+
 def read_post_landing_debt(contract: WorktreeContract) -> dict[str, Any] | None:
     """Read the staged post-landing debt sidecar for ``contract`` with ENOENT-only fallback."""
 
@@ -418,11 +539,16 @@ def _sidecar_matches_contract_landing(
     contract: WorktreeContract,
     raw: dict[str, Any],
 ) -> bool:
-    if not contract.integrated_code_commit:
-        return True
-    if raw.get("codeCommit") != contract.integrated_code_commit:
-        return False
-    return raw.get("memoryContentCommit", "") == contract.integrated_memory_content_commit
+    return sidecar_matches_contract_landing(
+        DebtSidecarMatchObservation(
+            integration_status=integration_state_from_str(contract.integration_status),
+            has_integrated_code_commit=bool(contract.integrated_code_commit),
+            code_commit_matches=raw.get("codeCommit") == contract.integrated_code_commit,
+            memory_commit_matches=(
+                raw.get("memoryContentCommit", "") == contract.integrated_memory_content_commit
+            ),
+        )
+    )
 
 
 def post_landing_debt_for_retirement(
@@ -440,7 +566,11 @@ def post_landing_debt_for_retirement(
         candidate, raw_bytes, raw = found
         if _sidecar_matches_contract_landing(contract, raw):
             return _debt_model_from_sidecar(contract, raw), (candidate, raw_bytes)
-    if contract.stale_entries:
+    if retirement_allows_contract_stale_entries_fallback(
+        integration_status=integration_state_from_str(contract.integration_status),
+        has_integrated_code_commit=bool(contract.integrated_code_commit),
+        has_contract_stale_entries=bool(contract.stale_entries),
+    ):
         return _debt_model_from_contract_entries(contract), None
     return None, None
 
@@ -541,6 +671,14 @@ def _checkpoint_commit_covers_tips(
     )
 
 
+def _row_tip_contained(repository: Path | None, tip: str, commit: str) -> bool:
+    if not tip or not commit:
+        return False
+    if tip == commit:
+        return True
+    return repository is not None and _is_ancestor_safe(repository, tip, commit)
+
+
 def is_partial_landing_acknowledged(
     contract: WorktreeContract,
     *,
@@ -551,13 +689,31 @@ def is_partial_landing_acknowledged(
 
     if _checkpoint_commit_covers_tips(contract, code_tip=code_tip, memory_tip=memory_tip):
         return True
+    external = contract.memory_mode == "external"
     for entry in _read_partial_landings(contract):
-        if entry.get("codeTip") == code_tip and (
-            contract.memory_mode != "external" or entry.get("memoryTip") == memory_tip
-        ):
-            return True
-        if entry.get("codeCommit") == code_tip and (
-            contract.memory_mode != "external" or entry.get("memoryContentCommit") == memory_tip
-        ):
+        row_code_tip = entry.get("codeTip", "")
+        row_code_commit = entry.get("codeCommit", "")
+        row_mem_tip = entry.get("memoryTip", "")
+        row_mem_commit = entry.get("memoryContentCommit", "")
+        code_tip_matches = bool(code_tip) and row_code_tip == code_tip
+        mem_tip_matches = bool(memory_tip) and row_mem_tip == memory_tip
+        obs = PartialLandingRowObservation(
+            code_tip_matches_row_tip=code_tip_matches,
+            memory_tip_matches_row_tip=mem_tip_matches,
+            code_tip_matches_row_commit=bool(code_tip) and row_code_commit == code_tip,
+            memory_tip_matches_row_commit=bool(memory_tip) and row_mem_commit == memory_tip,
+            is_external_memory=external,
+            row_code_tip_contained_in_commit=(
+                _row_tip_contained(contract.code_repo_path, row_code_tip, row_code_commit)
+                if code_tip_matches
+                else False
+            ),
+            row_memory_tip_contained_in_commit=(
+                _row_tip_contained(contract.memory_repo_path, row_mem_tip, row_mem_commit)
+                if external and mem_tip_matches
+                else False
+            ),
+        )
+        if partial_landing_row_acknowledges_tips(obs):
             return True
     return False

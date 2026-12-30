@@ -8,6 +8,8 @@ module alongside ``_merge.py``.
 
 from __future__ import annotations
 
+import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -25,9 +27,12 @@ from agents_remember.worktrees.modules.commit_check_process import (
 )
 from agents_remember.worktrees.modules.git import head_commit
 from agents_remember.worktrees.modules.landing_commit_check import (
+    LandingCommitCheckRefusal,
     append_commit_check_trailer,
+    commit_check_fact,
     commit_check_hook_id,
     resolve_commit_check_hook,
+    run_landing_commit_check,
 )
 from agents_remember.worktrees.sync_transaction_git._base import (
     SyncGitProofError,
@@ -316,3 +321,50 @@ def commit_bounded_code_merge(side: SyncSideRecord) -> str:
     if not exact_created_head(side, result_head):
         raise SyncGitProofError(f"{side.side} merge commit does not have the pinned parents")
     return _verify_published_code_merge(context, result_head, run_result)
+
+
+def _run_adopted_code_commit_check(
+    side: SyncSideRecord, commit: str, committed_tree: str
+) -> tuple[bool, str]:
+    """Verify an unstamped committed code merge against the runnable pre-commit hook."""
+
+    repository = Path(side.repository)
+    work_parent = Path(tempfile.mkdtemp(prefix="ar-sync-adopt-check-"))
+    scratch = work_parent / "candidate"
+    added = run_git(repository, ["worktree", "add", "--detach", scratch.as_posix(), commit])
+    if added.returncode != 0:
+        shutil.rmtree(work_parent, ignore_errors=True)
+        detail = (added.stderr or added.stdout).strip() or "could not create commit-check scratch"
+        return False, detail
+    try:
+        reset = run_git(scratch, ["reset", "--soft", side.preSyncHead])
+        if reset.returncode != 0:
+            detail = (reset.stderr or reset.stdout).strip() or "could not stage adopted merge diff"
+            return False, detail
+        run_landing_commit_check(scratch, tree=committed_tree)
+        return True, ""
+    except (LandingCommitCheckRefusal, OSError, RuntimeError) as error:
+        return False, str(error)
+    finally:
+        run_git(repository, ["worktree", "remove", "--force", scratch.as_posix()])
+        shutil.rmtree(work_parent, ignore_errors=True)
+
+
+def verify_committed_code_merge_check(side: SyncSideRecord, commit: str) -> tuple[bool, bool, str]:
+    """Check ``Commit-Check-Pass`` provenance or rerun the runnable hook on ``commit``.
+
+    Returns ``(hooks_runnable, verified, detail)``. Hookless repos and commits stamped for the
+    exact committed tree and hook pass without running the hook twice.
+    """
+
+    worktree = Path(side.worktree)
+    if resolve_commit_check_hook(worktree) is None:
+        return False, True, ""
+    committed_tree = _require_sync_git(worktree, ["rev-parse", "--verify", f"{commit}^{{tree}}"])
+    body = _require_sync_git(worktree, ["log", "-1", "--format=%B", commit])
+    fact = commit_check_fact(body)
+    expected_hook = commit_check_hook_id(worktree)
+    if fact is not None and fact[0] == committed_tree and fact[1] == expected_hook:
+        return True, True, ""
+    verified, detail = _run_adopted_code_commit_check(side, commit, committed_tree)
+    return True, verified, detail

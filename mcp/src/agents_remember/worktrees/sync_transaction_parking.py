@@ -14,7 +14,10 @@ from agents_remember.worktrees.sync_transaction_authority import (
     side_record,
     sync_contract_kind,
 )
-from agents_remember.worktrees.sync_transaction_git import park_stash_message
+from agents_remember.worktrees.sync_transaction_git import (
+    SyncGitProofError,
+    park_stash_message,
+)
 from agents_remember.worktrees.sync_transaction_state import (
     SyncOperationRecord,
     SyncOperationStore,
@@ -90,11 +93,21 @@ def _orphaned_park_stashes(
     answer) are the operator's, not orphans.
     """
 
+    if side.temporary:
+        return []
     worktree = Path(side.worktree)
+    if not worktree.is_dir():
+        raise SyncGitProofError(
+            f"{side.side} sync worktree {worktree.as_posix()} is missing; "
+            "cannot inspect orphaned parked WIP"
+        )
     expected = _wip_stash_message(contract, side)
     listed = run_git(worktree, ["stash", "list", "--format=%gd %H %s"])
     if listed.returncode != 0:
-        return []
+        raise SyncGitProofError(
+            listed.stderr.strip()
+            or f"could not inspect {side.side} stash stack for orphaned parked WIP"
+        )
     orphans: list[tuple[str, str]] = []
     for line in listed.stdout.splitlines():
         cells = line.split(" ", 2)
@@ -136,7 +149,7 @@ def _adopt_orphaned_park(
     parent = run_git(worktree, ["rev-parse", "--verify", f"{commit}^1"])
     if parent.returncode != 0 or parent.stdout.strip() != side.preSyncHead:
         return _refuse_orphaned_park(side, orphans, fetch)
-    shown = run_git(worktree, ["stash", "show", "--name-only", commit])
+    shown = run_git(worktree, ["stash", "show", "--name-only", "--no-renames", commit])
     if shown.returncode != 0:
         return _refuse_orphaned_park(side, orphans, fetch)
     paths = [line for line in shown.stdout.splitlines() if line.strip()]

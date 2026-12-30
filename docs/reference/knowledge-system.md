@@ -317,8 +317,8 @@ route that refuses in its place; `agents-remember knowledge-validate --help` lis
 rules.
 
 The writer and every route that commits memory run the validator first: the closeout, every
-landing, the adoption of a baseline, and a sync after its memory merge. A refusal names each
-violation. No argument skips the validator.
+landing, the adoption of a baseline, and a sync before committing or adopting a memory merge or
+fast-forward. A refusal names each violation. No argument skips the validator.
 
 Two of the rules concern links and routes. A link from a record to code must name a file or
 directory of the paired code tree (`R22.6-link-target-path`). A family lists no route inside <!-- docs-check: identifier: the product prints this code -->
@@ -351,20 +351,35 @@ refusal is `knowledge-gate-refused` with findings.
 The landing of a task judges the closed-out pair again. The closeout judges the currentness of
 the entries at the paths the task's own code diff changed, exactly as the master's landing does.
 Master and checkpoint landing validate their selected memory commit against the parent line and
-check current realizations at paths changed by the master's net code diff. Pre-merge
-`worktree_integrate` and leaf `worktree_record_landing` hard-refuse all findings. On a final
-master's recorded landing (`worktree_record_landing`), when the validator, the landing chain's own
-proof, and both code and external-memory reachabilities pass and every remaining finding is
-post-landing debt (stale entries and/or stale dependent documents), the tool stages the debt
-durably beside the contract before recording the landing, and `task_doc` `retire_master` carries it
-unchanged into the retirement proof without clearing it; [Worktrees And Closeout](worktrees-c09.md)
-describes that answer, the rule-grouped refusal format, and the cleanup that follows it. The gate
-itself has no waiver. A clean structural report does not supply a missing semantic judgment or
-a validated [coherence record](../concepts.md#coherence-record), the record that the Curator
-publishes with the tool `curator_coherence`.
+check current realizations at paths changed by the master's net code diff. In
+`worktree_record_landing`, `checkpoint: true` always judges the canonical incoming landed code
+commit directly, whereas final `checkpoint: false` never substitutes a prior checkpoint's
+`integrated_code_commit` and uses `contract.code_commit` only for a completed, pair-matched
+closeout strictly past any prior checkpoint. Pre-merge `worktree_integrate` and leaf
+`worktree_record_landing` hard-refuse all findings. On a final master's recorded landing
+(`worktree_record_landing`), when the validator, the landing chain's own proof, and both code and
+external-memory reachabilities (against qualified local branch refs `refs/heads/<target>`) pass and
+every remaining finding is post-landing debt (stale entries and/or stale dependent documents), the
+tool stages the debt durably beside the contract (`.ar-sidecars/post-landing-debt.json`) before
+recording the landing, and `task_doc` `retire_master` matches that sidecar (or falls back to
+`contract.stale_entries`) only on a `completed` contract with a non-empty `integrated_code_commit`,
+carrying the debt unchanged into the retirement proof without clearing it. Clean final landings
+(both local `worktree_integrate` and recorded `worktree_record_landing`) clear staged
+`post-landing-debt.json` legacy-first and clear `contract.stale_entries`; clean repeat checkpoints
+(`checkpoint: true`) clear `contract.stale_entries` only without reading or clearing final
+`post-landing-debt.json`; and `task_reopen` resets `stale_entries` while validating, archiving, and
+clearing prior-generation `post-landing-debt.json` and `partial-landings.json` sidecars on series
+reopen. [Worktrees And Closeout](worktrees-c09.md) describes that answer, the rule-grouped refusal
+format, and the cleanup that follows it. The gate itself has no waiver. A clean structural report
+does not supply a missing semantic judgment or a validated
+[coherence record](../concepts.md#coherence-record), the record that the Curator publishes with
+the tool `curator_coherence`.
 
-A landing also derives from the dependent records which documents it made stale. It reports them
-in `staleDocuments` of its answer and is not refused for them. Only the pre-merge landing
+A landing also derives from the dependent records which documents it made stale. Resolving the
+standing base from `contract.sync_log` checks synced base commits with strict ancestry probes, so
+an unreadable synced base commit surfaces explicitly as `uncomputable` (and refuses master-ending
+landings) rather than falling back silently to the original base pair. The landing reports stale
+documents in `staleDocuments` of its answer and is not refused for them. Only the pre-merge landing
 (`worktree_integrate`) that finishes a master is refused, with
 `knowledge-dependents-stale-at-master-end`, while a document that this master made stale is still
 stale (whereas post-merge `worktree_record_landing` stages and carries that debt as described
@@ -630,4 +645,14 @@ anchor changes do not justify choosing between meanings. Record-conflict repair
 uses the writer and advances revision above both sides. The staged check described in
 [Worktrees](mcp-tools.md#worktrees) also runs when a memory merge settles automatically.
 A sync that stops on a conflict names the next call in its answer. Continue after staging the
-resolution in the worktree.
+resolution in the worktree. If a memory merge or fast-forward head is already committed when
+`worktree_sync` resumes or continues, the sync validates it before adopting it as completed or
+clearing a journaled `validationRefusal`: exact plan-strict parent shape, no tracked `memory.md`,
+no leftover conflict markers, `crossing-conflict` JSON entries, or newly introduced open crossing
+history (`closed: false`), and full knowledge-validator verification against both pinned parents
+and the paired code (preserving or recomputing `repairDebt` on both `merge` and `fast-forward`).
+Because index cleanup cannot repair an already-committed merge, an invalid committed memory merge
+refuses without clearing `validationRefusal` (`sync-knowledge-validation-refused` for validator or
+validator-accompanied marker failures; `sync-resolution-incomplete` on `continue` or
+`sync-git-proof-failed` on resume for tracked `memory.md`, parent mismatch, or marker-only
+failures) and directs cancellation with `resolution_action: "cancel"`.

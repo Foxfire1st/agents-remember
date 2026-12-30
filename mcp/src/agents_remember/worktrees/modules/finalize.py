@@ -17,14 +17,17 @@ from agents_remember.worktrees.integration.lifecycle.outside_scratch_reconcile i
     with_outside_scratch_reconcile,
 )
 from agents_remember.worktrees.integration.standalone_pr_landing import (
+    PR_STRATEGY,
     is_pr_landed_standalone_candidate,
     pr_landed_standalone_blockers,
 )
 from agents_remember.worktrees.modules.args import WorktreeArgs
 from agents_remember.worktrees.modules.cleanup import cleanup_result
 from agents_remember.worktrees.modules.cleanup_report import cleanup_report
-from agents_remember.worktrees.modules.git import is_ancestor
-from agents_remember.worktrees.modules.guidance import carryover_done
+from agents_remember.worktrees.modules.guidance import (
+    carryover_done,
+    matched_landing_target_branch,
+)
 from agents_remember.worktrees.modules.models import WorktreeCommandResult
 from agents_remember.worktrees.modules.terminal_agents import archive_terminal_agents
 from agents_remember.worktrees.services import (
@@ -189,6 +192,7 @@ def _finalized_result(
             "reason": "leaf-contract",
             "taskRoot": contract.task_root.as_posix(),
         }
+    landed = _landed_commit(contract)
     return WorktreeCommandResult(
         0,
         {
@@ -197,8 +201,8 @@ def _finalized_result(
             "dryRun": args.dry_run,
             "contractPath": contract.contract_path.as_posix(),
             "enclosurePath": contract.contract_path.as_posix(),
-            "landedCommit": _landed_commit(contract),
-            "targetBranch": contract.code_source_branch,
+            "landedCommit": landed,
+            "targetBranch": _landed_code_target(contract, landed) or contract.code_source_branch,
             "cleanup": cleanup,
             **({"agentArchive": cleanup["agentArchive"]} if "agentArchive" in cleanup else {}),
             "taskUpdates": updates,
@@ -308,7 +312,7 @@ def _readiness(contract: WorktreeContract) -> list[str]:
     if contract.integration_status != "completed":
         blockers.append("integration-not-complete")
     landed = _landed_commit(contract)
-    if landed and not is_ancestor(contract.code_repo_path, landed, contract.code_source_branch):
+    if landed and _landed_code_target(contract, landed) is None:
         blockers.append("not-landed-on-target-branch")
     carried, _carried_at = carryover_done(contract)
     if not carried:
@@ -318,6 +322,16 @@ def _readiness(contract: WorktreeContract) -> list[str]:
 
 def _landed_commit(contract: WorktreeContract) -> str:
     return contract.integrated_code_commit or contract.code_commit
+
+
+def _landed_code_target(contract: WorktreeContract, landed: str) -> str | None:
+    return matched_landing_target_branch(
+        contract.code_repo_path,
+        landed,
+        source_branch=contract.code_source_branch,
+        allow_default_fallback=contract.integration_strategy == PR_STRATEGY,
+        is_memory=False,
+    )
 
 
 def _run_or_verify_cleanup(contract: WorktreeContract, args: FinalizeArgs) -> WorktreeCommandResult:

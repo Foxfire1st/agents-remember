@@ -64,6 +64,7 @@ from agents_remember.worktrees.sync_transaction_git import (
     side_merge_completed,
     staged_merge_repair_debt,
     start_side_merge,
+    validate_adopted_side_merge,
     validate_memory_fast_forward,
     worktree_dirty_paths,
 )
@@ -1083,6 +1084,8 @@ def _reconcile_completed_sides(
     """Adopt a side whose merge is already committed, returning any candidate it parks."""
 
     if record.phase == "running-code" and _side_live_complete(record.code):
+        if record.code.plan == "merge":
+            validate_adopted_side_merge(record.code, None)
         side = record.code.model_copy(
             update={"state": "completed", "resultHead": side_branch_head(record.code)}
         )
@@ -1096,16 +1099,13 @@ def _reconcile_completed_sides(
             record.memory.plan in {"already-current", "skip"} or _side_live_complete(record.memory)
         )
     ):
-        # An adopted merge is adopted with the debt its committed tree carries: a crash between the
-        # memory merge commit and the journal update must not be the one path that names no debt
-        # while the resulting pair still reports it (MIK-R198 rule 7).
-        # A fast-forward adopts a tree as a merge commits one: with debt still a local copy, an
-        # adoption reading the durable record after the advance must recompute it for both plans
-        # (L191-A3-03).
-        debt = (
-            staged_merge_repair_debt(record.memory, _paired_code(record))
-            if record.memory.plan in {"merge", "fast-forward"} and not record.memory.repairDebt
-            else record.memory.repairDebt
+        paired = _paired_code(record)
+        if record.memory.plan in {"merge", "fast-forward"}:
+            validate_adopted_side_merge(record.memory, paired)
+        debt = record.memory.repairDebt or (
+            staged_merge_repair_debt(record.memory, paired)
+            if record.memory.plan in {"merge", "fast-forward"}
+            else ()
         )
         side = record.memory.model_copy(
             update={

@@ -15,6 +15,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from typing import Literal
 
 MCP_SRC = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(MCP_SRC))
@@ -53,7 +54,11 @@ def _git(repo: Path, *args: str) -> str:
     return result.stdout.strip()
 
 
-def _fixture(root: Path) -> WorktreeContract:
+def _fixture(
+    root: Path,
+    *,
+    leaf_status: Literal["Completed", "planning", "inProgress", "abandoned"] = "Completed",
+) -> WorktreeContract:
     """A series contract over a repository whose work branch has landed nowhere yet."""
 
     bind_worktree_services(build_default_worktree_services())
@@ -105,7 +110,7 @@ def _fixture(root: Path) -> WorktreeContract:
                         number="1",
                         name="Leaf",
                         file="leaf.json",
-                        status="planning",
+                        status=leaf_status,
                     ).model_dump(mode="json"),
                 ],
             }
@@ -120,7 +125,7 @@ def _fixture(root: Path) -> WorktreeContract:
                 "slug": "leaf",
                 "title": "LEAF-1",
                 "kind": "subTask",
-                "status": "inProgress",
+                "status": leaf_status,
                 "repo": "repo",
                 "createdAt": "2026-08-15T00:00:00+00:00",
                 "objective": "Exercise the exact fixture task intent.",
@@ -315,16 +320,16 @@ class RecordLandingTests(unittest.TestCase):
             self.assertEqual(again.payload["state"], "already-recorded")
 
     def test_a_checkpointed_series_is_not_upgraded_into_a_reclaimable_integration(self) -> None:
-        """A checkpoint landed a series that is still open, so this route must not close it.
+        """A checkpoint landed a series that is still open, so final recording must refuse it.
 
-        The full-record path writes ``completed`` plus ``cleanup="pending"``, and that pending
-        cleanup is exactly what ``worktree_cleanup`` requires before it retires a branch. Taking
-        it here would revoke the checkpoint's guarantee and make an open series reclaimable, so a
-        checkpoint reads as already recorded and both cells keep the values the checkpoint wrote.
+        When an open standing master is already ``checkpointed`` and a caller supplies a non-empty
+        commit with ``checkpoint=False``, the route refuses with ``master-not-completed`` rather
+        than falsely returning ``already-recorded`` or upgrading to ``completed``; empty-commit
+        read-only queries remain idempotent ``already-recorded``.
         """
 
         with tempfile.TemporaryDirectory() as tmp:
-            contract = _fixture(Path(tmp))
+            contract = _fixture(Path(tmp), leaf_status="planning")
             landed = _commit_on(contract.code_repo_path, "super", "landed.txt")
             write_contract(
                 contract.contract_path,
@@ -333,10 +338,23 @@ class RecordLandingTests(unittest.TestCase):
 
             result = _record(contract, landed_code_commit=landed)
 
-            self.assertEqual(result.payload["state"], "already-recorded")
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.payload["state"], "refused")
+            self.assertEqual(result.payload["code"], "master-not-completed")
             stored = load_contract(contract.contract_path)
             self.assertEqual(stored.integration_status, "checkpointed")
             self.assertEqual(stored.cleanup, "pending")
+
+            # Empty-commit read-only query stays idempotent already-recorded.
+            query = record_landing_result(
+                WorktreeArgs(
+                    contract_path=contract.contract_path,
+                    approved=True,
+                    landed_code_commit="",
+                    landed_memory_content_commit="",
+                )
+            )
+            self.assertEqual((query.returncode, query.payload["state"]), (0, "already-recorded"))
 
 
 class TerminalNoticeCaptureTests(unittest.TestCase):

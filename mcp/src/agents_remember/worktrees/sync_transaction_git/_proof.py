@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import shutil
+import stat
 import subprocess
 import tempfile
 from collections.abc import Callable, Iterator
@@ -82,13 +83,17 @@ def applied_restore_failures(side: SyncSideRecord, carried_head: str) -> tuple[s
     """
 
     failures: list[str] = []
+    worktree = Path(side.worktree)
+    check_mode = _filemode_enabled(worktree)
     for path in parked_wip_failures(side, carried_head):
         raw = _parked_raw_content(side, path)
         actual = worktree_entry_content(side, path)
         if raw is None:
             if actual.kind != "absent":
                 failures.append(path)
-        elif (actual.kind, actual.content) != ("bytes", raw):
+        elif (actual.kind, actual.content) != ("bytes", raw) or (
+            check_mode and not _mode_matches_expected(side, path, carried_head)
+        ):
             failures.append(path)
     return tuple(failures)
 
@@ -108,6 +113,7 @@ def parked_wip_failures(side: SyncSideRecord, carried_head: str) -> tuple[str, .
     failures: list[str] = []
     merge = _ReapplyMerge(side, carried_head)
     renames = renamed_parked_paths(side, carried_head)
+    check_mode = _filemode_enabled(Path(side.worktree))
     for path in stashed_parked_paths(side):
         expected = expected_reapplied_content(side, path, carried_head, merge)
         if expected.kind == "uncomputable" and path in renames:
@@ -124,6 +130,13 @@ def parked_wip_failures(side: SyncSideRecord, carried_head: str) -> tuple[str, .
             continue
         actual = worktree_entry_content(side, path)
         if (actual.kind, actual.content) != (expected.kind, expected.content):
+            failures.append(path)
+            continue
+        if (
+            expected.kind == "bytes"
+            and check_mode
+            and not _mode_matches_expected(side, path, carried_head)
+        ):
             failures.append(path)
     if merge.fault:
         logger.error(
@@ -440,7 +453,18 @@ def _crossing_setup(
     )
 
     def run(scratch: Path) -> tuple[CrossingPlanView, str]:
-        merged = run_git(scratch, ["merge", "--no-commit", "--no-edit", side.sourceCommit])
+        merged = run_git(
+            scratch,
+            [
+                "-c",
+                "merge.ff=true",
+                "merge",
+                "--no-ff",
+                "--no-commit",
+                "--no-edit",
+                side.sourceCommit,
+            ],
+        )
         if merged.returncode not in {0, 1} or merge_head(scratch) != side.sourceCommit:
             raise SyncGitProofError("scratch crossing merge failed")
         plan = crossing_plan(
@@ -479,7 +503,9 @@ def recapture_resumed_merge(
     and the reproduced master park's owner and report path.
     """
 
-    git_merge = _git_setup(["merge", "--no-commit", "--no-edit", side.sourceCommit])
+    git_merge = _git_setup(
+        ["-c", "merge.ff=true", "merge", "--no-ff", "--no-commit", "--no-edit", side.sourceCommit]
+    )
     if side.side == "memory":
         founded = _merge_base_and_structure(side)
         if founded is None:
@@ -577,9 +603,52 @@ def capture_retained_digests(side: SyncSideRecord, *, include_untracked: bool) -
     return digests
 
 
+def _filemode_enabled(worktree: Path) -> bool:
+    configured = run_git(worktree, ["config", "--bool", "--get", "core.filemode"])
+    return not (configured.returncode == 0 and configured.stdout.strip() == "false")
+
+
+def _worktree_regular_mode(worktree: Path, path: str) -> str | None:
+    target = worktree / path
+    try:
+        info = target.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return "100755" if (info.st_mode & stat.S_IXUSR) else "100644"
+
+
+def _expected_reapplied_mode(side: SyncSideRecord, path: str, carried_head: str) -> str | None:
+    repository = Path(side.repository)
+    parked_rev, _ = _parked_path_content(side, path)
+    if parked_rev is None:
+        return None
+    parked_mode = _rev_mode(repository, parked_rev, path)
+    if parked_mode not in _REGULAR_BLOB_MODES:
+        return None
+    if carried_head == side.preSyncHead:
+        return parked_mode
+    base_mode = _rev_mode(repository, side.preSyncHead, path)
+    if base_mode is None:
+        return parked_mode
+    carried_mode = _rev_mode(repository, carried_head, path)
+    if carried_mode not in _REGULAR_BLOB_MODES:
+        return None
+    return carried_mode if parked_mode == base_mode else parked_mode
+
+
+def _mode_matches_expected(side: SyncSideRecord, path: str, carried_head: str) -> bool:
+    expected_mode = _expected_reapplied_mode(side, path, carried_head)
+    if expected_mode is None:
+        return True
+    return _worktree_regular_mode(Path(side.worktree), path) == expected_mode
+
+
 def cancelled_wip_restored(side: SyncSideRecord) -> bool:
     """Whether the tree holds the parked candidate as parked (heads already back)."""
 
+    check_mode = _filemode_enabled(Path(side.worktree))
     for path in stashed_parked_paths(side):
         if side.side == "memory" and path == "memory.md":
             continue
@@ -588,6 +657,12 @@ def cancelled_wip_restored(side: SyncSideRecord) -> bool:
             return False
         actual = worktree_entry_content(side, path)
         if (actual.kind, actual.content) != (expected.kind, expected.content):
+            return False
+        if (
+            expected.kind == "bytes"
+            and check_mode
+            and not _mode_matches_expected(side, path, side.preSyncHead)
+        ):
             return False
     return True
 

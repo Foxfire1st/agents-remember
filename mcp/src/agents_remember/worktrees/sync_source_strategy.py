@@ -201,10 +201,20 @@ class ContractLineSource(SyncSourceStrategy):
 
     @override
     def finalization_absent(self, contract: WorktreeContract, record: SyncOperationRecord) -> bool:
-        return (contract.code_base_commit, contract.memory_base_commit) == (
+        bases_unchanged = (contract.code_base_commit, contract.memory_base_commit) == (
             record.codeBaseFrom,
             record.memoryBaseFrom,
         )
+        if not bases_unchanged:
+            return False
+        if not record.code.resultHead or (
+            record.memory is not None and not record.memory.resultHead
+        ):
+            return True
+        expected = {
+            key: value for key, value in sync_log_entry(record).items() if key in FINALIZED_KEYS
+        }
+        return not _owns_last_entry(contract, expected)
 
     @override
     def without_finalization(
@@ -212,6 +222,12 @@ class ContractLineSource(SyncSourceStrategy):
     ) -> WorktreeContract:
         """Prove the moved pair and the journaled heads are this generation's, then undo both."""
 
+        if not record.code.resultHead or (
+            record.memory is not None and not record.memory.resultHead
+        ):
+            raise SyncGitProofError(
+                "contract finalization ownership is indeterminate without proven result heads"
+            )
         expected = {
             key: value for key, value in sync_log_entry(record).items() if key in FINALIZED_KEYS
         }
@@ -346,10 +362,41 @@ class RepositoryDefaultSource(SyncSourceStrategy):
     def without_finalization(
         self, contract: WorktreeContract, record: SyncOperationRecord
     ) -> WorktreeContract:
-        """Remove only this generation's own log entry; the pair never moved."""
+        """Remove only this generation's own log entry; refuse if ownership is indeterminate."""
 
-        if _owns_last_entry(contract, sync_log_entry(record)):
+        if not contract.sync_log:
+            return contract
+        heads_known = bool(record.code.resultHead) and (
+            record.memory is None or bool(record.memory.resultHead)
+        )
+        if heads_known and _owns_last_entry(contract, sync_log_entry(record)):
             return replace(contract, sync_log=contract.sync_log[:-1])
+        last = contract.sync_log[-1]
+        same_default_pins = (
+            last.get("syncSource") == self.mode
+            and last.get("codeBaseFrom") == record.codeBaseFrom
+            and last.get("memoryBaseFrom") == record.memoryBaseFrom
+            and last.get("codeSourceBranch") == record.code.sourceBranch
+            and last.get("codeSourceCommit") == record.code.sourceCommit
+            and (
+                record.memory is None
+                or (
+                    last.get("memorySourceBranch") == record.memory.sourceBranch
+                    and (
+                        last.get("memorySourceCommit") == record.memory.sourceCommit
+                        or last.get("memory") == "skip"
+                    )
+                )
+            )
+        )
+        prior_head_entry = last.get("codeHeadTo") == record.code.preSyncHead and (
+            record.memory is None or last.get("memoryHeadTo") == record.memory.preSyncHead
+        )
+        if same_default_pins and not prior_head_entry:
+            raise SyncGitProofError(
+                "contract default-source sync_log entry ownership is indeterminate; "
+                "refusing destructive recovery"
+            )
         return contract
 
     @override

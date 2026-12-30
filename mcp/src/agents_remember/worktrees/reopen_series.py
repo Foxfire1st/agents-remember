@@ -8,10 +8,13 @@ when that module was split to stay under the file-size rail.
 
 from __future__ import annotations
 
+import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
+from agents_remember.errors import ContractSidecarError
 from agents_remember.kernel.atomic_write import atomic_write_bytes
 from agents_remember.tasks import ReviewState
 from agents_remember.tasks.document import TaskDocument
@@ -24,6 +27,13 @@ from agents_remember.tasks.store import (
 
 from . import outside_scratch
 from .disabled_memory import opt_out_result_fields, subject_for_contract
+from .integration.integration_branch_authority import standalone_master_status
+from .integration.landing_debt.sidecar import (
+    ReopenSidecarBackup,
+    archive_and_clear_reopen_sidecars,
+    inspect_reopen_sidecars,
+    restore_reopen_sidecars,
+)
 from .integration.lifecycle.lifecycle_enclosure_terminal import (
     restartable_predecessor_contract,
 )
@@ -33,9 +43,17 @@ from .integration.lifecycle.lifecycle_operation_location import (
     reserve_new_lifecycle_operation_location,
     resume_new_lifecycle_operation_location,
 )
+from .integration.standalone_pr_landing import is_pr_landed_standalone_candidate
 from .modules.args import WorktreeArgs
 from .modules.cleanup import cleanup_result
-from .modules.git import branch_commit, branch_exists, is_ancestor, require_git, run_git
+from .modules.git import (
+    branch_commit,
+    delete_local_branch_at_oid,
+    local_branch_ref,
+    require_ancestor,
+    require_branch_exists,
+    require_git,
+)
 from .modules.guidance import (
     recovery_guidance,
 )
@@ -43,8 +61,8 @@ from .modules.models import WorktreeCommandResult
 from .reopen_reset import (
     _clear_frozen_landing,
     _contract_reopen_facts,
-    _reopened_contract,
     _ReopenTransitionRefusal,
+    _series_recut_reopened_contract,
 )
 from .scheduling_mode import TERMINAL_SERIES_CLEANUP
 from .task_fact_publication import (
@@ -291,7 +309,11 @@ def _series_landing_reconstruction(
     ``advance`` when the series is in flight, and diverged or lagging is refused in both worlds.
     """
 
-    if not branch_exists(side.repo, side.work_branch):
+    if not require_branch_exists(
+        side.repo,
+        side.work_branch,
+        what=f"the {side.side} integration branch {side.work_branch!r}",
+    ):
         return None
     observed = branch_commit(side.repo, side.work_branch)
     if observed == tip:
@@ -304,7 +326,12 @@ def _series_landing_reconstruction(
             "present",
             side.recorded_landing,
         )
-    if in_flight and is_ancestor(side.repo, tip, observed):
+    if in_flight and require_ancestor(
+        side.repo,
+        tip,
+        observed,
+        what=f"the {side.side} source tip ({tip}) against {side.work_branch!r} ({observed})",
+    ):
         return _SeriesRefRecut(
             side.side,
             side.repo,
@@ -346,6 +373,7 @@ def _series_ref_recut(
     *,
     in_flight: bool,
     sprint: tuple[str, str] | None = None,
+    retiring: bool = False,
 ) -> _SeriesRefRecut | str:
     """Plan one side's re-cut, reconstruction, or adoption -- or return the blocker forbidding it.
 
@@ -370,46 +398,62 @@ def _series_ref_recut(
        fault is that its source line moved.
     """
 
-    if not side.source_branch or not branch_exists(side.repo, side.source_branch):
-        closed = (
-            f" Its commanding sprint {sprint[0]!r} records status {sprint[1]!r}: a sprint that is "
-            "no longer active no longer carries the integration branch its masters are "
-            "restored from."
-            if sprint is not None and sprint[1] != "inProgress"
-            else ""
+    try:
+        source_present = bool(side.source_branch) and require_branch_exists(
+            side.repo,
+            side.source_branch,
+            what=f"the {side.side} series source branch {side.source_branch!r}",
         )
-        return (
-            f"the {side.side} series source branch {side.source_branch!r} does not exist in "
-            f"{side.repo}.{closed}"
+        if not source_present:
+            closed = (
+                f" Its commanding sprint {sprint[0]!r} records status {sprint[1]!r}: a sprint "
+                "that is no longer active no longer carries the integration branch its masters "
+                "are restored from."
+                if sprint is not None and sprint[1] != "inProgress"
+                else ""
+            )
+            return (
+                f"the {side.side} series source branch {side.source_branch!r} does not exist in "
+                f"{side.repo}.{closed}"
+            )
+        if not side.work_branch:
+            return f"the {side.side} series integration branch is not recorded in the contract."
+        tip = branch_commit(side.repo, side.source_branch)
+        if not retiring:
+            decision = _series_landing_reconstruction(side, tip, in_flight=in_flight)
+            if decision is not None:
+                return decision
+        blocker = _series_landing_reachability(side)
+        if blocker is not None:
+            return blocker
+        recorded_oid = require_git(
+            side.repo,
+            ["rev-parse", "--verify", "--quiet", f"{side.recorded_landing}^{{commit}}"],
         )
-    if not side.work_branch:
-        return f"the {side.side} series integration branch is not recorded in the contract."
-    tip = branch_commit(side.repo, side.source_branch)
-    decision = _series_landing_reconstruction(side, tip, in_flight=in_flight)
-    if decision is not None:
-        return decision
-    blocker = _series_landing_reachability(side)
-    if blocker is not None:
-        return blocker
-    if is_ancestor(side.repo, side.recorded_landing, tip):
+        action: Literal["re-cut", "reconstructed"] = (
+            "re-cut"
+            if require_ancestor(
+                side.repo,
+                recorded_oid,
+                tip,
+                what=(
+                    f"the {side.side} recorded landing ({recorded_oid}) against "
+                    f"{side.source_branch!r}"
+                ),
+            )
+            else "reconstructed"
+        )
         return _SeriesRefRecut(
             side.side,
             side.repo,
             side.work_branch,
             side.source_branch,
             tip,
-            "re-cut",
-            side.recorded_landing,
+            action,
+            recorded_oid,
         )
-    return _SeriesRefRecut(
-        side.side,
-        side.repo,
-        side.work_branch,
-        side.source_branch,
-        tip,
-        "reconstructed",
-        side.recorded_landing,
-    )
+    except (RuntimeError, subprocess.SubprocessError, OSError) as exc:
+        return f"the {side.side} series repository cannot be read ({exc})."
 
 
 def _landing_rationale(previous_status: str, previous_landing: dict[str, str]) -> str:
@@ -553,8 +597,32 @@ def _plan_series_document_reset(
     return (TaskDocument.model_validate(data), None, stamp, master.status, "")
 
 
+def _is_completed_uncleaned_series(contract: WorktreeContract) -> bool:
+    """Whether a pending-cleanup series completed integration and can be collected before reopen."""
+
+    if contract.kind != "series" or contract.cleanup != "pending":
+        return False
+    if contract.integration_status != "completed":
+        return False
+    if contract.closeout_status == "completed":
+        return True
+    return (
+        is_pr_landed_standalone_candidate(contract)
+        and standalone_master_status(contract) is not None
+    )
+
+
+def _recut_tip_for_side(recuts: list[_SeriesRefRecut], side: str) -> str | None:
+    for recut in recuts:
+        if recut.side == side and recut.action == "re-cut":
+            return recut.tip
+    return None
+
+
 def _series_reopen_plan(
     contract: WorktreeContract,
+    *,
+    retiring_branches: frozenset[str] = frozenset(),
 ) -> _SeriesReopenPlan | WorktreeCommandResult:
     """Prevalidate one series reopen without writing any part of it."""
 
@@ -562,16 +630,7 @@ def _series_reopen_plan(
     if contract.leaf_id:
         blockers.append(f"series contract carries a leaf id {contract.leaf_id!r}.")
     live = _series_is_live_unaddressed(contract)
-    # A completed master whose cleanup was never run is reopenable: cleanup is housekeeping over
-    # worktrees and branches that the closeout already retired from the record, so a reopen that
-    # has a finished closeout and a finished integration behind it does not need a manual
-    # worktree_cleanup first (ruling 7dc3b6d2, defect (b)). Everything else that is not terminal
-    # still refuses.
-    completed_uncleaned = (
-        contract.cleanup == "pending"
-        and contract.closeout_status == "completed"
-        and contract.integration_status == "completed"
-    )
+    completed_uncleaned = _is_completed_uncleaned_series(contract)
     if (
         not live
         and not _series_is_reset_tombstone(contract)
@@ -586,7 +645,12 @@ def _series_reopen_plan(
     sprint = _commanding_sprint_state(contract)
     recuts: list[_SeriesRefRecut] = []
     for side in _series_reopen_sides(contract):
-        planned = _series_ref_recut(side, in_flight=in_flight, sprint=sprint)
+        planned = _series_ref_recut(
+            side,
+            in_flight=in_flight,
+            sprint=sprint,
+            retiring=side.side in retiring_branches,
+        )
         if isinstance(planned, str):
             blockers.append(planned)
         else:
@@ -622,7 +686,15 @@ def _series_reopen_plan(
                 ),
             },
         )
-    tombstone = contract if _series_is_reset_tombstone(contract) else _reopened_contract(contract)
+    tombstone = (
+        contract
+        if _series_is_reset_tombstone(contract)
+        else _series_recut_reopened_contract(
+            contract,
+            code_recut_tip=_recut_tip_for_side(recuts, "code"),
+            memory_recut_tip=_recut_tip_for_side(recuts, "memory"),
+        )
+    )
     return _SeriesReopenPlan(
         contract=contract,
         tombstone=tombstone,
@@ -635,6 +707,10 @@ def _series_reopen_plan(
         frozen_landing=_clear_frozen_landing(contract, dry_run=True),
         document_note=document_note,
     )
+
+
+class _ReopenRollbackError(RuntimeError):
+    """Series reopen failed and rollback could not revert every created ref."""
 
 
 @dataclass
@@ -657,10 +733,14 @@ class _SeriesReopenPublication:
         replanned = _series_reopen_plan(current)
         if isinstance(replanned, WorktreeCommandResult):
             raise _ReopenTransitionRefusal(str(replanned.payload["summary"]))
-        if replanned.recuts != self.plan.recuts:
+        if replanned.recuts != self.plan.recuts or replanned.tombstone != self.plan.tombstone:
             raise _ReopenTransitionRefusal(
                 "the series integration refs moved after reopen preflight"
             )
+        try:
+            inspect_reopen_sidecars(current)
+        except ContractSidecarError as error:
+            raise _ReopenTransitionRefusal(f"invalid landing sidecar: {error}") from error
         self.documents = (replanned.document,) if replanned.document is not None else ()
         self.recuts = replanned.recuts
 
@@ -678,25 +758,35 @@ class _SeriesReopenPublication:
             raise _ReopenTransitionRefusal("series reopen batch was not prepared under task CAS")
         contract = self.plan.contract
         originals = self._original_artifacts()
-        created: list[tuple[Path, str]] = []
+        created: list[tuple[Path, str, str]] = []
+        sidecar_backup = ReopenSidecarBackup(originals=(), archived=())
         try:
             for recut in self.recuts:
                 if recut.action == "re-cut":
-                    require_git(recut.repo, ["branch", recut.branch, recut.tip])
+                    target_oid = recut.tip
                 elif recut.action == "reconstructed":
                     # At the recorded landing, not at the source tip: this branch has to carry the
                     # work the series already landed, and the tip no longer contains it.
-                    require_git(recut.repo, ["branch", recut.branch, recut.recorded_landing])
-                    created.append((recut.repo, recut.branch))
+                    target_oid = recut.recorded_landing
+                else:
+                    continue
+                ref = local_branch_ref(recut.branch)
+                require_git(recut.repo, ["update-ref", ref, target_oid, "0" * len(target_oid)])
+                created.append((recut.repo, recut.branch, target_oid))
+            archive_stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+            sidecar_backup = archive_and_clear_reopen_sidecars(
+                contract,
+                archive_dir=contract.task_root / "notes" / "reopen-sidecars" / archive_stamp,
+            )
             write_contract(contract.contract_path, self.plan.tombstone)
             docs = self.prepared_documents()
             if docs:
                 write_task_docs(contract.task_root, list(docs))
         except BaseException as publish_error:
             try:
-                self._restore(originals, created)
+                self._restore(originals, created, sidecar_backup)
             except BaseException as rollback_error:
-                raise RuntimeError(
+                raise _ReopenRollbackError(
                     f"series reopen publication and rollback both failed: {rollback_error}"
                 ) from publish_error
             raise
@@ -711,15 +801,35 @@ class _SeriesReopenPublication:
         return {path: path.read_bytes() if path.exists() else None for path in paths}
 
     def _restore(
-        self, originals: dict[Path, bytes | None], created: list[tuple[Path, str]]
+        self,
+        originals: dict[Path, bytes | None],
+        created: list[tuple[Path, str, str]],
+        sidecar_backup: ReopenSidecarBackup,
     ) -> None:
-        for repo, branch in created:
-            run_git(repo, ["branch", "-D", branch])
+        errors: list[str] = []
+        try:
+            restore_reopen_sidecars(sidecar_backup)
+        except BaseException as error:
+            errors.append(f"sidecar restore failed: {error}")
         for path, payload in originals.items():
-            if payload is None:
-                path.unlink(missing_ok=True)
-            else:
-                atomic_write_bytes(path, payload)
+            try:
+                if payload is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    atomic_write_bytes(path, payload)
+            except BaseException as error:
+                errors.append(f"artifact restore failed for {path}: {error}")
+        for repo, branch, expected_oid in reversed(created):
+            outcome = delete_local_branch_at_oid(
+                repo,
+                branch,
+                expected_oid,
+                reason="agents-remember series reopen rollback",
+            )
+            if not outcome.deleted and not outcome.already_absent:
+                errors.append(f"branch rollback preserved {branch!r} in {repo}: {outcome.reason}")
+        if errors:
+            raise RuntimeError("; ".join(errors))
 
 
 def _predecessor_generation(tombstone: WorktreeContract) -> str:
@@ -830,22 +940,15 @@ def _series_start_guidance(plan: _SeriesReopenPlan, summary: str) -> dict[str, o
 
 def _collect_completed_uncleaned(
     contract: WorktreeContract, *, dry_run: bool
-) -> WorktreeCommandResult | None:
+) -> tuple[WorktreeCommandResult | None, frozenset[str]]:
     """Collect a completed master whose cleanup was never run, before reopening it.
 
-    ``cleanup: pending`` on a finished closeout is housekeeping left undone, not a lifecycle
-    state: the enclosure root is still on disk, and the successor generation the reopen publishes
-    can only be reserved once it is collected. ``task_reopen`` therefore runs the same terminal
-    collection ``worktree_cleanup`` runs -- through that transaction, so the archive stays the one
-    authority over the contract -- and then reopens exactly as it does for a cleaned master.
-    Sending the operator away to clean up by hand was the refusal ruling 7dc3b6d2 defect (b)
-    removed.
+    Returns ``(refusal_result, retiring_branch_sides)`` where ``retiring_branch_sides`` names the
+    repository sides whose cleanup preview proved ``would_delete=True`` during ``dry_run=True``.
     """
 
-    if contract.kind != "series" or contract.cleanup != "pending":
-        return None
-    if contract.closeout_status != "completed" or contract.integration_status != "completed":
-        return None
+    if not _is_completed_uncleaned_series(contract):
+        return None, frozenset()
     result = cleanup_result(
         WorktreeArgs(
             contract_path=contract.contract_path,
@@ -853,21 +956,23 @@ def _collect_completed_uncleaned(
             dry_run=dry_run,
         )
     )
-    if dry_run or result.returncode == 0:
-        return None
-    return result
+    if result.returncode != 0:
+        return result, frozenset()
+    if not dry_run:
+        return None, frozenset()
+    branches = result.payload.get("branches")
+    retiring: set[str] = set()
+    if isinstance(branches, dict):
+        for side_name, info in branches.items():
+            if isinstance(info, dict) and info.get("would_delete") is True:
+                retiring.add(str(side_name))
+    return None, frozenset(retiring)
 
 
 def _admitted_series_reopen(
     contract: WorktreeContract, *, dry_run: bool
-) -> WorktreeCommandResult | WorktreeContract:
-    """The contract this reopen plans against, or the refusal that stops it before anything runs.
-
-    A series contract that carries the removed mode is reopened nowhere (MIK-R50 R3c): the way out
-    is the new-master escape, not a reset. A completed master whose cleanup was never run is
-    collected here first, so the reopen continues against the same terminal generation a cleaned
-    master presents (ruling 7dc3b6d2, defect (b)).
-    """
+) -> WorktreeCommandResult | tuple[WorktreeContract, frozenset[str]]:
+    """The contract and retiring sides this reopen plans against, or a refusal result."""
 
     if contract.memory_mode != "external":
         fields = opt_out_result_fields(
@@ -883,14 +988,57 @@ def _admitted_series_reopen(
                 **fields,
             },
         )
-    collected = _collect_completed_uncleaned(contract, dry_run=dry_run)
+    collected, retiring = _collect_completed_uncleaned(contract, dry_run=dry_run)
     if collected is not None:
         return collected
     if dry_run:
-        return contract
+        return contract, retiring
     # The collection above rewrote the contract through the cleanup transaction; plan against
     # what it left behind, not against the copy read before it ran.
-    return load_contract(contract.contract_path)
+    return load_contract(contract.contract_path), frozenset()
+
+
+def _publish_series_reopen_mutation(
+    contract: WorktreeContract,
+    plan: _SeriesReopenPlan,
+) -> tuple[tuple[_SeriesRefRecut, ...], list[dict[str, object]]] | WorktreeCommandResult:
+    publication = _SeriesReopenPublication(plan)
+    try:
+        published = publish_task_fact_mutation(
+            contract.coordination_root,
+            validate=publication.validate,
+            projection_scopes=publication.projection_scopes,
+            publication=publication.publish,
+        )
+    except _ReopenRollbackError as exc:
+        return WorktreeCommandResult(
+            2,
+            {
+                "state": "blocked",
+                **_contract_reopen_facts(contract),
+                "blockers": [f"reopen-transition: {exc}"],
+                "summary": (
+                    "Reopen failed and rollback was incomplete (concurrently moved refs were "
+                    f"preserved): {exc}"
+                ),
+            },
+        )
+    except (OSError, _ReopenTransitionRefusal, RuntimeError) as exc:
+        return WorktreeCommandResult(
+            2,
+            {
+                "state": "blocked",
+                **_contract_reopen_facts(contract),
+                "blockers": [f"reopen-transition: {exc}"],
+                "summary": (
+                    "Reopen refused and restored every contract, ref, and task-document artifact "
+                    f"to its pre-call state: {exc}"
+                ),
+            },
+        )
+    return published.result, [
+        effect.model_dump(by_alias=True) for effect in published.projection_effects
+    ]
 
 
 def reopen_series(contract: WorktreeContract, *, dry_run: bool = False) -> WorktreeCommandResult:
@@ -899,9 +1047,9 @@ def reopen_series(contract: WorktreeContract, *, dry_run: bool = False) -> Workt
     admitted = _admitted_series_reopen(contract, dry_run=dry_run)
     if isinstance(admitted, WorktreeCommandResult):
         return admitted
-    contract = admitted
+    contract, retiring_branches = admitted
 
-    plan = _series_reopen_plan(contract)
+    plan = _series_reopen_plan(contract, retiring_branches=retiring_branches)
     if isinstance(plan, WorktreeCommandResult):
         return plan
     if dry_run:
@@ -920,28 +1068,10 @@ def reopen_series(contract: WorktreeContract, *, dry_run: bool = False) -> Workt
                 **_series_start_guidance(plan, summary),
             },
         )
-    publication = _SeriesReopenPublication(plan)
-    try:
-        published = publish_task_fact_mutation(
-            contract.coordination_root,
-            validate=publication.validate,
-            projection_scopes=publication.projection_scopes,
-            publication=publication.publish,
-        )
-    except (OSError, _ReopenTransitionRefusal, RuntimeError) as exc:
-        return WorktreeCommandResult(
-            2,
-            {
-                "state": "blocked",
-                **_contract_reopen_facts(contract),
-                "blockers": [f"reopen-transition: {exc}"],
-                "summary": (
-                    "Reopen refused and restored every contract, ref, and task-document artifact "
-                    f"to its pre-call state: {exc}"
-                ),
-            },
-        )
-    recuts, projection_effects = published.result, published.projection_effects
+    published = _publish_series_reopen_mutation(contract, plan)
+    if isinstance(published, WorktreeCommandResult):
+        return published
+    recuts, projection_effects = published
     frozen_cleared = _clear_frozen_landing(contract, dry_run=False)
     interrupted = _publish_series_successor(plan)
     if interrupted is not None:
@@ -975,9 +1105,7 @@ def reopen_series(contract: WorktreeContract, *, dry_run: bool = False) -> Workt
             "documentNote": plan.document_note or None,
             "doc": plan.payload()["documentReset"],
             "enclosureGeneration": plan.payload()["enclosureGeneration"],
-            "projectionEffects": [
-                effect.model_dump(by_alias=True) for effect in projection_effects
-            ],
+            "projectionEffects": projection_effects,
             "summary": summary,
             **_series_start_guidance(plan, summary),
         },

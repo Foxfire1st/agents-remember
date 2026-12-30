@@ -279,16 +279,19 @@ def test_present_work_branch_still_requires_adoption_first(
 
 
 def test_integrated_leaf_abandon_does_not_finish(worktree_services: None, tmp_path: Path) -> None:
-    """Abandon is the never-integrated verb: an integrated leaf is refused."""
+    """Abandon is the never-integrated verb: an integrated leaf is refused unconditionally."""
 
     contract_path = _leafless_enclosure(tmp_path, integrated=True)
+    before = _snapshot({"world": tmp_path})
 
     result = abandon_module.abandon_result(WorktreeArgs(contract_path=contract_path, dry_run=True))
 
     assert result.returncode == 2, result.payload
-    assert result.payload["state"] == "operation-location-missing"
-    assert result.payload["nextAction"] == "worktree_enclosure_adopt"
-    assert "worktree_enclosure_adopt" in PUBLIC_TOOLS
+    assert result.payload["state"] == "blocked", result.payload
+    assert result.payload["code"] == "abandon-landed-leaf", result.payload
+    assert "already landed work into its source branch" in str(result.payload["error"])
+    assert _snapshot({"world": tmp_path}) == before
+    assert "worktree_cleanup" in PUBLIC_TOOLS
 
 
 def test_never_integrated_leaf_cleanup_raises(worktree_services: None, tmp_path: Path) -> None:

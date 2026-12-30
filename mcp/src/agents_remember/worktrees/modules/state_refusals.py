@@ -203,6 +203,11 @@ def terminal_state_refusal(
             "abandon-landed-master",
             True,
         ),
+        (
+            "worktree_abandon refused: this leaf already landed work",
+            "abandon-landed-leaf",
+            True,
+        ),
         ("must use exact task-owned spelling", "branch-not-task-owned", False),
         ("is not its task-owned atomic branch", "branch-not-task-owned", False),
         ("checked out, expected", "worktree-checkout-mismatch", False),

@@ -7,16 +7,17 @@ from dataclasses import replace
 from pathlib import Path
 
 from agents_remember.kernel.git_command import run_git
-from agents_remember.models.worktree import SyncSide
+from agents_remember.models.worktree import MemorySyncChoice, SyncSide
 from agents_remember.worktrees.integration.sync_debt.stale_entries import (
     evaluate_and_persist_sync_stale_entries,
 )
 from agents_remember.worktrees.modules.args import WorktreeArgs
-from agents_remember.worktrees.modules.git import head_commit, is_ancestor
+from agents_remember.worktrees.modules.git import head_commit
 from agents_remember.worktrees.modules.models import WorktreeCommandResult
 from agents_remember.worktrees.services import WorktreeServicesUnboundError, worktree_services
 from agents_remember.worktrees.sync_briefs import refresh_synced_memory_briefs
 from agents_remember.worktrees.sync_source_strategy import (
+    SyncSourceStrategy,
     source_strategy,
     sync_log_entry,
     target_code_base,
@@ -33,6 +34,7 @@ from agents_remember.worktrees.sync_transaction_authority import (
     require_finalizable_contract,
     require_parked_wip_settled,
     restore_cancelled_wip,
+    restore_single_cancelled_wip,
     side_locations,
     sync_contract_kind,
     update_record,
@@ -544,6 +546,79 @@ def manual_repair_result(
     )
 
 
+def _next_recovery_generation(contract: WorktreeContract) -> int:
+    """Compute a fresh generation number that never collides with prior cancel scratch dirs."""
+
+    highest = len(contract.sync_log)
+    scratch = contract.worktree_group / "scratch"
+    if scratch.is_dir():
+        for entry in scratch.glob("sync-cancel-generation-*"):
+            suffix = entry.name.removeprefix("sync-cancel-generation-")
+            if suffix.isdigit():
+                highest = max(highest, int(suffix))
+    return highest + 1
+
+
+def _recovered_side_with_head(side: SyncSideRecord) -> SyncSideRecord:
+    """Populate proven ``resultHead`` on a recovered side whose head already settled."""
+
+    worktree = Path(side.worktree)
+    if merge_head(worktree) is not None:
+        return side
+    current = head_commit(worktree)
+    if side.plan in {"already-current", "skip"}:
+        return side.model_copy(update={"resultHead": current})
+    if current != side.preSyncHead and exact_created_head(side, current):
+        return side.model_copy(update={"resultHead": current})
+    return side
+
+
+def _reconcile_recovered_skip(
+    contract: WorktreeContract,
+    strategy: SyncSourceStrategy,
+    code: SyncSideRecord,
+    memory: SyncSideRecord | None,
+) -> tuple[SyncSideRecord | None, MemorySyncChoice | None]:
+    """Recover proven ``memory.plan == 'skip'`` from an owned finalized ``sync_log`` tail."""
+
+    if memory is None:
+        return None, None
+    worktree = Path(memory.worktree)
+    if (
+        merge_head(worktree) is None
+        and head_commit(worktree) == memory.preSyncHead
+        and code.resultHead
+        and contract.sync_log
+    ):
+        last = contract.sync_log[-1]
+        common_skip = (
+            last.get("memory") == "skip"
+            and last.get("codeBaseFrom") == code.baseCommit
+            and last.get("memoryBaseFrom") == memory.baseCommit
+            and last.get("memoryBaseTo") == memory.baseCommit
+            and last.get("codeHeadTo") == code.resultHead
+            and last.get("memoryHeadTo") == memory.preSyncHead
+        )
+        if strategy.mode == "":
+            mode_match = (
+                last.get("codeBaseTo") == code.sourceCommit
+                and contract.code_base_commit == code.sourceCommit
+                and contract.memory_base_commit == memory.baseCommit
+            )
+        else:
+            mode_match = (
+                last.get("syncSource") == strategy.mode
+                and last.get("codeSourceCommit") == code.sourceCommit
+                and last.get("memorySourceCommit") == ""
+            )
+        if common_skip and mode_match:
+            return (
+                memory.model_copy(update={"plan": "skip", "resultHead": memory.preSyncHead}),
+                "skip-memory",
+            )
+    return memory, ("merge-memory" if memory.plan == "merge" else None)
+
+
 def _recover_from_refs(
     contract: WorktreeContract,
     store: SyncOperationStore,
@@ -580,27 +655,32 @@ def _recover_from_refs(
                     return adopted
                 recovered_side = adopted if adopted is not None else side
                 _prove_rollback_possible(recovered_side)
-                recovered[side.side] = recovered_side
+                recovered[side.side] = _recovered_side_with_head(recovered_side)
         code = recovered["code"]
         memory = recovered.get("memory")
+        current = reload_contract(contract)
+        strategy = recovered_source_strategy(current, code)
+        memory, memory_choice = _reconcile_recovered_skip(current, strategy, code, memory)
         stamp = operation_stamp()
         record = SyncOperationRecord(
-            generation=1,
-            contractPath=contract.contract_path.resolve(strict=False).as_posix(),
-            taskId=contract.task_id,
-            contractKind=sync_contract_kind(contract),
+            generation=_next_recovery_generation(current),
+            contractPath=current.contract_path.resolve(strict=False).as_posix(),
+            taskId=current.task_id,
+            contractKind=sync_contract_kind(current),
             codeBaseFrom=code.baseCommit,
-            memoryBaseFrom=memory.baseCommit if memory is not None else contract.memory_base_commit,
-            **recovered_source_strategy(contract, code).record_fields(contract),
+            memoryBaseFrom=memory.baseCommit if memory is not None else current.memory_base_commit,
+            **strategy.record_fields(current),
             phase="cancelling",
-            memorySyncChoice="merge-memory" if memory is not None else None,
+            memorySyncChoice=memory_choice,
             code=code,
             memory=memory,
             createdAt=stamp,
             updatedAt=stamp,
         )
+        # Prove contract undo ownership before writing a cancelling journal or mutating Git.
+        _cancelled_contract(current, record)
         store.write(record)
-        return cancel_sync(contract, store, record, fetch)
+        return cancel_sync(current, store, record, fetch)
     except SyncGitProofError as error:
         return command_result(
             2,
@@ -624,6 +704,62 @@ def _read_recovery_side(
         return None, str(error)
 
 
+def _assess_partial_recovery_side(
+    contract: WorktreeContract, side: SyncSideRecord
+) -> CancelTreeAssessment | None:
+    require_own_parked_stash(
+        side,
+        task_id=contract.task_id,
+        contract_path=contract.contract_path.resolve(strict=False).as_posix(),
+    )
+    _prove_rollback_possible(side)
+    if side.plan in {"already-current", "skip"}:
+        if side_branch_head(side) != side.preSyncHead:
+            raise SyncGitProofError(f"{side.side} unchanged branch moved after sync admission")
+        return None
+    if merge_head(Path(side.worktree)) is not None or side.wipState == "restore-conflict":
+        return assess_retained_tree(side, _cancel_carried_head(side))
+    return assess_stash_tree(side, _cancel_carried_head(side))
+
+
+def _prepare_partial_recovery_sides(
+    contract: WorktreeContract,
+    complete: tuple[SyncSideRecord, ...],
+    fetch: dict[str, object],
+) -> tuple[list[SyncSideRecord], dict[str, CancelTreeAssessment]] | WorktreeCommandResult:
+    prepared: list[SyncSideRecord] = []
+    assessments: dict[str, CancelTreeAssessment] = {}
+    for side in complete:
+        adopted = _adopt_orphaned_park(contract, side, fetch, set())
+        if isinstance(adopted, WorktreeCommandResult):
+            return adopted
+        recovered_side = adopted if adopted is not None else side
+        assessment = _assess_partial_recovery_side(contract, recovered_side)
+        if assessment is not None:
+            assessments[recovered_side.side] = assessment
+        prepared.append(recovered_side)
+    return prepared, _assessments_saving_later_work(assessments)
+
+
+def _rollback_partial_recovery_side(
+    contract: WorktreeContract,
+    side: SyncSideRecord,
+    assessment: CancelTreeAssessment | None,
+) -> None:
+    if assessment is not None and (assessment.needs_discard or side.wipState == "restore-conflict"):
+        discard_owned_reapply(side, assessment.owned_untracked)
+    if side.plan not in {"already-current", "skip"}:
+        rollback_side(side)
+    if side.wipStash:
+        restore_single_cancelled_wip(side)
+        drop_parked_wip(side)
+    remove_temporary_worktree(side)
+    delete_default_source_refs(side, contract.contract_path)
+    delete_pinned_ref(Path(side.repository), side.sourceBackupRef, side.sourceCommit)
+    delete_pinned_ref(Path(side.repository), side.backupRef, side.preSyncHead)
+    delete_pinned_ref(Path(side.repository), side.baseBackupRef, side.baseCommit)
+
+
 def _recover_complete_sides_around_partial_authority(
     contract: WorktreeContract,
     sides: tuple[SyncSideRecord | None, ...],
@@ -631,29 +767,49 @@ def _recover_complete_sides_around_partial_authority(
     fetch: dict[str, object],
     archive: Path | None,
 ) -> WorktreeCommandResult:
-    """Restore every complete side while preserving incomplete authority for manual repair."""
+    """Restore every complete side with orphan adoption and save-first before rollback."""
 
     complete = tuple(side for side in sides if side is not None)
     restored: list[str] = []
+    saved: dict[str, SavedUnprovenState] = {}
     try:
-        for side in complete:
-            _prove_rollback_possible(side)
-        for side in complete:
-            rollback_side(side)
-            remove_temporary_worktree(side)
-            delete_default_source_refs(side, contract.contract_path)
-            delete_pinned_ref(Path(side.repository), side.sourceBackupRef, side.sourceCommit)
-            delete_pinned_ref(Path(side.repository), side.backupRef, side.preSyncHead)
-            delete_pinned_ref(Path(side.repository), side.baseBackupRef, side.baseCommit)
+        ready = _prepare_partial_recovery_sides(contract, complete, fetch)
+        if isinstance(ready, WorktreeCommandResult):
+            return ready
+        prepared, assessments = ready
+        if any(item.unproven_paths for item in assessments.values()):
+            saved = save_unproven_state(
+                contract.worktree_group / "scratch",
+                _next_recovery_generation(contract),
+                prepared,
+                assessments,
+            )
+            for side in prepared:
+                if side.side in saved:
+                    discard_saved_unproven(side, saved[side.side].untracked)
+        for side in prepared:
+            _rollback_partial_recovery_side(
+                contract,
+                side,
+                assessments.get(side.side),
+            )
             restored.append(side.side)
-    except SyncGitProofError as error:
+    except (CancelSaveError, SyncGitProofError) as error:
         errors.append(str(error))
     restored_summary = ", ".join(restored) or "none"
+    saved_note = ""
+    if saved:
+        named = "; ".join(
+            f"{state.side}: "
+            + ", ".join(f"{path} (sha256:{digest})" for path, digest in state.files)
+            for state in saved.values()
+        )
+        saved_note = f" Unattributable work was saved before rollback: {named}."
     return command_result(
         2,
         "sync-cancel-manual-repair-required",
         "Explicit cancellation restored every complete recoverable side "
-        f"({restored_summary}), but incomplete authority remains: {'; '.join(errors)}",
+        f"({restored_summary}), but incomplete authority remains: {'; '.join(errors)}.{saved_note}",
         fetch,
         evidencePath=archive.as_posix() if archive else None,
         manualRepair=_manual_repair_evidence(contract),
@@ -738,18 +894,12 @@ def _prove_rollback_possible(side: SyncSideRecord) -> None:
     current = head_commit(worktree)
     active = merge_head(worktree)
     if active is not None:
-        if current != side.preSyncHead or active != side.sourceCommit:
+        if side.plan != "merge" or current != side.preSyncHead or active != side.sourceCommit:
             raise SyncGitProofError(f"{side.side} active merge is not the pinned sync merge")
         return
     if current == side.preSyncHead:
         return
-    parents = run_git(Path(side.repository), ["rev-list", "--parents", "-n", "1", current])
-    cells = parents.stdout.split()
-    exact_ff = current == side.sourceCommit and is_ancestor(
-        Path(side.repository), side.preSyncHead, side.sourceCommit
-    )
-    exact_merge = parents.returncode == 0 and cells[1:] == [side.preSyncHead, side.sourceCommit]
-    if not exact_ff and not exact_merge:
+    if not exact_created_head(side, current):
         raise SyncGitProofError(
             f"{side.side} history cannot prove an operation-owned merge with no later commits"
         )

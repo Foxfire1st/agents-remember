@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from agents_remember.kernel.atomic_write import atomic_write_bytes
-from agents_remember.kernel.git_command import run_git
+from agents_remember.kernel.git_command import run_git, run_git_bytes
 from agents_remember.kernel.git_preparation import GitPreparationError
 from agents_remember.worktrees.modules.git import head_commit
 from agents_remember.worktrees.sync_transaction_git._base import (
@@ -468,11 +468,13 @@ def _save_unproven_side(
     files = [
         _save_diff(
             directory / "staged.patch",
-            run_git(worktree, ["diff", "--cached", "--binary", "HEAD", *_content_pathspec(side)]),
+            run_git_bytes(
+                worktree, ["diff", "--cached", "--binary", "HEAD", *_content_pathspec(side)]
+            ),
         ),
         _save_diff(
             directory / "unstaged.patch",
-            run_git(worktree, ["diff", "--binary", *_content_pathspec(side)]),
+            run_git_bytes(worktree, ["diff", "--binary", *_content_pathspec(side)]),
         ),
     ]
     untracked: list[str] = []
@@ -492,15 +494,13 @@ def _save_unproven_side(
     )
 
 
-def _save_diff(path: Path, result: subprocess.CompletedProcess[str]) -> tuple[str, str]:
-    """Write one binary patch file; return its ``(path, sha256)`` identity."""
+def _save_diff(path: Path, result: subprocess.CompletedProcess[bytes]) -> tuple[str, str]:
+    """Write one raw binary patch file; return its ``(path, sha256)`` identity."""
 
     if result.returncode != 0:
-        raise CancelSaveError(
-            path.as_posix(),
-            result.stderr.strip() or result.stdout.strip() or "git diff failed",
-        )
-    return (path.as_posix(), _save_bytes(path, result.stdout.encode("utf-8", "surrogateescape")))
+        detail = (result.stderr or result.stdout).decode("utf-8", errors="replace").strip()
+        raise CancelSaveError(path.as_posix(), detail or "git diff failed")
+    return (path.as_posix(), _save_bytes(path, result.stdout))
 
 
 def _save_paths(path: Path, paths: tuple[str, ...]) -> tuple[str, str]:
