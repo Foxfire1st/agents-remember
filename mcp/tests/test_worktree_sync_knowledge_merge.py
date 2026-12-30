@@ -927,9 +927,15 @@ def test_adoption_recomputes_the_debt_for_a_fast_forward_as_well_as_a_merge(
         captured.append(side)
         return record
 
+    validated: list[str] = []
+
+    def validate(side: _AdoptedSide, paired: object) -> None:
+        validated.append(side.plan)
+
     monkeypatch.setattr(sync_transaction, "_paired_code", lambda _record: None)
     monkeypatch.setattr(sync_transaction, "side_branch_head", lambda _side: "head")
     monkeypatch.setattr(sync_transaction, "_side_live_complete", lambda _side: True)
+    monkeypatch.setattr(sync_transaction, "validate_adopted_side_merge", validate)
     monkeypatch.setattr(
         sync_transaction,
         "restore_parked_wip",
@@ -941,16 +947,19 @@ def test_adoption_recomputes_the_debt_for_a_fast_forward_as_well_as_a_merge(
     for plan in ("fast-forward", "merge"):
         captured.clear()
         calls.clear()
+        validated.clear()
         record = cast(
             Any, SimpleNamespace(phase="running-memory", memory=_AdoptedSide(plan), code=None)
         )
         sync_transaction._reconcile_completed_sides(cast(Any, object()), record)
+        assert validated == [plan], (plan, validated)
         assert calls == [(plan, ())], (plan, calls)
         assert captured and captured[0].repairDebt == sentinel, (plan, captured)
 
     # Debt the journal already holds is never recomputed, so adoption cannot rewrite a recorded answer.
     captured.clear()
     calls.clear()
+    validated.clear()
     record = cast(
         Any,
         SimpleNamespace(
@@ -960,5 +969,6 @@ def test_adoption_recomputes_the_debt_for_a_fast_forward_as_well_as_a_merge(
         ),
     )
     sync_transaction._reconcile_completed_sides(cast(Any, object()), record)
+    assert validated == ["fast-forward"], validated
     assert calls == [], calls
     assert captured and captured[0].repairDebt == ("R22.6-carried-stale",), captured

@@ -233,6 +233,7 @@ REPOSITORY_TEST_INPUT_CONSUMERS: dict[Path, frozenset[Path]] = {
             Path("mcp/tests/test_sync_parked_candidate.py"),
             Path("mcp/tests/test_sync_repository_default.py"),
             Path("mcp/tests/test_sync_scripts.py"),
+            Path("mcp/tests/test_sync_series_cancel_and_adopted_validation.py"),
             Path("mcp/tests/test_task_doc_ordinary_l111.py"),
             Path("mcp/tests/test_task_doc_structural_publication_l2.py"),
             Path("mcp/tests/test_task_intent_review.py"),

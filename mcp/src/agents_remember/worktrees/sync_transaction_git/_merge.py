@@ -6,9 +6,10 @@ identity. Code-side files keep ordinary Git semantics, including a file named me
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
@@ -17,7 +18,15 @@ from agents_remember.kernel.git_command import GitRunnerOptions, run_git, run_gi
 from agents_remember.kernel.memory_cache import prepare_memory_cache
 from agents_remember.kernel.memory_ignore import with_briefs_ignore
 from agents_remember.models.knowledge_files.documents import LAYOUT_MARKER_PATH
+from agents_remember.worktrees.activation.sync_activation_policy import (
+    AdoptedMergeAdmission,
+    AdoptedMergeObservation,
+    evaluate_adopted_merge_admission,
+    sync_plan_kind_from_str,
+    sync_side_kind_from_str,
+)
 from agents_remember.worktrees.knowledge_crossing import (
+    _CROSSING_HISTORY,
     CrossingSyncError,
     apply_crossing,
     clear_crossing_history_close,
@@ -48,6 +57,7 @@ from agents_remember.worktrees.sync_transaction_git._code_merge_commit import (
     commit_bounded_code_merge,
     snapshot_merge_sequencer,
     sync_merge_commit_args,
+    verify_committed_code_merge_check,
 )
 from agents_remember.worktrees.sync_transaction_git._ignore_merge import (
     settle_generated_briefs_ignore,
@@ -82,15 +92,15 @@ _DIFF_CHECK_FINDING = re.compile(
 )
 
 
-def _staged_diff(
-    side: SyncSideRecord, parent: str, *options: str
+def _parent_diff(
+    side: SyncSideRecord, parent: str, target: str | None, *options: str
 ) -> subprocess.CompletedProcess[bytes]:
     # The byte transport preserves CR and LF in pathnames.
-    return run_git_bytes(
-        Path(side.worktree),
-        ["diff", "--cached", *options, "--no-color", parent, *(_content_pathspec(side) or ["--"])],
-        GitRunnerOptions(identity={"LC_ALL": "C"}),
-    )
+    args = ["diff", *(["--cached"] if target is None else []), *options, "--no-color", parent]
+    if target is not None:
+        args.append(target)
+    args.extend(_content_pathspec(side) or ["--"])
+    return run_git_bytes(Path(side.worktree), args, GitRunnerOptions(identity={"LC_ALL": "C"}))
 
 
 def _git_diff_error(result: subprocess.CompletedProcess[bytes]) -> SyncGitProofError:
@@ -100,8 +110,8 @@ def _git_diff_error(result: subprocess.CompletedProcess[bytes]) -> SyncGitProofE
     )
 
 
-def _staged_check_output(side: SyncSideRecord, parent: str) -> str:
-    checked = _staged_diff(side, parent, "--check")
+def _diff_check_output(side: SyncSideRecord, parent: str, target: str | None = None) -> str:
+    checked = _parent_diff(side, parent, target, "--check")
     if checked.returncode == 0:
         return ""
     if checked.returncode == 2 and checked.stdout:
@@ -109,9 +119,9 @@ def _staged_check_output(side: SyncSideRecord, parent: str) -> str:
     raise _git_diff_error(checked)
 
 
-def _staged_changed_paths(side: SyncSideRecord, parent: str) -> set[str]:
+def _diff_changed_paths(side: SyncSideRecord, parent: str, target: str | None = None) -> set[str]:
     """Read the exact destinations of the same diff, including renamed destinations."""
-    changed = _staged_diff(side, parent, "--name-only", "-z", "--diff-filter=d")
+    changed = _parent_diff(side, parent, target, "--name-only", "-z", "--diff-filter=d")
     if changed.returncode != 0:
         raise _git_diff_error(changed)
     return set(changed.stdout.decode("utf-8", errors="surrogateescape").split("\0")) - {""}
@@ -153,14 +163,16 @@ def _attributed_findings(
     return findings, ""
 
 
-def _staged_merge_findings(side: SyncSideRecord) -> tuple[str, ...]:
-    """Keep staged findings absent from both verified merge parents."""
-    task_output = _staged_check_output(side, side.preSyncHead)
-    incoming_output = _staged_check_output(side, side.sourceCommit)
+def _merge_diff_findings(
+    side: SyncSideRecord, *, target: str | None = None, conflict_markers_only: bool = False
+) -> tuple[str, ...]:
+    """Keep findings absent from both verified merge parents (staged or committed)."""
+    task_output = _diff_check_output(side, side.preSyncHead, target)
+    incoming_output = _diff_check_output(side, side.sourceCommit, target)
     if not task_output and not incoming_output:
         return ()
-    task_paths = _staged_changed_paths(side, side.preSyncHead)
-    incoming_paths = _staged_changed_paths(side, side.sourceCommit)
+    task_paths = _diff_changed_paths(side, side.preSyncHead, target)
+    incoming_paths = _diff_changed_paths(side, side.sourceCommit, target)
     changed_on_both = task_paths & incoming_paths
     if not changed_on_both:
         return ()
@@ -171,8 +183,18 @@ def _staged_merge_findings(side: SyncSideRecord) -> tuple[str, ...]:
         incoming_output, side.sourceCommit, incoming_paths, changed_on_both
     )
     incoming_set = set(incoming_findings)
-    common = [path + header for path, header in task_findings if (path, header) in incoming_set]
+    common = [
+        path + header
+        for path, header in task_findings
+        if (path, header) in incoming_set
+        and (not conflict_markers_only or "leftover conflict marker" in header)
+    ]
     return (*common, *(issue for issue in (task_issue, incoming_issue) if issue))
+
+
+def _staged_merge_findings(side: SyncSideRecord) -> tuple[str, ...]:
+    """Keep staged findings absent from both verified merge parents."""
+    return _merge_diff_findings(side)
 
 
 def commit_check_staged_files(side: SyncSideRecord) -> tuple[str, ...] | None:
@@ -335,10 +357,225 @@ def _continue_memory_merge(
     )
 
 
+def _has_crossing_conflict_key(value: object) -> bool:
+    if isinstance(value, dict):
+        return "crossing-conflict" in value or any(
+            _has_crossing_conflict_key(item) for item in value.values()
+        )
+    if isinstance(value, list):
+        return any(_has_crossing_conflict_key(item) for item in value)
+    return False
+
+
+def _committed_memory_conflict_detail(side: SyncSideRecord, commit: str) -> str:
+    """Detect conflict markers, ``crossing-conflict`` entries, or open crossing history in ``commit``."""
+
+    worktree = Path(side.worktree)
+    problems = list(_merge_diff_findings(side, target=commit, conflict_markers_only=True))
+    touched: set[str] = set()
+    for parent in (side.preSyncHead, side.sourceCommit):
+        listed = run_git(
+            worktree,
+            [
+                "diff",
+                "--name-only",
+                "--diff-filter=AM",
+                "-z",
+                parent,
+                commit,
+                "--",
+                "knowledge",
+                "onboarding",
+            ],
+        )
+        if listed.returncode != 0:
+            raise SyncGitProofError(
+                listed.stderr.strip() or "could not inspect committed memory merge paths"
+            )
+        touched.update(entry for entry in listed.stdout.split("\0") if entry.endswith(".json"))
+    for path in sorted(touched):
+        blob = run_git_bytes(worktree, ["show", f"{commit}:{path}"])
+        if blob.returncode != 0:
+            raise SyncGitProofError(f"could not read committed memory blob {path}")
+        raw = blob.stdout
+        if b"crossing-conflict" not in raw and not _CROSSING_HISTORY.fullmatch(path):
+            continue
+        try:
+            document = json.loads(raw.decode("utf-8"))
+        except (UnicodeError, ValueError):
+            if b"crossing-conflict" in raw:
+                problems.append(f"{path}: unresolved crossing-conflict marker in unreadable JSON")
+            continue
+        if _has_crossing_conflict_key(document):
+            problems.append(f"{path}: unresolved crossing-conflict marker")
+        if (
+            _CROSSING_HISTORY.fullmatch(path)
+            and isinstance(document, dict)
+            and document.get("closed") is False
+            and run_git(worktree, ["cat-file", "-e", f"{side.preSyncHead}:{path}"]).returncode != 0
+            and run_git(worktree, ["cat-file", "-e", f"{side.sourceCommit}:{path}"]).returncode != 0
+        ):
+            problems.append(f"{path}: crossing history remains open (closed=false)")
+    return "\n".join(problems)
+
+
+def _observe_committed_memory_merge(
+    side: SyncSideRecord, commit: str, paired_code: PairedCode | None
+) -> tuple[bool, bool, str, str | None]:
+    """Observe tracked ledger, conflict/crossing markers, and validator refusal on ``commit``."""
+
+    worktree = Path(side.worktree)
+    tracked = run_git(worktree, ["ls-tree", "--name-only", commit, "--", "memory.md"])
+    if tracked.returncode != 0:
+        raise SyncGitProofError("could not inspect committed memory merge for tracked memory.md")
+    conflict_detail = _committed_memory_conflict_detail(side, commit)
+    committed_tree = _require_sync_git(worktree, ["rev-parse", "--verify", f"{commit}^{{tree}}"])
+    validator_refusal = memory_commit_refusal(
+        memory_repository=worktree,
+        candidate_tree=committed_tree,
+        bases=(side.preSyncHead, side.sourceCommit),
+        paired_code=paired_code,
+    )
+    return (
+        bool(tracked.stdout.strip()),
+        bool(conflict_detail),
+        conflict_detail,
+        validator_refusal,
+    )
+
+
+@dataclass(frozen=True)
+class _AdoptedMergeCheckFacts:
+    """Observed provenance and validator diagnostics for an already-committed sync head."""
+
+    commit: str
+    conflict_detail: str = ""
+    validator_refusal: str | None = None
+    code_check_detail: str = ""
+
+
+def _raise_adopted_merge_refusal(
+    admission: AdoptedMergeAdmission,
+    side: SyncSideRecord,
+    facts: _AdoptedMergeCheckFacts,
+) -> None:
+    if admission is AdoptedMergeAdmission.REFUSE_PARENT_MISMATCH:
+        raise SyncGitProofError(
+            f"{side.side} committed head {facts.commit} does not match the admitted {side.plan} shape"
+        )
+    if admission is AdoptedMergeAdmission.REFUSE_MEMORY_TRACKED_LEDGER:
+        raise SyncGitProofError(
+            f"committed memory merge {facts.commit} tracks derived memory.md; index cleanup cannot "
+            "repair an already-committed merge; cancel the sync with resolution_action='cancel'"
+        )
+    if admission is AdoptedMergeAdmission.REFUSE_MEMORY_CONFLICT_MARKERS:
+        if facts.validator_refusal is not None:
+            raise SyncKnowledgeValidationError(
+                f"committed memory merge {facts.commit} contains unresolved conflict markers or "
+                f"open crossing history ({facts.conflict_detail}); index cleanup cannot repair an "
+                f"already-committed merge: {facts.validator_refusal}"
+            )
+        raise SyncGitProofError(
+            f"committed memory merge {facts.commit} contains unresolved conflict markers or open "
+            f"crossing history ({facts.conflict_detail}); index cleanup cannot repair an "
+            "already-committed merge; cancel the sync with resolution_action='cancel'"
+        )
+    if admission is AdoptedMergeAdmission.REFUSE_MEMORY_VALIDATION:
+        raise SyncKnowledgeValidationError(
+            f"committed memory merge {facts.commit} fails the knowledge validator (MIK-R22); "
+            f"index cleanup cannot repair an already-committed merge: {facts.validator_refusal}"
+        )
+    if admission is AdoptedMergeAdmission.REFUSE_CODE_COMMIT_CHECK:
+        raise SyncGitProofError(
+            f"committed code merge {facts.commit} lacks verified Commit-Check-Pass provenance and "
+            f"failed the repository commit check: {facts.code_check_detail}"
+        )
+
+
+def validate_adopted_side_merge(side: SyncSideRecord, paired_code: PairedCode | None) -> None:
+    """Validate an already-committed sync head before adopting it or clearing ``validationRefusal``."""
+
+    current = head_commit(Path(side.worktree))
+    parents_match = exact_created_head(side, current)
+    tracked_ledger = False
+    conflict_markers = False
+    conflict_detail = ""
+    validator_refusal: str | None = None
+    hooks_runnable = False
+    code_check_verified = True
+    code_check_detail = ""
+
+    if parents_match and side.side == "memory" and side.plan == "fast-forward":
+        validate_memory_fast_forward(side, paired_code)
+    elif parents_match and side.side == "memory" and side.plan == "merge":
+        tracked_ledger, conflict_markers, conflict_detail, validator_refusal = (
+            _observe_committed_memory_merge(side, current, paired_code)
+        )
+    elif parents_match and side.side == "code" and side.plan == "merge":
+        hooks_runnable, code_check_verified, code_check_detail = verify_committed_code_merge_check(
+            side, current
+        )
+
+    admission = evaluate_adopted_merge_admission(
+        AdoptedMergeObservation(
+            side=sync_side_kind_from_str(side.side),
+            plan=sync_plan_kind_from_str(side.plan),
+            parents_match_admitted=parents_match,
+            memory_validator_passed=validator_refusal is None,
+            memory_has_tracked_ledger=tracked_ledger,
+            memory_has_conflict_markers=conflict_markers,
+            code_commit_check_verified=code_check_verified,
+            hooks_runnable=hooks_runnable,
+        )
+    )
+    if admission is not AdoptedMergeAdmission.ADMIT_COMPLETED:
+        _raise_adopted_merge_refusal(
+            admission,
+            side,
+            _AdoptedMergeCheckFacts(
+                commit=current,
+                conflict_detail=conflict_detail,
+                validator_refusal=validator_refusal,
+                code_check_detail=code_check_detail,
+            ),
+        )
+    if side.side == "memory" and side.plan == "merge":
+        _clear_memory_history_close(side)
+        _refresh_memory_cache(side)
+
+
+def _side_merge_command(side: SyncSideRecord, *, memory_merge: bool) -> list[str]:
+    """Build an explicit Git merge command immune to user merge.ff / merge.commit config."""
+
+    if side.plan == "fast-forward":
+        return ["merge", "--ff-only", side.sourceCommit]
+    if memory_merge:
+        return [
+            "-c",
+            "merge.ff=true",
+            "merge",
+            "--no-ff",
+            "--no-commit",
+            "--no-edit",
+            side.sourceCommit,
+        ]
+    return [
+        "-c",
+        "merge.ff=true",
+        "-c",
+        "merge.commit=yes",
+        "merge",
+        "--no-ff",
+        "--commit",
+        "--no-edit",
+        side.sourceCommit,
+    ]
+
+
 def _existing_side_merge(
     side: SyncSideRecord, paired_code: PairedCode | None
 ) -> SideMergeOutcome | None:
-    """Resume only the admitted merge or its exact completed output."""
+    """Resume only the admitted merge or its exact validated completed output."""
     worktree = Path(side.worktree)
     if merge_head(worktree) is not None:
         _require_active_merge(side)
@@ -346,11 +583,12 @@ def _existing_side_merge(
             return _continue_memory_merge(side, paired_code)
         return SideMergeOutcome(state="resolution-required", conflicts=unmerged_paths(worktree))
     if side_merge_completed(side):
-        if side.side == "memory" and side.plan == "merge":
-            _clear_memory_history_close(side)
-            debt = staged_merge_repair_debt(side, paired_code)
-        else:
-            debt = ()
+        validate_adopted_side_merge(side, paired_code)
+        debt = (
+            staged_merge_repair_debt(side, paired_code)
+            if side.side == "memory" and side.plan in {"fast-forward", "merge"}
+            else ()
+        )
         return SideMergeOutcome(state="completed", message=head_commit(worktree), repair_debt=debt)
     return None
 
@@ -383,8 +621,7 @@ def start_side_merge(
     memory_merge = side.side == "memory" and side.plan == "merge"
     knowledge = _knowledge_merge(side, paired_code, crossing_owner, memory_merge=memory_merge)
     # A memory merge stops before committing so the structural merge and the validator see it staged.
-    no_commit = ["--no-commit"] if memory_merge else []
-    result = run_git(worktree, ["merge", *no_commit, "--no-edit", side.sourceCommit])
+    result = run_git(worktree, _side_merge_command(side, memory_merge=memory_merge))
     if knowledge is not None:
         return _apply_knowledge_merge(
             side, knowledge, result, paired_code, crossing_owner=crossing_owner
@@ -645,8 +882,7 @@ def continue_side_merge(side: SyncSideRecord, *, paired_code: PairedCode | None 
             raise SyncGitProofError(
                 f"{side.side} merge state disappeared without an operation-owned commit"
             )
-        _clear_memory_history_close(side)
-        _refresh_memory_cache(side)
+        validate_adopted_side_merge(side, paired_code)
         return head_commit(worktree)
     _require_active_merge(side)
     if side.side == "memory":

@@ -214,6 +214,12 @@ def complete_side_from_refs(
     if pre_head is None or source_head is None or base_commit is None:
         raise SyncGitProofError(f"{side_name} sync recovery refs are incomplete")
     pinned = recovered_default_branch(repository, contract.contract_path, side_name, source_head)
+    if source_head == pre_head or is_ancestor(repository, source_head, pre_head):
+        plan: SyncSidePlan = "already-current"
+    elif is_ancestor(repository, pre_head, source_head):
+        plan = "fast-forward"
+    else:
+        plan = "merge"
     return SyncSideRecord(
         side=side_name,
         repository=repository.resolve().as_posix(),
@@ -226,7 +232,7 @@ def complete_side_from_refs(
         backupRef=backup,
         sourceBackupRef=source,
         baseBackupRef=base,
-        plan="merge",
+        plan=plan,
         temporary=contract.kind == "series",
     )
 
@@ -645,6 +651,23 @@ def _unproven_restore_error(
     )
 
 
+def restore_single_cancelled_wip(side: SyncSideRecord) -> None:
+    """Restore and prove one side's parked candidate after rollback without retiring its stash."""
+
+    if not cancelled_wip_restored(side):
+        state, conflicts = apply_parked_wip(side)
+        if state != "applied" or conflicts:
+            raise SyncGitProofError(
+                f"{side.side} parked worktree WIP could not be restored after cancellation: "
+                f"{', '.join(conflicts[:30]) or 'the reapply did not apply'}"
+            )
+    _prove_cancelled_restore(side)
+    # The stash's second parent is the index as parked. Content restoration
+    # alone loses the staged/unstaged partition; the heads are now back, so
+    # give that exact index back before publishing the restoration proof.
+    require_git(Path(side.worktree), ["read-tree", f"{side.wipStash}^2"])
+
+
 def restore_cancelled_wip(
     store: SyncOperationStore, record: SyncOperationRecord
 ) -> SyncOperationRecord:
@@ -661,18 +684,7 @@ def restore_cancelled_wip(
             continue
         if side.wipState not in {"parked", "restore-conflict", "restored"}:
             continue
-        if not cancelled_wip_restored(side):
-            state, conflicts = apply_parked_wip(side)
-            if state != "applied" or conflicts:
-                raise SyncGitProofError(
-                    f"{side.side} parked worktree WIP could not be restored after cancellation: "
-                    f"{', '.join(conflicts[:30]) or 'the reapply did not apply'}"
-                )
-        _prove_cancelled_restore(side)
-        # The stash's second parent is the index as parked. Content restoration
-        # alone loses the staged/unstaged partition; the heads are now back, so
-        # give that exact index back before publishing the restoration proof.
-        require_git(Path(side.worktree), ["read-tree", f"{side.wipStash}^2"])
+        restore_single_cancelled_wip(side)
         updated = side.model_copy(update={"wipState": "restored", "conflictFiles": ()})
         record = update_record(store, record, phase=record.phase, side=updated, side_name=side.side)
     return record

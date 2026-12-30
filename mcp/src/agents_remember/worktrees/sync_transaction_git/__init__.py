@@ -38,6 +38,7 @@ from agents_remember.worktrees.sync_transaction_git._merge import (
     rollback_side,
     staged_merge_repair_debt,
     start_side_merge,
+    validate_adopted_side_merge,
     validate_memory_fast_forward,
     validate_staged_resolution,
 )
@@ -148,6 +149,7 @@ __all__ = [
     "stash_entry_live",
     "stashed_parked_paths",
     "unmerged_paths",
+    "validate_adopted_side_merge",
     "validate_memory_fast_forward",
     "validate_staged_resolution",
     "verify_crashed_reapply",

@@ -12,6 +12,7 @@ from agents_remember.worktrees.activation.atomic_series_activation import (
     publish_atomic_series_selection,
     require_atomic_series_cancellation_owner,
     require_selected_atomic_series,
+    series_master_ref,
 )
 from agents_remember.worktrees.activation.atomic_series_activation_release import (
     release_atomic_series_selection,
@@ -19,6 +20,15 @@ from agents_remember.worktrees.activation.atomic_series_activation_release impor
 from agents_remember.worktrees.activation.atomic_series_admission import (
     AtomicSeriesAdmissionRequest,
     atomic_series_admission_projection,
+)
+from agents_remember.worktrees.activation.sync_activation_policy import (
+    IncompleteSeriesObservation,
+    SeriesCancelReleaseAction,
+    SeriesCancelReleaseObservation,
+    activation_state_from_str,
+    cancel_sync_result_state_from_str,
+    evaluate_series_cancel_release,
+    format_incomplete_series_summary,
 )
 from agents_remember.worktrees.cutover_lock import CUTOVER_LOCK_CODE, legacy_format_refusal
 from agents_remember.worktrees.knowledge_crossing import merge_base
@@ -32,8 +42,21 @@ from agents_remember.worktrees.sync_transaction import (
     sync_contract_under_authority,
     sync_input_refusal,
 )
-from agents_remember.worktrees.sync_transaction_authority import command_result
+from agents_remember.worktrees.sync_transaction_authority import (
+    authority_refs_exist,
+    command_result,
+)
+from agents_remember.worktrees.sync_transaction_git import (
+    SyncGitProofError,
+    merge_head,
+    unmerged_paths,
+)
 from agents_remember.worktrees.sync_transaction_sources import source_pair
+from agents_remember.worktrees.sync_transaction_state import (
+    SyncJournalReadError,
+    SyncOperationRecord,
+    SyncOperationStore,
+)
 from agents_remember.worktrees.worktree_contract import (
     ContractError,
     WorktreeContract,
@@ -316,43 +339,150 @@ def _reconciling_series_selection(
     return publish_atomic_series_selection(contract, "reconciling")
 
 
-def _cancelled_series_release(
-    synced: WorktreeCommandResult, contract: WorktreeContract, args: WorktreeArgs
-) -> WorktreeCommandResult | None:
-    """The released-cancel result, or ``None`` when this is not a cancel unwind."""
+_ACTIVE_SYNC_PHASES = frozenset(
+    {
+        "running-code",
+        "code-resolution-required",
+        "running-memory",
+        "memory-resolution-required",
+        "finalizing",
+        "cancelling",
+    }
+)
+
+_UNRESOLVED_SYNC_STATES = frozenset(
+    {
+        "sync-resolution-required",
+        "sync-resolution-incomplete",
+        "sync-knowledge-validation-refused",
+        "sync-commit-check-failed",
+    }
+)
+
+
+def _series_cancel_safety_facts(
+    contract: WorktreeContract,
+    synced: WorktreeCommandResult,
+) -> tuple[bool, bool, bool, bool]:
+    """Measure live cancel safety facts fail-closed before releasing ``reconciling``."""
 
     state = str(synced.payload.get("state", ""))
-    if args.resolution_action != "cancel" or state not in {
-        "sync-cancelled",
-        "sync-cancelled-no-authority",
-        "sync-resolution-not-active",
-    }:
-        return None
-    released = release_atomic_series_selection(contract)
-    payload = dict(synced.payload)
-    if state == "sync-resolution-not-active":
-        payload["state"] = "sync-cancelled"
-    payload["atomicSeriesActivation"] = released.source_fact()
-    payload["summary"] = (
-        f"{payload.get('summary', 'The sync transaction is not active.')} "
-        "The exact atomic-series selection is now vacant."
+    has_active_transaction = False
+    has_unresolved_conflict = state in _UNRESOLVED_SYNC_STATES
+    try:
+        record = SyncOperationStore(contract.worktree_group).read()
+    except (SyncJournalReadError, OSError, ValueError):
+        has_active_transaction = True
+        record = None
+    if isinstance(record, SyncOperationRecord) and record.phase in _ACTIVE_SYNC_PHASES:
+        has_active_transaction = True
+        if record.phase in {"code-resolution-required", "memory-resolution-required"} or any(
+            side is not None and (side.conflictFiles or side.wipState == "restore-conflict")
+            for side in (record.code, record.memory)
+        ):
+            has_unresolved_conflict = True
+    try:
+        has_active_pins = authority_refs_exist(contract)
+    except (SyncGitProofError, OSError, RuntimeError):
+        has_active_pins = True
+    has_orphaned_work = state == "sync-orphaned-parked-wip"
+    sync_root = contract.worktree_group / ".sync"
+    for leg in ("code", "memory"):
+        temp_dir = sync_root / leg
+        if not temp_dir.exists() and not temp_dir.is_symlink():
+            continue
+        has_orphaned_work = True
+        if temp_dir.is_dir():
+            try:
+                if merge_head(temp_dir) is not None or unmerged_paths(temp_dir):
+                    has_unresolved_conflict = True
+            except (SyncGitProofError, OSError, RuntimeError):
+                has_unresolved_conflict = True
+    return (
+        has_active_transaction,
+        has_active_pins,
+        has_orphaned_work,
+        has_unresolved_conflict,
     )
-    return WorktreeCommandResult(0, payload)
+
+
+def _cancelled_series_release(
+    synced: WorktreeCommandResult,
+    contract: WorktreeContract,
+    args: WorktreeArgs,
+) -> WorktreeCommandResult | None:
+    """The released-cancel result, or ``None`` when ``reconciling`` must remain held."""
+
+    if args.resolution_action != "cancel":
+        return None
+    state = str(synced.payload.get("state", ""))
+    current_obs = observe_atomic_series(contract)
+    expected_master = series_master_ref(contract)
+    exact_selected_owner = bool(
+        current_obs.record is not None
+        and current_obs.record.selectedMaster == expected_master
+        and Path(current_obs.record.contractPath).resolve(strict=False)
+        == contract.contract_path.resolve(strict=False)
+    )
+    (
+        has_active_transaction,
+        has_active_pins,
+        has_orphaned_work,
+        has_unresolved_conflict,
+    ) = _series_cancel_safety_facts(contract, synced)
+    action = evaluate_series_cancel_release(
+        SeriesCancelReleaseObservation(
+            activation_state=activation_state_from_str(current_obs.state),
+            exact_selected_owner=exact_selected_owner,
+            sync_result_state=cancel_sync_result_state_from_str(state),
+            has_active_transaction=has_active_transaction,
+            has_active_pins=has_active_pins,
+            has_orphaned_work=has_orphaned_work,
+            has_unresolved_conflict=has_unresolved_conflict,
+        )
+    )
+    if action is SeriesCancelReleaseAction.RELEASE_TO_VACANT:
+        released = release_atomic_series_selection(contract)
+        payload = dict(synced.payload)
+        payload["atomicSeriesActivation"] = released.source_fact()
+        if state == "sync-already-completed":
+            payload["state"] = "sync-cancelled"
+            payload.pop("nextArgs", None)
+            payload["summary"] = (
+                "No active sync transaction remained to roll back; the prior completed sync "
+                "generation and its history are preserved unchanged. "
+                "The exact atomic-series selection is now vacant."
+            )
+        else:
+            if state == "sync-resolution-not-active":
+                payload["state"] = "sync-cancelled"
+            payload["summary"] = (
+                f"{payload.get('summary', 'The sync transaction is not active.')} "
+                "The exact atomic-series selection is now vacant."
+            )
+        return WorktreeCommandResult(0, payload)
+    if current_obs.state == "vacant" and exact_selected_owner:
+        payload = dict(synced.payload)
+        payload["atomicSeriesActivation"] = current_obs.source_fact()
+        return WorktreeCommandResult(synced.returncode, payload)
+    return None
 
 
 def _incomplete_series_result(
     synced: WorktreeCommandResult,
     reconciling: AtomicSeriesActivationObservation,
     contract: WorktreeContract,
+    *,
+    sync_source: str | None = None,
 ) -> WorktreeCommandResult | None:
     """The reconciling-incomplete result, or ``None`` when the pair is current."""
 
     state = str(synced.payload.get("state", ""))
     current = load_contract(contract.contract_path)
     code_tip, memory_tip, external = source_pair(current)
-    if current.code_base_commit == code_tip and (
-        not external or current.memory_base_commit == memory_tip
-    ):
+    code_lags = current.code_base_commit != code_tip
+    memory_lags = external and current.memory_base_commit != memory_tip
+    if not code_lags and not memory_lags:
         return None
     payload = dict(synced.payload)
     payload["state"] = "atomic-series-source-pair-incomplete"
@@ -362,13 +492,19 @@ def _incomplete_series_result(
         "contract_path": current.contract_path.as_posix(),
         "dry_run": False,
     }
-    if external and current.memory_base_commit != memory_tip:
+    if memory_lags:
         next_args["memory_sync_choice"] = "merge-memory"
     payload["nextArgs"] = next_args
-    payload["summary"] = (
-        "The sync pass completed without bringing the exact external-memory base current. "
-        "The atomic master remains selected and reconciling; merge the current memory line "
-        "before implementation exposure."
+    payload["summary"] = format_incomplete_series_summary(
+        IncompleteSeriesObservation(
+            code_base_lags=code_lags,
+            external_memory=external,
+            memory_base_lags=memory_lags,
+            sync_source_repository_default=(
+                sync_source == "repository-default"
+                or synced.payload.get("syncSource") == "repository-default"
+            ),
+        )
     )
     incomplete = WorktreeCommandResult(0, payload)
     return _reconciling_result(incomplete, reconciling.source_fact())
@@ -378,13 +514,15 @@ def _finish_series_sync(
     synced: WorktreeCommandResult,
     reconciling: AtomicSeriesActivationObservation,
     contract: WorktreeContract,
+    *,
+    sync_source: str | None = None,
 ) -> WorktreeCommandResult:
     """The terminal result once the pass ran under a reconciling selection."""
 
     state = str(synced.payload.get("state", ""))
     if synced.returncode != 0 or state not in {"synced", "already-current"}:
         return _reconciling_result(synced, reconciling.source_fact())
-    incomplete = _incomplete_series_result(synced, reconciling, contract)
+    incomplete = _incomplete_series_result(synced, reconciling, contract, sync_source=sync_source)
     if incomplete is not None:
         return incomplete
     current = load_contract(contract.contract_path)
@@ -413,7 +551,7 @@ def _sync_selected_atomic_series_under_authority(
     released = _cancelled_series_release(synced, contract, args)
     if released is not None:
         return released
-    return _finish_series_sync(synced, reconciling, contract)
+    return _finish_series_sync(synced, reconciling, contract, sync_source=args.sync_source)
 
 
 def _admission_refusal(request: _AdmissionRefusalRequest) -> WorktreeCommandResult:
