@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import functools
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,7 +21,6 @@ from agents_remember.worktrees.integration.integration_branch_authority import (
 from agents_remember.worktrees.modules.git import (
     branch_commit,
     is_ancestor,
-    repository_identity,
     require_ancestor,
     require_git,
     worktree_dirty,
@@ -32,9 +32,31 @@ from agents_remember.worktrees.publication_admission import (
 from agents_remember.worktrees.queue.closeout_queue import CloseoutQueueError
 from agents_remember.worktrees.queue.closeout_recovery import MemoryCloseoutOutcome
 from agents_remember.worktrees.scheduling_mode import effective_execution_nature
+from agents_remember.worktrees.series_chain import (
+    ExpansionTips,
+    GenerationKey,
+    LandedLeafGeneration,
+    expand_landed_leaf_generations,
+    leaf_landed_strict,
+)
+from agents_remember.worktrees.series_chain import (
+    atomic_leaf_code_matches as _atomic_leaf_code_matches,
+)
+from agents_remember.worktrees.series_chain import (
+    atomic_leaf_memory_matches as _atomic_leaf_memory_matches,
+)
+from agents_remember.worktrees.series_chain import (
+    leaf_landed as _leaf_landed,
+)
+from agents_remember.worktrees.series_chain import (
+    memory_repository as _memory_repository,
+)
 from agents_remember.worktrees.series_leaf_contracts import exact_atomic_leaf_contracts
 from agents_remember.worktrees.series_merge_admission import (
+    _ChainItem,
     _CutoffPartition,
+    _item_contract,
+    _item_label,
     _leaf_points,
     _merge_admission,
     _MergeAdmission,
@@ -44,7 +66,6 @@ from agents_remember.worktrees.series_merge_admission import (
     _sync_entry_pairs,
     _verified_checkpoint_base_cutoff,
 )
-from agents_remember.worktrees.task_resolver import leaf_enclosure_path
 from agents_remember.worktrees.worktree_contract import (
     ContractError,
     WorktreeContract,
@@ -149,17 +170,6 @@ def _contract_changed_detail(contract: WorktreeContract, action: str) -> str:
         f"master {contract.task_id!r}: its contract {contract.contract_path} changed after the "
         f"landing was prepared, so nothing was landed; {action} against the current contract"
     )
-
-
-def _memory_repository(series: WorktreeContract) -> Path:
-    """The external memory repository the contract names; its absence is a contract-cell error."""
-
-    if series.memory_repo_path is None:
-        raise RuntimeError(
-            f"master {series.task_id!r} uses external memory but its contract "
-            f"{series.contract_path} has no memory repo_path; set memory.repo_path there and retry"
-        )
-    return series.memory_repo_path
 
 
 def _series_branch_tip(repository: Path, branch: str) -> str:
@@ -273,6 +283,26 @@ def _exact_atomic_landing_chain(series: WorktreeContract) -> list[WorktreeContra
     return _require_exact_atomic_landing_chain(series, exact_atomic_leaf_contracts(series))
 
 
+def _resolve_live_series_tips(series: WorktreeContract) -> ExpansionTips:
+    """Resolve the live series code and external-memory branch tips once for chain verification."""
+
+    code_tip = _series_branch_tip(series.code_repo_path, series.code_work_branch)
+    if not code_tip:
+        raise CloseoutQueueError(
+            "atomic-series-ref-unresolved",
+            _unresolved_series_branch_detail(series, "code", "closeout"),
+        )
+    if series.memory_mode != "external":
+        return ExpansionTips(code_tip=code_tip)
+    memory_tip = _series_branch_tip(_memory_repository(series), series.memory_work_branch)
+    if not memory_tip:
+        raise CloseoutQueueError(
+            "atomic-series-ref-unresolved",
+            _unresolved_series_branch_detail(series, "memory", "closeout"),
+        )
+    return ExpansionTips(code_tip=code_tip, memory_tip=memory_tip)
+
+
 def landed_chain_refusal(
     series: WorktreeContract,
     *,
@@ -281,13 +311,14 @@ def landed_chain_refusal(
     require_all: bool,
     checkpoint: bool = False,
 ) -> str | None:
-    """Prove the landed leaves form one exact chain up to the given tips (MIK-R52 rule 4).
+    """Prove the landed leaf generations form one exact chain up to the given tips.
 
-    The checkpoint landing and the recorded landing of a master prove the chain over the leaves
-    that have landed: leaves that have not landed are left out, and a line without any landed
-    leaf may hold only its base and reconciled parent positions. The final landing requires every
-    non-abandoned canonical leaf landed (``require_all``). The recorded landing proves the chain
-    up to the landed commits, not up to the branch tips, which may be gone.
+    The checkpoint landing and the recorded landing of a master prove the chain over the verified
+    landed leaf generations (live plus on-tip archived predecessors): leaves that have not landed
+    are left out, and a line without any landed leaf may hold only its base and reconciled parent
+    positions. The final landing requires every non-abandoned canonical leaf's live contract landed
+    (``require_all``) before any predecessor expansion. The recorded landing proves the chain up to
+    the landed commits, not up to the branch tips, which may be gone.
 
     When ``checkpoint=True`` (explicitly threaded by checkpoint callers, never inferred from
     ``require_all=False``), a paired upstream-verified contract base cutoff ``B`` skips re-proving
@@ -314,18 +345,31 @@ def landed_chain_refusal(
         OSError,
     ) as error:
         return str(error)
-    landed = {leaf_id: leaf for leaf_id, leaf in contracts.items() if _leaf_landed(series, leaf)}
-    if require_all:
-        unlanded = sorted(set(contracts) - set(landed))
-        if unlanded:
-            return (
-                f"master {series.task_id!r}: leaves {unlanded!r} have not landed on the master's "
-                "line; land each enclosure with worktree_integrate before the final landing, "
-                "then retry"
-            )
     try:
+        if require_all:
+            unlanded = sorted(
+                leaf_id
+                for leaf_id, leaf in contracts.items()
+                if not leaf_landed_strict(series, leaf)
+            )
+            if unlanded:
+                return (
+                    f"master {series.task_id!r}: leaves {unlanded!r} have not landed on the "
+                    "master's line; land each enclosure with worktree_integrate before the final "
+                    "landing, then retry"
+                )
+        generations = expand_landed_leaf_generations(
+            series,
+            contracts,
+            tips=ExpansionTips(code_tip=code_tip, memory_tip=memory_tip),
+            require_all=require_all,
+        )
         _prove_landed_chain(
-            series, landed, code_tip=code_tip, memory_tip=memory_tip, checkpoint=checkpoint
+            series,
+            generations,
+            code_tip=code_tip,
+            memory_tip=memory_tip,
+            checkpoint=checkpoint,
         )
     except (
         CloseoutQueueError,
@@ -341,7 +385,7 @@ def landed_chain_refusal(
 
 def _prove_landed_chain(
     series: WorktreeContract,
-    landed: dict[str, WorktreeContract],
+    landed: Mapping[GenerationKey, LandedLeafGeneration],
     *,
     code_tip: str,
     memory_tip: str,
@@ -380,42 +424,31 @@ def _require_readable_tip(repository: Path, tip: str, side: str) -> None:
         ) from error
 
 
-def _leaf_landed(series: WorktreeContract, leaf: WorktreeContract) -> bool:
-    """Whether a leaf's enclosure records a landed pair (MIK-R52 rule 4 subset).
-
-    The record's own consistency is checked, not the ref tip: the spine proof below proves the
-    recorded landings reach the tip. A leaf still in flight, or a record that does not bind the
-    leaf's pair to this master's line, is not landed and is left out of the chain.
-    """
-
-    if not _atomic_leaf_code_matches(series, leaf):
-        return False
-    return series.memory_mode != "external" or _atomic_leaf_memory_matches(series, leaf)
-
-
 def _require_exact_atomic_landing_chain(
     series: WorktreeContract,
     contracts: dict[str, WorktreeContract],
 ) -> list[WorktreeContract]:
     """Prove every canonical leaf landed on the series ref, in one order, over one spine.
 
-    Base-to-tip equality cannot order this chain once a master reconciles with a sibling: a sync
-    advances the recorded base pair to the official line the master absorbed, while a leaf landed
-    before that reconciliation keeps the base it really started from, so the old walk from
-    ``code_base_commit`` could not even find its first leaf. The order is read from the landings
-    themselves instead -- the leaf tips are totally ordered by ancestry -- and every step between
-    two consecutive landings is then proved to be either the exact previous landing or that landing
-    merged with an official position this contract itself synced with. Every leaf is still proved
-    landed, no leaf may start off the master's own line, and nothing but leaf landings and the
-    reconciled source line may reach the ref.
+    Live contracts must all satisfy landedness first before any archived predecessor expansion.
+    Tips are resolved once and threaded through archive expansion and both spine walks.
     """
 
-    ordered, _empty = _order_nonempty_and_prove_empties(series, contracts)
+    for leaf in contracts.values():
+        _require_atomic_leaf_landed(series, leaf)
+    tips = _resolve_live_series_tips(series)
+    generations = expand_landed_leaf_generations(
+        series,
+        contracts,
+        tips=tips,
+        require_all=True,
+    )
+    ordered, _empty = _order_nonempty_and_prove_empties(series, generations, verify_landed=False)
     _require_chain_origin(series, ordered)
-    _require_landing_spine_side(series, ordered, side="code")
+    _require_landing_spine_side(series, ordered, side="code", tip=tips.code_tip)
     if series.memory_mode == "external":
-        _require_landing_spine_side(series, ordered, side="memory")
-    return ordered
+        _require_landing_spine_side(series, ordered, side="memory", tip=tips.memory_tip)
+    return [_item_contract(item) for item in ordered]
 
 
 def _empty_landing_pair(series: WorktreeContract, leaf: WorktreeContract) -> tuple[str, str] | None:
@@ -440,23 +473,23 @@ def _empty_landing_pair(series: WorktreeContract, leaf: WorktreeContract) -> tup
     return (leaf.integrated_code_commit, "")
 
 
-def _partition_empty_landings(
-    series: WorktreeContract, contracts: dict[str, WorktreeContract]
-) -> tuple[dict[str, WorktreeContract], dict[str, WorktreeContract]]:
-    """Split landed enclosures into empty landings and landings the chain orders."""
+def _partition_empty_landings[K, V: _ChainItem](
+    series: WorktreeContract, contracts: Mapping[K, V]
+) -> tuple[dict[K, V], dict[K, V]]:
+    """Split landed enclosures or generations into empty landings and ordered landings."""
 
-    empty: dict[str, WorktreeContract] = {}
-    full: dict[str, WorktreeContract] = {}
-    for leaf_id, leaf in contracts.items():
-        if _empty_landing_pair(series, leaf) is None:
-            full[leaf_id] = leaf
+    empty: dict[K, V] = {}
+    full: dict[K, V] = {}
+    for key, item in contracts.items():
+        if _empty_landing_pair(series, _item_contract(item)) is None:
+            full[key] = item
         else:
-            empty[leaf_id] = leaf
+            empty[key] = item
     return empty, full
 
 
 def empty_landing_leaf_ids(series: WorktreeContract) -> list[str]:
-    """The landed leaves whose landing is empty, in leaf-id order (MIK-R61 rule 1)."""
+    """The live landed leaves whose landing is empty, in leaf-id order (MIK-R61 rule 1)."""
 
     try:
         contracts = exact_atomic_leaf_contracts(series, require_all=False)
@@ -469,13 +502,13 @@ def empty_landing_leaf_ids(series: WorktreeContract) -> list[str]:
 
 
 def _chain_joint_positions(
-    series: WorktreeContract, ordered: list[WorktreeContract]
+    series: WorktreeContract, ordered: Sequence[_ChainItem]
 ) -> set[tuple[str, str]]:
     """The joint pairs an empty landing may stand on (MIK-R61 rule 1).
 
     The chain's origin, every reconciled source position the chain's own syncs recorded
-    (the series contract's and every ordered leaf's, as the spine proof reads them, with a
-    repository-default sync's source pair), and every ordered leaf's landing pair.
+    (the series contract's and every ordered leaf generation's, as the spine proof reads them, with
+    a repository-default sync's source pair), and every ordered generation's landing pair.
     """
 
     external = series.memory_mode == "external"
@@ -487,40 +520,36 @@ def _chain_joint_positions(
     if series.sync_log:
         origin_code, origin_memory = _series_pre_sync_base(series)
         positions.add(pair(origin_code, origin_memory))
-    for contract in (series, *ordered):
+    ordered_contracts = [_item_contract(item) for item in ordered]
+    for contract in (series, *ordered_contracts):
         for entry in contract.sync_log:
             for code, memory in _sync_entry_pairs(entry):
                 positions.add(pair(code, memory))
-    for leaf in ordered:
+    for leaf in ordered_contracts:
         positions.add(pair(leaf.integrated_code_commit, leaf.integrated_memory_content_commit))
     return {position for position in positions if position[0]}
 
 
-def _require_empty_landings_on_chain(
-    series: WorktreeContract,
-    ordered: list[WorktreeContract],
-    empty: dict[str, WorktreeContract],
-) -> None:
-    """Prove every empty landing stands on the chain (MIK-R61 rule 1).
+def _key_display(key: object) -> str:
+    return key.display() if isinstance(key, GenerationKey) else str(key)
 
-    An empty landing is out of the ordering, but its pair must be the chain's origin, a
-    reconciled source position, or the landing pair of an ordered leaf. Otherwise the
-    closeout refuses and names the leaf. Two enclosures that record the same pair and
-    are both not empty refuse, as one landing recorded twice; an empty landing on the
-    landing pair of an ordered leaf stands, and two empty landings on one pair stand as
-    well, each on the chain (architect D47 corrected third bullet). The both-nonempty
-    refusal already happened in the ordering above, which saw only the non-empty
-    landings.
-    """
+
+def _require_empty_landings_on_chain[K, V: _ChainItem](
+    series: WorktreeContract,
+    ordered: Sequence[_ChainItem],
+    empty: Mapping[K, V],
+) -> None:
+    """Prove every empty landing stands on the chain (MIK-R61 rule 1)."""
 
     positions = _chain_joint_positions(series, ordered)
-    for leaf_id, leaf in empty.items():
-        pair = _empty_landing_pair(series, leaf)
+    for key, item in empty.items():
+        pair = _empty_landing_pair(series, _item_contract(item))
         assert pair is not None
         if pair not in positions:
             code, memory = pair
+            label = _key_display(key)
             detail = (
-                f"master {series.task_id!r}: leaf {leaf_id!r} lands nothing at code "
+                f"master {series.task_id!r}: leaf {label!r} lands nothing at code "
                 f"{code} / memory {memory or 'not-applicable'}, which is not the chain's "
                 "origin, a reconciled source position, or the landing pair of an ordered "
                 "leaf. Land the leaf's work with worktree_integrate, or correct its "
@@ -529,12 +558,12 @@ def _require_empty_landings_on_chain(
             raise CloseoutQueueError("atomic-series-leaf-chain-invalid", detail)
 
 
-def _order_nonempty_and_prove_empties(
+def _order_nonempty_and_prove_empties[K, V: _ChainItem](
     series: WorktreeContract,
-    contracts: dict[str, WorktreeContract],
+    contracts: Mapping[K, V],
     *,
     verify_landed: bool = True,
-) -> tuple[list[WorktreeContract], dict[str, WorktreeContract]]:
+) -> tuple[list[V], dict[K, V]]:
     """Order the non-empty landings and prove each empty one stands on the chain."""
 
     empty, full = _partition_empty_landings(series, contracts)
@@ -543,60 +572,81 @@ def _order_nonempty_and_prove_empties(
     return ordered, empty
 
 
-def _ordered_atomic_landing_chain(
+def _ordered_chain_comparator[K, V: _ChainItem](
     series: WorktreeContract,
-    contracts: dict[str, WorktreeContract],
+) -> tuple[
+    Callable[[tuple[K, V], tuple[K, V]], bool],
+    Callable[[tuple[K, V], tuple[K, V]], int],
+]:
+    """Return memoized strict-precedence predicate and Timsort comparator for generation pairs."""
+
+    cache: dict[tuple[K, K], bool] = {}
+
+    def precedes(left: tuple[K, V], right: tuple[K, V]) -> bool:
+        pair = (left[0], right[0])
+        cached = cache.get(pair)
+        if cached is None:
+            cached = _leaf_landing_precedes(
+                series, _item_contract(left[1]), _item_contract(right[1])
+            )
+            cache[pair] = cached
+        return cached
+
+    def compare(left: tuple[K, V], right: tuple[K, V]) -> int:
+        if left[0] == right[0]:
+            return 0
+        if precedes(left, right):
+            return -1
+        return 1 if precedes(right, left) else 0
+
+    return precedes, compare
+
+
+def _ordered_atomic_landing_chain[K, V: _ChainItem](
+    series: WorktreeContract,
+    contracts: Mapping[K, V],
     *,
     verify_landed: bool = True,
-) -> list[WorktreeContract]:
-    """The canonical leaves, oldest landing first, each one proved against its enclosure.
+) -> list[V]:
+    """The landed generations, oldest landing first, keyed by exact generation identity."""
 
-    The order is the leaves' own landed ancestry, on both sides of the pair, so it survives a
-    reconciliation that moved the recorded base and any leaf created afterwards. With
-    ``verify_landed`` false the caller has already selected the landed leaves (MIK-R52 rule 4:
-    leaves that have not landed are left out) and only the order is proved here.
-
-    Empty landings (MIK-R61 rule 1) never reach this ordering: the caller partitions them
-    out first and proves each stands on the chain instead.
-    """
-
-    remaining = dict(contracts)
+    entries: list[tuple[K, V]] = list(contracts.items())
     if verify_landed:
-        for leaf in remaining.values():
-            _require_atomic_leaf_landed(series, leaf)
-    ordered: list[WorktreeContract] = []
-    while remaining:
-        next_ids = [
-            leaf_id
-            for leaf_id, leaf in remaining.items()
-            if all(
-                _leaf_landing_precedes(series, leaf, other)
-                for other_id, other in remaining.items()
-                if other_id != leaf_id
-            )
-        ]
-        if len(next_ids) != 1:
-            raise CloseoutQueueError(
-                "atomic-series-leaf-chain-invalid",
-                _unordered_leaves_detail(series, remaining),
-            )
-        ordered.append(remaining.pop(next_ids[0]))
-    return ordered
+        for _key, item in entries:
+            _require_atomic_leaf_landed(series, _item_contract(item))
+    if len(entries) <= 1:
+        return [item for _key, item in entries]
+    precedes, compare = _ordered_chain_comparator(series)
+    ordered_entries = sorted(entries, key=functools.cmp_to_key(compare))
+    if any(
+        not precedes(ordered_entries[index], ordered_entries[index + 1])
+        for index in range(len(ordered_entries) - 1)
+    ):
+        raise CloseoutQueueError(
+            "atomic-series-leaf-chain-invalid",
+            _unordered_leaves_detail(series, contracts),
+        )
+    return [item for _key, item in ordered_entries]
 
 
-def _unordered_leaves_detail(
-    series: WorktreeContract, remaining: dict[str, WorktreeContract]
+def _unordered_leaves_detail[K, V: _ChainItem](
+    series: WorktreeContract, remaining: Mapping[K, V]
 ) -> str:
-    """Name the leaves whose landings cannot be ordered, and what clears it."""
+    """Name the leaf generations whose landings cannot be ordered, and what clears it."""
 
+    items = list(remaining.items())
     unordered = [
-        f"{first_id!r} and {second_id!r}"
-        for index, (first_id, first) in enumerate(remaining.items())
-        for second_id, second in list(remaining.items())[index + 1 :]
-        if not _leaf_landing_precedes(series, first, second)
-        and not _leaf_landing_precedes(series, second, first)
+        f"{_key_display(first_key)!r} and {_key_display(second_key)!r}"
+        for index, (first_key, first) in enumerate(items)
+        for second_key, second in items[index + 1 :]
+        if not _leaf_landing_precedes(series, _item_contract(first), _item_contract(second))
+        and not _leaf_landing_precedes(series, _item_contract(second), _item_contract(first))
     ]
-    named = "; ".join(unordered) if unordered else f"leaves {sorted(remaining)!r}"
+    named = (
+        "; ".join(unordered)
+        if unordered
+        else f"leaves {sorted(_key_display(key) for key in remaining)!r}"
+    )
     return (
         f"master {series.task_id!r}: the landings of {named} are not ordered on the master's "
         "code-and-memory line (one pair recorded by two enclosures, or landings on different "
@@ -646,7 +696,7 @@ def _leaf_landing_precedes(
 
 def _require_chain_origin(
     series: WorktreeContract,
-    ordered: list[WorktreeContract],
+    ordered: Sequence[_ChainItem],
 ) -> None:
     """Prove the chain starts where the master's own line starts, on both sides of the pair.
 
@@ -659,47 +709,48 @@ def _require_chain_origin(
 
     if not ordered:
         return
-    root = ordered[0]
+    root_item = ordered[0]
+    root = _item_contract(root_item)
+    root_label = _item_label(root_item)
     if series.sync_log:
         origin_code, origin_memory = _series_pre_sync_base(series)
         _require_same_line(
             series.code_repo_path,
             root.code_base_commit,
             origin_code,
-            _Leg(side="code", leaf_id=root.leaf_id),
+            _Leg(side="code", leaf_id=root_label),
         )
         if series.memory_mode == "external":
             _require_same_line(
                 _memory_repository(series),
                 root.memory_base_commit,
                 origin_memory,
-                _Leg(side="memory", leaf_id=root.leaf_id),
+                _Leg(side="memory", leaf_id=root_label),
             )
     elif root.code_base_commit != series.code_base_commit or (
         series.memory_mode == "external" and root.memory_base_commit != series.memory_base_commit
     ):
-        # A leaf that landed, was reopened and then landed again restarts its arc at the
-        # position its reopen handed it, which is a later commit on the master's own line. The
-        # chain origin is therefore the master's line, not one exact commit: the two positions
-        # have to lie on one line (either direction, as the reconciled branch above reads them),
-        # and a position off that line still refuses. Requiring equality here used to force a
-        # hand-edit of the leaf's recorded base to repair a state the product itself created
-        # (ruling 7dc3b6d2, defect (a)).
         _require_chain_origin_on_line(
             series.code_repo_path,
             root.code_base_commit,
             series.code_base_commit,
-            _Leg(side="code", leaf_id=root.leaf_id),
+            _Leg(side="code", leaf_id=root_label),
         )
         if series.memory_mode == "external":
             _require_chain_origin_on_line(
                 _memory_repository(series),
                 root.memory_base_commit,
                 series.memory_base_commit,
-                _Leg(side="memory", leaf_id=root.leaf_id),
+                _Leg(side="memory", leaf_id=root_label),
             )
-    for leaf in ordered:
-        _require_leaf_starts_on_the_chain(series, root, leaf)
+    for item in ordered:
+        _require_leaf_starts_on_the_chain(
+            series,
+            root,
+            _item_contract(item),
+            root_label=root_label,
+            leaf_label=_item_label(item),
+        )
 
 
 def _require_chain_origin_on_line(
@@ -764,15 +815,20 @@ def _require_leaf_starts_on_the_chain(
     series: WorktreeContract,
     root: WorktreeContract,
     leaf: WorktreeContract,
+    *,
+    root_label: str = "",
+    leaf_label: str = "",
 ) -> None:
-    """Refuse a leaf whose recorded base is off the master's own line."""
+    """Refuse a leaf generation whose recorded base is off the master's own line."""
 
+    root_name = root_label or root.leaf_id
+    leaf_name = leaf_label or leaf.leaf_id
     if not is_ancestor(series.code_repo_path, root.code_base_commit, leaf.code_base_commit):
         raise CloseoutQueueError(
             "atomic-series-leaf-chain-invalid",
-            f"atomic leaf {leaf.leaf_id!r} does not start on the series code line: its recorded "
+            f"atomic leaf {leaf_name!r} does not start on the series code line: its recorded "
             f"base {leaf.code_base_commit} is not descended from the chain origin "
-            f"{root.code_base_commit} (leaf {root.leaf_id!r}). Correct code_base_commit in that "
+            f"{root.code_base_commit} (leaf {root_name!r}). Correct code_base_commit in that "
             "leaf's series-contract.md, or sync the leaf onto the master line, then retry closeout",
         )
     if series.memory_mode != "external":
@@ -782,9 +838,9 @@ def _require_leaf_starts_on_the_chain(
     ):
         raise CloseoutQueueError(
             "atomic-series-leaf-chain-invalid",
-            f"atomic leaf {leaf.leaf_id!r} does not start on the series memory line: its recorded "
+            f"atomic leaf {leaf_name!r} does not start on the series memory line: its recorded "
             f"base {leaf.memory_base_commit} is not descended from the chain origin "
-            f"{root.memory_base_commit} (leaf {root.leaf_id!r}). Correct memory_base_commit in "
+            f"{root.memory_base_commit} (leaf {root_name!r}). Correct memory_base_commit in "
             "that leaf's series-contract.md, or sync the leaf onto the master line, then retry "
             "closeout",
         )
@@ -792,7 +848,7 @@ def _require_leaf_starts_on_the_chain(
 
 def _require_landing_spine_side(
     series: WorktreeContract,
-    ordered: list[WorktreeContract],
+    ordered: Sequence[_ChainItem],
     *,
     side: str,
     tip: str | None = None,
@@ -835,11 +891,12 @@ def _require_landing_spine_side(
         )
         return
     previous = landings[0]
-    for index, leaf in enumerate(ordered):
+    for index, item in enumerate(ordered):
+        label = _item_label(item)
         if not is_ancestor(repository, landings[index], tip):
             raise CloseoutQueueError(
                 "atomic-series-leaf-not-landed",
-                f"atomic leaf {leaf.leaf_id!r} has not landed on the exact series {side} ref; "
+                f"atomic leaf {label!r} has not landed on the exact series {side} ref; "
                 f"land its enclosure on the master's {side} line with worktree_integrate, or "
                 "correct its recorded integration in its series-contract.md, then retry closeout",
             )
@@ -848,7 +905,7 @@ def _require_landing_spine_side(
                 repository,
                 previous,
                 bases[index],
-                _SpineStep(side, f"atomic leaf {leaf.leaf_id!r}", task_id),
+                _SpineStep(side, f"atomic leaf {label!r}", task_id),
                 admission,
             )
         previous = landings[index]
@@ -880,15 +937,16 @@ def _require_cutoff_entry_boundary(
     """Prove entry into ``pending[0]`` on one side: explicit step 0 from B or straddling proof."""
 
     first_pending = partition.pending[0]
+    first_label = _item_label(first_pending)
     repository = series.code_repo_path if side == "code" else _memory_repository(series)
     recorded_base = series.code_base_commit if side == "code" else series.memory_base_commit
     cutoff_base = partition.cutoff.for_side(side)
-    step = _SpineStep(side, f"atomic leaf {first_pending.leaf_id!r}", series.task_id)
+    step = _SpineStep(side, f"atomic leaf {first_label!r}", series.task_id)
     if require_ancestor(
         repository,
         cutoff_base,
         base,
-        what=f"cutoff {side} base {cutoff_base} against leaf {first_pending.leaf_id!r} base {base}",
+        what=f"cutoff {side} base {cutoff_base} against leaf {first_label!r} base {base}",
     ):
         # L97-R3: explicitly prove step 0 from verified cutoff B into pending[0].base.
         _require_admitted_step(repository, cutoff_base, base, step, admission)
@@ -897,7 +955,7 @@ def _require_cutoff_entry_boundary(
         last_landings, _last_bases = _leaf_points([partition.historical[-1]], side=side)
         _require_admitted_step(repository, last_landings[0], base, step, admission)
         return
-    leg = _Leg(side=side, leaf_id=first_pending.leaf_id)
+    leg = _Leg(side=side, leaf_id=first_label)
     if series.sync_log:
         origin = _series_pre_sync_base(series)[0 if side == "code" else 1]
         _require_same_line(repository, base, origin, leg)
@@ -928,11 +986,12 @@ def _require_cutoff_spine_side(
             admission,
         )
         return
-    for index, leaf in enumerate(pending):
+    for index, item in enumerate(pending):
+        label = _item_label(item)
         if not is_ancestor(repository, landings[index], tip):
             raise CloseoutQueueError(
                 "atomic-series-leaf-not-landed",
-                f"atomic leaf {leaf.leaf_id!r} has not landed on the exact series {side} ref; "
+                f"atomic leaf {label!r} has not landed on the exact series {side} ref; "
                 f"land its enclosure on the master's {side} line with worktree_integrate, or "
                 "correct its recorded integration in its series-contract.md, then retry closeout",
             )
@@ -948,7 +1007,7 @@ def _require_cutoff_spine_side(
             repository,
             landings[index - 1],
             bases[index],
-            _SpineStep(side, f"atomic leaf {pending[index].leaf_id!r}", task_id),
+            _SpineStep(side, f"atomic leaf {_item_label(pending[index])!r}", task_id),
             admission,
         )
     if tip != landings[-1]:
@@ -963,7 +1022,7 @@ def _require_cutoff_spine_side(
 
 def _spine_facts(
     series: WorktreeContract,
-    ordered: list[WorktreeContract],
+    ordered: Sequence[_ChainItem],
     *,
     side: str,
 ) -> tuple[list[str], list[str], str, Path, str]:
@@ -991,6 +1050,8 @@ def _require_atomic_leaf_landed(
     series: WorktreeContract,
     leaf: WorktreeContract,
 ) -> None:
+    if leaf_landed_strict(series, leaf):
+        return
     if not _atomic_leaf_code_matches(series, leaf):
         raise CloseoutQueueError(
             "atomic-series-leaf-not-landed",
@@ -1007,65 +1068,6 @@ def _require_atomic_leaf_landed(
             "enclosure with worktree_integrate or correct its recorded memory integration in its "
             "series-contract.md, then retry closeout",
         )
-
-
-def _atomic_leaf_code_matches(
-    series: WorktreeContract,
-    leaf: WorktreeContract,
-) -> bool:
-    code_commit = leaf.integrated_code_commit
-    parent_path = leaf.parent_contract_path.resolve() if leaf.parent_contract_path else None
-    found = (
-        leaf.repo_name,
-        leaf.coordination_root.resolve(),
-        leaf.task_root.resolve(),
-        leaf.contract_path.resolve(),
-        parent_path,
-        leaf.memory_mode,
-        leaf.integration_status,
-        leaf.code_source_branch,
-        code_commit,
-    )
-    expected = (
-        series.repo_name,
-        series.coordination_root.resolve(),
-        series.task_root.resolve(),
-        leaf_enclosure_path(series.task_root, leaf.leaf_id).resolve(),
-        series.contract_path.resolve(),
-        series.memory_mode,
-        "completed",
-        series.code_work_branch,
-        leaf.code_commit,
-    )
-    return (
-        bool(code_commit)
-        and found == expected
-        and _same_repository(leaf.code_repo_path, series.code_repo_path)
-        and is_ancestor(series.code_repo_path, leaf.code_base_commit, code_commit)
-    )
-
-
-def _atomic_leaf_memory_matches(
-    series: WorktreeContract,
-    leaf: WorktreeContract,
-) -> bool:
-    memory_commit = leaf.integrated_memory_content_commit
-    if leaf.memory_repo_path is None or series.memory_repo_path is None:
-        return False
-    return (
-        bool(memory_commit)
-        and leaf.memory_mode == "external"
-        and leaf.memory_source_branch == series.memory_work_branch
-        and memory_commit == leaf.memory_content_commit
-        and _same_repository(leaf.memory_repo_path, series.memory_repo_path)
-        and is_ancestor(series.memory_repo_path, leaf.memory_base_commit, memory_commit)
-    )
-
-
-def _same_repository(left: Path, right: Path) -> bool:
-    left_identity = repository_identity(left)
-    right_identity = repository_identity(right)
-    return left_identity is not None and left_identity == right_identity
 
 
 def _require_atomic_master_complete(
