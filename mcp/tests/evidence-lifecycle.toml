@@ -855,8 +855,12 @@ consumers = [
   "mcp/tests/test_seat_server_sessions.py",
   "mcp/tests/test_semantic_topology_refusals.py",
   "mcp/tests/test_semantic_topology_standalone.py",
+  "mcp/tests/test_series_chain_policy.py",
   "mcp/tests/test_series_finalize_rules.py",
   "mcp/tests/test_series_input_plan.py",
+  "mcp/tests/test_series_leaf_generations.py",
+  "mcp/tests/test_series_leaf_generations_siblings.py",
+  "mcp/tests/test_series_leaf_generations_tamper.py",
   "mcp/tests/test_series_refusal_texts.py",
   "mcp/tests/test_server_bindings.py",
   "mcp/tests/test_server_startup_imports.py",
@@ -3661,8 +3665,12 @@ consumers = [
   "mcp/tests/test_seat_server_sessions.py",
   "mcp/tests/test_semantic_topology_refusals.py",
   "mcp/tests/test_semantic_topology_standalone.py",
+  "mcp/tests/test_series_chain_policy.py",
   "mcp/tests/test_series_finalize_rules.py",
   "mcp/tests/test_series_input_plan.py",
+  "mcp/tests/test_series_leaf_generations.py",
+  "mcp/tests/test_series_leaf_generations_siblings.py",
+  "mcp/tests/test_series_leaf_generations_tamper.py",
   "mcp/tests/test_series_refusal_texts.py",
   "mcp/tests/test_server_bindings.py",
   "mcp/tests/test_server_startup_imports.py",
@@ -4678,6 +4686,9 @@ consumers = [
   "mcp/tests/test_master_retirement_readiness.py",
   "mcp/tests/test_memory_mode_removal.py",
   "mcp/tests/test_outside_scratch_root.py",
+  "mcp/tests/test_series_leaf_generations.py",
+  "mcp/tests/test_series_leaf_generations_siblings.py",
+  "mcp/tests/test_series_leaf_generations_tamper.py",
   "mcp/tests/test_task_reopen.py",
   "mcp/tests/test_task_reopen_cycle.py",
   "mcp/tests/test_task_reopen_series_extension.py",
@@ -5430,6 +5441,26 @@ consumers = [
   "mcp/tests/test_seat_forwarder_fallback.py",
   "mcp/tests/test_seat_forwarder_processes.py",
   "mcp/tests/test_seat_identity_reader.py",
+]
+
+[[artifact]]
+path = "mcp/tests/series_leaf_generations_test_support.py"
+kind = "shared-support"
+authority = "internal-canonical"
+owner = "multi-generation-leaf-chain-proof"
+category = "unit-regression"
+fidelity = "local-composition"
+cadence = "affected"
+source_version_or_generator = "real Git and real SHA-256 terminal-archive world builder for multi-generation leaf chain tests"
+introduced_by = "261229-RPN-L1"
+lifetime = "permanent"
+permanence_rationale = "Core chain, tamper, and sibling-consumer regression suites share one authentic archive-chain harness over production publication and archival seams."
+replacement_contract = "node:mcp/tests/test_series_leaf_generations.py::MultiGenerationLeafChainTests::test_two_leaf_reopen_checkpoint_false_and_foreign_negative_control"
+consumer_scope = "exact"
+consumers = [
+  "mcp/tests/test_series_leaf_generations.py",
+  "mcp/tests/test_series_leaf_generations_siblings.py",
+  "mcp/tests/test_series_leaf_generations_tamper.py",
 ]
 
 [[artifact]]

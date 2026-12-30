@@ -30,6 +30,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -76,6 +77,12 @@ from agents_remember.worktrees.integration.lifecycle.lifecycle_operation_store i
     LifecycleOperationReadError,
 )
 from agents_remember.worktrees.queue.closeout_queue import CloseoutQueueError
+from agents_remember.worktrees.series_chain import (
+    ExpansionTips,
+    GenerationKey,
+    LandedLeafGeneration,
+    expand_landed_leaf_generations,
+)
 from agents_remember.worktrees.series_leaf_contracts import exact_atomic_leaf_contracts
 from agents_remember.worktrees.services import (
     DEPENDENTS_STALE_CODE,
@@ -500,49 +507,89 @@ def _history_owner_id(path: str) -> str | None:
     return match[1] if match else None
 
 
+def _collect_leaf_history_sources(
+    enclosures: Mapping[str, WorktreeContract],
+    generations: Mapping[GenerationKey, LandedLeafGeneration],
+) -> tuple[dict[str, list[str]], list[WorktreeContract]]:
+    """Collect per-leaf memory publications and crossing-head contracts across verified generations."""
+
+    leaf_commits: dict[str, list[str]] = {}
+    head_contracts: list[WorktreeContract] = []
+
+    def record(leaf_id: str, publication: str) -> None:
+        if not leaf_id or not publication:
+            return
+        commits = leaf_commits.setdefault(leaf_id, [])
+        if publication not in commits:
+            commits.append(publication)
+
+    for gen in generations.values():
+        contract = gen.contract
+        head_contracts.append(contract)
+        record(
+            gen.leaf_id,
+            contract.memory_content_commit or contract.integrated_memory_content_commit,
+        )
+    for leaf in enclosures.values():
+        if (
+            leaf.integration_status != "completed"
+            or GenerationKey(leaf.leaf_id, "live") in generations
+        ):
+            continue
+        if leaf.integrated_code_commit or leaf.integrated_memory_content_commit:
+            continue
+        if leaf.leaf_id and leaf.memory_content_commit:
+            head_contracts.append(leaf)
+            record(leaf.leaf_id, leaf.memory_content_commit)
+    return leaf_commits, head_contracts
+
+
 def resolve_history_owners(
     request: LandingGateRequest, series: WorktreeContract, paths: list[str]
 ) -> dict[str, list[_HistoryOwner]] | GateFinding:
     """Resolve, in one function, every owner a master-level landing may hold history files from.
 
-    Owners are a leaf with a landed enclosure under the master (its recorded closeout memory
-    commit), a direct landing recorded in the series' operation journal (its recorded memory
-    commit), or a crossing sync whose merge the chain proof admits (a recorded sync head). The map
-    holds, per newly closed history path, the candidate owners in that precedence order: a leaf
-    claims the files naming it, while a direct landing or crossing head claims the landed files
-    it holds on the landed line. An unreadable enclosure contract or operation journal refuses as
-    the returned finding, naming the file.
+    Owners are verified on-tip landed leaf generations (live plus archived predecessors), direct
+    landings recorded in the series' operation journal, or crossing syncs whose merge the chain
+    proof admits. An unreadable enclosure contract, tampered archive chain, or unreadable
+    operation journal refuses as ``RUN_INCOMPLETE``, naming the file.
     """
 
     try:
-        # Owner resolution needs only landed enclosures; rows with no enclosure published
-        # nothing and own nothing (MIK-R52 rule 4).
         enclosures = exact_atomic_leaf_contracts(series, require_all=False)
-    except (CloseoutQueueError, ContractError, TaskDocumentRefError, OSError, ValueError) as error:
+        generations = expand_landed_leaf_generations(
+            series,
+            enclosures,
+            tips=ExpansionTips(code_tip=request.code_commit, memory_tip=request.memory_commit),
+            require_all=False,
+        )
+    except (
+        CloseoutQueueError,
+        ContractError,
+        TaskDocumentRefError,
+        OSError,
+        RuntimeError,
+        subprocess.SubprocessError,
+        ValueError,
+    ) as error:
         return GateFinding(
             RUN_INCOMPLETE,
             series.contract_path.as_posix(),
             f"the master's leaf enclosures cannot be read ({type(error).__name__}: {error}); "
             "the landing is blocked until every enclosure is accounted for",
         )
-    leaf_commits: dict[str, str] = {}
-    for leaf in enclosures.values():
-        if leaf.integration_status != "completed":
-            continue
-        publication = leaf.memory_content_commit or leaf.integrated_memory_content_commit
-        if leaf.leaf_id and publication:
-            leaf_commits[leaf.leaf_id] = publication
+    leaf_commits, head_contracts = _collect_leaf_history_sources(enclosures, generations)
     direct = _direct_landing_commits(series)
     if isinstance(direct, GateFinding):
         return direct
-    heads = _recorded_crossing_heads(series, enclosures)
+    heads = _recorded_crossing_heads(series, head_contracts)
     return _claim_history_paths(request, paths, leaf_commits, direct, heads)
 
 
 def _claim_history_paths(
     request: LandingGateRequest,
     paths: list[str],
-    leaf_commits: dict[str, str],
+    leaf_commits: dict[str, list[str]],
     direct: list[str],
     heads: list[str],
 ) -> dict[str, list[_HistoryOwner]]:
@@ -552,8 +599,9 @@ def _claim_history_paths(
     for path in paths:
         candidates = owners.setdefault(path, [])
         owner_id = _history_owner_id(path)
-        if owner_id is not None and owner_id in leaf_commits:
-            candidates.append(_HistoryOwner("leaf", f"leaf {owner_id!r}", leaf_commits[owner_id]))
+        if owner_id is not None:
+            for commit in leaf_commits.get(owner_id, ()):
+                candidates.append(_HistoryOwner("leaf", f"leaf {owner_id!r}", commit))
         for commit in direct:
             if _commit_holds_path(request, commit, path):
                 candidates.append(
@@ -660,17 +708,12 @@ def _direct_landing_commits(series: WorktreeContract) -> list[str] | GateFinding
 
 
 def _recorded_crossing_heads(
-    series: WorktreeContract, enclosures: dict[str, WorktreeContract]
+    series: WorktreeContract, enclosures: Sequence[WorktreeContract]
 ) -> list[str]:
-    """The recorded memory heads of the chain's own syncs (MIK-R52 rule 4).
-
-    A crossing sync whose merge the chain proof admits owns the history files its merge closed;
-    the bytes are compared with that merge commit. Entries written before this leaf record no
-    head and contribute none.
-    """
+    """The recorded memory heads of the chain's own syncs across verified on-tip generations."""
 
     heads: list[str] = []
-    contracts = [series, *enclosures.values()]
+    contracts = [series, *enclosures]
     for contract in contracts:
         for entry in contract.sync_log:
             head = entry.get("memoryHeadTo", "")

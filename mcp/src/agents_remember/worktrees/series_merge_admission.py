@@ -8,6 +8,7 @@ landed leaf's own history, or a pull-request merge that published one recorded l
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,20 +34,35 @@ from agents_remember.worktrees.publication_admission import (
     publication_ranges,
 )
 from agents_remember.worktrees.queue.closeout_queue import CloseoutQueueError
+from agents_remember.worktrees.series_chain import (
+    LandedLeafGeneration,
+    partition_cutoff_prefix_indices,
+)
 from agents_remember.worktrees.worktree_contract import WorktreeContract
 
+type _ChainItem = LandedLeafGeneration | WorktreeContract
 
-def _leaf_points(ordered: list[WorktreeContract], *, side: str) -> tuple[list[str], list[str]]:
-    """Each ordered leaf's landing and its recorded base on one side."""
 
+def _item_contract(item: _ChainItem) -> WorktreeContract:
+    return item.contract if isinstance(item, LandedLeafGeneration) else item
+
+
+def _item_label(item: _ChainItem) -> str:
+    return item.display_id if isinstance(item, LandedLeafGeneration) else item.leaf_id
+
+
+def _leaf_points(ordered: Sequence[_ChainItem], *, side: str) -> tuple[list[str], list[str]]:
+    """Each ordered leaf generation's landing and its recorded base on one side."""
+
+    contracts = [_item_contract(item) for item in ordered]
     if side == "code":
         return (
-            [leaf.integrated_code_commit for leaf in ordered],
-            [leaf.code_base_commit for leaf in ordered],
+            [leaf.integrated_code_commit for leaf in contracts],
+            [leaf.code_base_commit for leaf in contracts],
         )
     return (
-        [leaf.integrated_memory_content_commit for leaf in ordered],
-        [leaf.memory_base_commit for leaf in ordered],
+        [leaf.integrated_memory_content_commit for leaf in contracts],
+        [leaf.memory_base_commit for leaf in contracts],
     )
 
 
@@ -95,7 +111,7 @@ class _MergeAdmission:
 
 def _merge_admission(
     series: WorktreeContract,
-    ordered: list[WorktreeContract],
+    ordered: Sequence[_ChainItem],
     *,
     side: str,
     cutoff_base: str = "",
@@ -107,7 +123,7 @@ def _merge_admission(
     key = "codeHeadTo" if side == "code" else "memoryHeadTo"
     heads: list[str] = []
     legacy = False
-    for contract in (series, *ordered):
+    for contract in (series, *(_item_contract(item) for item in ordered)):
         for entry in contract.sync_log:
             head = entry.get(key, "")
             if head:
@@ -115,9 +131,9 @@ def _merge_admission(
             else:
                 legacy = True
     leaf_ranges = tuple(
-        (leaf.leaf_id, base, landing)
-        for leaf, base, landing in zip(ordered, bases, landings, strict=True)
-        if leaf.leaf_id and base and landing
+        (label, base, landing)
+        for item, base, landing in zip(ordered, bases, landings, strict=True)
+        if (label := _item_label(item)) and base and landing
     )
     return _MergeAdmission(
         heads=tuple(heads),
@@ -529,7 +545,7 @@ def _reached_by_the_official_positions(
 
 def _landing_source_positions(
     series: WorktreeContract,
-    ordered: list[WorktreeContract],
+    ordered: Sequence[_ChainItem],
     *,
     side: str,
 ) -> tuple[str, ...]:
@@ -554,7 +570,7 @@ def _landing_source_positions(
     )
     base = series.code_base_commit if side == "code" else series.memory_base_commit
     positions = {base}
-    for contract in (series, *ordered):
+    for contract in (series, *(_item_contract(item) for item in ordered)):
         positions.update(entry.get(key, "") for entry in contract.sync_log for key in keys)
     return tuple(sorted(position for position in positions if position))
 
@@ -589,12 +605,12 @@ class _VerifiedCutoff:
 class _CutoffPartition:
     """Validated joint ordered prefix split under a verified cutoff B (L97-R3)."""
 
-    historical: tuple[WorktreeContract, ...]
-    pending: tuple[WorktreeContract, ...]
+    historical: tuple[_ChainItem, ...]
+    pending: tuple[_ChainItem, ...]
     cutoff: _VerifiedCutoff
 
     @property
-    def all_ordered(self) -> list[WorktreeContract]:
+    def all_ordered(self) -> list[_ChainItem]:
         return [*self.historical, *self.pending]
 
 
@@ -811,29 +827,24 @@ def _leaf_covered_by_cutoff(
 
 def _partition_cutoff_prefix(
     series: WorktreeContract,
-    ordered: list[WorktreeContract],
+    ordered: Sequence[_ChainItem],
     cutoff: _VerifiedCutoff,
 ) -> _CutoffPartition | None:
-    """Split totally ordered nonempty leaves into a validated cutoff partition under B.
+    """Split totally ordered nonempty generations into a validated cutoff partition under B.
 
-    Returns ``None`` if covered leaves do not form a contiguous prefix (uncertain prefix order),
-    signaling the caller to retain the full historical chain proof.
+    Delegates prefix monotonicity directly to ``series_chain.policy.partition_cutoff_prefix_indices``
+    and returns ``None`` if covered generations do not form a contiguous prefix, signaling the
+    caller to retain the full historical chain proof.
     """
 
-    historical: list[WorktreeContract] = []
-    pending: list[WorktreeContract] = []
-    seen_pending = False
-    for leaf in ordered:
-        covered = _leaf_covered_by_cutoff(series, leaf, cutoff)
-        if covered:
-            if seen_pending:
-                return None
-            historical.append(leaf)
-        else:
-            seen_pending = True
-            pending.append(leaf)
+    covered_flags = tuple(
+        _leaf_covered_by_cutoff(series, _item_contract(item), cutoff) for item in ordered
+    )
+    indices = partition_cutoff_prefix_indices(covered_flags)
+    if indices is None:
+        return None
     return _CutoffPartition(
-        historical=tuple(historical),
-        pending=tuple(pending),
+        historical=tuple(ordered[index] for index in indices.historical_indices),
+        pending=tuple(ordered[index] for index in indices.pending_indices),
         cutoff=cutoff,
     )

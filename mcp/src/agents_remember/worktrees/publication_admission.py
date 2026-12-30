@@ -17,6 +17,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from pydantic import ValidationError
+
 from agents_remember.kernel.coordination_context.models import (
     LANDING_WORKFLOW_LOCAL,
     LANDING_WORKFLOW_PULL_REQUEST,
@@ -33,7 +35,16 @@ from agents_remember.worktrees.integration.lifecycle.lifecycle_operation_locatio
     inspect_lifecycle_operation_locator,
     located_lifecycle_operation_store,
 )
+from agents_remember.worktrees.integration.lifecycle.lifecycle_operation_location_errors import (
+    LifecycleOperationLocationError,
+)
 from agents_remember.worktrees.modules.git import branch_commit, commit_text_or_none, require_git
+from agents_remember.worktrees.queue.closeout_queue import CloseoutQueueError
+from agents_remember.worktrees.series_chain import (
+    AuthoritySource,
+    LandedLeafGeneration,
+    select_authority_source,
+)
 
 if TYPE_CHECKING:
     from agents_remember.worktrees.worktree_contract import WorktreeContract
@@ -41,6 +52,7 @@ if TYPE_CHECKING:
 __all__ = [
     "LANDING_WORKFLOW_LOCAL",
     "LANDING_WORKFLOW_PULL_REQUEST",
+    "CorruptArchiveAuthorityError",
     "PublicationMergeUnreadable",
     "_archived_authority_range",
     "landing_workflow",
@@ -53,6 +65,10 @@ __all__ = [
 
 class PublicationMergeUnreadable(RuntimeError):
     """A merge that cannot be read is refused as an input, never admitted or condemned."""
+
+
+class CorruptArchiveAuthorityError(RuntimeError):
+    """An archived generation reached publication admission without verified archive authority."""
 
 
 _SETTINGS_PATH = "system/settings.json"
@@ -177,30 +193,24 @@ def _pair_from_authority(authority: object, side: str, leaf_id: str) -> tuple[st
     return (leaf_id, base, head)
 
 
-def leaf_authority_range(leaf: object, side: str) -> tuple[str, str, str] | None:
-    """One leaf's own accepted B/H for one side, from its immutable integration authority.
+def _generation_authority_range(
+    generation: LandedLeafGeneration, side: str
+) -> tuple[str, str, str] | None:
+    """Resolve one generation's authority strictly honoring ArchiveOnly isolation for non-live."""
 
-    L194-V2-001: the expected pair must come from the authority the integration recorded, not from
-    the contract's editable base cell. The live journal is opened through the canonical locator,
-    which cross-checks the contract against the locator and manifest before reading.
+    source = select_authority_source(is_live=generation.is_live)
+    if source is AuthoritySource.ARCHIVE_ONLY:
+        if not generation.authority_from_archive:
+            raise CorruptArchiveAuthorityError(
+                f"archived generation {generation.display_id!r} lacks verified archive authority"
+            )
+        return generation.authority_range(side)
+    if generation.authority_from_archive:
+        return generation.authority_range(side)
+    return _live_contract_authority_range(generation.contract, side)
 
-    A leaf whose enclosure has already been archived has no live journal left to read, so the same
-    authority is taken from the terminal archive through its own owners - locator inspection, the
-    cleanup-contract authority, and the archived ``integrate-operation.json`` entry, whose bytes the
-    archive has already digest- and size-validated, parsed by the operation model.
 
-    ``None`` means this leaf grants no publication admission on this side - no authority, no side, an
-    archived record that is absent, a refusal the store raised, or a side whose integrated commit
-    equals its source position.
-
-    Attribution, stated as the code behaves: a store refusal is **swallowed here**, not propagated.
-    The live read is attempted, its refusal falls through to the archive, and an archive that cannot
-    answer leaves ``None``. This function therefore reports *absence of admission*, never the store's
-    typed reason - that reason belongs to whoever can act on it, and the proof's own refusal for a
-    merge no admission explains is where the caller still lands. Nothing is re-read by a second route
-    and no pair is invented to fill the gap.
-    """
-
+def _live_contract_authority_range(leaf: object, side: str) -> tuple[str, str, str] | None:
     leaf_id = str(getattr(leaf, "leaf_id", "") or "")
     if not leaf_id:
         return None
@@ -216,6 +226,29 @@ def leaf_authority_range(leaf: object, side: str) -> tuple[str, str, str] | None
     return _archived_authority_range(leaf, side, leaf_id)
 
 
+def leaf_authority_range(leaf: object, side: str) -> tuple[str, str, str] | None:
+    """One leaf's own accepted B/H for one side, from its immutable integration authority.
+
+    L194-V2-001: the expected pair must come from the authority the integration recorded, not from
+    the contract's editable base cell. The live journal is opened through the canonical locator,
+    which cross-checks the contract against the locator and manifest before reading.
+
+    For an archived non-live ``LandedLeafGeneration`` (``not leaf.is_live``), authority is read
+    exclusively from that generation's own verified archive (``ArchiveOnly``) and never touches
+    the live operation store or live locator. Missing ``integrate-operation.json`` yields ``None``,
+    preserving the independent exact-shape pull-request merge rule.
+
+    A live leaf whose enclosure has already been archived has no live journal left to read, so the
+    same authority is taken from its terminal archive. A live store refusal falls through to the
+    archive and an absent archive leaves ``None``; corrupt archive linkage raises before the
+    ``publication_ranges`` catch-all.
+    """
+
+    if isinstance(leaf, LandedLeafGeneration):
+        return _generation_authority_range(leaf, side)
+    return _live_contract_authority_range(leaf, side)
+
+
 def _archived_authority_range(leaf: object, side: str, leaf_id: str) -> tuple[str, str, str] | None:
     """The same authority, read from the terminal archive, only when the archive proves it."""
 
@@ -224,36 +257,53 @@ def _archived_authority_range(leaf: object, side: str, leaf_id: str) -> tuple[st
     if coordination_root is None or contract_path is None:
         return None
     observation = inspect_lifecycle_operation_locator(coordination_root, contract_path)
+    if observation.state == "unreadable":
+        raise CorruptArchiveAuthorityError(
+            f"leaf {leaf_id!r} terminal locator is unreadable: "
+            f"{observation.detail or observation.status}"
+        )
     if observation.state != "terminal-archived" or observation.locator is None:
         return None
-    authority = terminal_cleanup_contract_authority(
-        coordination_root,
-        leaf,  # type: ignore[arg-type]
-        observation.locator,
-    )
-    for entry in authority.archive.canonicalEntries:
-        if entry.relativePath.rsplit("/", 1)[-1] == "integrate-operation.json":
-            record = LifecycleOperationRecord.model_validate_json(entry.content)
-            return _pair_from_authority(record.integrationAuthority, side, leaf_id)
-    return None
+    try:
+        authority = terminal_cleanup_contract_authority(
+            coordination_root,
+            leaf,  # type: ignore[arg-type]
+            observation.locator,
+        )
+        matches = [
+            entry
+            for entry in authority.archive.canonicalEntries
+            if entry.relativePath.rsplit("/", 1)[-1] == "integrate-operation.json"
+        ]
+        if len(matches) > 1:
+            raise CorruptArchiveAuthorityError(
+                f"leaf {leaf_id!r} terminal archive contains multiple integrate-operation.json "
+                "entries"
+            )
+        if not matches:
+            return None
+        record = LifecycleOperationRecord.model_validate_json(matches[0].content)
+    except (LifecycleOperationLocationError, ValidationError, ValueError) as error:
+        raise CorruptArchiveAuthorityError(
+            f"leaf {leaf_id!r} terminal archive authority is corrupt "
+            f"({type(error).__name__}: {error})"
+        ) from error
+    return _pair_from_authority(record.integrationAuthority, side, leaf_id)
 
 
 def publication_ranges(leaves, side: str) -> tuple[tuple[str, str, str], ...]:
     """The authority pairs of the leaves this proof already admits, for one side.
 
-    A leaf whose authority cannot be read contributes nothing: it grants no new admission, and a
-    merge only it could have explained keeps falling through to the refusal this proof has always
-    made. That is the difference between "no authority" and "a merge no admission explains".
-
-    The store's typed reason is **not** propagated from here: the broad catches below turn an
-    unreadable authority into an absence of admission, so the caller keeps its own refusal instead of
-    receiving a substituted pair or a re-raised store error.
+    Corrupt archive linkage refuses directly before the catch-all; an absent live authority still
+    contributes nothing so a merge only it could explain falls through to refusal.
     """
 
     ranges: list[tuple[str, str, str]] = []
     for leaf in leaves:
         try:
             found = leaf_authority_range(leaf, side)
+        except (CloseoutQueueError, CorruptArchiveAuthorityError):
+            raise
         except Exception:
             continue
         if found is not None:
