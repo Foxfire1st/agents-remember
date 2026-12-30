@@ -15,6 +15,15 @@ from agents_remember.models.worktree import (
 from agents_remember.worktrees.integration.closeout.curator_coherence import (
     current_curator_coherence_predecessor,
 )
+from agents_remember.worktrees.integration.landing_debt.landing_policy import (
+    CarryoverCommitSource,
+    CheckpointGuidanceObservation,
+    GuidanceCheckpointRoute,
+    closeout_state_from_str,
+    evaluate_checkpoint_guidance,
+    integration_state_from_str,
+    select_carryover_commit_source,
+)
 from agents_remember.worktrees.modules.git import branch_commit, is_ancestor, worktree_dirty
 from agents_remember.worktrees.modules.landing import landing_refs
 from agents_remember.worktrees.source_lineage import source_lineage_for_contract
@@ -191,14 +200,65 @@ def contract_payload(contract: WorktreeContract) -> dict[str, object]:
     return data
 
 
+def _checkpoint_closeout_advances_past_integrated(contract: WorktreeContract) -> bool:
+    """Whether a completed closeout's pair advances past the last checkpointed landing pair."""
+    if (
+        contract.integration_status != "checkpointed"
+        or contract.closeout_status != "completed"
+        or not contract.code_commit
+    ):
+        return False
+    int_code = contract.integrated_code_commit
+    if not int_code:
+        return True
+    mem_commit = contract.memory_content_commit
+    int_mem = contract.integrated_memory_content_commit
+    external = contract.memory_mode == "external" and contract.memory_repo_path is not None
+    pair_changed = contract.code_commit != int_code or (
+        external and bool(mem_commit) and mem_commit != int_mem
+    )
+    if not pair_changed:
+        return False
+    code_ok = not contract.code_repo_path.exists() or is_ancestor(
+        contract.code_repo_path, int_code, contract.code_commit
+    )
+    mem_ok = (
+        not external
+        or contract.memory_repo_path is None
+        or not contract.memory_repo_path.exists()
+        or not int_mem
+        or not mem_commit
+        or is_ancestor(contract.memory_repo_path, int_mem, mem_commit)
+    )
+    return code_ok and mem_ok
+
+
+def _checkpoint_guidance_observation(
+    contract: WorktreeContract,
+) -> CheckpointGuidanceObservation:
+    return CheckpointGuidanceObservation(
+        integration_status=integration_state_from_str(contract.integration_status),
+        closeout_status=closeout_state_from_str(contract.closeout_status),
+        has_closeout_code_commit=bool(contract.code_commit),
+        closeout_advances_past_integrated=_checkpoint_closeout_advances_past_integrated(contract),
+    )
+
+
 def carryover_done(contract: WorktreeContract) -> tuple[bool, str]:
     """Prove the accepted code and memory commits reached their named integration refs."""
     if contract.memory_mode != "external":
         return (True, "")
     if contract.memory_repo_path is None:
         return (False, "")
-    landed = contract.integrated_code_commit or contract.code_commit
-    expected_memory = contract.integrated_memory_content_commit or contract.memory_content_commit
+    source = select_carryover_commit_source(_checkpoint_guidance_observation(contract))
+    if source is CarryoverCommitSource.CLOSEOUT_PAIR:
+        landed = contract.code_commit
+        expected_memory = contract.memory_content_commit
+    else:
+        landed = contract.integrated_code_commit or contract.code_commit
+        expected_memory = (
+            contract.integrated_memory_content_commit or contract.memory_content_commit
+        )
     if not landed or not expected_memory:
         return (False, "")
     try:
@@ -322,6 +382,14 @@ def _post_integration_phase(contract: WorktreeContract) -> LifecycleGuidance | N
             ),
         }
     if contract.integration_status == "checkpointed":
+        if (
+            evaluate_checkpoint_guidance(_checkpoint_guidance_observation(contract))
+            is GuidanceCheckpointRoute.INTEGRATION_PENDING
+        ):
+            # A new final closeout completed past the checkpointed commits while deliberately
+            # keeping integration_status="checkpointed" for source-head and abandon authority;
+            # fall through to pre-integration guidance so the caller integrates the final pair.
+            return None
         # A checkpoint lands the series without closing it, so cleanup is deliberately NOT
         # pending and the series is still working. Deliberately the existing ``worktree-started``
         # phase rather than a new member: ``WorktreePhase`` is a closed literal mirrored by the

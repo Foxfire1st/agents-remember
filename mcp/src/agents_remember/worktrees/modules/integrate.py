@@ -40,6 +40,9 @@ from agents_remember.worktrees.integration.integration_ref_transaction import (
 from agents_remember.worktrees.integration.integration_resolution_handoff import (
     integration_resolution_required,
 )
+from agents_remember.worktrees.integration.landing_debt.sidecar import (
+    clear_post_landing_debt,
+)
 from agents_remember.worktrees.integration.landing_debt.unrecorded import (
     unrecorded_landing_refusal,
 )
@@ -656,6 +659,7 @@ def _integrated_result(
     *,
     handover_warning: dict[str, object] | None,
 ) -> WorktreeCommandResult:
+    clear_post_landing_debt(contract)
     record_landed_integration(
         contract,
         landed=LandedIntegration(

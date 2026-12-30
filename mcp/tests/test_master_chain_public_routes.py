@@ -298,6 +298,7 @@ def test_a_foreign_commit_refuses_through_the_public_recorded_route(
     public recorded route, naming the foreign commit (landed past it)."""
 
     contract = _converted_series(tmp_path)
+    _set_master(contract, status="Completed", row_status="Completed")
     assert contract.code_repo_path is not None and contract.memory_repo_path is not None
     code, memory = contract.code_repo_path, contract.memory_repo_path
     _git(code, "checkout", "-q", "ar/master")
@@ -327,6 +328,7 @@ def test_a_hand_merge_refuses_through_the_public_recorded_route(
     the public recorded route, naming the side commit (landed past the merge)."""
 
     contract = _converted_series(tmp_path)
+    _set_master(contract, status="Completed", row_status="Completed")
     assert contract.code_repo_path is not None and contract.memory_repo_path is not None
     code, memory = contract.code_repo_path, contract.memory_repo_path
     _git(code, "checkout", "-q", "-b", "side", _git(code, "rev-parse", "ar/master"))
@@ -358,6 +360,7 @@ def test_a_managed_sync_merge_passes_through_the_public_recorded_route(
     admitted through the public recorded route (would-record)."""
 
     contract = _converted_series(tmp_path)
+    _set_master(contract, status="Completed", row_status="Completed")
     assert contract.code_repo_path is not None and contract.memory_repo_path is not None
     code, memory = contract.code_repo_path, contract.memory_repo_path
     _git(code, "checkout", "-q", "super")

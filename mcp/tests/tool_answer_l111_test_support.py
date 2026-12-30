@@ -708,6 +708,10 @@ RECORD_LANDING_REFUSAL_CODES: frozenset[str] = frozenset(
         "legacy-format",
         "knowledge-gate-refused",
         "contract-abandoned",
+        "contract-not-a-series",
+        "invalid-commit-oid",
+        "master-not-completed",
+        "checkpoint-not-monotonic",
     }
 )
 

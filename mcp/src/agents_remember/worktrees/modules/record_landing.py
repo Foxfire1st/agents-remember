@@ -34,6 +34,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agents_remember.kernel.git_command import (
+    GIT_METADATA_TIMEOUT_SECONDS,
+    GitRunnerOptions,
+    run_git,
+)
 from agents_remember.worktrees.cutover_lock import (
     FIRST_CONVERSION_COMMAND,
     LegacyFormatCase,
@@ -48,6 +53,16 @@ from agents_remember.worktrees.disabled_memory import (
 from agents_remember.worktrees.integration.landing_debt.format import (
     bound_unstructured_refusal,
     rule_totals_dict,
+    stale_entries_answer,
+    stale_entries_answer_from_keys,
+)
+from agents_remember.worktrees.integration.landing_debt.landing_policy import (
+    CheckpointTransitionAction,
+    JudgedCodeSource,
+    JudgedMasterCodeObservation,
+    closeout_state_from_str,
+    integration_state_from_str,
+    select_judged_master_code,
 )
 from agents_remember.worktrees.integration.landing_debt.sidecar import (
     DEFAULT_REPAIR_ROUTE,
@@ -60,12 +75,16 @@ from agents_remember.worktrees.integration.landing_debt.sidecar import (
     verify_pre_pr_attestation,
 )
 from agents_remember.worktrees.integration.landing_debt.unrecorded import (
-    is_master_final_completed,
+    contained_series_work_tips,
+    evaluate_record_landing_transition,
+    record_landing_transition_refusal,
 )
 from agents_remember.worktrees.integration.standalone_pr_landing import (
     CONTRACT_ABANDONED_CODE,
     PR_STRATEGY,
+    CanonicalCommit,
     abandoned_contract_reason,
+    canonicalize_commit_oid,
 )
 from agents_remember.worktrees.knowledge_gate import (
     GateProbeError,
@@ -81,7 +100,6 @@ from agents_remember.worktrees.landing_briefs import refresh_recorded_landing_me
 from agents_remember.worktrees.modules.args import WorktreeArgs
 from agents_remember.worktrees.modules.closeout_external import leaf_pair_refusal
 from agents_remember.worktrees.modules.git import (
-    branch_commit,
     branch_exists,
     is_ancestor,
     local_branch_ref,
@@ -317,24 +335,102 @@ def _master_recorded_evaluation(
     return _RecordedGateEvaluation(refusal=None, verdict=verdict, debt_only=debt_only)
 
 
-def _judged_master_code(contract: WorktreeContract, code_commit: str) -> str:
+def _closeout_memory_matches_incoming(contract: WorktreeContract, memory_commit: str) -> bool:
+    """Whether the contract's recorded closeout memory commit matches the incoming memory pair."""
+
+    recorded_mem = contract.memory_content_commit
+    repo = contract.memory_repo_path
+    if not recorded_mem or not memory_commit or repo is None:
+        return False
+    if recorded_mem == memory_commit:
+        return True
+    if not require_ancestor(
+        repo,
+        recorded_mem,
+        memory_commit,
+        what=f"the recorded closeout memory commit {recorded_mem}",
+    ):
+        return False
+    recorded_tree = run_git(
+        repo,
+        ["rev-parse", "--verify", "--quiet", f"{recorded_mem}^{{tree}}"],
+        GitRunnerOptions(timeout=GIT_METADATA_TIMEOUT_SECONDS),
+    )
+    incoming_tree = run_git(
+        repo,
+        ["rev-parse", "--verify", "--quiet", f"{memory_commit}^{{tree}}"],
+        GitRunnerOptions(timeout=GIT_METADATA_TIMEOUT_SECONDS),
+    )
+    return (
+        recorded_tree.returncode == 0
+        and incoming_tree.returncode == 0
+        and recorded_tree.stdout.strip() == incoming_tree.stdout.strip()
+    )
+
+
+def _judged_master_code(
+    contract: WorktreeContract,
+    code_commit: str,
+    *,
+    memory_commit: str = "",
+    checkpoint: bool = False,
+) -> str:
     """The code commit a recorded master landing judges staleness at (MIK-R52 rule 4).
 
-    The contract's recorded code commit when the landed commit contains it, otherwise the landed
-    commit itself. A recorded commit Git cannot read refuses by name (MIK-R52 F01).
+    Delegates selection to :func:`select_judged_master_code` while keeping strict ``require_ancestor``
+    reads so an unreadable recorded commit refuses by name (MIK-R52 F01).
     """
 
-    recorded = contract.integrated_code_commit or contract.code_commit
-    if recorded and (
-        code_commit == recorded
-        or require_ancestor(
+    if checkpoint:
+        return code_commit
+    closeout_code = contract.code_commit
+    integrated_code = contract.integrated_code_commit
+    has_closeout = contract.closeout_status == "completed" and bool(closeout_code)
+    closeout_is_anc = False
+    closeout_strictly_past = True
+    closeout_mem_matches = False
+    if has_closeout:
+        closeout_is_anc = code_commit == closeout_code or require_ancestor(
             contract.code_repo_path,
-            recorded,
+            closeout_code,
             code_commit,
-            what=f"the recorded code commit {recorded}",
+            what=f"the recorded closeout code commit {closeout_code}",
         )
-    ):
-        return recorded
+        if integrated_code:
+            closeout_strictly_past = closeout_code != integrated_code and require_ancestor(
+                contract.code_repo_path,
+                integrated_code,
+                closeout_code,
+                what=f"the prior integrated code commit {integrated_code}",
+            )
+        if contract.memory_mode == "external" and closeout_is_anc and closeout_strictly_past:
+            closeout_mem_matches = _closeout_memory_matches_incoming(contract, memory_commit)
+    integrated_is_anc = False
+    if contract.integration_status == "completed" and not closeout_code and integrated_code:
+        integrated_is_anc = code_commit == integrated_code or require_ancestor(
+            contract.code_repo_path,
+            integrated_code,
+            code_commit,
+            what=f"the recorded integrated code commit {integrated_code}",
+        )
+    chosen = select_judged_master_code(
+        JudgedMasterCodeObservation(
+            checkpoint=checkpoint,
+            integration_status=integration_state_from_str(contract.integration_status),
+            closeout_status=closeout_state_from_str(contract.closeout_status),
+            has_closeout_code_commit=bool(closeout_code),
+            closeout_code_is_ancestor_of_landed=closeout_is_anc,
+            closeout_code_strictly_past_integrated=closeout_strictly_past,
+            is_external_memory=contract.memory_mode == "external",
+            closeout_memory_matches_incoming=closeout_mem_matches,
+            has_integrated_code_commit=bool(integrated_code),
+            integrated_code_is_ancestor_of_landed=integrated_is_anc,
+        )
+    )
+    if chosen is JudgedCodeSource.CLOSEOUT_RECORDED:
+        return closeout_code
+    if chosen is JudgedCodeSource.INTEGRATED_RECORDED:
+        return integrated_code
     return code_commit
 
 
@@ -497,12 +593,23 @@ def _landing_request(
     landed, *made_on = parents.split()
     bases = (contract.memory_base_commit,) if contract.memory_base_commit else tuple(made_on[:1])
     recorded = landed in closed_out_memory(contract)
-    try:
-        code = _judged_master_code(contract, code_commit)
-    except (RuntimeError, subprocess.SubprocessError) as error:
-        return f"record_landing refused: the landed code commit cannot be read: {error}"
     is_series = contract.kind == "series"
     effective_master_end = is_series if master_end is None else (is_series and master_end)
+    checkpoint_mode = master_end is False
+    try:
+        code = _judged_master_code(
+            contract,
+            code_commit,
+            memory_commit=memory_commit,
+            checkpoint=checkpoint_mode,
+        )
+        doc_base = (
+            master_document_base(contract, code_commit=code, memory_commit=memory_commit)
+            if effective_master_end
+            else None
+        )
+    except (RuntimeError, subprocess.SubprocessError) as error:
+        return f"record_landing refused: the landed code commit cannot be read: {error}"
     return LandingGateRequest(
         memory_repository=repository,
         memory_commit=memory_commit,
@@ -514,11 +621,7 @@ def _landing_request(
         frozen=tuple(made_on) if recorded else (),
         series_contract=contract.contract_path.as_posix(),
         master_end=effective_master_end,
-        document_base=(
-            master_document_base(contract, code_commit=code, memory_commit=memory_commit)
-            if effective_master_end
-            else None
-        ),
+        document_base=doc_base,
     )
 
 
@@ -727,6 +830,8 @@ def _debt_payload_fields(
             fields["inheritedOpenHistory"] = list(inherited)
         return fields
     if verdict is not None:
+        if verdict.stale_entries:
+            fields["staleEntries"] = stale_entries_answer(verdict.stale_entries)
         if verdict.stale_documents is not None and verdict.stale_documents.answer is not None:
             fields["staleDocuments"] = verdict.stale_documents.answer
         if verdict.inherited_open_history:
@@ -740,14 +845,21 @@ def _already_recorded_result(
     *,
     checkpointed: bool,
 ) -> WorktreeCommandResult:
-    """Reconcile an already-recorded landing with any staged post-landing debt sidecar."""
+    """Reconcile an already-recorded landing without exposing final debt as checkpoint debt."""
 
-    stored_debt = matching_post_landing_debt(
-        contract,
-        code_commit=contract.integrated_code_commit,
-        memory_commit=contract.integrated_memory_content_commit,
-    )
-    debt_fields = _debt_payload_fields(stored_debt, None)
+    if checkpointed:
+        debt_fields: dict[str, object] = (
+            {"staleEntries": stale_entries_answer_from_keys(contract.stale_entries)}
+            if contract.stale_entries
+            else {}
+        )
+    else:
+        stored_debt = matching_post_landing_debt(
+            contract,
+            code_commit=contract.integrated_code_commit,
+            memory_commit=contract.integrated_memory_content_commit,
+        )
+        debt_fields = _debt_payload_fields(stored_debt, None)
     return WorktreeCommandResult(
         0,
         {
@@ -773,17 +885,7 @@ def _already_recorded_result(
 def _series_work_tips(
     contract: WorktreeContract, commit: str, memory_commit: str
 ) -> tuple[str, str]:
-    try:
-        code_tip = branch_commit(contract.code_repo_path, contract.code_work_branch)
-    except RuntimeError:
-        code_tip = commit
-    memory_tip = memory_commit
-    if contract.memory_mode == "external" and contract.memory_repo_path is not None:
-        try:
-            memory_tip = branch_commit(contract.memory_repo_path, contract.memory_work_branch)
-        except RuntimeError:
-            memory_tip = memory_commit
-    return code_tip, memory_tip
+    return contained_series_work_tips(contract, commit, memory_commit)
 
 
 def _early_record_state(
@@ -791,50 +893,24 @@ def _early_record_state(
     args: WorktreeArgs,
     payload: dict[str, str],
     *,
-    commit: str,
-    memory_commit: str,
+    code: CanonicalCommit,
+    memory: CanonicalCommit,
 ) -> WorktreeCommandResult | None:
-    if is_disabled_contract(contract):
-        return opt_out_refusal_result(contract, "worktree_record_landing")
-    abandoned_reason = abandoned_contract_reason(contract)
-    if abandoned_reason is not None:
-        return state_refusal_result(
-            contract,
-            state="refused",
-            code=CONTRACT_ABANDONED_CODE,
-            error=abandoned_reason,
-        )
-    if contract.integration_status == "completed":
-        return _already_recorded_result(contract, payload, checkpointed=False)
-    if contract.integration_status == "checkpointed" and _checkpointed_is_already_recorded(
-        contract, args, commit=commit, memory_commit=memory_commit
-    ):
-        return _already_recorded_result(contract, payload, checkpointed=True)
-    if args.checkpoint and contract.kind != "series":
-        return state_refusal_result(
-            contract,
-            state="refused",
-            code="contract-not-a-series",
-            error="checkpoint=True partial-landing acknowledgement applies only to series contracts",
-        )
-    return None
-
-
-def _checkpointed_is_already_recorded(
-    contract: WorktreeContract,
-    args: WorktreeArgs,
-    *,
-    commit: str,
-    memory_commit: str,
-) -> bool:
-    same_pair = (
-        bool(commit)
-        and commit == contract.integrated_code_commit
-        and memory_commit == contract.integrated_memory_content_commit
+    action = evaluate_record_landing_transition(
+        contract,
+        checkpoint=args.checkpoint,
+        code_resolved=(code.oid, code.exists_locally),
+        memory_resolved=(memory.oid, memory.exists_locally),
     )
-    if args.checkpoint:
-        return same_pair
-    return not (contract.kind == "series" and is_master_final_completed(contract) and bool(commit))
+    if action is CheckpointTransitionAction.ALREADY_RECORDED_COMPLETED:
+        return _already_recorded_result(contract, payload, checkpointed=False)
+    if action is CheckpointTransitionAction.ALREADY_RECORDED_CHECKPOINTED:
+        return _already_recorded_result(contract, payload, checkpointed=True)
+    if action is CheckpointTransitionAction.PROCEED:
+        return None
+    return record_landing_transition_refusal(
+        contract, action, code_oid=code.oid, memory_oid=memory.oid
+    )
 
 
 def _publish_recorded_landing(
@@ -909,8 +985,8 @@ def _recorded_success_result(
     preconditions: _RecordPreconditions,
     debt_fields: dict[str, object],
 ) -> WorktreeCommandResult:
-    commit = args.landed_code_commit.strip()
-    memory_commit = args.landed_memory_content_commit.strip()
+    commit = updated.integrated_code_commit
+    memory_commit = updated.integrated_memory_content_commit
     empty_landing = commit == contract.code_base_commit and (
         contract.memory_mode != "external" or memory_commit == contract.memory_base_commit
     )
@@ -949,15 +1025,54 @@ def _recorded_success_result(
     return WorktreeCommandResult(0, recorded_payload)
 
 
+def _resolve_landed_commits(
+    contract: WorktreeContract,
+    args: WorktreeArgs,
+) -> tuple[CanonicalCommit, CanonicalCommit] | WorktreeCommandResult:
+    if is_disabled_contract(contract):
+        return opt_out_refusal_result(contract, "worktree_record_landing")
+    abandoned_reason = abandoned_contract_reason(contract)
+    if abandoned_reason is not None:
+        return state_refusal_result(
+            contract,
+            state="refused",
+            code=CONTRACT_ABANDONED_CODE,
+            error=abandoned_reason,
+        )
+    code_resolved = canonicalize_commit_oid(
+        contract.code_repo_path,
+        args.landed_code_commit.strip(),
+        field_name="landed_code_commit",
+    )
+    if isinstance(code_resolved, str):
+        return state_refusal_result(
+            contract, state="refused", code="invalid-commit-oid", error=code_resolved
+        )
+    memory_repo = contract.memory_repo_path if contract.memory_mode == "external" else None
+    memory_resolved = canonicalize_commit_oid(
+        memory_repo,
+        args.landed_memory_content_commit.strip(),
+        field_name="landed_memory_content_commit",
+    )
+    if isinstance(memory_resolved, str):
+        return state_refusal_result(
+            contract, state="refused", code="invalid-commit-oid", error=memory_resolved
+        )
+    return code_resolved, memory_resolved
+
+
 def record_landing_result(args: WorktreeArgs) -> WorktreeCommandResult:
     if not args.approved and not args.dry_run:
         raise RuntimeError("recording a landing requires explicit developer approval")
     assert args.contract_path is not None
     contract = load_contract(args.contract_path)
+    resolved = _resolve_landed_commits(contract, args)
+    if isinstance(resolved, WorktreeCommandResult):
+        return resolved
+    code_resolved, memory_resolved = resolved
+    commit, memory_commit = code_resolved.oid, memory_resolved.oid
     payload = _identity_payload(contract)
-    commit = args.landed_code_commit.strip()
-    memory_commit = args.landed_memory_content_commit.strip()
-    early = _early_record_state(contract, args, payload, commit=commit, memory_commit=memory_commit)
+    early = _early_record_state(contract, args, payload, code=code_resolved, memory=memory_resolved)
     if early is not None:
         return early
     preconditions = _record_preconditions(

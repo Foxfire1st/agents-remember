@@ -21,6 +21,10 @@ from agents_remember.worktrees.attention_terminal_notices import (
     confirm_notice,
     discard_notice,
 )
+from agents_remember.worktrees.integration.landing_debt.landing_policy import (
+    StaleEntriesAction,
+    evaluate_stale_entries_action,
+)
 from agents_remember.worktrees.worktree_contract import (
     ContractCells,
     WorktreeContract,
@@ -54,11 +58,17 @@ def record_landed_integration(
     into two different meanings of "landed".
     """
 
+    effective_stale = (
+        tuple(stale_entries)
+        if evaluate_stale_entries_action(has_stale_entries=bool(stale_entries))
+        is StaleEntriesAction.RECORD
+        else ()
+    )
     cells = (
-        ContractCells(integration_status="checkpointed", stale_entries=stale_entries or None)
+        ContractCells(integration_status="checkpointed", stale_entries=effective_stale)
         if checkpoint
         else ContractCells(
-            integration_status="completed", cleanup="pending", stale_entries=stale_entries
+            integration_status="completed", cleanup="pending", stale_entries=effective_stale
         )
     )
     updated = amend_contract(

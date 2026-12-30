@@ -303,7 +303,7 @@ def test_series_publication_refuses_synced_anchor_debt_and_publishes_a_real_leaf
     """Each series entry sees the actual sync-created stale pair and its native leaf repair."""
 
     fixture, series = _stale_series(tmp_path)
-    if owner == "final":
+    if owner in {"final", "recorded-series"}:
         series = _final_contract(series)
     before = _refs(series)
 
@@ -352,10 +352,10 @@ def test_series_publication_refuses_synced_anchor_debt_and_publishes_a_real_leaf
         assert _refs(series) == before
 
     # Final completion is a fixture input; the repair is a fresh child while the master is open.
-    if owner == "final":
+    if owner in {"final", "recorded-series"}:
         set_master_status(series, status="inProgress", row_status="inProgress")
     repaired = _repair_series(fixture)
-    if owner == "final":
+    if owner in {"final", "recorded-series"}:
         repaired = _final_contract(repaired)
     result = publish(repaired, dry_run=False)
 

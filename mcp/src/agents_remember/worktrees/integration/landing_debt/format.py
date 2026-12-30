@@ -266,3 +266,15 @@ def stale_entries_answer(
     if repair_route is not None:
         payload["repairRoute"] = repair_route
     return payload
+
+
+def stale_entries_answer_from_keys(keys: Sequence[str]) -> dict[str, Any]:
+    """Build a ``staleEntries`` payload block from recorded contract ``stale_entries`` keys."""
+
+    key_list = list(keys)
+    return {
+        "count": len(key_list),
+        "entries": key_list,
+        "record": key_list,
+        "remedy": _RECORDED_STALE_REMEDY,
+    }

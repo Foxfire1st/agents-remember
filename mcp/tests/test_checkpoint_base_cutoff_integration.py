@@ -386,7 +386,6 @@ def _assert_gate_and_record_landing(contract: WorktreeContract, commits: dict[st
     )
     assert blocked_final is not None
     assert commits["c_l10_v1"] in str(blocked_final.payload.get("detail", ""))
-    _write_rolling_master_docs(contract.task_root, name=contract.task_name, include_planned=True)
 
     assert contract.memory_repo_path is not None
     for repo, tip in (
@@ -408,6 +407,7 @@ def _assert_gate_and_record_landing(contract: WorktreeContract, commits: dict[st
     )
     assert rec_final.returncode == 2, rec_final.payload
     assert commits["c_l10_v1"] in str(rec_final.payload.get("detail", ""))
+    _write_rolling_master_docs(contract.task_root, name=contract.task_name, include_planned=True)
 
     rec_ckpt_dry = record_landing_result(
         WorktreeArgs(

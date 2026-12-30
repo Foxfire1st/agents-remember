@@ -81,6 +81,7 @@ def _reopened_contract(contract: WorktreeContract) -> WorktreeContract:
             closeout_status="not-started",
             integration_status="not-started",
             cleanup="reopened",
+            stale_entries=(),
         ),
     )
 

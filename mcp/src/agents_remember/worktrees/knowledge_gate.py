@@ -68,7 +68,11 @@ from agents_remember.worktrees.knowledge_validation import (
     has_layout_marker,
     memory_commit_refusal,
 )
-from agents_remember.worktrees.modules.git import branch_commit, is_ancestor, local_branch_ref
+from agents_remember.worktrees.modules.git import (
+    branch_commit,
+    local_branch_ref,
+    require_ancestor,
+)
 from agents_remember.worktrees.services import (
     CandidateTrees,
     DirectGateSource,
@@ -446,8 +450,16 @@ def master_document_base(
                 memory_base = entry.get("memoryBaseTo", "")
             if not code_base or not memory_base:
                 continue
-            if is_ancestor(contract.code_repo_path, code_base, code_commit) and is_ancestor(
-                memory_repo, memory_base, memory_commit
+            if require_ancestor(
+                contract.code_repo_path,
+                code_base,
+                code_commit,
+                what=f"the synced code base commit {code_base}",
+            ) and require_ancestor(
+                memory_repo,
+                memory_base,
+                memory_commit,
+                what=f"the synced memory base commit {memory_base}",
             ):
                 return (code_base, memory_base)
     return original_base_pair(contract)
@@ -482,6 +494,14 @@ def landing_document_answer(
     except GateProbeError as error:
         return {"state": "uncomputable", "detail": str(error)}
     contract_path = getattr(contract, "contract_path", None)
+    try:
+        doc_base = (
+            master_document_base(contract, code_commit=code_commit, memory_commit=memory_commit)
+            if master_end
+            else None
+        )
+    except (RuntimeError, subprocess.SubprocessError) as error:
+        return {"state": "uncomputable", "detail": str(error)}
     return document_staleness(
         LandingGateRequest(
             memory_repository=repository,
@@ -494,11 +514,7 @@ def landing_document_answer(
                 contract_path.as_posix() if master_end and contract_path is not None else None
             ),
             master_end=master_end,
-            document_base=(
-                master_document_base(contract, code_commit=code_commit, memory_commit=memory_commit)
-                if master_end
-                else None
-            ),
+            document_base=doc_base,
         ),
         # A series landing is the master's own line: every document is examined, so one already
         # stale at the base is named and debt a net-zero change would hide is still caught (F11).

@@ -207,6 +207,7 @@ REPOSITORY_TEST_INPUT_CONSUMERS: dict[Path, frozenset[Path]] = {
             Path("mcp/tests/test_reference_anchor_integration_owners.py"),
             Path("mcp/tests/test_reference_anchor_owner_ledger.py"),
             Path("mcp/tests/test_removed_stores.py"),
+            Path("mcp/tests/test_repeat_checkpoint_landing_integration.py"),
             Path("mcp/tests/test_repository_certification_profiles.py"),
             Path("mcp/tests/test_retired_door_publication_fields.py"),
             Path("mcp/tests/test_review_assessment_history_repairs.py"),

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from agents_remember.errors import ContractSidecarError
 from agents_remember.kernel.atomic_write import atomic_write_bytes
 from agents_remember.tasks import ReviewState
 from agents_remember.tasks.document import TaskDocument
@@ -24,6 +25,12 @@ from agents_remember.tasks.store import (
 
 from . import outside_scratch
 from .disabled_memory import opt_out_result_fields, subject_for_contract
+from .integration.landing_debt.sidecar import (
+    ReopenSidecarBackup,
+    archive_and_clear_reopen_sidecars,
+    inspect_reopen_sidecars,
+    restore_reopen_sidecars,
+)
 from .integration.lifecycle.lifecycle_enclosure_terminal import (
     restartable_predecessor_contract,
 )
@@ -661,6 +668,10 @@ class _SeriesReopenPublication:
             raise _ReopenTransitionRefusal(
                 "the series integration refs moved after reopen preflight"
             )
+        try:
+            inspect_reopen_sidecars(current)
+        except ContractSidecarError as error:
+            raise _ReopenTransitionRefusal(f"invalid landing sidecar: {error}") from error
         self.documents = (replanned.document,) if replanned.document is not None else ()
         self.recuts = replanned.recuts
 
@@ -679,22 +690,29 @@ class _SeriesReopenPublication:
         contract = self.plan.contract
         originals = self._original_artifacts()
         created: list[tuple[Path, str]] = []
+        sidecar_backup = ReopenSidecarBackup(originals=(), archived=())
         try:
             for recut in self.recuts:
                 if recut.action == "re-cut":
                     require_git(recut.repo, ["branch", recut.branch, recut.tip])
+                    created.append((recut.repo, recut.branch))
                 elif recut.action == "reconstructed":
                     # At the recorded landing, not at the source tip: this branch has to carry the
                     # work the series already landed, and the tip no longer contains it.
                     require_git(recut.repo, ["branch", recut.branch, recut.recorded_landing])
                     created.append((recut.repo, recut.branch))
+            archive_stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+            sidecar_backup = archive_and_clear_reopen_sidecars(
+                contract,
+                archive_dir=contract.task_root / "notes" / "reopen-sidecars" / archive_stamp,
+            )
             write_contract(contract.contract_path, self.plan.tombstone)
             docs = self.prepared_documents()
             if docs:
                 write_task_docs(contract.task_root, list(docs))
         except BaseException as publish_error:
             try:
-                self._restore(originals, created)
+                self._restore(originals, created, sidecar_backup)
             except BaseException as rollback_error:
                 raise RuntimeError(
                     f"series reopen publication and rollback both failed: {rollback_error}"
@@ -711,8 +729,12 @@ class _SeriesReopenPublication:
         return {path: path.read_bytes() if path.exists() else None for path in paths}
 
     def _restore(
-        self, originals: dict[Path, bytes | None], created: list[tuple[Path, str]]
+        self,
+        originals: dict[Path, bytes | None],
+        created: list[tuple[Path, str]],
+        sidecar_backup: ReopenSidecarBackup,
     ) -> None:
+        restore_reopen_sidecars(sidecar_backup)
         for repo, branch in created:
             run_git(repo, ["branch", "-D", branch])
         for path, payload in originals.items():
