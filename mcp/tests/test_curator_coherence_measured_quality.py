@@ -9,11 +9,25 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from agents_remember.application.file_briefs.moments import (
+    MomentMessage,
+    StartRequest,
+    compose_start_message,
+)
 from agents_remember.application.memory_quality.controller import run_memory_quality_request
+from agents_remember.application.read_files import read_ar_files_tool
+from agents_remember.application.task_docs.task_doc_tools import (
+    TaskDocEdit,
+    TaskDocTarget,
+    task_doc_tool,
+)
 from agents_remember.errors import CuratorCoherenceError
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig, RepositoryScope
 from agents_remember.memory_quality.curator_checklist import write_curator_checklist
-from agents_remember.memory_quality.quality_identity import measured_report_sha256
+from agents_remember.memory_quality.quality_identity import (
+    measured_quality_attestation_sha256,
+    measured_report_sha256,
+)
 from agents_remember.models.curation_pipeline.contracts import (
     CoherencePublicationOutcome,
     WriteManifest,
@@ -586,3 +600,132 @@ def _assert_coherence_manifest_accuracy_and_replay(
         gen_failed = publish_curator_coherence(contract, req_gen_fail)
     assert gen_failed.outcome is CoherencePublicationOutcome.VALIDATION_FAILED
     assert not any("generations" in p for p in gen_failed.manifest.external_written)
+
+
+def _run_reviewer_start_actions(
+    contract: WorktreeContract,
+    configured: McpRuntimeConfig,
+    scoped: McpRuntimeConfig,
+    memory_worktree: Path,
+) -> None:
+    composed = compose_start_message(
+        StartRequest(
+            moment="review-start",
+            leaf=contract.leaf_id,
+            memory_root=memory_worktree,
+            code_root=contract.code_worktree,
+            base_commit=contract.code_base_commit,
+            coordination_root=contract.coordination_root,
+            limit=1000,
+        )
+    )
+    assert isinstance(composed, MomentMessage), composed
+    assert composed.file == memory_worktree / "briefs" / "_task" / "review-start.md"
+    assert composed.file.is_file()
+    begin = task_doc_tool(
+        configured,
+        TaskDocTarget(
+            repo_id=contract.repo_name,
+            contract_path=contract.contract_path.as_posix(),
+            slug=contract.leaf_id,
+        ),
+        operation="begin_review",
+        edit=TaskDocEdit(review={"reviewKind": "memory"}),
+    )
+    assert begin["ok"] is True, begin
+    sample_file = next(
+        path.name for path in sorted(contract.code_worktree.iterdir()) if path.is_file()
+    )
+    read_reply = read_ar_files_tool(
+        scoped,
+        repo_id=contract.repo_name,
+        files=[sample_file],
+        worktree_scope="leaf",
+    )
+    assert read_reply["ok"] is True, read_reply
+
+
+def test_workflow_b_review_start_preserves_coherence_and_real_addition_stales(
+    enclosure: tuple[WorktreeContract, TaskDocumentRef], tmp_path: Path
+) -> None:
+    """Git-ignored review-start briefs keep coherence current; real additions still stale it."""
+
+    contract, sprint = enclosure
+    assert contract.memory_worktree is not None
+    memory_worktree = contract.memory_worktree
+    (memory_worktree / ".gitignore").write_text(
+        ".grepai/\nonboarding/**/overview.index.json\n/memory.md\n/briefs/\n",
+        encoding="utf-8",
+    )
+    (memory_worktree / "briefs").mkdir(parents=True, exist_ok=True)
+    (memory_worktree / "briefs" / "INDEX.md").write_text("# Briefs\n", encoding="utf-8")
+    configured, scoped = _configs(contract, tmp_path)
+    request = MemoryQualitySyncRequest(
+        mode="sync", repo_id=contract.repo_name, contract_path=str(contract.contract_path)
+    )
+    with patch(
+        "agents_remember.worktrees.integration.configured_contract_authority.load_config",
+        return_value=configured,
+    ):
+        prime = run_memory_quality_request(scoped, request)
+        assert prime["curatorActionableCount"] == 0, prime
+        before = coherence.observe_curator_coherence_source(contract)
+        assert "briefs/INDEX.md" not in before.quality_report_path.read_text(encoding="utf-8")
+        published = _publish(contract, sprint, assessments=[])
+        assert published["ok"] is True, published
+        validated = curator_coherence_action(
+            contract,
+            CuratorCoherenceRequest(
+                action="validate", contract_path=contract.contract_path.as_posix()
+            ),
+        )
+        assert validated["ok"] is True, validated
+        published_record = coherence.load_curator_coherence_authority(contract).record
+        coherence.require_current_curator_coherence(contract)
+
+        # Reviewer Workflow B start: write Git-ignored briefs/_task/review-start.md + begin_review
+        # + read_ar_files without changing candidate code or memory trees.
+        _run_reviewer_start_actions(contract, configured, scoped, memory_worktree)
+
+        reviewed = run_memory_quality_request(scoped, request)
+        assert reviewed["coherenceStatus"] == "current", reviewed
+        assert reviewed["closeoutReady"] is True, reviewed
+        after = coherence.observe_curator_coherence_source(contract)
+        assert after.code_candidate_tree == before.code_candidate_tree
+        assert after.memory_candidate_tree == before.memory_candidate_tree
+        assert (
+            after.attestation.measuredReportSha256
+            == before.attestation.measuredReportSha256
+            == published_record.measuredReportSha256
+        )
+        assert (
+            measured_quality_attestation_sha256(after.attestation)
+            == measured_quality_attestation_sha256(before.attestation)
+            == published_record.measuredAttestationSha256
+        )
+        assert "briefs/_task/review-start.md" not in after.quality_report_path.read_text(
+            encoding="utf-8"
+        )
+        coherence.require_current_curator_coherence(contract)
+
+        # Negative control: adding a real non-ignored file still reports in addedFiles and stales
+        # coherence, keeping measured quality binding intact.
+        (memory_worktree / "notes").mkdir(exist_ok=True)
+        (memory_worktree / "notes" / "extra.md").write_text(
+            "real non-ignored addition\n", encoding="utf-8"
+        )
+        stale_run = run_memory_quality_request(scoped, request)
+        after_extra = coherence.observe_curator_coherence_source(contract)
+        assert "notes/extra.md" in after_extra.quality_report_path.read_text(encoding="utf-8")
+        added_files = stale_run.get("addedFiles")
+        assert isinstance(added_files, list) and any(
+            row["path"] == "notes/extra.md" for row in added_files
+        )
+        assert (
+            after_extra.attestation.measuredReportSha256 != before.attestation.measuredReportSha256
+        )
+        assert stale_run["coherenceStatus"] == "curator-coherence-stale", stale_run
+        assert stale_run["closeoutReady"] is False, stale_run
+        with pytest.raises(CuratorCoherenceError) as error:
+            coherence.require_current_curator_coherence(contract)
+        assert error.value.status == "curator-coherence-stale"
