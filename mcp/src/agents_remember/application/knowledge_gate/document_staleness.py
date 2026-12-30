@@ -42,6 +42,10 @@ from agents_remember.models.knowledge_files.sidecars import LayoutMarker
 from agents_remember.tasks.document_refs import TaskDocumentRefError
 from agents_remember.worktrees.modules.git import branch_commit, is_ancestor
 from agents_remember.worktrees.queue.closeout_queue import CloseoutQueueError
+from agents_remember.worktrees.series_chain import (
+    ExpansionTips,
+    expand_landed_leaf_generations,
+)
 from agents_remember.worktrees.series_leaf_contracts import exact_atomic_leaf_contracts
 from agents_remember.worktrees.services import LandingGateRequest
 from agents_remember.worktrees.worktree_contract import (
@@ -484,13 +488,45 @@ def _classify_master_end(
     )
 
 
+def _append_if_on_tip(
+    selected: list[_IntegratedLeaf],
+    *,
+    canonical_leaf_id: str,
+    label: str,
+    leaf: WorktreeContract,
+    request: LandingGateRequest,
+) -> None:
+    parsed = _validated_leaf_pairs(canonical_leaf_id, leaf, request, label=label)
+    code_anc = _strict_is_ancestor(
+        request.code_repository,
+        parsed.code_landed,
+        request.code_commit,
+        what=f"leaf {label!r} landed code commit {parsed.code_landed}",
+    )
+    mem_anc = _strict_is_ancestor(
+        request.memory_repository,
+        parsed.memory_landed,
+        request.memory_commit,
+        what=f"leaf {label!r} landed memory commit {parsed.memory_landed}",
+    )
+    if code_anc != mem_anc:
+        present = "code" if code_anc else "memory"
+        raise ValueError(
+            f"integrated leaf {label!r} has only its {present} side as an ancestor "
+            "of the judged tip"
+        )
+    if code_anc and mem_anc:
+        selected.append(parsed)
+
+
 def _master_integrated_leaves(
     series: WorktreeContract, request: LandingGateRequest
 ) -> list[_IntegratedLeaf]:
-    """Every integrated leaf of ``series`` whose landed commits are both ancestors of the tip.
+    """Every integrated leaf generation of ``series`` whose landed commits reach the judged tip.
 
-    An integrated leaf with unreadable pairs, or with only one side an ancestor of the judged tip,
-    raises ValueError so the master's end fails closed as uncomputable.
+    Expands verified on-tip archived predecessors alongside live enclosures. Any unreadable pair,
+    tampered archive chain, or split-brain ancestry (``code_anc != mem_anc``) raises ValueError so
+    the master's end fails closed as uncomputable.
     """
 
     if series.kind != "series":
@@ -500,45 +536,53 @@ def _master_integrated_leaves(
     for leaf_id, leaf in contracts.items():
         if leaf.integration_status != "completed":
             continue
-        parsed = _validated_leaf_pairs(leaf_id, leaf, request)
-        code_anc = _strict_is_ancestor(
-            request.code_repository,
-            parsed.code_landed,
-            request.code_commit,
-            what=f"leaf {leaf_id!r} landed code commit {parsed.code_landed}",
+        _append_if_on_tip(
+            selected,
+            canonical_leaf_id=leaf_id,
+            label=leaf_id,
+            leaf=leaf,
+            request=request,
         )
-        mem_anc = _strict_is_ancestor(
-            request.memory_repository,
-            parsed.memory_landed,
-            request.memory_commit,
-            what=f"leaf {leaf_id!r} landed memory commit {parsed.memory_landed}",
+    try:
+        generations = expand_landed_leaf_generations(
+            series,
+            contracts,
+            tips=ExpansionTips(code_tip=request.code_commit, memory_tip=request.memory_commit),
+            require_all=False,
         )
-        if code_anc != mem_anc:
-            present = "code" if code_anc else "memory"
-            raise ValueError(
-                f"integrated leaf {leaf_id!r} has only its {present} side as an ancestor "
-                "of the judged tip"
-            )
-        if code_anc and mem_anc:
-            selected.append(parsed)
+    except (CloseoutQueueError, RuntimeError) as error:
+        raise ValueError(str(error)) from error
+    for gen in generations.values():
+        if gen.is_live:
+            continue
+        _append_if_on_tip(
+            selected,
+            canonical_leaf_id=gen.leaf_id,
+            label=gen.display_id,
+            leaf=gen.contract,
+            request=request,
+        )
     return selected
 
 
 def _validated_leaf_pairs(
-    leaf_id: str, leaf: WorktreeContract, request: LandingGateRequest
+    leaf_id: str,
+    leaf: WorktreeContract,
+    request: LandingGateRequest,
+    *,
+    label: str = "",
 ) -> _IntegratedLeaf:
+    named = label or leaf_id
     code_base = leaf.code_base_commit
     memory_base = leaf.memory_base_commit
     code_landed = leaf.integrated_code_commit
     memory_landed = leaf.integrated_memory_content_commit
     if not (code_base and memory_base and code_landed and memory_landed):
-        raise ValueError(f"integrated leaf {leaf_id!r} is missing a base or landed commit pair")
-    _require_commit(request.code_repository, code_base, what=f"leaf {leaf_id!r} code base")
-    _require_commit(request.code_repository, code_landed, what=f"leaf {leaf_id!r} landed code")
-    _require_commit(request.memory_repository, memory_base, what=f"leaf {leaf_id!r} memory base")
-    _require_commit(
-        request.memory_repository, memory_landed, what=f"leaf {leaf_id!r} landed memory"
-    )
+        raise ValueError(f"integrated leaf {named!r} is missing a base or landed commit pair")
+    _require_commit(request.code_repository, code_base, what=f"leaf {named!r} code base")
+    _require_commit(request.code_repository, code_landed, what=f"leaf {named!r} landed code")
+    _require_commit(request.memory_repository, memory_base, what=f"leaf {named!r} memory base")
+    _require_commit(request.memory_repository, memory_landed, what=f"leaf {named!r} landed memory")
     return _IntegratedLeaf(
         leaf_id=leaf_id,
         code_base=code_base,

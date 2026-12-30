@@ -66,7 +66,11 @@ from agents_remember.worktrees.modules.models import WorktreeCommandResult
 from agents_remember.worktrees.queue.closeout_queue import CloseoutQueueError
 from agents_remember.worktrees.reopen import reopen_task
 from agents_remember.worktrees.reopen_series import _series_reopen_plan
-from agents_remember.worktrees.series_closeout import _require_chain_origin
+from agents_remember.worktrees.series_closeout import (
+    _exact_atomic_landing_chain,
+    _require_chain_origin,
+    landed_chain_refusal,
+)
 from agents_remember.worktrees.task_resolver import series_contract_path
 from agents_remember.worktrees.worktree_contract import (
     ContractCells,
@@ -610,6 +614,25 @@ class MasterReopenTests(unittest.TestCase):
                 is_ancestor(restarted.code_repo_path, leaf.integrated_code_commit, master_tip)
             )
 
+            # Complete a second real-commit generation on the reopened child leaf under the
+            # reopened master and prove the full end-to-end atomic series chain passes.
+            self._land_real_generation_and_clean(master, restarted, tag="gen2")
+            reloaded_master = load_contract(master.contract_path)
+            code_tip = branch_commit(
+                reloaded_master.code_repo_path, reloaded_master.code_work_branch
+            )
+            mem_tip = branch_commit(memory_repo_path, reloaded_master.memory_work_branch)
+            self.assertIsNone(
+                landed_chain_refusal(
+                    reloaded_master,
+                    code_tip=code_tip,
+                    memory_tip=mem_tip,
+                    require_all=True,
+                    checkpoint=False,
+                )
+            )
+            self.assertGreaterEqual(len(_exact_atomic_landing_chain(reloaded_master)), 1)
+
     def test_a_leaf_without_its_master_and_a_master_without_its_sprint_name_it(self) -> None:
         """Rule 1 and 2: the answer says which precondition is missing."""
 
@@ -730,6 +753,53 @@ class MasterReopenTests(unittest.TestCase):
         )
         self.assertEqual(archived.returncode, 0, archived.payload)
         write_contract(contract_path, amend_contract(completed, ContractCells(cleanup="completed")))
+        _remove_generation(completed)
+        leaf_doc = master.task_root / "l2.json"
+        document = read_task_doc(leaf_doc)
+        leaf_doc.write_text(
+            document.model_copy(update={"status": "Completed"}).model_dump_json(by_alias=True),
+            encoding="utf-8",
+        )
+
+    def _land_real_generation_and_clean(
+        self, master: WorktreeContract, contract: WorktreeContract, *, tag: str
+    ) -> None:
+        assert contract.memory_worktree is not None and contract.memory_repo_path is not None
+        assert master.memory_repo_path is not None
+        code_commit = _commit_file(contract.code_worktree, f"{tag}.txt", f"{tag}\n")
+        mem_commit = _commit_file(contract.memory_worktree, f"{tag}.md", f"# {tag}\n")
+        require_git(
+            master.code_repo_path,
+            ["update-ref", f"refs/heads/{master.code_work_branch}", code_commit],
+        )
+        require_git(
+            master.memory_repo_path,
+            ["update-ref", f"refs/heads/{master.memory_work_branch}", mem_commit],
+        )
+        completed = replace(
+            contract,
+            human_review_status="approved",
+            approved_for_commit=True,
+            closeout_status="completed",
+            code_commit=code_commit,
+            memory_content_commit=mem_commit,
+            integration_status="completed",
+            integrated_code_commit=code_commit,
+            integrated_memory_content_commit=mem_commit,
+            cleanup="pending",
+        )
+        write_contract(contract.contract_path, completed)
+        archived = terminal_archive_required_result(
+            load_contract(contract.contract_path),
+            operation="worktree_cleanup",
+            arguments=TerminalWorktreeCleanupArguments(),
+            dry_run=False,
+        )
+        self.assertEqual(archived.returncode, 0, archived.payload)
+        write_contract(
+            contract.contract_path,
+            amend_contract(completed, ContractCells(cleanup="completed")),
+        )
         _remove_generation(completed)
         leaf_doc = master.task_root / "l2.json"
         document = read_task_doc(leaf_doc)
