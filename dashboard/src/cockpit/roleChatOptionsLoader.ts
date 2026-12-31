@@ -32,6 +32,7 @@ export interface OptionsFlowState {
     value: RoleLauncherOptions;
     catalogRefresh: number;
     optionsRefresh: number;
+    settingsRevision: number;
   } | null;
   optionsLoadingScope: RoleOptionsScope | null;
   optionsErrorState: { scope: RoleOptionsScope; message: string } | null;
@@ -128,12 +129,29 @@ function adoptRequestExecutionState(
   }
 }
 
+function preserveActiveRequestReceipt(
+  ctx: OptionsLoadContext,
+  executions: RoleExecutionReceipt[],
+): void {
+  const { activeRequestsRef, optionsScope: requestScope } = ctx;
+  const activeRequest = activeRequestsRef.current[roleRequestKey(requestScope)];
+  if (!activeRequest?.requestId) return;
+  const savedExecution = executions.find(
+    (execution) => execution.requestId === activeRequest.requestId,
+  );
+  if (savedExecution) {
+    adoptSavedExecution(ctx, requestScope, activeRequest, savedExecution);
+  } else {
+    void ctx.fetchExecutionResult(requestScope, false, activeRequest.requestId);
+  }
+}
+
 // A 200 answers the launch options: the role defaults, the agent catalog, and the
 // saved execution behind the active request.
 function applyOptionsSuccess(
   ctx: OptionsLoadContext,
   value: RoleLauncherOptions,
-  refresh: { requested: boolean; retry: boolean; settledRequestId?: string },
+  refresh: { requested: boolean; retry: boolean; settledRequestId?: string; preserveReceipt?: boolean },
 ): void {
   const { optionsScope: requestScope } = ctx;
   ctx.setOptionsErrorState(null);
@@ -143,13 +161,21 @@ function applyOptionsSuccess(
   if (value.execution) ctx.rememberFailureExecution(requestScope, value.execution);
   rememberRoleDefaults(requestScope, value.roleDefaults);
   ctx.setOptionsState({
-    scope: requestScope, value, catalogRefresh: ctx.catalogRefresh, optionsRefresh: ctx.optionsRefresh,
+    scope: requestScope,
+    value,
+    catalogRefresh: ctx.catalogRefresh,
+    optionsRefresh: ctx.optionsRefresh,
+    settingsRevision: ctx.settingsRevision,
   });
   ctx.setExecutionErrorState((current) =>
     refresh.requested || refresh.retry || !current?.sticky ? null : current,
   );
   if (usesRequestReceipts(requestScope)) {
-    adoptRequestExecutionState(ctx, value.executions ?? [], refresh.settledRequestId);
+    if (refresh.preserveReceipt) {
+      preserveActiveRequestReceipt(ctx, value.executions ?? []);
+    } else {
+      adoptRequestExecutionState(ctx, value.executions ?? [], refresh.settledRequestId);
+    }
   }
 }
 
@@ -198,6 +224,9 @@ interface OptionsLoadContext {
   // The generations answered by this metadata and receipt load.
   optionsRefresh: number;
   catalogRefresh: number;
+  settingsRevision: number;
+  loadGenerationRef: { current: number };
+  preserveReceiptRef: { current: boolean };
   resultReadRef: { current: DispatchResultRead | undefined };
   activeRequestsRef: ActiveRequestsRef;
   waitForLaunch: () => void;
@@ -218,14 +247,38 @@ interface OptionsLoadContext {
 
 // While the fresh options request is pending, this snapshot is what the launcher offers: its
 // choices are selectable and a start reads them, silently (MIK-R215); the fresh answer replaces it.
-function readSavedCatalog(ctx: OptionsLoadContext, scope: RoleOptionsScope, signal: AbortSignal, pending: () => boolean): void {
+function readSavedCatalog(
+  ctx: OptionsLoadContext,
+  scope: RoleOptionsScope,
+  signal: AbortSignal,
+  pending: () => boolean,
+  generation: number,
+): void {
   void fetch("/api/role-launch/saved-catalog", { signal, cache: "no-store" }).then(async (response) => {
     if (!response.ok) return;
     const value = await response.json() as SavedRoleCatalog;
-    if (pending() && !signal.aborted && ctx.isCurrentOptionsScope(scope) && Array.isArray(value.agents)) {
+    if (
+      pending() &&
+      !signal.aborted &&
+      generation === ctx.loadGenerationRef.current &&
+      ctx.isCurrentOptionsScope(scope) &&
+      Array.isArray(value.agents)
+    ) {
       ctx.setSavedCatalogState({ scope, value });
     }
   }).catch(() => { /* No saved answer is an absent preview; the fresh request still decides. */ });
+}
+
+function settledRequestForLoad(
+  resultRead: DispatchResultRead | undefined,
+  retryOptions: boolean,
+  refreshAgentCatalog: boolean,
+  documentScope: RoleDocumentScope,
+): string | undefined {
+  return resultRead && !retryOptions && !refreshAgentCatalog &&
+    sameRoleDocumentScope(resultRead.scope, documentScope)
+    ? resultRead.requestId
+    : undefined;
 }
 
 // One options load for the selected scope: the request with its catalog-refresh mark,
@@ -234,50 +287,63 @@ function runOptionsLoad(ctx: OptionsLoadContext): () => void {
   const resultRead = ctx.resultReadRef.current;
   ctx.resultReadRef.current = undefined;
   if (!ctx.active || !ctx.selectionComplete) return () => {};
+  const generation = ++ctx.loadGenerationRef.current;
+  const preserveReceipt = ctx.preserveReceiptRef.current;
+  ctx.preserveReceiptRef.current = false;
   const requestScope = ctx.optionsScope;
   const retryOptions = ctx.explicitOptionsRefresh.current;
   ctx.explicitOptionsRefresh.current = false;
   const refreshAgentCatalog = ctx.catalogRefresh > ctx.sentCatalogRefresh.current;
-  const settledRequestId = resultRead && !retryOptions && !refreshAgentCatalog &&
-    sameRoleDocumentScope(resultRead.scope, ctx.documentScope) ? resultRead.requestId : undefined;
+  const settledRequestId = settledRequestForLoad(
+    resultRead,
+    retryOptions,
+    refreshAgentCatalog,
+    ctx.documentScope,
+  );
   const controller = new AbortController();
   let freshPending = true;
   ctx.setSavedCatalogState(null);
-  readSavedCatalog(ctx, requestScope, controller.signal, () => freshPending);
+  readSavedCatalog(ctx, requestScope, controller.signal, () => freshPending, generation);
   const body = { ...requestScope, ...(refreshAgentCatalog ? { refreshCatalog: true } : {}) };
   ctx.setOptionsLoadingScope(requestScope);
-  ctx.setExecutionState((current) =>
-    current && sameRoleDocumentScope(current.scope, ctx.documentScope) &&
-      (settledRequestId === undefined || current.value.requestId !== settledRequestId)
-      ? null : current,
-  );
+  if (!preserveReceipt) {
+    ctx.setExecutionState((current) =>
+      current && sameRoleDocumentScope(current.scope, ctx.documentScope) &&
+        (settledRequestId === undefined || current.value.requestId !== settledRequestId)
+        ? null : current,
+    );
+  }
+  const isStale = () => controller.signal.aborted || generation !== ctx.loadGenerationRef.current;
   void fetch("/api/role-launch/options", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
     signal: controller.signal,
   }).then(async (response) => {
-    if (controller.signal.aborted) return;
+    if (isStale()) return;
     if (!response.ok) {
       const value = (await response.json().catch(() => ({}))) as { detail?: unknown; launchInProgress?: unknown };
-      if (controller.signal.aborted) return;
+      if (isStale()) return;
       if (ctx.isCurrentOptionsScope(requestScope)) ctx.setOptionsState(null);
       applyOptionsRefusal(ctx.setOptionsErrorState, ctx.waitForLaunch, ctx.isCurrentOptionsScope, response, value, requestScope);
       return;
     }
     const value = (await response.json()) as RoleLauncherOptions;
-    if (controller.signal.aborted || !ctx.isCurrentOptionsScope(requestScope)) return;
+    if (isStale() || !ctx.isCurrentOptionsScope(requestScope)) return;
     if (refreshAgentCatalog) ctx.sentCatalogRefresh.current = ctx.catalogRefresh;
     applyOptionsSuccess(ctx, value, {
-      requested: refreshAgentCatalog, retry: retryOptions, settledRequestId,
+      requested: refreshAgentCatalog,
+      retry: retryOptions,
+      settledRequestId,
+      preserveReceipt,
     });
   }).catch((reason: unknown) => {
-    if (controller.signal.aborted) return;
+    if (isStale()) return;
     if (!(reason instanceof DOMException && reason.name === "AbortError") && ctx.isCurrentOptionsScope(requestScope)) ctx.setOptionsState(null);
     failOptionsLoad(ctx.setOptionsErrorState, ctx.isCurrentOptionsScope, requestScope, reason);
   }).finally(() => {
     freshPending = false;
-    if (!controller.signal.aborted && ctx.isCurrentOptionsScope(requestScope)) {
+    if (!isStale() && ctx.isCurrentOptionsScope(requestScope)) {
       ctx.setSavedCatalogState(null);
       ctx.setOptionsLoadingScope(null);
     }
@@ -333,6 +399,7 @@ export interface RoleChatOptionsLoaderArgs {
   optionsScope: RoleOptionsScope;
   optionsRefresh: number;
   catalogRefresh: number;
+  settingsRevision?: number;
   resultReadRef: { current: DispatchResultRead | undefined };
   bumpOptionsRefresh: () => void;
   bumpCatalogRefresh: () => void;
@@ -358,7 +425,18 @@ export function useRoleChatOptionsLoader(args: RoleChatOptionsLoaderArgs): Optio
 } {
   const stores = useOptionsStores();
   const hasBoundSelection = Boolean(args.boundSelection);
-  const { optionsState, savedCatalogState, optionsLoadingScope, optionsErrorState } = stores;
+  const settingsRevision = args.settingsRevision ?? 0;
+  const lastSettingsRevisionRef = useRef(settingsRevision);
+  const loadGenerationRef = useRef(0);
+  const preserveReceiptRef = useRef(false);
+  const {
+    optionsState,
+    savedCatalogState,
+    optionsLoadingScope,
+    optionsErrorState,
+    setOptionsState,
+    setSavedCatalogState,
+  } = stores;
   const isCurrentOptionsScope = useCallback(
     (scope: RoleOptionsScope) =>
       sameRoleOptionsScope(roleOptionsScope(args.currentSelectionRef.current), scope),
@@ -370,6 +448,14 @@ export function useRoleChatOptionsLoader(args: RoleChatOptionsLoaderArgs): Optio
   const requestExplicitOptionsRefresh = useCallback(() => {
     stores.requestExplicitOptionsRefresh(args.bumpOptionsRefresh);
   }, [stores, args.bumpOptionsRefresh]);
+  useEffect(() => {
+    if (lastSettingsRevisionRef.current === settingsRevision) return;
+    lastSettingsRevisionRef.current = settingsRevision;
+    loadGenerationRef.current += 1;
+    preserveReceiptRef.current = true;
+    setOptionsState(null);
+    setSavedCatalogState(null);
+  }, [settingsRevision, setOptionsState, setSavedCatalogState]);
   useEffect(() => runOptionsLoad({
     active: args.active,
     hasBoundSelection,
@@ -378,6 +464,9 @@ export function useRoleChatOptionsLoader(args: RoleChatOptionsLoaderArgs): Optio
     optionsScope: args.optionsScope,
     optionsRefresh: args.optionsRefresh,
     catalogRefresh: args.catalogRefresh,
+    settingsRevision,
+    loadGenerationRef,
+    preserveReceiptRef,
     resultReadRef: args.resultReadRef,
     activeRequestsRef: args.activeRequestsRef,
     waitForLaunch: args.waitForLaunch,
@@ -394,7 +483,7 @@ export function useRoleChatOptionsLoader(args: RoleChatOptionsLoaderArgs): Optio
     fetchExecutionResult: args.fetchExecutionResult,
     sentCatalogRefresh: stores.sentCatalogRefresh,
     explicitOptionsRefresh: stores.explicitOptionsRefresh,
-  }), [args.active, hasBoundSelection, args.selectionComplete, args.documentScope, args.optionsScope, args.optionsRefresh, args.catalogRefresh, args.resultReadRef, args.activeRequestsRef, args.waitForLaunch, isCurrentOptionsScope, stores.setOptionsLoadingScope, stores.setOptionsErrorState, stores.setOptionsState, stores.setSavedCatalogState, args.setExecutionState, args.setExecutionErrorState, args.updateActiveRequest, args.rememberExecution, args.rememberFailureExecution, args.fetchExecutionResult, stores.sentCatalogRefresh, stores.explicitOptionsRefresh]);
+  }), [args.active, hasBoundSelection, args.selectionComplete, args.documentScope, args.optionsScope, args.optionsRefresh, args.catalogRefresh, settingsRevision, args.resultReadRef, args.activeRequestsRef, args.waitForLaunch, isCurrentOptionsScope, stores.setOptionsLoadingScope, stores.setOptionsErrorState, stores.setOptionsState, stores.setSavedCatalogState, args.setExecutionState, args.setExecutionErrorState, args.updateActiveRequest, args.rememberExecution, args.rememberFailureExecution, args.fetchExecutionResult, stores.sentCatalogRefresh, stores.explicitOptionsRefresh]);
   return {
     optionsState,
     savedCatalogState,

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { TaskEntry } from '../types/projection';
 
 import type { RoleReportContent } from '../data/roleReport';
+import { useDashboard } from '../data/store';
 import { useRoleChatControls } from './roleChatControls';
 import type { DispatchResultRead } from './roleChatDispatch';
 import { useRoleChatScopes } from './roleChatScopes';
@@ -77,6 +78,7 @@ export function RoleChatsPane({
   );
   const [optionsRefresh, setOptionsRefresh] = useState(0);
   const [catalogRefresh, setCatalogRefresh] = useState(0);
+  const settingsRevision = useDashboard((s) => s.settingsRevision);
   const resultReadRef = useRef<DispatchResultRead | undefined>(undefined);
   const requestOptionsRefresh = useCallback((resultRead?: DispatchResultRead) => {
     resultReadRef.current = resultRead;
@@ -103,6 +105,7 @@ export function RoleChatsPane({
     optionsScope,
     optionsRefresh,
     catalogRefresh,
+    settingsRevision,
     resultReadRef,
     bumpOptionsRefresh: requestOptionsRefresh,
     bumpCatalogRefresh,
@@ -131,7 +134,7 @@ export function RoleChatsPane({
       selectionComplete={selectionComplete}
       controls={controls}
       options={loader}
-      optionReads={{ catalogRefresh, optionsRefresh, waitForLaunch }}
+      optionReads={{ catalogRefresh, optionsRefresh, settingsRevision, waitForLaunch }}
       activeRequests={controls.activeRequestsRef.current}
       report={report}
       onCloseReport={onCloseReport}

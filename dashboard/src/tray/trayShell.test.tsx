@@ -102,7 +102,7 @@ describe('the tray in the shell', () => {
     const views = view.getByRole('radiogroup', { name: 'Views' });
     const button = view.getByTestId('tray-button');
     expect(views.contains(button)).toBe(false);
-    expect(within(views).getAllByRole('radio')).toHaveLength(4);
+    expect(within(views).getAllByRole('radio')).toHaveLength(5);
 
     fireEvent.click(button);
     const dock = view.getByTestId('tray-column-dock');

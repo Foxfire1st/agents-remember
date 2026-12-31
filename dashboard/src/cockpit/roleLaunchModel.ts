@@ -1,7 +1,37 @@
+import {
+  CURATOR_PIPELINE_AGENT_ID,
+  EMPTY_ROLE_EFFORTS,
+  EMPTY_ROLE_MODELS,
+  matchesChoice,
+  matchesModelChoice,
+  unavailableModelReason,
+  unknownModels,
+  unknownServiceTiers,
+  type CatalogDiscoveryState,
+  type RoleAgentChoice,
+  type RoleEffortChoice,
+  type RoleFeatureChoice,
+  type RoleModeChoice,
+  type RoleModelChoice,
+  type SavedRoleCatalog,
+} from '../data/paseoCatalog';
 import { sameTaskDocumentRef } from '../data/taskIdentity';
-import type { TaskDocumentRef,TaskEntry } from '../types/projection';
+import type { TaskDocumentRef, TaskEntry } from '../types/projection';
 
-export const CURATOR_PIPELINE_AGENT_ID = 'curator-pipeline';
+export {
+  CURATOR_PIPELINE_AGENT_ID,
+  EMPTY_ROLE_EFFORTS,
+  EMPTY_ROLE_MODELS,
+  matchesChoice,
+  matchesModelChoice,
+  type CatalogDiscoveryState,
+  type RoleAgentChoice,
+  type RoleEffortChoice,
+  type RoleFeatureChoice,
+  type RoleModeChoice,
+  type RoleModelChoice,
+  type SavedRoleCatalog,
+};
 export const GUIDED_PIPELINE_EXECUTION_KIND = 'guided-curation-pipeline';
 
 export type LauncherRole =
@@ -32,65 +62,6 @@ export const LAUNCHER_ROLES: { id: LauncherRole; label: string }[] = [
 export interface RoleTaskOption {
   entry: TaskEntry;
   ref: TaskDocumentRef;
-}
-
-export interface RoleEffortChoice {
-  id: string;
-  label: string;
-}
-
-export interface CatalogDiscoveryState {
-  source: 'fresh' | 'saved' | 'cold' | 'unknown';
-  readAt: string | null;
-  error?: string;
-  warning?: string;
-}
-
-export interface RoleModelChoice {
-  discovery?: { efforts?: CatalogDiscoveryState; features?: CatalogDiscoveryState; serviceTiers?: CatalogDiscoveryState };
-  id: string;
-  label: string;
-  efforts?: RoleEffortChoice[];
-  defaultEffort?: string;
-  isDefault?: boolean;
-  serviceTiers?: RoleEffortChoice[];
-  serviceTierError?: string;
-  features?: RoleFeatureChoice[];
-  available?: boolean;
-  unavailableReason?: string;
-}
-
-export interface RoleFeatureChoice {
-  id: string;
-  label: string;
-  type: 'toggle' | 'select';
-  value?: boolean | string | null;
-  options?: RoleEffortChoice[];
-  permissionBearing: boolean;
-}
-
-export const EMPTY_ROLE_MODELS: RoleModelChoice[] = [];
-export const EMPTY_ROLE_EFFORTS: RoleEffortChoice[] = [];
-
-export interface RoleModeChoice {
-  id: string;
-  label: string;
-  description?: string;
-}
-
-export interface RoleAgentChoice {
-  discovery?: { models?: CatalogDiscoveryState; modes?: CatalogDiscoveryState; acceptsToolServers?: CatalogDiscoveryState };
-  modelsKnown?: boolean;
-  modesKnown?: boolean;
-  acceptsToolServers?: boolean;
-  id: string;
-  label: string;
-  models: RoleModelChoice[];
-  /** Set when the host could not list this agent's models; the agent stays selectable. */
-  listingError?: string;
-  modes?: RoleModeChoice[];
-  /** The mode the host itself starts this agent's sessions in, when it names one. */
-  defaultModeId?: string | null;
 }
 
 export interface RoleDefaults {
@@ -197,8 +168,6 @@ export interface RoleLauncherOptions {
   coldStart?: boolean;
   coldStartDetail?: string;
 }
-
-export type SavedRoleCatalog = Pick<RoleLauncherOptions, 'agents' | 'catalogDiscovery' | 'catalogOrigin'>;
 
 /** The host fields of an execution: the agent the host runs for it (`kind: "paseo-agent"`). */
 export interface RoleExecutionHost {
@@ -540,27 +509,6 @@ function selectedServiceTier(override: RoleAgentOverride, configured: string | u
   return typeof selected === 'string' ? selected : configured;
 }
 
-function unknownModels(agent: RoleAgentChoice): boolean {
-  return agent.discovery?.models?.source === 'unknown' || agent.modelsKnown === false;
-}
-
-export function matchesChoice(choice: { id: string; label: string }, value: string | undefined): boolean {
-  const name = value?.toLowerCase();
-  return name !== undefined && (choice.id.toLowerCase() === name || choice.label.toLowerCase() === name);
-}
-
-/** Exact case-sensitive profile ID matching for ``curator-pipeline``; fuzzy matching elsewhere. */
-export function matchesModelChoice(
-  agentId: string | undefined,
-  choice: { id: string; label: string },
-  value: string | undefined,
-): boolean {
-  if (agentId === CURATOR_PIPELINE_AGENT_ID) {
-    return value !== undefined && choice.id === value;
-  }
-  return matchesChoice(choice, value);
-}
-
 function unofferedAgent(agentId: string | undefined): string {
   return 'Agent ' + (agentId ?? 'unset') + ' is not offered by the Paseo runtime.';
 }
@@ -588,11 +536,6 @@ function serviceTierProblem(agent: string, model: string | undefined, tier: stri
 /** A role default that applies; the backend sends an unset default as null, read here as unset. */
 function roleValue(applies: boolean, value: string | undefined): string | undefined {
   return applies && value ? value : undefined;
-}
-
-function unavailableModelReason(model: RoleModelChoice | undefined): string | null {
-  if (!model || model.available !== false) return null;
-  return model.unavailableReason || 'Profile ' + model.id + ' is currently unavailable.';
 }
 
 function unofferedRoleDefault(defaults: RoleDefaults, agents: RoleAgentChoice[]): string | null {
@@ -637,10 +580,6 @@ function unofferedModelOrEffort(
   const unavailable = unavailableModelReason(model);
   if (unavailable) return unavailable;
   return unofferedEffort(model, effortId);
-}
-
-function unknownServiceTiers(model: RoleModelChoice | undefined): boolean {
-  return !model || model.discovery?.serviceTiers?.source === 'unknown';
 }
 
 function unofferedEffort(model: RoleModelChoice, effortId: string | undefined): string | null {
