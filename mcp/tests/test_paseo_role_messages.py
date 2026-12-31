@@ -531,18 +531,21 @@ class RoleMessageTests(RoleToolsTestCase):
                 {"agent_id": str(uuid.uuid4())},
                 "No role execution of this AR line",
             ),
-            "an id and a role together": (
-                {"agent_id": worker, "role": "worker"},
-                "not both and not neither",
+            "an id with a disagreeing role": (
+                {"agent_id": worker, "role": "reviewer"},
+                "is 'worker', not 'reviewer'",
+            ),
+            "an id with a disagreeing task_document_ref": (
+                {"agent_id": worker, "task_document_ref": OTHER_SPRINT},
+                "does not match task_document_ref",
             ),
             # The refusal names the arguments that address a recipient: a call that named it
             # under another argument name arrives here without one.
             "neither an id nor a role": (
                 {},
-                "Name the recipient either with agent_id, or with role plus the task references "
-                "its class requires (sprint_document_ref, master_document_ref, "
-                "task_document_ref); not both and not neither. No other argument names a "
-                "recipient.",
+                "Name the recipient with agent_id, or with role plus the task references its "
+                "class requires (sprint_document_ref, master_document_ref, task_document_ref). "
+                "Matching agent_id and role/task refs may be combined, but neither was given.",
             ),
             "the caller itself": ({"agent_id": caller_agent}, "is the calling agent itself"),
         }
@@ -1140,6 +1143,46 @@ class RoleMessageTests(RoleToolsTestCase):
         self.assertEqual(self.received(worker), [])
         wrote = [entry for entry in (result.get("deliveries") or [])]
         self.assertEqual([entry.get("taken") for entry in wrote], ["already-there"])
+
+    def test_matching_agent_id_and_role_or_task_ref_delivers_and_locates_store(self) -> None:
+        _worker_req, worker = self.started("worker", status="idle")
+        _manager_req, manager = self.started("manager", status="idle")
+        _caller_req, caller_id = self.started("reviewer", status="running")
+        caller = binding("reviewer", caller_id)
+        worker_sel = selection_of("worker")
+        manager_sel = selection_of("manager")
+
+        delivered = self.message(
+            caller,
+            agent_id=worker,
+            role="worker",
+            **worker_sel,
+            text="matching worker",
+        )
+        self.assertTrue(delivered["ok"])
+        self.assertIn("matching worker", self.received(worker)[-1])
+
+        located = paseo_role_tools._locate_recipient_store(
+            self.config,
+            RoleMessageCall(
+                text="lookup",
+                agent_id=worker,
+                role="worker",
+                **worker_sel,
+            ),
+            worker,
+        )
+        self.assertIsNotNone(located)
+
+        manager_delivered = self.message(
+            caller,
+            agent_id=manager,
+            role="manager",
+            task_document_ref=manager_sel["master_document_ref"],
+            text="matching manager via task_document_ref",
+        )
+        self.assertTrue(manager_delivered["ok"])
+        self.assertIn("matching manager via task_document_ref", self.received(manager)[-1])
 
 
 if __name__ == "__main__":

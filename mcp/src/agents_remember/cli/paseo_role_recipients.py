@@ -47,21 +47,58 @@ _UNFINISHED_START_STATUSES = frozenset({"starting", "unknown"})
 def _resolve_recipient(
     config: McpRuntimeConfig, call: RoleMessageCall, binding: AgentBinding
 ) -> _Recipient:
-    by_selection = call.role is not None
-    if (call.agent_id is not None) == by_selection:
+    if call.agent_id is None and call.role is None:
         raise _not_found(
-            "Name the recipient either with agent_id, or with role plus the task references its "
-            "class requires (sprint_document_ref, master_document_ref, task_document_ref); not "
-            "both and not neither. No other argument names a recipient."
+            "Name the recipient with agent_id, or with role plus the task references its class "
+            "requires (sprint_document_ref, master_document_ref, task_document_ref). Matching "
+            "agent_id and role/task refs may be combined, but neither was given. No other "
+            "argument names a recipient."
         )
-    recipient = (
-        _recipient_by_selection(config, call, binding.agent_id)
-        if by_selection
-        else _recipient_by_id(config, call)
-    )
+    if call.agent_id is not None:
+        recipient = _recipient_by_id(config, call)
+        _verify_id_matches_selection(recipient, call)
+    else:
+        recipient = _recipient_by_selection(config, call, binding.agent_id)
     if recipient.agent_id == binding.agent_id:
         raise _not_found("The recipient this resolves to is the calling agent itself.")
     return recipient
+
+
+def _verify_id_matches_selection(recipient: _Recipient, call: RoleMessageCall) -> None:
+    """Refuse when an explicit role or document ref disagrees with the agent_id receipt."""
+
+    raw_selection = recipient.receipt.get("selection")
+    sel = raw_selection if isinstance(raw_selection, dict) else {}
+    receipt_role = sel.get("role") or recipient.receipt.get("role")
+    if call.role is not None and call.role != receipt_role:
+        raise _not_found(
+            f"Agent {recipient.agent_id} is {receipt_role!r}, not {call.role!r}.",
+            recipientAgentId=recipient.agent_id,
+        )
+    checks = (
+        ("sprint_document_ref", call.sprint_document_ref, sel.get("sprintDocumentRef")),
+        ("master_document_ref", call.master_document_ref, sel.get("masterDocumentRef")),
+    )
+    for field_name, ref, expected in checks:
+        if ref is not None and ref.model_dump(mode="json") != expected:
+            raise _not_found(
+                f"Agent {recipient.agent_id} does not match {field_name}.",
+                recipientAgentId=recipient.agent_id,
+            )
+    if call.task_document_ref is not None:
+        dumped = call.task_document_ref.model_dump(mode="json")
+        expected_task = sel.get("taskDocumentRef")
+        manager_master_alias = (
+            receipt_role == "manager"
+            and call.master_document_ref is None
+            and expected_task is None
+            and dumped == sel.get("masterDocumentRef")
+        )
+        if not manager_master_alias and dumped != expected_task:
+            raise _not_found(
+                f"Agent {recipient.agent_id} does not match task_document_ref.",
+                recipientAgentId=recipient.agent_id,
+            )
 
 
 def _unfinished_start(recipient: _Recipient) -> _Refused | None:
@@ -166,7 +203,7 @@ def _locate_recipient_store(
 ) -> tuple[Path, dict[str, Any], str] | None:
     """Find the current store and keep the launch generation selected by this send."""
 
-    if call.role is not None:
+    if call.agent_id is None and call.role is not None:
         try:
             selection = RoleSelection.model_validate(
                 {

@@ -967,7 +967,9 @@ hosts without `/proc`, confirmation verifies `(agentId, requestId)` without ance
 (AR is short for Agents Remember): a chat without a role is refused `caller-has-no-binding`.
 
 The call names its recipient by `agent_id`, or by `role` with the document references that the
-role's selection requires; an address by role never means the caller itself. The recipient reads
+role's selection requires (or both `agent_id` and matching `role` / document references; a
+mismatching `role` or document reference is refused `recipient-not-found`). An address by role
+never means the caller itself. The recipient reads
 the text behind one line that names the sender:
 `From <role> · <task id or Projects> · agent <sender agent id>`.
 
