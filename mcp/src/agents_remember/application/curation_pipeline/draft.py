@@ -14,6 +14,13 @@ from typing import Any, Final
 from agents_remember.application.knowledge_writer import handoff as ar_handoff
 from agents_remember.application.knowledge_writer.row_tests import TEST_KEYS
 from agents_remember.kernel.atomic_write import atomic_write_text
+from agents_remember.models.curation_pipeline import records as _rec
+from agents_remember.models.curation_pipeline.records import (
+    DispositionFlipRecord,
+    ProvenanceItem,
+    build_provenance_admission_obs,
+    provenance_item_admitted,
+)
 from agents_remember.models.knowledge_files.documents import RECORD_DIRECTORIES
 from agents_remember.models.knowledge_files.ids import RECORD_PREFIXES
 
@@ -28,6 +35,13 @@ _VERDICT_RANK: Final = {"no_impact": 0, "moved": 1, "extended": 2, "changed": 3,
 _FORBIDDEN_META: Final = frozenset(
     {"source_call_id", "prompt_sha256", "_provenance", "model_reasoning"}
 )
+DeterministicOrigin = _rec.DeterministicOrigin
+ProvenanceAdmissionObs = _rec.ProvenanceAdmissionObs
+ProvenanceItemKind = _rec.ProvenanceItemKind
+STAGE1_DELETED_UNCARDED_RULE = _rec.STAGE1_DELETED_UNCARDED_RULE
+STAGE1_DELETED_UNCARDED_PHASE = _rec.STAGE1_DELETED_UNCARDED_PHASE
+deterministic_provenance_exempt = _rec.deterministic_provenance_exempt
+is_valid_evidence_digest = _rec.is_valid_evidence_digest
 
 
 def as_map(value: Any) -> Mapping[str, Any]:
@@ -268,43 +282,6 @@ class HandoffDraft:
         return True
 
 
-@dataclass(frozen=True, slots=True)
-class ProvenanceItem:
-    item_kind: str
-    item_key: str
-    source_call_id: str
-    phase: str
-    prompt_sha256: str
-    model_reasoning: str = ""
-    parent_call_ids: tuple[str, ...] = ()
-
-    def to_document(self) -> Row:
-        d: Row = {"itemKind": self.item_kind, "itemKey": self.item_key, "phase": self.phase}
-        d["sourceCallId"], d["promptSha256"] = self.source_call_id, self.prompt_sha256
-        d["modelReasoning"], d["parentCallIds"] = self.model_reasoning, list(self.parent_call_ids)
-        return d
-
-
-@dataclass(frozen=True, slots=True)
-class DispositionFlipRecord:
-    phase: str
-    subject: str
-    before_disposition: str
-    after_disposition: str
-    trigger: str
-    fresh_call_id: str
-    fresh_prompt_sha256: str
-
-    def to_document(self) -> Row:
-        d: Row = {"phase": self.phase, "subject": self.subject, "trigger": self.trigger}
-        d["beforeDisposition"], d["afterDisposition"] = (
-            self.before_disposition,
-            self.after_disposition,
-        )
-        d["freshCallId"], d["freshPromptSha256"] = self.fresh_call_id, self.fresh_prompt_sha256
-        return d
-
-
 @dataclass
 class ProvenanceLedger:
     items: list[ProvenanceItem] = field(default_factory=list)
@@ -337,6 +314,17 @@ class ProvenanceLedger:
         self._idx[key] = len(self.items) - 1
         self._item_len = len(self.items)
 
+    def remove(self, item_kind: str, item_key: str) -> bool:
+        if self._item_len != len(self.items):
+            self._rebuild_idx()
+        if (item_kind, item_key) not in self._idx:
+            return False
+        self.items = [
+            it for it in self.items if (it.item_kind, it.item_key) != (item_kind, item_key)
+        ]
+        self._rebuild_idx()
+        return True
+
     def snapshot_baseline_dispositions(self, handoff: Mapping[str, Any]) -> None:
         for subj, disp in extract_dispositions(handoff).items():
             self.baseline_dispositions.setdefault(subj, disp)
@@ -355,16 +343,26 @@ class ProvenanceLedger:
             as_maps(handoff.get("records")),
             as_maps(handoff.get("history")),
         )
+        hist_disp = {k: sval(h, "disposition") for h in hs if (k := sval(h, "subject"))}
         checks = [("entry", k) for e in es if (k := sval(e, "id"))]
         checks += [("record", deterministic_record_key(r, i)) for i, r in enumerate(rs)]
         checks += [("history", k) for h in hs if (k := sval(h, "subject"))]
         missing: list[str] = []
         for kind, key in checks:
             pos = self._idx.get((kind, key))
-            if pos is None:
+            item = None if pos is None else self.items[pos]
+            disp = hist_disp.get(key, "") if kind == "history" else ""
+            obs = build_provenance_admission_obs(kind, key, item, logged_call_ids, disp)
+            if provenance_item_admitted(obs):
+                continue
+            if item is None:
                 missing.append(f"missing provenance for {kind}:{key}")
-            elif logged_call_ids and self.items[pos].source_call_id not in logged_call_ids:
-                cid = self.items[pos].source_call_id
+            elif item.deterministic is not None:
+                missing.append(
+                    f"disallowed deterministic provenance ({item.deterministic.rule}) for {kind}:{key}"
+                )
+            else:
+                cid = item.source_call_id or "<empty>"
                 missing.append(f"unlogged source_call_id {cid} for {kind}:{key}")
         return missing
 
@@ -581,6 +579,14 @@ def _apply_patch_core(
         else:
             provenance.baseline_dispositions[subj] = new_d
     draft.replace_from(staged)
+    for kind, key_name in (
+        ("entry", "remove_entry_ids"),
+        ("record", "remove_record_keys"),
+        ("history", "remove_history_subjects"),
+    ):
+        for val in patch.get(key_name) or ():
+            if isinstance(val, str) and (cleaned := val.strip()):
+                provenance.remove(kind, cleaned)
     es, rs, hs = (
         patch.get("upsert_entries"),
         patch.get("upsert_records"),

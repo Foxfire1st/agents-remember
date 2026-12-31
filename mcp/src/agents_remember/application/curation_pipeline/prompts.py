@@ -317,6 +317,11 @@ def build_stage1_cards_prompt(
         "For EVERY new citation (and ALWAYS on `action='create'`), set `reference_number: null` "
         "(the renderer assigns numbers automatically); set `reference_number: N` ONLY to re-author "
         "an existing marker `N` already present on the card.\n"
+        "Obey each card's `allowed_actions` strictly. When `exists=false`, NEVER emit "
+        "`action='delete'` or `action='update'`; emit `action='create'` ONLY when `'create'` "
+        "is in `allowed_actions` (absent card and sidecar for a live source file or overview), "
+        "and emit `action='unchanged'` when `'unchanged'` is the only allowed action (for "
+        "example, a deleted/missing source file or an orphan sidecar).\n"
     )
     return f"{hdr}\n--- CARDS ---\n{compact_json(pay)}\nExpected cards: {compact_json(expected)}.\n{extra}"
 

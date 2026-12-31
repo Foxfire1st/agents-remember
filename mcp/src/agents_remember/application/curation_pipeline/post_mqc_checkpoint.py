@@ -424,7 +424,8 @@ def restore_stage_objects(
             s(i, "phase"),
             s(i, "promptSha256"),
         )
-        items.append(_d.ProvenanceItem(*a, str(i.get("modelReasoning") or ""), p))
+        det = _d.DeterministicOrigin.from_document(i.get("deterministicOrigin"))
+        items.append(_d.ProvenanceItem(*a, str(i.get("modelReasoning") or ""), p, det))
     da, df = copy.deepcopy(ckpt.deterministic_alignments), copy.deepcopy(ckpt.disposition_flips)
     prov = _d.ProvenanceLedger(items, da, df, dict(ckpt.baseline_dispositions), ckpt.started_at)
     prov.snapshot_baseline_dispositions(draft.to_strict_dict())

@@ -297,6 +297,8 @@ def test_stage1_cards_small_batch_and_onboarding_traces(tmp_path: Path) -> None:
     assert not citation_fix_clean({"ok": True, "refused": ["onboarding/a.md"]})
 
     cfg = _make_cfg(tmp_path)
+    (cfg.code_root / "src").mkdir(parents=True, exist_ok=True)
+    (cfg.code_root / "src" / "a.py").write_text("def work(): pass\n", encoding="utf-8")
     card_rel = "onboarding/src/a.py.md"
     bundle = {
         "obligations": {
