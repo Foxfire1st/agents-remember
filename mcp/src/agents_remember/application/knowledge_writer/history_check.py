@@ -42,14 +42,18 @@ from agents_remember.application.knowledge_worklist.touched_records import (
     TOUCHED_RECORD_PREFIXES,
     touched_record_items,
 )
-from agents_remember.application.knowledge_writer.handoff import Problem, RecordRequest
+from agents_remember.application.knowledge_writer.handoff import (
+    Problem,
+    RecordRequest,
+    RowRequest,
+)
 from agents_remember.application.knowledge_writer.memory_state import (
     MemoryState,
     MergeStageError,
     Owner,
 )
 from agents_remember.memory_quality.knowledge_validator.trees import KnowledgeTree
-from agents_remember.models.knowledge_files.canonical import CanonicalFormatError
+from agents_remember.models.knowledge_files.canonical import CanonicalFormatError, parse_json
 from agents_remember.models.knowledge_files.documents import (
     KNOWLEDGE_ROOT,
     LAYOUT_MARKER_PATH,
@@ -63,15 +67,21 @@ from agents_remember.models.knowledge_files.history import (
     FamilyRow,
     HistoryFile,
     InvariantRow,
+    RecordRow,
     is_closed_history,
 )
 from agents_remember.models.knowledge_files.history_items import invalid_history_items
 from agents_remember.models.knowledge_files.history_writer_checks import (
+    WriterRetiredSubjectObs,
     invariant_revision_violation,
+    is_dependent_id,
+    is_dependent_retirement_row,
     reanchor_mismatches,
     sidecar_entry_anchors,
     stale_examined_members,
     unknown_subjects,
+    writer_owner_history_admitted,
+    writer_reauthor_absent_subject_admitted,
 )
 from agents_remember.models.knowledge_files.ids import RECORD_PREFIXES
 from agents_remember.models.knowledge_files.shapes import Anchor
@@ -81,6 +91,8 @@ _SCOPED_TOUCHED_PREFIXES: Final[frozenset[str]] = frozenset(TOUCHED_RECORD_PREFI
     RECORD_PREFIXES["dependent"]
 }
 _RECORD_DIRS: Final[frozenset[str]] = frozenset(RECORD_DIRECTORIES.values())
+_DEPENDENT_DIR: Final = RECORD_DIRECTORIES["dependent"]
+_DEPENDENT_SCHEMA: Final = "ar-dependent/v1"
 
 _REMEDY = "name this row again in 'history' so the writer rewrites it"
 REOPEN_STEP = (
@@ -108,11 +120,12 @@ def owner_history_problems(state: MemoryState, owner: Owner) -> list[Problem]:
     remedy = _FROZEN if frozen else _REMEDY
     if history.closed and not frozen:
         remedy += REOPEN_STEP
-    # A record this same write removed is still a subject its retired row names: the row is what
-    # makes the removal readable, and the record is deliberately not in the tree any more (F05).
     problems = [
         Problem(path, f"a row's subject {subject} names no record of the candidate; {remedy}")
-        for subject in unknown_subjects(history, set(state.records) | state.removed_ids)
+        for subject in unknown_subjects(history, set(state.records))
+        if not _owner_absent_subject_admitted(
+            state, owner, attempt, subject, history.row_about(subject)
+        )
     ]
     anchors = _candidate_anchors(state, history)
     earlier = _earlier_attempts(state, owner, attempt)
@@ -153,6 +166,172 @@ def _earlier_attempts(state: MemoryState, owner: Owner, attempt: int) -> list[Hi
         except (UnicodeDecodeError, CanonicalFormatError, ValueError):
             continue  # the validator names a history file that does not parse
     return files
+
+
+def _base_holds_dependent_record(state: MemoryState, record_id: str) -> bool:
+    """Whether ``state.base`` holds ``record_id`` as a valid ``ar-dependent/v1`` file."""
+
+    if state.base is None or not is_dependent_id(record_id):
+        return False
+    for path, raw in state.base.files.items():
+        parts = path.split("/")
+        if (
+            len(parts) != 3
+            or parts[0] != KNOWLEDGE_ROOT
+            or parts[1] != _DEPENDENT_DIR
+            or not parts[2].endswith(".json")
+        ):
+            continue
+        try:
+            file_id, _slug, _ext = split_record_filename(parts[2])
+        except ValueError:
+            continue
+        if file_id != record_id:
+            continue
+        try:
+            parsed = parse_json(raw.decode("utf-8"))
+        except (UnicodeDecodeError, CanonicalFormatError):
+            continue
+        if (
+            isinstance(parsed, dict)
+            and parsed.get("schema") == _DEPENDENT_SCHEMA
+            and parsed.get("id") == record_id
+        ):
+            return True
+    return False
+
+
+def _base_own_retired_dependent(
+    state: MemoryState, owner: Owner, attempt: int, subject: str
+) -> bool:
+    """Whether an earlier frozen attempt or same-owner base history holds a retired ``DPD-*`` row."""
+
+    if state.base is None or not is_dependent_id(subject):
+        return False
+    for number in range(attempt, 0, -1):
+        path = history_path(owner.id, number)
+        raw = state.base.get(path)
+        if raw is None:
+            continue
+        try:
+            base_history = parse_history_document(path, raw.decode("utf-8"))
+        except (UnicodeDecodeError, CanonicalFormatError, ValueError):
+            continue
+        if (
+            base_history.owner_kind != owner.kind
+            or base_history.owner_id != owner.id
+            or base_history.attempt_number != number
+        ):
+            continue
+        if is_dependent_retirement_row(base_history.row_about(subject)):
+            return True
+    return False
+
+
+def _base_grounding(
+    state: MemoryState, owner: Owner, attempt: int, subject: str
+) -> tuple[bool, bool]:
+    """Return ``(in_base_dependent, in_base_own_retired_history)`` for ``subject``."""
+
+    if state.base is None or not is_dependent_id(subject):
+        return False, False
+    if _base_holds_dependent_record(state, subject):
+        return True, False
+    return False, _base_own_retired_dependent(state, owner, attempt, subject)
+
+
+def _owner_absent_subject_admitted(
+    state: MemoryState, owner: Owner, attempt: int, subject: str, row: object
+) -> bool:
+    is_dep = is_dependent_id(subject)
+    is_rec = isinstance(row, RecordRow)
+    is_ret = is_dependent_retirement_row(row)
+    removed_now = subject in state.removed_ids
+    has_base = state.base is not None
+    need_base = is_dep and is_rec and is_ret and has_base and not removed_now
+    in_base_dep, in_base_hist = (
+        _base_grounding(state, owner, attempt, subject) if need_base else (False, False)
+    )
+    obs = WriterRetiredSubjectObs(
+        is_dependent=is_dep,
+        is_record_row=is_rec,
+        is_retired_retire=is_ret,
+        removed_now=removed_now,
+        has_base=has_base,
+        in_base_dependent=in_base_dep,
+        in_base_own_retired_history=in_base_hist,
+        prewrite_open_retired_row=False,
+        has_valid_revision=is_rec and isinstance(row.revision, int) and row.revision >= 1,
+    )
+    return writer_owner_history_admitted(obs)
+
+
+def prewrite_retired_dependent_row(
+    state: MemoryState, owner: Owner, subject: str
+) -> RecordRow | None:
+    """Return the owner's immutable pre-write open retired ``DPD-*`` row for ``subject``, if any.
+
+    Reads strictly from immutable ``state.files`` at ``state.history_target(owner)`` (never the
+    mutable in-flight row map) and verifies open state, owner identity, and row validity.
+    """
+
+    if not is_dependent_id(subject):
+        return None
+    path, attempt = state.history_target(owner)
+    raw = state.files.get(path)
+    if raw is None:
+        return None
+    try:
+        history = parse_history_document(path, raw.decode("utf-8"))
+    except (UnicodeDecodeError, CanonicalFormatError, ValueError):
+        return None
+    if (
+        history.closed
+        or history.owner_kind != owner.kind
+        or history.owner_id != owner.id
+        or history.attempt_number != attempt
+    ):
+        return None
+    row = history.row_about(subject)
+    return row if isinstance(row, RecordRow) and is_dependent_retirement_row(row) else None
+
+
+def retired_dpd_revision(
+    state: MemoryState, owner: Owner, subject: str, request: RowRequest
+) -> int | None:
+    """Recover the preserved positive revision when re-authoring an already-absent ``DPD-*`` row."""
+
+    prewrite_row = prewrite_retired_dependent_row(state, owner, subject)
+    revision = prewrite_row.revision if prewrite_row is not None else None
+    has_valid_rev = isinstance(revision, int) and not isinstance(revision, bool) and revision >= 1
+    is_dep = is_dependent_id(subject)
+    is_ret = request.disposition == "retired" and request.effect == "retire"
+    removed_now = subject in state.removed_ids
+    has_base = state.base is not None
+    need_base = (
+        is_dep
+        and is_ret
+        and prewrite_row is not None
+        and has_valid_rev
+        and has_base
+        and not removed_now
+    )
+    _path, attempt = state.history_target(owner)
+    in_base_dep, in_base_hist = (
+        _base_grounding(state, owner, attempt, subject) if need_base else (False, False)
+    )
+    obs = WriterRetiredSubjectObs(
+        is_dependent=is_dep,
+        is_record_row=True,
+        is_retired_retire=is_ret,
+        removed_now=removed_now,
+        has_base=has_base,
+        in_base_dependent=in_base_dep,
+        in_base_own_retired_history=in_base_hist,
+        prewrite_open_retired_row=prewrite_row is not None,
+        has_valid_revision=has_valid_rev,
+    )
+    return revision if writer_reauthor_absent_subject_admitted(obs) else None
 
 
 def _restated_revision(earlier: list[HistoryFile], subject: str) -> int | None:

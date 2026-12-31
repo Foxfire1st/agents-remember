@@ -60,10 +60,12 @@ from agents_remember.models.knowledge_files.documents import history_path, parse
 from agents_remember.models.knowledge_files.history import (
     HistoryFile,
     InvariantRow,
-    RecordRow,
     is_closed_history,
 )
-from agents_remember.models.knowledge_files.history_writer_checks import reanchor_mismatches
+from agents_remember.models.knowledge_files.history_writer_checks import (
+    reanchor_mismatches,
+    retired_dependent_ids,
+)
 from agents_remember.models.knowledge_files.records import (
     DecisionRecord,
     FamilyRecord,
@@ -401,12 +403,7 @@ def _absent_and_routeless(
 
 
 def _retired_record_ids(parsed: ParsedTree) -> frozenset[str]:
-    return frozenset(
-        row.subject
-        for _owner, history in parsed.histories
-        for row in history.rows
-        if isinstance(row, RecordRow) and row.disposition == "retired"
-    )
+    return retired_dependent_ids(history for _owner, history in parsed.histories)
 
 
 def _census_findings_by_rule(
