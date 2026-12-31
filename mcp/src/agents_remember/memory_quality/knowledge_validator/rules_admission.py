@@ -75,7 +75,10 @@ from agents_remember.models.knowledge_files.documents import (
     RECORD_DIRECTORIES,
     split_record_filename,
 )
-from agents_remember.models.knowledge_files.history import RECORD_PREFIXES, RecordRow
+from agents_remember.models.knowledge_files.history_writer_checks import (
+    is_dependent_id,
+    is_dependent_retirement_row,
+)
 from agents_remember.models.knowledge_files.ids import derived_record_id
 from agents_remember.models.knowledge_files.records import (
     DecisionRecord,
@@ -387,24 +390,22 @@ def check_legacy_unassessed(context: ValidationContext) -> Iterator[Finding]:
 
 
 def _retired_row_answers(context: ValidationContext, record_id: str) -> bool:
-    """Whether a leaf's history row retired this record (MIK-R124 rule 5).
+    """Whether a leaf's history row retired this dependent record (MIK-R124 rule 5).
 
     A dependent record is the one kind a tree may be rid of: its document was deleted, so the
     record has no subject left. The removal is not silent -- the leaf's ``record`` row about it
-    says ``retired``, which is what this reads.
+    says ``retired`` with effect ``retire``, which is what this reads.
     """
 
+    if not is_dependent_id(record_id):
+        return False
     if context.artifacts is not None:
         return record_id in context.artifacts.retired_record_ids
-    for _owner, history in context.parsed.histories:
-        for row in history.rows:
-            if (
-                isinstance(row, RecordRow)
-                and row.subject == record_id
-                and row.disposition == "retired"
-            ):
-                return True
-    return False
+    return any(
+        is_dependent_retirement_row(row) and row.subject == record_id
+        for _owner, history in context.parsed.histories
+        for row in history.rows
+    )
 
 
 def check_record_kept(context: ValidationContext) -> Iterator[Finding]:
@@ -423,9 +424,8 @@ def check_record_kept(context: ValidationContext) -> Iterator[Finding]:
     candidate_ids = _base_record_ids((context.candidate,)) | {
         admitted.id for admitted in _admitted_records(context)
     }
-    dependent_prefix = f"{RECORD_PREFIXES['dependent']}-"
     for missing in sorted(base_ids - candidate_ids):
-        if missing.startswith(dependent_prefix) and _retired_row_answers(context, missing):
+        if is_dependent_id(missing) and _retired_row_answers(context, missing):
             continue
         yield Finding(
             KNOWLEDGE_ROOT,
