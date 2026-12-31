@@ -80,7 +80,6 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Any
 
 from agents_remember.memory_quality.knowledge_validator.parsed import parse_sidecars_leniently
 from agents_remember.memory_quality.knowledge_validator.registry import (
@@ -89,11 +88,11 @@ from agents_remember.memory_quality.knowledge_validator.registry import (
     ValidationRule,
     register_rule,
 )
+from agents_remember.memory_quality.knowledge_validator.rules_admission import _base_record_ids_for
 from agents_remember.memory_quality.knowledge_validator.trees import KnowledgeTree
 from agents_remember.models.knowledge_files.canonical import CanonicalFormatError
 from agents_remember.models.knowledge_files.documents import parse_history_document
 from agents_remember.models.knowledge_files.history import (
-    RECORD_PREFIXES,
     FamilyRow,
     HistoryFile,
     InvariantRow,
@@ -103,9 +102,14 @@ from agents_remember.models.knowledge_files.history import (
 from agents_remember.models.knowledge_files.history_governing_rows import keeps_change_visible
 from agents_remember.models.knowledge_files.history_items import invalid_history_items
 from agents_remember.models.knowledge_files.history_writer_checks import (
+    ValidatorAbsentSubjectObs,
+    is_dependent_id,
+    is_dependent_retirement_row,
     reanchor_mismatches,
     sidecar_entry_anchors,
     unknown_subjects,
+    validator_absent_subject_admitted,
+    validator_retiring_row_grounds_removal,
 )
 from agents_remember.models.knowledge_files.shapes import Anchor
 from agents_remember.models.knowledge_files.sidecars import FileSidecar
@@ -302,25 +306,84 @@ def _hidden_change_message(row: Judgment, hidden: Judgment) -> str:
     )
 
 
-def _answers_a_document_removal(row: Any) -> bool:
-    """Whether ``row`` is the retired row of a dependent a deleted document took with it.
+def _grounded_retired_dpd_ids(
+    context: ValidationContext,
+    *,
+    active_paths: frozenset[str],
+    has_bases: bool,
+    base_ids: frozenset[str],
+) -> frozenset[str]:
+    """Dependent IDs backed by a Case-1a-valid retiring ``RecordRow`` in candidate histories."""
 
-    The narrowest form the tree can show: the row is a ``record`` row, it retires, and its subject
-    is a dependent ID. Anything else -- a retired decision, weakness or facet row, or a membership or
-    invariant row -- names a record the tree must still hold, and its absence refuses (F05).
-    """
-
-    return (
-        isinstance(row, RecordRow)
-        and row.disposition == "retired"
-        and row.subject.split("-", 1)[0] == RECORD_PREFIXES["dependent"]
+    return frozenset(
+        row.subject
+        for path, history in context.parsed.histories
+        for row in history.rows
+        if validator_retiring_row_grounds_removal(
+            ValidatorAbsentSubjectObs(
+                is_dependent=is_dependent_id(row.subject),
+                is_record_row=isinstance(row, RecordRow),
+                is_retired_retire=is_dependent_retirement_row(row),
+                is_active_file=path in active_paths,
+                has_bases=has_bases,
+                in_base_records=row.subject in base_ids,
+                has_grounded_retirer=False,
+            )
+        )
     )
+
+
+def _absent_subject_findings(
+    context: ValidationContext, active_paths: frozenset[str]
+) -> Iterator[Finding]:
+    """Refuse absent row subjects outside the grounded deleted-dependent retirement policy."""
+
+    has_bases = bool(context.bases)
+    base_ids = _base_record_ids_for(context)
+    grounded_retired_dpd: frozenset[str] | None = None
+    for path, history in context.parsed.histories:  # every file: a subject never disappears
+        is_active = path in active_paths
+        for subject in unknown_subjects(history, context.record_ids):
+            row = history.row_about(subject)
+            is_dep = is_dependent_id(subject)
+            is_rec = isinstance(row, RecordRow)
+            is_ret = is_dependent_retirement_row(row)
+            has_grounded = False
+            if is_dep and is_rec and not is_ret and not is_active:
+                if grounded_retired_dpd is None:
+                    grounded_retired_dpd = _grounded_retired_dpd_ids(
+                        context,
+                        active_paths=active_paths,
+                        has_bases=has_bases,
+                        base_ids=base_ids,
+                    )
+                has_grounded = subject in grounded_retired_dpd
+            if validator_absent_subject_admitted(
+                ValidatorAbsentSubjectObs(
+                    is_dependent=is_dep,
+                    is_record_row=is_rec,
+                    is_retired_retire=is_ret,
+                    is_active_file=is_active,
+                    has_bases=has_bases,
+                    in_base_records=subject in base_ids,
+                    has_grounded_retirer=has_grounded,
+                )
+            ):
+                continue
+            yield Finding(
+                path,
+                f"rows.{row.id if row is not None else subject}.subject",
+                f"the row's subject {subject} names no record of this tree; a row is about an "
+                "existing invariant, family, decision or facet record, and a membership row "
+                "about an existing invariant (MIK-R07 failure rule, MIK-R53 rule 9)",
+            )
 
 
 def check_history_rows(context: ValidationContext) -> Iterator[Finding]:
     # The item check reads the re-anchor check's files (MIK-R180): a row a leaf's own publication
     # judged is not judged again at a master's checkpoint, a master-level landing or a sync.
-    for path, history in checked_history_files(context):
+    checked = checked_history_files(context)
+    for path, history in checked:
         for row in history.rows:
             for item in invalid_history_items(row.items):
                 yield Finding(
@@ -330,22 +393,8 @@ def check_history_rows(context: ValidationContext) -> Iterator[Finding]:
                     "items must be sha256:<64 hex>; name the row again through the writer "
                     "with the worklist's item IDs",
                 )
-    for path, history in context.parsed.histories:  # every file: a subject never disappears
-        for subject in unknown_subjects(history, context.record_ids):
-            row = history.row_about(subject)
-            if _answers_a_document_removal(row):
-                # One intended case only: a document deleted from the code takes its dependent
-                # record with it (MIK-R124 rule 5), so that record's retired row has no subject
-                # left in the tree. Every other retired row about an absent subject still refuses:
-                # a retired row is not a general permission to name a record that is not there.
-                continue
-            yield Finding(
-                path,
-                f"rows.{row.id if row is not None else subject}.subject",
-                f"the row's subject {subject} names no record of this tree; a row is about an "
-                "existing invariant, family, decision or facet record, and a membership row "
-                "about an existing invariant (MIK-R07 failure rule, MIK-R53 rule 9)",
-            )
+    active_paths = frozenset(path for path, _history in checked)
+    yield from _absent_subject_findings(context, active_paths)
     for path, row, mismatched, moved in _mismatches(context):
         # MIK-R52 rule 7: the report-only treatment of a row the merge moved applies only to a
         # merge that is not a leaf publication. At a leaf publication every disagreeing row

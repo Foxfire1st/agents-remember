@@ -31,6 +31,7 @@ from agents_remember.application.knowledge_writer.handoff import (
     CoverRequest,
     RowRequest,
 )
+from agents_remember.application.knowledge_writer.history_check import retired_dpd_revision
 from agents_remember.application.knowledge_writer.memory_state import (
     EntryLocation,
     MemoryState,
@@ -322,9 +323,13 @@ class HistoryRowAuthoring:
         if candidate is None:
             return None
         found = self.state.record(candidate)
-        if found is None or found[1] not in RECORD_ROW_KINDS:
-            return None
-        return candidate
+        if found is None:
+            return (
+                candidate
+                if any(o.id == candidate and o.action == "removed" for o in self.records)
+                else None
+            )
+        return candidate if found[1] in RECORD_ROW_KINDS else None
 
     def _membership_existing(
         self, request: RowRequest, rows: Mapping[str, Any], where: str
@@ -703,13 +708,14 @@ class HistoryRowAuthoring:
         removed = None
         if found is None:
             removed = next(
-                (
-                    outcome
-                    for outcome in self.records
-                    if outcome.id == subject and outcome.action == "removed"
-                ),
-                None,
+                (o for o in self.records if o.id == subject and o.action == "removed"), None
             )
+            if removed is not None and request.disposition != "retired":
+                removed = None
+            if removed is None:
+                rev = retired_dpd_revision(self.state, self.owner, subject, request)
+                if rev is not None:
+                    removed = RecordOutcome("dependent", subject, "", "removed", rev, "")
         kind = found[1] if found is not None else (removed.kind if removed is not None else None)
         if kind is None or kind not in RECORD_ROW_KINDS:
             self.problem(

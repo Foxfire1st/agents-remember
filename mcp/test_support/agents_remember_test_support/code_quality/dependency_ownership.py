@@ -129,6 +129,7 @@ REPOSITORY_TEST_INPUT_CONSUMERS: dict[Path, frozenset[Path]] = {
             Path("mcp/tests/test_direct_landing_review_fact.py"),
             Path("mcp/tests/test_direct_leaf_integration_refusal.py"),
             Path("mcp/tests/test_direct_leaf_role_start.py"),
+            Path("mcp/tests/test_dpd_removal_end_to_end_integration.py"),
             Path("mcp/tests/test_emptied_sprint.py"),
             Path("mcp/tests/test_empty_leaf_memory_scope.py"),
             Path("mcp/tests/test_empty_onboarding_readers.py"),
