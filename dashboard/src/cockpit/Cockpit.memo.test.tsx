@@ -17,6 +17,7 @@ const counts = vi.hoisted(() => ({
   engineRoom: 0,
   detailPanel: 0,
   fileViewer: 0,
+  settingsPanel: 0,
   attentionQueue: 0,
   lifecycleList: 0,
   eventRiver: 0,
@@ -53,6 +54,17 @@ vi.mock('../panels/file-viewer/FileViewer', async (importOriginal) => {
     return <Real {...props} />;
   });
   return { ...mod, FileViewer: Counted };
+});
+
+vi.mock('../panels/settings/SettingsPanel', async (importOriginal) => {
+  const { memo } = await import('react');
+  const mod = await importOriginal<typeof import('../panels/settings/SettingsPanel')>();
+  const Real = mod.SettingsPanel;
+  const Counted = memo(function CountedSettingsPanel(props: ComponentProps<typeof Real>) {
+    counts.settingsPanel += 1;
+    return <Real {...props} />;
+  });
+  return { ...mod, SettingsPanel: Counted };
 });
 
 vi.mock('../panels/AttentionQueue', async (importOriginal) => {
@@ -134,6 +146,7 @@ describe('persistent layers skip the setView reconcile (260721 tab-switch CPU)',
     expect(counts.engineRoom).toBe(0);
     expect(counts.detailPanel).toBe(1);
     expect(counts.fileViewer).toBe(1);
+    expect(counts.settingsPanel).toBe(1);
     expect(counts.attentionQueue).toBe(1);
     expect(counts.lifecycleList).toBe(1);
     expect(counts.eventRiver).toBe(1);
@@ -144,6 +157,7 @@ describe('persistent layers skip the setView reconcile (260721 tab-switch CPU)',
     for (const [name, detailRenders] of [
       ['Chats', 2],
       ['File Viewer', 2],
+      ['Settings', 2],
       ['Operations', 3],
     ] as const) {
       fireEvent.click(view.getByRole('radio', { name }));
@@ -156,6 +170,7 @@ describe('persistent layers skip the setView reconcile (260721 tab-switch CPU)',
     expect(counts.detailPanel).toBe(3); // the two visibility edges; stable selection/callbacks
     expect(counts.eventRiver).toBe(1);
     expect(counts.fileViewer).toBe(3); // File Viewer is visited once
+    expect(counts.settingsPanel).toBe(3); // Settings is visited once (mount + active + hidden)
     // The task list receives only the visibility edges: Chats hides the left rail, then
     // Operations shows it again. LifecycleList's rendered React Aria collection has its own memo
     // gate, so these controller renders do not rebuild it while hidden.
@@ -178,12 +193,16 @@ describe('persistent layers skip the setView reconcile (260721 tab-switch CPU)',
     const roomLayer = room.parentElement as HTMLElement;
     const chats = container.querySelector('[data-testid="role-chats-pane"]') as HTMLElement;
     const chatsLayerEl = chats.parentElement as HTMLElement;
+    const settings = container.querySelector('[data-testid="settings-panel"]') as HTMLElement;
+    const settingsLayerEl = settings.parentElement as HTMLElement;
 
     // Railed Operations: rails shown, keep-alive layers hidden via display + aria-hidden.
     expect(railLeft.style.display).toBe('flex');
     expect(roomLayer.style.display).toBe('none');
     expect(roomLayer.getAttribute('aria-hidden')).toBe('true');
     expect(chatsLayerEl.style.display).toBe('none');
+    expect(settingsLayerEl.style.display).toBe('none');
+    expect(settingsLayerEl.getAttribute('aria-hidden')).toBe('true');
 
     fireEvent.click(getByRole('radio', { name: 'File Viewer' }));
     expect(railLeft.style.display).toBe('none');
@@ -192,10 +211,16 @@ describe('persistent layers skip the setView reconcile (260721 tab-switch CPU)',
     expect(roomLayer.style.display).toBe('flex');
     expect(roomLayer.getAttribute('aria-hidden')).toBe('false');
 
+    fireEvent.click(getByRole('radio', { name: 'Settings' }));
+    expect(settingsLayerEl.style.display).toBe('flex');
+    expect(settingsLayerEl.getAttribute('aria-hidden')).toBe('false');
+    expect(roomLayer.style.display).toBe('none');
+    expect(container.querySelector('[data-testid="settings-panel"]')).toBe(settings);
+
     fireEvent.click(getByRole('radio', { name: 'Chats' }));
     expect(chatsLayerEl.style.display).toBe('flex');
     expect(chatsLayerEl.getAttribute('aria-hidden')).toBe('false');
-    expect(roomLayer.style.display).toBe('none');
+    expect(settingsLayerEl.style.display).toBe('none');
 
     expect(container.querySelector('[data-testid="role-chats-pane"]')).toBe(chats);
 
@@ -205,9 +230,11 @@ describe('persistent layers skip the setView reconcile (260721 tab-switch CPU)',
     expect(container.querySelector('.rail--right')).toBe(railRight);
     expect(container.querySelector('[data-testid="file-viewer"]')).toBe(room);
     expect(container.querySelector('[data-testid="role-chats-pane"]')).toBe(chats);
+    expect(container.querySelector('[data-testid="settings-panel"]')).toBe(settings);
     expect(railLeft.style.display).toBe('flex');
     expect(roomLayer.style.display).toBe('none');
     expect(chatsLayerEl.style.display).toBe('none');
+    expect(settingsLayerEl.style.display).toBe('none');
   });
 
   it('still re-renders a layer when its real props change (the memo gate passes selection)', () => {

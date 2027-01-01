@@ -54,6 +54,8 @@ export interface DashboardState {
   // nothing (MIK-R114 rule 8: the panel says when the river was last fed).
   eventsLastTs: string | null;
   suppressedAttentionIds: Record<string, true>;
+  /** Monotonic revision bumped when the Settings tab saves user settings. */
+  settingsRevision: number;
   setConn: (conn: ConnState) => void;
   applySnapshot: (projection: WorkspaceProjection) => void;
   applyDelta: (event: string, data: unknown) => void;
@@ -61,6 +63,7 @@ export interface DashboardState {
   markEventsHydrated: (lastEventTs?: string | null) => void;
   suppressAttention: (ids: readonly string[]) => void;
   releaseAttention: (ids: readonly string[]) => void;
+  bumpSettingsRevision: () => void;
   reset: () => void;
 }
 
@@ -311,6 +314,7 @@ type WorkspaceState = Pick<
   | 'eventsHydrated'
   | 'eventsLastTs'
   | 'suppressedAttentionIds'
+  | 'settingsRevision'
 >;
 
 const emptyWorkspace = (): WorkspaceState => ({
@@ -333,6 +337,7 @@ const emptyWorkspace = (): WorkspaceState => ({
   eventsHydrated: false,
   eventsLastTs: null,
   suppressedAttentionIds: {},
+  settingsRevision: 0,
 });
 
 export const dashboardStore = createStore<DashboardState>((set, get) => ({
@@ -383,6 +388,10 @@ export const dashboardStore = createStore<DashboardState>((set, get) => ({
       for (const id of ids) delete next[id];
       return { suppressedAttentionIds: next };
     }),
+  bumpSettingsRevision: () =>
+    set((state) => ({
+      settingsRevision: state.settingsRevision + 1,
+    })),
   // Clear everything back to an empty workspace and bump `gen` (see the `gen` field). The dev bench calls
   // this when a scenario mounts so the next mode starts from a clean slate with no overlay bleed.
   reset: () =>

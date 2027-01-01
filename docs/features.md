@@ -337,7 +337,7 @@ start.
 ## The dashboard
 
 `agents-remember dashboard --daemon` starts the dashboard, a local web page at
-`http://127.0.0.1:8765/` by default. It has four tabs:
+`http://127.0.0.1:8765/` by default. It has five tabs:
 
 - **Chats** holds the role launcher and, under it, the chat of the selected role agent.
 - **Operations** lists the tasks as a tree of sprint, master and task, and shows the selected task
@@ -350,6 +350,13 @@ start.
   knowledge of a path.
 - **File Viewer** shows a source file, a picture or a video beside its card, and switches a
   Markdown file between the rendered document and its source.
+- **Settings** inspects and edits the user settings file (`~/.config/agents-remember/settings.json`)
+  across four sections: agent role choices populated dynamically from the live host catalog,
+  Curator Pipeline profile management with referential checks and copyable CLI preflight
+  commands, per-use workflow and quality-gate limits with read-only disclosure of preserved
+  keys, and an allowlist-redacted read-only installation summary. Saving runs inline diff
+  validation, locks read-only while the host is offline, and atomically writes through a
+  zero-window directory unlock/re-lock without manual terminal `chmod`.
 
 The button "Tray (n)" beside the tabs opens the tray, which collects picked lines and files and
 sends them to a chat. [The dashboard](dashboard.md) describes every tab and control.
@@ -568,7 +575,7 @@ and checks around it exist to keep stale or speculative content out of that memo
 - [Architecture](architecture.md): the parts and who owns what.
 - [Getting started](getting-started.md): the setup in your own workspace.
 - [Install](install/README.md): the four steps and what each harness needs for AR's own seats.
-- [The dashboard](dashboard.md): the four tabs.
+- [The dashboard](dashboard.md): the five tabs.
 - [Roles and role agents](roles.md): the nine roles.
 - [The host](host.md): checking, stopping and provisioning the host.
 - [Workflows](workflows.md): a task from planning to landing.

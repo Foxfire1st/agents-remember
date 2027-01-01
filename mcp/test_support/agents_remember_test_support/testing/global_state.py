@@ -228,6 +228,11 @@ PROCESS_MUTABLE_STATES = (
         _clear_cache,
     ),
     _row(
+        "application.settings.locks",
+        "_IN_PROCESS_LOCKS",
+        "Forget per-path settings write mutexes after the test module's contenders have ended.",
+    ),
+    _row(
         "application.task_projection.statuses",
         "UNREACHABLE_STATUSES",
         "The empty status vocabulary is written only at import and tests only read it.",

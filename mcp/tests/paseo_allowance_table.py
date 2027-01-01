@@ -196,6 +196,18 @@ ALLOWED: dict[str, dict[str, tuple[int, str]]] = {
             "run start reads the prefix and the home of the host it provisioned, to say which "
             "host the start will use",
         ),
+        "dashboard/src/data/settingsApi.ts": (
+            1,
+            "read-only TypeScript wire field installPrefix for allowlist-projected GET /api/settings/state; invokes no host command and opens no Paseo connection",
+        ),
+        "dashboard/src/panels/settings/InstallationSection.tsx": (
+            2,
+            "read-only Settings Installation display of allowlist-projected runtime.listen and runtime.installPrefix text from GET /api/settings/state; invokes no host command and opens no Paseo connection",
+        ),
+        "mcp/src/agents_remember/application/settings/app_projection.py": (
+            2,
+            "read-only allowlist projection of configured paseoRuntime.installPrefix for GET /api/settings/state; invokes no host command and opens no Paseo connection",
+        ),
         "mcp/src/agents_remember/kernel/primitives/fresh_host.py": (
             1,
             "writes the `paseoRuntime` block of a host that has never been provisioned (the installed setup procedure's step 3)",
@@ -203,6 +215,10 @@ ALLOWED: dict[str, dict[str, tuple[int, str]]] = {
         "mcp/src/agents_remember/kernel/primitives/paseo_runtime_settings.py": (
             6,
             "the settings model that defines these fields",
+        ),
+        "mcp/src/agents_remember/models/settings/responses.py": (
+            1,
+            "read-only wire DTO field alias installPrefix for allowlist-projected GET /api/settings/state; invokes no host command and opens no Paseo connection",
         ),
         SANDBOX + "layout.py": (1, "writes the `paseoRuntime` settings block of the sandbox"),
         SANDBOX + "build_tool_calls.py": (

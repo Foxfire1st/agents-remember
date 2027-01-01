@@ -44,6 +44,7 @@ import { KnowledgeReader } from '../panels/knowledge-reader/KnowledgeReader';
 import { LifecycleList } from '../panels/lifecycle-list/LifecycleList';
 import type { AttentionAgentTarget } from '../panels/AttentionQueue';
 import { MemoryMirror } from '../panels/MemoryMirror';
+import { SettingsPanel } from '../panels/settings/SettingsPanel';
 import { DocumentChat, type ExplainerColumnTarget } from './document-chat/DocumentChat';
 import { TrayBarSlot, trayBarRow } from '../tray/TrayButton';
 import { TrayLayer } from '../tray/TrayLayer';
@@ -66,13 +67,22 @@ const EMPTY_ENGINE_PROCESSES: EngineProcessNode[] = [];
 // drop the rails and span the full body width; the top-bar caution stays visible so an
 // alarm is never hidden.
 export type CockpitView =
-  'operations' | 'files' | 'engine' | 'memory' | 'topology' | 'hangar' | 'knowledge' | 'chats';
+  | 'operations'
+  | 'files'
+  | 'engine'
+  | 'memory'
+  | 'topology'
+  | 'hangar'
+  | 'knowledge'
+  | 'chats'
+  | 'settings';
 
 const VIEWS: { id: CockpitView; label: string }[] = [
   { id: 'chats', label: 'Chats' },
   { id: 'operations', label: 'Operations' },
   { id: 'knowledge', label: 'Knowledge' },
   { id: 'files', label: 'File Viewer' },
+  { id: 'settings', label: 'Settings' },
 ];
 
 
@@ -174,7 +184,14 @@ interface CockpitShellState {
   setAgentChat: (target: AgentChatTarget | null) => void;
 }
 
-const FULL_BLEED_VIEWS: ReadonlySet<CockpitView> = new Set<CockpitView>(['files', 'knowledge', 'engine', 'topology', 'chats']);
+const FULL_BLEED_VIEWS: ReadonlySet<CockpitView> = new Set<CockpitView>([
+  'files',
+  'knowledge',
+  'engine',
+  'topology',
+  'chats',
+  'settings',
+]);
 
 // Which screen the shell shows. A change-set target with a review is the review page inside the
 // railed grid; any other change-set target, and the notes reader, take the screen over — but only
@@ -579,6 +596,10 @@ function MainLayers({
       {/* Role chats stay mounted across dashboard view switches. */}
       <ViewLayer visible={view === 'chats'} className={chatsLayer}>
         <RoleChatsPane active={view === 'chats' && !takeover} tasks={tasks} openChat={agentChat} />
+      </ViewLayer>
+      {/* Settings stays mounted across dashboard view switches so unsaved drafts survive. */}
+      <ViewLayer visible={view === 'settings'} className={filesLayer}>
+        <SettingsPanel active={view === 'settings'} />
       </ViewLayer>
     </main>
   );

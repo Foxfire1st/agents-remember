@@ -30,6 +30,7 @@ import { ChangeSetViewer } from '../panels/changeset/ChangeSetViewer';
 import { FileViewer } from '../panels/file-viewer/FileViewer';
 import { KnowledgeReader } from '../panels/knowledge-reader/KnowledgeReader';
 import { NotesReaderViewer } from '../panels/notes-reader/NotesReaderViewer';
+import { SettingsPanel } from '../panels/settings/SettingsPanel';
 import { CockpitShell } from './Cockpit';
 
 // The diff column is CodeMirror; the walk needs only the layout around it.
@@ -52,6 +53,61 @@ function answer(url: string): { status: number; body: unknown } {
     return { status: 200, body: { repos: [{ repo: 'repo-a', mainline: { label: 'main' }, worktrees: [] }] } };
   if (url.startsWith('/api/changeset/task')) return { status: 200, body: CHANGESET };
   if (url.startsWith('/api/knowledge/')) return { status: 200, body: { state: 'refused', detail: 'not served here' } };
+  if (url.startsWith('/api/settings/state')) {
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        userPath: '~/.config/agents-remember/settings.json',
+        repoId: null,
+        etag: 'e1',
+        writeToken: 'tok-1',
+        hostOnline: true,
+        hostStatusDetail: null,
+        loadError: null,
+        protection: {
+          userPath: '~/.config/agents-remember/settings.json',
+          fileExists: true,
+          fileOpen: false,
+          folderOpen: false,
+          closeCommand: 'agents-remember settings-close',
+          editCommand: 'agents-remember settings-edit',
+        },
+        settings: {
+          roles: {},
+          rolesPerLevel: {},
+          spawn: {},
+          harnesses: {},
+          curatorPipeline: {},
+          loops: {},
+          roleMessageLimit: null,
+          landing: {},
+          qualityGate: {},
+        },
+        preservedExtraArgs: { roles: {}, rolesPerLevel: {}, harnesses: {} },
+        provenance: { repo: null, repoOverride: { source: null, fields: {} }, hostProfileMatches: {} },
+        availableRepos: [],
+        installation: {},
+      },
+    };
+  }
+  if (url.startsWith('/api/settings/catalog')) {
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        hostOnline: true,
+        agents: [],
+        curatorPipelineAgent: null,
+        roleProfiles: [],
+        roleProfilesReadAt: null,
+        catalogOrigin: 'paseo:live',
+        catalogDiscovery: { source: 'fresh', readAt: null },
+        modelOptions: null,
+        error: null,
+      },
+    };
+  }
   return { status: 404, body: null };
 }
 
@@ -158,6 +214,17 @@ const PAGES: PageWalk[] = [
       ),
     sidebar: (view) => view.container.querySelector<HTMLElement>('[data-group] > [data-panel]')!,
     mainTakesWidth: panelGroupFilled,
+  },
+  {
+    name: 'Settings',
+    page: 'settings',
+    side: 'left',
+    mount: () => render(<SettingsPanel active={true} />),
+    sidebar: (view) => view.getByTestId('settings-section-rail'),
+    mainTakesWidth: (_view, sidebar) => {
+      expect(sidebar.style.display).toBe('none');
+      expect(sidebar.parentElement!.style.gridTemplateColumns).toBe('minmax(0px, 1fr)');
+    },
   },
 ];
 

@@ -21,15 +21,25 @@ from typing import Any, Final
 
 import tiktoken
 
-from agents_remember.errors import CurationBackendError
+from agents_remember.kernel.settings.prompt_budget import (
+    MIN_PROMPT_BUDGET_TOKENS,
+    PROTOCOL_AND_TOKENIZER_MARGIN_TOKENS,
+    compute_curator_prompt_budget,
+)
 from agents_remember.models.curation_pipeline import LLMCallRequest
 from agents_remember.models.tokens import vendored_vocabulary_cache
 
+__all__ = [
+    "DEFAULT_ENCODING",
+    "MIN_PROMPT_BUDGET_TOKENS",
+    "PROTOCOL_AND_TOKENIZER_MARGIN_TOKENS",
+    "check_request_budget",
+    "compute_prompt_budget",
+    "count_tokens",
+    "profile_fingerprint_with_digest",
+]
+
 DEFAULT_ENCODING: Final[str] = "o200k_base"
-#: Safety margin covering JSON protocol framing and tiktoken-vs-model tokenizer drift.
-PROTOCOL_AND_TOKENIZER_MARGIN_TOKENS: Final[int] = 4_096
-#: Smallest usable prompt budget; smaller effective windows fail closed at startup.
-MIN_PROMPT_BUDGET_TOKENS: Final[int] = 8_192
 _FALLBACK_CHARS_PER_TOKEN: Final[int] = 4
 
 
@@ -66,33 +76,7 @@ def compute_prompt_budget(
     overhead_tokens: int = 0,
 ) -> int:
     """Available input prompt tokens for one call, failing closed if below 8,192."""
-    if isinstance(max_context, bool) or not isinstance(max_context, int) or max_context <= 0:
-        raise CurationBackendError(
-            f"profile maxContext must be a positive integer, got {max_context!r}; "
-            "set a finite positive maxContext in orchestration.curatorPipeline"
-        )
-    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
-        raise CurationBackendError(
-            f"profile maxTokens must be a positive integer, got {max_tokens!r}"
-        )
-    if (
-        isinstance(overhead_tokens, bool)
-        or not isinstance(overhead_tokens, int)
-        or overhead_tokens < 0
-    ):
-        raise CurationBackendError(
-            f"profile harnessOverheadTokens must be a non-negative integer, got {overhead_tokens!r}"
-        )
-    budget = max_context - max_tokens - overhead_tokens - PROTOCOL_AND_TOKENIZER_MARGIN_TOKENS
-    if budget < MIN_PROMPT_BUDGET_TOKENS:
-        raise CurationBackendError(
-            f"profile prompt_budget is {budget} tokens (< {MIN_PROMPT_BUDGET_TOKENS} minimum): "
-            f"maxContext={max_context} - maxTokens={max_tokens} - "
-            f"harnessOverheadTokens={overhead_tokens} - "
-            f"protocolMargin={PROTOCOL_AND_TOKENIZER_MARGIN_TOKENS}; "
-            "raise maxContext or lower maxTokens/harnessOverheadTokens"
-        )
-    return budget
+    return compute_curator_prompt_budget(max_context, max_tokens, overhead_tokens=overhead_tokens)
 
 
 def profile_fingerprint_with_digest(fields: Mapping[str, Any]) -> dict[str, Any]:

@@ -136,3 +136,128 @@ test('Role chats receives clipboard Permissions Policy in its cross-origin frame
     await new Promise<void>((resolve) => frameServer.close(() => resolve()));
   }
 });
+
+test('Settings tab navigates all four sections and displays redacted installation summary', async ({
+  page,
+}) => {
+  await page.route('**/api/settings/state*', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        ok: true,
+        userPath: '/home/dev/.config/agents-remember/settings.json',
+        fileExists: true,
+        etag: 'e2e-etag-1',
+        hostOnline: true,
+        hostStatusDetail: null,
+        protection: {
+          userPath: '/home/dev/.config/agents-remember/settings.json',
+          fileExists: true,
+          fileOpen: false,
+          folderOpen: false,
+          closeCommand:
+            'chmod 444 /home/dev/.config/agents-remember/settings.json && chmod 555 /home/dev/.config/agents-remember',
+          editCommand:
+            'chmod u+w /home/dev/.config/agents-remember /home/dev/.config/agents-remember/settings.json',
+        },
+        settings: {
+          roles: { worker: { harness: 'codex', model: 'gpt-5' } },
+          rolesPerLevel: {},
+          spawn: { harness: 'codex' },
+          harnesses: {},
+          curatorPipeline: {
+            defaultProfile: 'local-qwen',
+            profiles: {
+              'local-qwen': {
+                kind: 'openai_compatible',
+                baseUrl: 'http://127.0.0.1:8080/v1',
+                model: 'qwen3-coder',
+                maxContext: 131072,
+                structuredOutput: 'json_schema',
+              },
+            },
+          },
+          loops: { defaults: { maxRounds: 5 } },
+          roleMessageLimit: 1000,
+          landing: { commitCheckTimeoutSeconds: 900 },
+          qualityGate: { masterFullCheck: false },
+        },
+        preservedExtraArgs: { roles: {}, rolesPerLevel: {}, harnesses: {} },
+        preservedTopLevelKeys: ['$comment', 'languages'],
+        preservedDeferredKeys: ['orchestration.gateDelegation'],
+        unusedKeys: [],
+        loadError: null,
+        repoId: null,
+        availableRepos: ['agents-remember'],
+        provenance: { repoOverrides: { source: null, fields: {} } },
+        appSettings: {
+          configPath: '/home/dev/.config/agents-remember/agents-remember-settings.json',
+          coordinationRoot: '/home/dev/ar-coordination',
+          workspaceRoot: '/home/dev/projects',
+          repositories: ['agents-remember'],
+          dashboard: { autoStart: true, port: 8765 },
+          toolLog: { keepDays: 14, maxBytes: 268435456, enclosureMaxBytes: 67108864 },
+          paseoRuntime: {
+            installPrefix: '/opt/paseo',
+            home: '/home/dev/.paseo',
+            listen: '127.0.0.1:6767',
+            embed: [],
+            providers: { codex: { envKeys: ['OPENAI_API_KEY'], redacted: true } },
+            redacted: true,
+          },
+          redacted: true,
+        },
+        writeToken: 'e2e-write-token',
+      }),
+    }),
+  );
+  await page.route('**/api/settings/catalog', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        ok: true,
+        hostOnline: true,
+        agents: [
+          {
+            id: 'codex',
+            label: 'Codex',
+            modelsKnown: true,
+            modesKnown: true,
+            modes: [{ id: 'auto', label: 'Auto' }],
+            models: [{ id: 'gpt-5', label: 'GPT-5', isDefault: true }],
+          },
+        ],
+        curatorPipelineAgent: null,
+        roleProfiles: [],
+        roleProfilesReadAt: null,
+        catalogOrigin: 'paseo:e2e',
+        catalogDiscovery: { source: 'fresh', readAt: '2026-12-31T16:00:00Z' },
+        modelOptions: null,
+        error: null,
+      }),
+    }),
+  );
+
+  await page.goto('/?effects=off');
+  const settingsTab = page.getByRole('radio', { name: 'Settings' });
+  await expect(settingsTab).toBeVisible();
+  await settingsTab.click();
+  await expect(page.getByTestId('settings-fleet-table')).toBeVisible();
+
+  await page.getByTestId('settings-nav-curator-pipeline').click();
+  await expect(page.getByTestId('curator-cli-check-command')).toContainText(
+    'agents-remember curate --check --profile local-qwen',
+  );
+
+  await page.getByTestId('settings-nav-workflow').click();
+  await expect(page.getByTestId('settings-preserved-keys-section')).toContainText(
+    'orchestration.gateDelegation',
+  );
+
+  await page.getByTestId('settings-nav-installation').click();
+  await expect(page.getByTestId('installation-provider-codex')).toContainText('OPENAI_API_KEY');
+  await expect(page.getByTestId('installation-provider-codex')).toContainText('redacted');
+  await expect(page.getByTestId('installation-close-command')).toContainText('chmod 444');
+});

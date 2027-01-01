@@ -91,12 +91,13 @@ profile kinds of `agents-remember curate`.
 
 The dashboard's server starts with `agents-remember dashboard`; with `--daemon` it runs in the
 background. The server reads the task documents, the memory repositories and the
-records of tool calls, and it serves the web page with its four tabs. The chat on the page is the
+records of tool calls, and it serves the web page with its five tabs. The chat on the page is the
 host's own page in a frame.
 
 The user directs the dashboard's interactive commands. These include starting a role agent from
-the role launcher, sending the tray to a chat, giving or revoking a direct-execution grant, and
-sending a request to the explainer.
+the role launcher, sending the tray to a chat, giving or revoking a direct-execution grant,
+sending a request to the explainer, and editing and saving the user settings file from the
+Settings tab.
 
 When the dashboard starts or a later host activity publication calls for reconciliation, the
 server checks the role-agent registry automatically. It uses launch receipts to restore missing
@@ -127,7 +128,7 @@ Agents Remember reads four settings files:
 | File | Location | Holds | Written by |
 | --- | --- | --- | --- |
 | Settings file | `~/.config/agents-remember/agents-remember-settings.json`, or the file that `--config` names | the coordination root, the workspace root, the code repositories, the dashboard and the host block `paseoRuntime` | the user; the first Bootstrap start adds `paseoRuntime` |
-| User settings file | `~/.config/agents-remember/settings.json` | the role settings under `orchestration` | the tool `user_settings_init` creates it; the user edits it |
+| User settings file | `~/.config/agents-remember/settings.json` | the role settings under `orchestration` | the tool `user_settings_init` creates it; the user edits it directly or from the dashboard Settings tab (`POST /api/settings/user`) |
 | Repository settings file | `<code-repository>/system/settings.json`, optional | role settings for one code repository, laid over the user settings file | the user |
 | Memory settings file | `<memory-root>/system/settings.json`, in the [memory root](concepts.md#memory-root) | which source files get cards, which other repositories the context may include, and the landing workflow | the user |
 

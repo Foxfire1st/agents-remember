@@ -247,6 +247,7 @@ def create_app(
     install_review_open(app)
     register_knowledge_reader_route(app, collaborators.knowledge_reader)
     register_knowledge_bytes_route(app, collaborators.knowledge_bytes)
+    app.state.ar_replay_mode = replay.before_tick is not None or replay.now is not None
     if collaborators.extra_api_routes is not None:
         collaborators.extra_api_routes(app)
     # The generated page's host (MIK-R104) and the presenter's start/session surface (MIK-R105).
