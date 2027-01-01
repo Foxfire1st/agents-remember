@@ -500,20 +500,41 @@ def test_prompt_vs_writer_parity_and_author_attach_reconsider_guards() -> None:
         )
         is None
     )
-    assert stage2_relations._validate_dependent_reply(
+    # Edited documents forbid action='retire' even with canonical record=None + retired row.
+    err_retire_edited = stage2_relations._validate_dependent_reply(
         item,
         {
             "action": "retire",
+            "record": None,
+            "history_row": {"disposition": "retired", "effect": "retire", "reason": "retired"},
+        },
+    )
+    assert err_retire_edited is not None and "retire_requires_deleted_document" in err_retire_edited
+
+    # Verified deleted documents accept ONLY action='retire' with record=None + effect='retire'.
+    deleted_item = {"id": "DPD-1", "document_state": "deleted", "document_deleted": True}
+    assert stage2_relations._validate_dependent_reply(
+        deleted_item,
+        {
+            "action": "retire",
             "record": rec,
+            "history_row": {"disposition": "retired", "effect": "retire", "reason": "bad"},
+        },
+    )
+    assert stage2_relations._validate_dependent_reply(
+        deleted_item,
+        {
+            "action": "retire",
+            "record": None,
             "history_row": {"disposition": "retired", "effect": "weaken", "reason": "bad"},
         },
     )
     assert (
         stage2_relations._validate_dependent_reply(
-            item,
+            deleted_item,
             {
                 "action": "retire",
-                "record": rec,
+                "record": None,
                 "history_row": {"disposition": "retired", "effect": "retire", "reason": "retired"},
             },
         )

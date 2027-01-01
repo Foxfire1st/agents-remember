@@ -33,6 +33,7 @@ def _pairs(spec: str) -> tuple[tuple[str, str], ...]:
 
 _TOP = _pairs(
     "round_num:round run_id:runId leaf_id:leafId task_doc_rel:taskDocRel base_commit:baseCommit "
+    "memory_base_commit:memoryBaseCommit "
     "contract_path:contractPath code_root:codeRoot memory_root:memoryRoot code_tree_id:codeTreeId "
     "memory_tree_id:memoryTreeId changed_files:changedFiles verified_test_nodeids:verifiedTestNodeids "
     "invariant_outcomes:invariantOutcomes edited_cards:editedCards same_file_entry_ids:sameFileEntryIds "
@@ -86,6 +87,7 @@ class PostMqcCheckpoint:
     shared_prefix: str = ""
     shared_diff_files: list[str] = field(default_factory=list)
     shared_has_verified_tests: bool = False
+    memory_base_commit: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,6 +182,8 @@ def build_post_mqc_checkpoint(inp: CheckpointBuildInputs) -> PostMqcCheckpoint:
     r["shared_prefix"] = str(getattr(s0, "shared_prefix", "") or "")
     r["shared_diff_files"] = sorted(getattr(s0, "shared_diff_files", ()) or ())
     r["shared_has_verified_tests"] = bool(getattr(s0, "shared_has_verified_tests", False))
+    gm = _d.as_map(bundle.get("gitMeta")) or _d.as_map(s0.bundle.get("gitMeta"))
+    r["memory_base_commit"] = _d.sval(gm, "memoryBaseTree") or _d.sval(gm, "memoryBaseCommit")
     return PostMqcCheckpoint(**r)
 
 
@@ -279,6 +283,7 @@ def load_post_mqc_checkpoint(path: Path) -> PostMqcCheckpoint:
     raw["shared_prefix"] = str(raw.get("shared_prefix") or "")
     raw["shared_diff_files"] = [str(x) for x in (raw.get("shared_diff_files") or ())]
     raw["shared_has_verified_tests"] = bool(raw.get("shared_has_verified_tests"))
+    raw["memory_base_commit"] = str(raw.get("memory_base_commit") or "")
     raw["handoff_draft"] = dict(
         _d.as_map(raw["handoff_draft"]) or {"entries": [], "records": [], "history": []}
     )
@@ -395,10 +400,10 @@ def verify_canonical_review_directives(
 def restore_stage_objects(
     ckpt: PostMqcCheckpoint,
 ) -> tuple[Stage0State, Stage1Result, Stage2Result, _d.HandoffDraft, _d.ProvenanceLedger, set[str]]:
-    cat, nodes = (
-        {"invariantCatalog": copy.deepcopy(ckpt.invariant_catalog)},
-        {k: list(v) for k, v in ckpt.verified_test_nodeids.items()},
-    )
+    cat: _d.Row = {"invariantCatalog": copy.deepcopy(ckpt.invariant_catalog)}
+    if ckpt.memory_base_commit:
+        cat["gitMeta"] = {"memoryBaseCommit": ckpt.memory_base_commit}
+    nodes = {k: list(v) for k, v in ckpt.verified_test_nodeids.items()}
     diffs, chg = dict(ckpt.file_diffs), list(ckpt.changed_files)
     s0 = Stage0State(
         ckpt.leaf_id,

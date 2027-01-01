@@ -16,6 +16,7 @@ from agents_remember.memory_quality.knowledge_validator.family_routes import rou
 from agents_remember.models.knowledge_files.history import MOVED_REANCHOR_REQUIREMENT
 
 from .. import draft as _d
+from .dependent_removal import canonical_dependent_removal
 from .dtos import owned_handoff_handles_for_subject
 
 _LINK_DROP = (WRITER_OWNED_FIELDS - frozenset({"id"})) | frozenset({"blob", "content", "revision"})
@@ -69,10 +70,9 @@ def sanitize_keep_row(
             for f in sorted(keepable)
             if f not in fields and base.get(f) is not None and f not in keep
         ]
+    out.pop("keep", None)
     if keep:
         out["keep"] = keep
-    else:
-        out.pop("keep", None)
     return out
 
 
@@ -123,7 +123,10 @@ def sanitize_dependent_record(
     leaf_id: str,
     unresolvable_links: Sequence[Any] | None = None,
 ) -> _d.Row:
+    if record.get("remove") is True:
+        return canonical_dependent_removal(dependent_id)
     out = strip_writer_owned_fields(record)
+    out.pop("remove", None)
     out.update(kind="dependent", id=dependent_id, key=dependent_id)
     fields = dict(_d.as_map(out.get("fields")))
     fields["document"] = document
@@ -234,10 +237,9 @@ def _add_uncovered_routes(
         flds["routes"], rec["fields"] = routes, flds
         if isinstance(keep := rec.get("keep"), list):
             kept = [k for k in keep if k != "routes"]
+            rec.pop("keep", None)
             if kept:
                 rec["keep"] = kept
-            else:
-                rec.pop("keep", None)
     return fid, unc
 
 
@@ -296,8 +298,7 @@ def _apply_stored_family_routes(
         if (
             not fid
             or fid in handled_fids
-            or _d.sval(base, "status").lower() == "retired"
-            or _d.sval(base, "state").lower() == "retired"
+            or "retired" in (_d.sval(base, "status").lower(), _d.sval(base, "state").lower())
         ):
             continue
         need = {fp for m in _stored_member_ids(base) for fp in member_paths.get(m, ())}
@@ -519,13 +520,12 @@ def has_retained_handoff_entry(
     raw = ans.get("withdraw_entry_ids")
     if raw is not None and (not isinstance(raw, list) or any(not isinstance(w, str) for w in raw)):
         if bag is not None:
-            obs, fld = type(raw).__name__, "withdraw_entry_ids"
+            kw = {"exp": "list[str]", "obs": type(raw).__name__}
             bag.add(
                 "invalid_withdraw_entry_ids",
-                f"{fld} must be a list of strings",
-                fld,
-                exp="list[str]",
-                obs=obs,
+                "withdraw_entry_ids must be a list of strings",
+                "withdraw_entry_ids",
+                **kw,
             )
         return False
     if not existing_handles:

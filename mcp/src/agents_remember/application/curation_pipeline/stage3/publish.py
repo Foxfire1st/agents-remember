@@ -12,6 +12,7 @@ from .. import draft as _d
 from ..draft import CallOrigin, apply_repair_patch, as_map, write_strict_handoff
 from ..prompts import build_stage3_repair_prompt
 from ..stage2 import closure as _cl
+from ..stage2 import dependent_evidence as _de
 from ..stage2 import family_history as _fh
 from . import mqc as _mqc
 from . import rejudge as _rej
@@ -255,7 +256,8 @@ def _run_writer_repair_round(ctx: Stage3Inputs, problems: Sequence[Any], rn: int
         )
         patch = dict(as_map(call.parsed_json))
         owned = _rctx.collect_stage3_owned_map(ctx, patch)
-        pre = _mqc._validate_patch_pre(patch, ctx.draft, owned_by_subject=owned)
+        bounds = _de.stage3_dep_removal_bounds(ctx)
+        pre = _mqc._validate_patch_pre(patch, ctx.draft, owned_by_subject=owned, dep_bounds=bounds)
         if not pre:
             break
         err_key = tuple(pre)
@@ -324,6 +326,7 @@ def _run_pre_coherence_kic(ctx: Stage3Inputs) -> None:
 
 def run_stage3(ctx: Stage3Inputs) -> Stage3Result:
     _mqc._run_prewrite_alignments(ctx, ctx.draft)
+    _de.guard_outgoing_draft_dependent_removals(ctx, ctx.draft)
     hp = ctx.cfg.out_dir / "handoff.json"
     write_strict_handoff(hp, ctx.draft, ctx.provenance, ctx.logged_ids)
     dry = ctx.bridge.write_handoff(hp, commit=False)

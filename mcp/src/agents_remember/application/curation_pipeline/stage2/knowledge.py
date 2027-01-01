@@ -17,6 +17,7 @@ from ..config import PipelineConfig, merge_strip_roots
 from ..stage0.prep import Stage0State
 from . import candidate_briefs as _cb
 from . import closure as _cl
+from . import dependent_removal as _dr
 from . import dtos as _dtos
 from .candidate_briefs import load_same_file_live_invariants
 from .relations import run_stage2b
@@ -182,6 +183,7 @@ def validate_invariant_reply(
                 e, subject=subj, new_rule=not e.get("invariant_id"), index=i
             )
         )
+    _dr.check_forbidden_record_removes(bag, records)
     for i, r in enumerate(records):
         if "title" in (f := _d.as_map(r.get("fields"))) and (
             tp := _dtos.validate_title_problem(
@@ -234,6 +236,7 @@ def _validate_unexplained(
         _d.as_maps(ans.get("records")),
         _d.as_maps(ans.get("history_rows")),
     )
+    _dr.check_forbidden_record_removes(bag, records)
     if dec == "no_invariant":
         if entries or records:
             bag.add("stray_payload_on_no_invariant", "no_invariant forbids entries/records")

@@ -147,6 +147,8 @@ unit-regression = [
   "mcp/tests/test_curation_pipeline_stage1_guards.py",
   "mcp/tests/test_curation_pipeline_stage1_targets.py",
   "mcp/tests/test_curation_pipeline_stage2a_knowledge.py",
+  "mcp/tests/test_curation_pipeline_stage2b_dependent_removal.py",
+  "mcp/tests/test_curation_pipeline_stage2b_dependent_removal_e2e.py",
   "mcp/tests/test_curation_pipeline_stage2b_records.py",
   "mcp/tests/test_curation_pipeline_stage2b_relations.py",
   "mcp/tests/test_curation_pipeline_stage3_commit.py",

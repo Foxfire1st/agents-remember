@@ -20,6 +20,7 @@ from ..prompts import StagePromptContext, build_stage2a_knowledge_prompt, compac
 from ..stage0.prep import Stage0State
 from ..stage1.cards import Stage1Result
 from ..stage2 import closure as _cl
+from ..stage2 import dependent_evidence as _de
 from ..stage2 import knowledge as _s2k
 from ..stage2.dtos import LocalHandleAllocator
 from . import rejudge_context as _rctx
@@ -130,6 +131,7 @@ def commit_draft_with_align(
     allow_moved_align: bool = True,
 ) -> tuple[bool, list[Any]]:
     for att in (1, 2):
+        _de.guard_outgoing_draft_dependent_removals(ctx, draft)
         _d.write_strict_handoff(hp, draft, ctx.provenance, ctx.logged_ids)
         rep = ctx.bridge.write_handoff(hp, commit=True)
         ctx.result.commit = rep

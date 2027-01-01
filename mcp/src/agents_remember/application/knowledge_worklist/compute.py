@@ -68,7 +68,7 @@ from agents_remember.application.knowledge_worklist.linkage import (
     change_linkage_with_hunks,
     non_text_linked,
 )
-from agents_remember.application.knowledge_worklist.marks import mark_items
+from agents_remember.application.knowledge_worklist.marks import DeletedDocContext, mark_items
 from agents_remember.application.knowledge_worklist.membership import membership_items
 from agents_remember.application.knowledge_worklist.planned_effects import (
     Declaration,
@@ -348,6 +348,17 @@ class _Run:
                         changed_paths,
                         candidate_files=inputs.code.candidate(),
                         renamed=renamed,
+                        deleted=DeletedDocContext(
+                            candidate_memory=inputs.candidate,
+                            deleted_paths=frozenset(
+                                c.path
+                                for c in changes
+                                if c.status == "deleted"
+                                and c.content in ("text", "binary")
+                                and c.path not in inputs.code.base_symlinks()
+                            ),
+                            candidate_symlinks=inputs.code.candidate_symlinks(),
+                        ),
                     )
                 ),
             ],

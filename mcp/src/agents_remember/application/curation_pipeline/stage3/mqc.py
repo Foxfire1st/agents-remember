@@ -18,6 +18,8 @@ from .. import config as _cfg
 from .. import draft as _d
 from ..prompts import build_stage3_repair_prompt
 from ..stage2 import closure as _cl
+from ..stage2 import dependent_evidence as _de
+from ..stage2 import dependent_removal as _dr
 from ..stage2 import dtos as _dtos
 from . import rejudge as _rej
 from . import rejudge_context as _rctx
@@ -183,12 +185,14 @@ def _validate_patch_pre(
     draft: _d.HandoffDraft | None = None,
     *,
     owned_by_subject: Mapping[str, frozenset[str]] | None = None,
+    dep_bounds: _dr.DependentRemovalBounds | None = None,
 ) -> list[str]:
     return _dtos.validate_patch_pre(
         patch,
         draft,
         normalize_history=_cl.normalize_history_row_for_handoff,
         owned_by_subject=owned_by_subject,
+        dep_bounds=dep_bounds,
     )
 
 
@@ -474,7 +478,8 @@ def _call_and_commit_patch(
     )
     patch = _d.as_map(call.parsed_json)
     owned = _rctx.collect_stage3_owned_map(ctx, patch)
-    if pre := _validate_patch_pre(patch, ctx.draft, owned_by_subject=owned):
+    bounds = _de.stage3_dep_removal_bounds(ctx)
+    if pre := _validate_patch_pre(patch, ctx.draft, owned_by_subject=owned, dep_bounds=bounds):
         return pre, [], False
     orig = _d.CallOrigin(call.call_id, call.phase, call.prompt_sha256, call.reasoning_text)
     btag = slbl.rsplit("_a", 1)[0]

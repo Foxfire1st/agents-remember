@@ -94,11 +94,18 @@ def _worklist_item_bullet(one: Mapping[str, Any]) -> str:
 
 
 _SIMPLE_SNIPPET_SPECS: Final[Mapping[str, tuple[tuple[str, ...], str, bool]]] = {
-    "changed_document": (("document",), "doc", True),
     "reconsideration_candidate": (("decision",), "decision", True),
     "weakness_anchor": (("path",), "path", True),
     "consolidation_target": (("record",), "kind:", False),
 }
+
+
+def _changed_document_snippet(facts: Mapping[str, Any]) -> str:
+    doc = facts.get("document")
+    if not doc or isinstance(doc, (Mapping, list, tuple)):
+        return "[deleted]" if facts.get("documentDeleted") is True else ""
+    suffix = " [deleted]" if facts.get("documentDeleted") is True else ""
+    return f"doc `{doc}`{suffix}"
 
 
 def _touched_record_snippet(facts: Mapping[str, Any]) -> str:
@@ -163,6 +170,7 @@ def _unassigned_invariant_snippet(facts: Mapping[str, Any]) -> str:
 
 
 _CUSTOM_SNIPPET_HANDLERS: Final = {
+    "changed_document": _changed_document_snippet,
     "onboarding_trace": _onboarding_trace_snippet,
     "touched_record": _touched_record_snippet,
     "family_route_condition": _route_condition_snippet,

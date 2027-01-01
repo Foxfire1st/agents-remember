@@ -12,9 +12,12 @@ from agents_remember.models.knowledge.effect import ADMITTED_EFFECT_LABELS
 from agents_remember.models.knowledge_files import history as _hist
 
 from .. import batching as _batch
+from .. import config as _cfg
 from .. import draft as _d
 from .. import prompts as _pr
 from . import closure as _cl
+from . import dependent_evidence as _de
+from . import dependent_removal as _dr
 from . import dtos as _dtos
 from . import family_history as _fh
 from .candidate_briefs import build_family_candidate_briefs, record_brief_telemetry
@@ -28,6 +31,7 @@ _MEM_DISPS = frozenset(_hist.MEMBERSHIP_DISPOSITIONS)
 _REC_DISPS = frozenset(_hist.RECORD_DISPOSITIONS)
 _RECONSIDER_DISPS = frozenset(_hist.RECONSIDER_DISPOSITIONS)
 _EFFECT_SET = frozenset(ADMITTED_EFFECT_LABELS)
+_CONFIRM_EFFECT_SET = _EFFECT_SET - frozenset({"retire"})
 _GENERIC_KINDS = frozenset(
     {"weakness_anchor", "touched_record", "reconsideration_candidate"}
 ) | frozenset({"link_target", "planned_untouched", "consolidation_target"})
@@ -149,6 +153,7 @@ def _validate_family_reply(item: Mapping[str, Any], ans: Mapping[str, Any]) -> s
         return bag.format()
     hrow = ans.get("history_row") if isinstance(ans.get("history_row"), Mapping) else None
     recs = _d.as_maps(ans.get("records"))
+    _dr.check_forbidden_record_removes(bag, recs)
     if tid.startswith(("handoff:", "membership:")):
         return _check_membership(bag, disp, hrow, recs)
     if disp not in _FAMILY_DISPS:
@@ -191,11 +196,12 @@ def _validate_family_reply(item: Mapping[str, Any], ans: Mapping[str, Any]) -> s
 
 def _check_dependent_row(
     bag: _dtos.ProblemBag,
-    dep_id: str,
     act: str,
     rec: Mapping[str, Any] | None,
     hrow: Mapping[str, Any] | None,
+    req_disp: _dr.RequiredDisposition,
 ) -> None:
+    dep_id = bag.target
     if hrow is None:
         bag.add(
             "missing_dependent_history",
@@ -204,45 +210,62 @@ def _check_dependent_row(
             "'effect':'<if changed|retired>','reason':'...'}}); NEVER null or plural 'history_rows'",
         )
         return
-    disp, eff = _d.sval(hrow, "disposition"), _d.sval(hrow, "effect")
-    if act == "confirm" and rec is not None and (disp != "changed" or eff not in _EFFECT_SET):
+    if (raw_subj := _d.sval(hrow, "subject")) and raw_subj != dep_id:
         bag.add(
-            "dependent_confirm_requires_changed",
-            "confirm+record needs changed+effect",
-            "effect",
+            "conflicting_dependent_subject",
+            f"history_row.subject {raw_subj!r} conflicts with target {dep_id!r}",
+            "subject",
         )
-    elif act == "retire" and (disp != "retired" or eff != "retire"):
-        bag.add("dependent_retire_requires_retire", "retire needs retired+retire", "effect")
-    elif act == "redefer" and (disp not in ("deferred", "re_deferred") or eff):
-        bag.add("dependent_redefer_requires_deferred", "redefer forbids effect", "effect")
+    disp, eff = _d.sval(hrow, "disposition"), _d.sval(hrow, "effect")
+    if req_disp is _dr.RequiredDisposition.RETIRED:
+        if disp != "retired" or eff != "retire":
+            bag.add("dependent_retire_requires_retire", "retire needs retired+retire", "effect")
+    elif req_disp is _dr.RequiredDisposition.DEFERRED_OR_RE_DEFERRED:
+        if disp not in ("deferred", "re_deferred") or eff:
+            bag.add("dependent_redefer_requires_deferred", "redefer forbids effect", "effect")
+    elif req_disp is _dr.RequiredDisposition.CHANGED or rec is not None:
+        if disp != "changed" or eff not in _CONFIRM_EFFECT_SET:
+            bag.add(
+                "dependent_confirm_requires_changed",
+                "confirm+record needs changed + non-retire effect",
+                "effect",
+            )
+    elif disp != "no_impact" or eff:
+        bag.add(
+            "mismatched_dependent_row",
+            f"confirm without record requires disposition='no_impact' with no effect, got {disp!r}",
+            "disposition",
+        )
     bag.extend(_dtos.validate_because_problems(hrow, subject=dep_id))
 
 
-def _validate_dependent_reply(item: Mapping[str, Any], ans: Mapping[str, Any]) -> str | None:
-    dep_id, act = _d.sval(item, "id"), _d.sval(ans, "action")
-    bag = _dtos.ProblemBag(dep_id, "history")
-    if act not in ("confirm", "skip_deferred_unedited", "retire", "redefer"):
-        bag.add("invalid_dependent_action", f"bad action {act!r}")
-        return bag.format()
-    if act == "skip_deferred_unedited":
-        if not (bool(item.get("deferred")) and not bool(item.get("document_edited"))):
-            bag.add("invalid_skip_deferred", "skip_deferred_unedited forbidden")
-        return bag.format()
-    if act == "redefer" and bool(item.get("document_edited")):
+def _check_dependent_record_input(
+    bag: _dtos.ProblemBag,
+    act_str: str,
+    ans: Mapping[str, Any],
+    decision: _dr.DependentActionDecision,
+) -> Mapping[str, Any] | None:
+    dep_id, raw_rec = bag.target, ans.get("record")
+    if decision.emit_remove and "record" not in ans:
         bag.add(
-            "redefer_forbidden_on_edited_document",
-            f"redefer is forbidden for {dep_id} because document_edited=true (changed_document "
-            "requires action='confirm' with a non-null 'record' and history_row "
-            "disposition='changed'+effect, or 'retire' if deleted)",
+            "retire_requires_explicit_null_record",
+            "retire requires explicit record=null",
+            sec="records",
         )
-        return bag.format()
-    rec = ans.get("record") if isinstance(ans.get("record"), Mapping) else None
-    hrow = ans.get("history_row") if isinstance(ans.get("history_row"), Mapping) else None
-    stale_needs_rec = bool(item.get("document_edited")) or (
-        _d.sval(_d.as_map(item.get("facts")), "stalenessState") == "stale"
-        and not bool(item.get("deferred"))
-    )
-    if act == "confirm" and rec is None and stale_needs_rec:
+    if decision.require_record_null and raw_rec is not None:
+        code = "retire_forbids_record" if decision.emit_remove else "skip_forbids_record"
+        bag.add(code, f"{act_str!r} requires record=null", sec="records")
+    if raw_rec is not None and not isinstance(raw_rec, Mapping):
+        bag.add("invalid_dependent_record_shape", "record must be null or object", sec="records")
+        return None
+    rec = raw_rec if isinstance(raw_rec, Mapping) else None
+    if not decision.emit_remove and rec is not None and _dr.has_spoofed_remove(rec):
+        bag.add(
+            "spoofed_dependent_remove",
+            f"model-supplied 'remove' key on {dep_id} is forbidden",
+            sec="records",
+        )
+    if decision.require_record_present and rec is None:
         bag.add(
             "stale_dependent_requires_record",
             f"confirm on stale/edited {dep_id} requires a non-null 'record' object "
@@ -250,16 +273,49 @@ def _validate_dependent_reply(item: Mapping[str, Any], ans: Mapping[str, Any]) -
             "'stands_on_patch':{'keep_unchanged':true}}}) AND history_row with disposition='changed'+effect",
             sec="records",
         )
-    _check_dependent_row(bag, dep_id, act, rec, hrow)
-    if rec is not None:
-        ex = _d.as_maps(item.get("existing_stands_on"))
-        bag.extend(_dtos.validate_stands_on_patch_problems(rec, ex, dep_id=dep_id))
+    return rec
+
+
+def _validate_dependent_reply(item: Mapping[str, Any], ans: Mapping[str, Any]) -> str | None:
+    dep_id, act_str = _d.sval(item, "id"), _d.sval(ans, "action")
+    bag = _dtos.ProblemBag(dep_id, "history")
+    try:
+        act = _dr.DependentAction(act_str)
+    except ValueError:
+        bag.add("invalid_dependent_action", f"bad action {act_str!r}")
+        return bag.format()
+    obs = _dr.item_action_obs(item, act)
+    decision = _dr.decide_dependent_action(obs)
+    if not decision.valid:
+        bag.add(
+            decision.reason_code,
+            _dr.dependent_action_error_message(dep_id, obs, decision.reason_code),
+        )
+        return bag.format()
+    raw_hrow = ans.get("history_row")
+    rec = _check_dependent_record_input(bag, act_str, ans, decision)
+    if act is _dr.DependentAction.SKIP_DEFERRED_UNEDITED:
+        if raw_hrow is not None:
+            bag.add("skip_forbids_history_row", "skip_deferred_unedited requires history_row=null")
+        return bag.format()
+    hrow = raw_hrow if isinstance(raw_hrow, Mapping) else None
+    _check_dependent_row(bag, act_str, rec, hrow, decision.required_disposition)
+    if rec is not None and not decision.require_record_null:
+        bag.extend(
+            _dtos.validate_stands_on_patch_problems(
+                rec, _d.as_maps(item.get("existing_stands_on")), dep_id=dep_id
+            )
+        )
     if not bag.items and hrow is not None:
         norm_h = _cl.normalize_history_row_for_handoff({**dict(hrow), "subject": dep_id})
         recs_in = (
-            _prep_recs_for_validation([dict(rec)], default_id=dep_id, default_kind="dependent")
-            if rec is not None
-            else []
+            [_dr.canonical_dependent_removal(dep_id)]
+            if decision.emit_remove
+            else (
+                _prep_recs_for_validation([dict(rec)], default_id=dep_id, default_kind="dependent")
+                if rec is not None
+                else []
+            )
         )
         bag.extend(_dtos.validate_handoff_payload_problems([], recs_in, [norm_h]))
     return bag.format()
@@ -293,8 +349,18 @@ def _validate_generic_reply(item: Mapping[str, Any], ans: Mapping[str, Any]) -> 
     hrows, recs = _d.as_maps(ans.get("history_rows")), _d.as_maps(ans.get("records"))
     if allowed.startswith("reconsider:") and not hrows:
         bag.add("missing_reconsider_row", "requires history row")
+    _dr.check_forbidden_record_removes(bag, recs)
     for i, r in enumerate(hrows):
         _check_generic_row(bag, r, i, allowed)
+        if allowed.startswith("DPD-") and (
+            _d.sval(r, "disposition") == "retired" or _d.sval(r, "effect") == "retire"
+        ):
+            bag.add(
+                "mismatched_retired_dependent_row",
+                f"generic reply cannot emit retired row for {allowed}",
+                "disposition",
+                i,
+            )
     if not bag.items:
         norm_h = [
             _cl.normalize_history_row_for_handoff(
@@ -471,33 +537,20 @@ def _run_families(
         res.family_outcomes[tid] = {"disposition": disp, "call_id": call.call_id}
 
 
+def _dep_ws(inp: Stage2Inputs) -> _de.DependentWorkspaceInputs:
+    return _de.DependentWorkspaceInputs(
+        inp.cfg.code_root,
+        inp.cfg.memory_root,
+        inp.stage0.base_commit,
+        inp.stage0.file_diffs,
+        inp.bundle,
+        inp.stage0.changed_files,
+        contract_path=inp.cfg.contract_path,
+    )
+
+
 def _collect_dependent_items(inp: Stage2Inputs, wl: Sequence[_d.Row]) -> list[_d.Row]:
-    by_id: dict[str, _d.Row] = {}
-    for w in wl:
-        if (
-            w.get("kind") == "changed_document"
-            and not w.get("satisfiedBy")
-            and (d := _d.sval(w, "subject"))
-        ):
-            by_id[d] = dict(_d.as_map(w.get("facts")))
-    obs = _d.as_map(inp.bundle.get("obligations"))
-    for x in _d.as_maps(obs.get("touchedStaleDependents")):
-        if d := _d.sval(x, "recordId") or _d.sval(x, "id") or _d.sval(x, "dependentId"):
-            by_id[d] = {**by_id.get(d, {}), **x}
-    items: list[_d.Row] = []
-    for did, f in by_id.items():
-        doc_p = _d.sval(f, "document")
-        ed = (
-            bool(f.get("inChangedDocument") or f.get("inChangedDocumentWorklist"))
-            or doc_p in inp.stage0.changed_files
-        )
-        dids = [str(z) for z in (f.get("deferralIds") or ()) if str(z).strip()]
-        it: _d.Row = {"id": did, "document": doc_p, "deferred": bool(f.get("deferred"))}
-        it |= {"document_edited": ed, "deferral_ids": dids, "facts": f}
-        it["existing_stands_on"] = _load_existing_stands_on(inp.cfg.memory_root, did)
-        it["unresolvable_links"] = list(f.get("unresolvableLinks") or ())
-        items.append(it)
-    return items
+    return _de.collect_dependent_candidates(_dep_ws(inp), wl, _load_existing_stands_on)
 
 
 def _run_dependents(
@@ -507,19 +560,32 @@ def _run_dependents(
     pctx: _pr.StagePromptContext,
     run_b: Callable[..., Any],
 ) -> None:
-    items, lid = _collect_dependent_items(inp, wl), inp.stage0.leaf_id
+    items, lid, ws = _collect_dependent_items(inp, wl), inp.stage0.leaf_id, _dep_ws(inp)
     for item, ans, call in run_b(inp, "dependents", items, pctx, (_validate_dependent_reply,)):
-        did, act = str(item["id"]), _d.sval(ans, "action")
-        res.dependent_outcomes[did] = {"action": act, "call_id": call.call_id}
-        if act == "skip_deferred_unedited":
+        did, act_str = str(item["id"]), _d.sval(ans, "action")
+        act = _dr.DependentAction(act_str)
+        decision = _dr.decide_dependent_action(_dr.item_action_obs(item, act))
+        res.dependent_outcomes[did] = {"action": act_str, "call_id": call.call_id}
+        if act is _dr.DependentAction.SKIP_DEFERRED_UNEDITED:
             continue
         recs: list[_d.Row] = []
-        if isinstance(rec := ans.get("record"), Mapping):
+        if decision.emit_remove:
+            if not _de.verify_dependent_removal_authority(item, ws):
+                _cfg.abort(
+                    _cfg.StopReason.GATE_FAILED,
+                    f"stage2_dependents: removal authority failed recheck for {did}",
+                )
+            recs = [_dr.canonical_dependent_removal(did)]
+        elif isinstance(rec := ans.get("record"), Mapping):
             unres = item.get("unresolvable_links") or ()
             san = _cl.sanitize_dependent_record(
                 dict(rec), did, str(item["document"]), leaf_id=lid, unresolvable_links=unres
             )
-            if act == "confirm" and item.get("document_edited") and item.get("deferral_ids"):
+            if (
+                act is _dr.DependentAction.CONFIRM
+                and item.get("document_edited")
+                and item.get("deferral_ids")
+            ):
                 san["fields"].setdefault("resolveDeferrals", list(item["deferral_ids"]))
             recs = [san]
         hrows: list[_d.Row] = []

@@ -92,7 +92,9 @@ CORE_PROJECTED_KINDS: Final = frozenset(
 _WORKLIST_ACTION_CUES: Final[Mapping[str, str]] = {
     "changed_document": (
         "Review the changed dependent document and confirm (confirmed + stands_on), "
-        "defer (defer / redefer / lift), or resolve (resolveDeferrals) it via knowledge_write."
+        "defer (defer / redefer / lift), resolve (resolveDeferrals), or retire "
+        "(remove: true, fields: {} + retired/retire row when documentDeleted is true) "
+        "via knowledge_write."
     ),
     "onboarding_trace": (
         "Update or verify the onboarding card and author an onboarding:<path> trace row via "
@@ -453,6 +455,7 @@ class _WorklistChangeSets:
     changed_paths: frozenset[str]
     changed_record_ids: frozenset[str]
     changed_doc_subjects: frozenset[str]
+    deleted_doc_subjects: frozenset[str] = frozenset()
 
 
 def _worklist_change_sets(
@@ -468,14 +471,22 @@ def _worklist_change_sets(
         for record_id in (set(base.parsed.records) | set(candidate.parsed.records))
         if base.revision(record_id) != candidate.revision(record_id)
     )
-    changed_doc_subjects = frozenset(
-        str(item.get("subject"))
+    changed_doc_items = [
+        item
         for item in worklist.get("items") or ()
         if isinstance(item, Mapping)
         and item.get("kind") == "changed_document"
         and item.get("subject")
+    ]
+    changed_doc_subjects = frozenset(str(item["subject"]) for item in changed_doc_items)
+    deleted_doc_subjects = frozenset(
+        str(item["subject"])
+        for item in changed_doc_items
+        if _mapping(item.get("facts")).get("documentDeleted") is True
     )
-    return _WorklistChangeSets(changed_paths, changed_record_ids, changed_doc_subjects)
+    return _WorklistChangeSets(
+        changed_paths, changed_record_ids, changed_doc_subjects, deleted_doc_subjects
+    )
 
 
 def _stands_on_target(link: DependentLink) -> dict[str, Any]:
@@ -542,7 +553,7 @@ def _touched_dependent_entry(
         if active
     ]
     deferral_ids = [one.id for one in record.deferrals or ()]
-    return {
+    entry: dict[str, Any] = {
         "recordId": record.id,
         "recordPath": record_path,
         "document": record.document,
@@ -558,6 +569,9 @@ def _touched_dependent_entry(
         "otherMovedLinkCount": other_moved_count,
         "standsOnTargets": _stands_on_targets(record),
     }
+    if record.id in changes.deleted_doc_subjects:
+        entry["documentDeleted"] = True
+    return entry
 
 
 def _dependents(

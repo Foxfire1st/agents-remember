@@ -437,16 +437,22 @@ def build_stage2b_prompt(
         schema = (
             "EVERY action except `skip_deferred_unedited` REQUIRES a non-null singular `history_row` JSON object "
             '(NEVER `"history_row":null`, NEVER plural `"history_rows"`). '
-            f"Actions: `confirm` (for stale non-deferred dependents `stalenessState='stale'` or `document_edited=true`, "
+            "When `document_deleted=true` (`document_state='deleted'`): ONLY `action:'retire'` is valid "
+            '(NEVER `confirm`, `redefer`, or `skip_deferred_unedited`, even when `deferred=true`); set `"record":null` '
+            "(the pipeline deterministically constructs canonical `remove:true, fields:{}` with zero `confirmed` injection) "
+            "AND `history_row` with `disposition:'retired'` + `effect:'retire'`. "
+            "When `document_deleted=false` (`live`/`edited`/`renamed`/`unknown`): NEVER use `action:'retire'`, "
+            "NEVER inject a `'remove'` key in `record`, and NEVER emit a `'retired'` row. "
+            f"Actions: `confirm` (when `document_deleted=false`; for stale non-deferred `stalenessState='stale'` or `document_edited=true`/`renamed`/`unknown`, "
             f"you MUST include BOTH `record` with `confirmed.statement` + `stands_on_patch` AND `history_row` with disposition `changed` + `effect` in `{effs}`), "
-            '`skip_deferred_unedited` (ONLY when `deferred=true` & `document_edited=false`; set `"record":null,"history_row":null`), '
-            "`retire` (`history_row` with disposition `retired` + `effect` `retire`), "
-            "`redefer` (ONLY when `document_edited=false`; `history_row` with disposition `deferred`|`re_deferred`, no `effect`; "
+            '`skip_deferred_unedited` (ONLY when `document_state=\'live\'`, `deferred=true`, and `document_edited=false`; set `"record":null,"history_row":null`), '
+            '`retire` (ONLY when `document_deleted=true`; set `"record":null` + `history_row` with disposition `retired` + `effect` `retire`), '
+            "`redefer` (ONLY when `document_state='live'` & `document_edited=false`; `history_row` with disposition `deferred`|`re_deferred`, no `effect`; "
             "when `document_edited=true`, you MUST use `confirm` with `record` + `disposition:'changed'` + `effect` — NEVER `redefer` or `skip_deferred_unedited`).\n"
             f"{BECAUSE_FIELD_NOTE}{STANDS_ON_LINK_SHAPES_NOTE}"
             'Item: {"id":"<DPD-id>","action":"confirm"|"skip_deferred_unedited"|"retire"|"redefer",'
             '"record":null|{"id":"<DPD-id>","key":"<DPD-id>","kind":"dependent","fields":{"document":"<doc>","confirmed":{"statement":"..."},"stands_on_patch":{"keep_unchanged":true}}},'
-            '"history_row":{"subject":"<DPD-id>","disposition":"changed"|"no_impact"|"retired"|"deferred"|"re_deferred","effect":"<eff if changed|retired>","reason":"..."}}\n'
+            '"history_row":null|{"subject":"<DPD-id>","disposition":"changed"|"no_impact"|"retired"|"deferred"|"re_deferred","effect":"<eff if changed|retired>","reason":"..."}}\n'
         )
     else:
         p1, p2 = "/".join(_hist.RECORD_ROW_PREFIXES), "|".join(_hist.RECORD_DISPOSITIONS)

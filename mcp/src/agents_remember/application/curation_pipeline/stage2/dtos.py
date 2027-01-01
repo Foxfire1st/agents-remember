@@ -17,6 +17,12 @@ from agents_remember.models.knowledge_files.history import Because
 from agents_remember.models.knowledge_files.ids import RECORD_PREFIXES
 
 from ..draft import HANDOFF_RECORD_KEYS, HandoffDraft, Row, as_map, as_maps, sval
+from .dependent_removal import (
+    DependentRemovalBounds,
+    has_spoofed_remove,
+    is_canonical_dependent_removal,
+    normalize_dependent_subject,
+)
 from .handles import (
     EvidenceRef,
     LocalHandleAllocator,
@@ -277,7 +283,41 @@ _PATCH_HIST_KEYS: Final[frozenset[str]] = frozenset(
 )
 
 
-def _check_patch_rec(i: int, rec: Row, defined: set[str]) -> list[str]:
+def _check_patch_rec_remove(i: int, rec: Row, rk: str, auth_rem: frozenset[str]) -> list[str]:
+    errs: list[str] = []
+    rid = normalize_dependent_subject(sval(rec, "id") or sval(rec, "key"))
+    if "remove" in rec:
+        if rk != "dependent":
+            errs.append(
+                f"[unauthorized_record_remove] upsert_records[{i}] 'remove' is only valid for "
+                f"verified deleted DPD-* dependents, not kind={rk!r}"
+            )
+        elif rec.get("remove") is not True or rid not in auth_rem:
+            errs.append(
+                f"[spoofed_dependent_remove] upsert_records[{i}] cannot remove {rid!r}: "
+                "document is not verified deleted"
+            )
+        elif not is_canonical_dependent_removal(rec, rid):
+            errs.append(
+                f"[invalid_dependent_remove_shape] upsert_records[{i}] dependent removal "
+                f"requires canonical id={rid!r}, key={rid!r}, remove:true, fields={{}} and no keep"
+            )
+    elif (rk == "dependent" or rid.startswith("DPD-")) and rid in auth_rem:
+        errs.append(
+            f"[deleted_dependent_requires_removal] upsert_records[{i}] cannot confirm/upsert "
+            f"verified-deleted {rid!r}; emit canonical remove:true with fields={{}}"
+        )
+    if rk == "dependent" and "remove" in as_map(rec.get("fields")):
+        errs.append(f"[spoofed_dependent_remove] upsert_records[{i}].fields forbids 'remove'")
+    return errs
+
+
+def _check_patch_rec(
+    i: int,
+    rec: Row,
+    defined: set[str],
+    auth_rem: frozenset[str] = frozenset(),
+) -> list[str]:
     errs: list[str] = []
     if bad := sorted(set(rec) & _PATCH_HIST_KEYS):
         errs.append(f"upsert_records[{i}] has history keys {bad}")
@@ -285,6 +325,7 @@ def _check_patch_rec(i: int, rec: Row, defined: set[str]) -> list[str]:
         errs.append(f"upsert_records[{i}] unknown keys {extra}")
     if (rk := sval(rec, "kind")) and rk not in STAGE2_ALLOWED_RECORD_KINDS:
         errs.append(f"upsert_records[{i}] invalid kind={rk!r}")
+    errs.extend(_check_patch_rec_remove(i, rec, rk, auth_rem))
     f = as_map(rec.get("fields"))
     if bad_f := sorted(set(f) & _PATCH_HIST_KEYS):
         errs.append(f"upsert_records[{i}].fields has history keys {bad_f}")
@@ -378,13 +419,37 @@ def _check_patch_owner_conflicts(
     return errs
 
 
+_EMPTY_DEP_BOUNDS: Final[DependentRemovalBounds] = DependentRemovalBounds()
+
+
 def _check_patch_history_row(
-    i: int, r: Row, ent_src: Sequence[Row], owned_map: Mapping[str, frozenset[str]]
+    i: int,
+    r: Row,
+    ent_src: Sequence[Row],
+    owned_map: Mapping[str, frozenset[str]],
+    dep_bounds: DependentRemovalBounds = _EMPTY_DEP_BOUNDS,
 ) -> list[str]:
     errs: list[str] = []
     s, d = sval(r, "subject"), sval(r, "disposition")
+    norm_s = normalize_dependent_subject(s)
     if s.startswith(("hunk:", "file:")) and d and d != "no_invariant":
         errs.append(f"upsert_history[{i}] ({s}) requires no_invariant, got {d!r}")
+    if norm_s.startswith("DPD-") and (d == "retired" or sval(r, "effect") == "retire"):
+        if d != "retired" or sval(r, "effect") != "retire":
+            errs.append(
+                f"[mismatched_retired_dependent_row] upsert_history[{i}] ({s}) requires "
+                "disposition='retired' and effect='retire'"
+            )
+        elif norm_s not in dep_bounds.authorized:
+            errs.append(
+                f"[mismatched_retired_dependent_row] upsert_history[{i}] ({s}) cannot emit "
+                "retired row: document is not verified deleted"
+            )
+        elif norm_s not in dep_bounds.already_removed:
+            errs.append(
+                f"[mismatched_retired_dependent_row] upsert_history[{i}] ({s}) retired row "
+                "requires matching canonical removal record or already-removed candidate DPD-*"
+            )
     if probs := validate_because_problems(r, subject=s, index=i):
         errs.append(format_validation_problems(probs))
     if (raw_cov := r.get("covers")) is not None and raw_cov != []:
@@ -395,12 +460,88 @@ def _check_patch_history_row(
     return errs
 
 
+def _rec_tokens(rec: Mapping[str, Any]) -> set[str]:
+    raw = {t for t in (sval(rec, "key"), sval(rec, "id")) if t}
+    return raw | {normalize_dependent_subject(t) for t in raw}
+
+
+def _effective_patch_dep_bounds(
+    patch: Mapping[str, Any],
+    draft: HandoffDraft | None,
+    records: Sequence[Row],
+    rows: Sequence[Row],
+    base_bounds: DependentRemovalBounds,
+) -> tuple[DependentRemovalBounds, list[str]]:
+    errs: list[str] = []
+    drop_r = {
+        tok
+        for raw in (patch.get("remove_record_keys") or ())
+        if isinstance(raw, str) and raw.strip()
+        for tok in (raw.strip(), normalize_dependent_subject(raw))
+    }
+    over_r = {tok for r in records for tok in _rec_tokens(r)}
+    kept_draft = [
+        r for r in (draft.records if draft else ()) if not (_rec_tokens(r) & (drop_r | over_r))
+    ]
+    for r in kept_draft:
+        rid = normalize_dependent_subject(sval(r, "id") or sval(r, "key"))
+        if has_spoofed_remove(r):
+            if rid not in base_bounds.authorized or not is_canonical_dependent_removal(r, rid):
+                errs.append(
+                    f"[spoofed_dependent_remove] retained draft record {rid!r} holds unauthorized remove"
+                )
+        elif (sval(r, "kind") == "dependent" or rid.startswith("DPD-")) and (
+            rid in base_bounds.authorized
+        ):
+            errs.append(
+                f"[deleted_dependent_requires_removal] retained draft record {rid!r} cannot "
+                "confirm/upsert verified-deleted dependent"
+            )
+    post_recs = (*kept_draft, *records)
+    removed_dpds = base_bounds.already_removed | frozenset(
+        rid
+        for r in post_recs
+        if sval(r, "kind") == "dependent"
+        and r.get("remove") is True
+        and (rid := normalize_dependent_subject(sval(r, "id") or sval(r, "key")))
+        in base_bounds.authorized
+        and is_canonical_dependent_removal(r, rid)
+    )
+    eff_bounds = DependentRemovalBounds(base_bounds.authorized, removed_dpds)
+    drop_h = {
+        tok
+        for raw in (patch.get("remove_history_subjects") or ())
+        if isinstance(raw, str) and raw.strip()
+        for tok in (raw.strip(), normalize_dependent_subject(raw))
+    }
+    over_h = {
+        tok
+        for r in rows
+        if (s := sval(r, "subject"))
+        for tok in (s, normalize_dependent_subject(s))
+    }
+    for h in draft.history if draft else ():
+        hs = sval(h, "subject")
+        ns = normalize_dependent_subject(hs)
+        if not ns.startswith("DPD-") or ({hs, ns} & (drop_h | over_h)):
+            continue
+        if (sval(h, "disposition") == "retired" or sval(h, "effect") == "retire") and (
+            ns not in eff_bounds.authorized or ns not in eff_bounds.already_removed
+        ):
+            errs.append(
+                f"[mismatched_retired_dependent_row] retained draft history ({hs}) lacks "
+                "authorized canonical removal record or prior removal"
+            )
+    return eff_bounds, errs
+
+
 def validate_patch_pre(
     patch: Mapping[str, Any],
     draft: HandoffDraft | None = None,
     *,
     normalize_history: Callable[[Mapping[str, Any]], Row] | None = None,
     owned_by_subject: Mapping[str, frozenset[str]] | None = None,
+    dep_bounds: DependentRemovalBounds | None = None,
 ) -> list[str]:
     if shape_errs := _check_patch_lists(patch):
         return shape_errs
@@ -411,15 +552,17 @@ def validate_patch_pre(
     owned_map = (
         owned_by_subject if owned_by_subject is not None else collect_owned_entry_ids(None, draft)
     )
-    errs = _check_patch_owner_conflicts(entries, records, draft)
+    base_bounds = dep_bounds if dep_bounds is not None else DependentRemovalBounds()
+    eff_bounds, errs = _effective_patch_dep_bounds(patch, draft, records, rows, base_bounds)
+    errs.extend(_check_patch_owner_conflicts(entries, records, draft))
     for i, e in enumerate(entries):
         subj, nr = sval(e, "invariant_id") or sval(e, "id"), not e.get("invariant_id")
         if probs := validate_entry_problems(e, subject=subj, new_rule=nr, index=i):
             errs.append(format_validation_problems(probs))
     for i, r in enumerate(records):
-        errs.extend(_check_patch_rec(i, r, defined))
+        errs.extend(_check_patch_rec(i, r, defined, eff_bounds.authorized))
     for i, r in enumerate(rows):
-        errs.extend(_check_patch_history_row(i, r, ent_src, owned_map))
+        errs.extend(_check_patch_history_row(i, r, ent_src, owned_map, eff_bounds))
     if not errs and (entries or records or rows):
         norm_h = [normalize_history(r) for r in rows] if normalize_history else rows
         if probs := validate_handoff_payload_problems(entries, records, norm_h):
