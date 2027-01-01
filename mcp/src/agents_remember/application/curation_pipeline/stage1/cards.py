@@ -15,6 +15,7 @@ from agents_remember.memory_quality.converted_cards import card_sidecar_path, is
 from agents_remember.models.curation_pipeline.calls import response_schema_for_model
 
 from .. import batching as _batch
+from .. import bundle_gate as _bg
 from .. import config as _cfg
 from .. import draft as _d
 from ..apply import (
@@ -500,16 +501,10 @@ def _emit_onboarding_traces(
 
 def _pass2_bad_cards(reply: Mapping[str, Any], fallback_cards: Sequence[str]) -> list[str]:
     out: set[str] = set()
+    fb = frozenset(fallback_cards)
     for key in ("refused", "unresolved", "unresolvedTargets", "unreadableSidecars", "stale"):
         for it in reply.get(key) or ():
-            m = _d.as_map(it)
-            raw = (
-                it
-                if isinstance(it, str)
-                else (_d.sval(m, "document") or _d.sval(m, "card") or _d.sval(m, "path"))
-            )
-            rel = _r.as_onboarding_rel(raw) if raw else ""
-            if (rel := f"{rel[:-5]}.md" if rel.endswith(".json") else rel).endswith(".md"):
+            if (rel := _bg.pass2_bad_card_rel(it, fb)).endswith(".md"):
                 out.add(rel)
     return sorted(out) if out else list(fallback_cards)
 
@@ -543,9 +538,7 @@ def _build_card_work(
 
 
 def _verify_pass2_citations(ctx: Stage1Inputs, mut_cards: Sequence[str]) -> None:
-    rep = ctx.bridge.citation_fix(
-        documents=[c.removeprefix("onboarding/") for c in mut_cards], dry_run=False
-    )
+    rep = ctx.bridge.citation_fix(documents=list(mut_cards), dry_run=False)
     ctx.result.pass2_citation_fix = rep
     if not citation_fix_clean(rep):
         bad = _pass2_bad_cards(rep, mut_cards)
@@ -622,6 +615,7 @@ def run_stage1(ctx: Stage1Inputs) -> Stage1Result:
             if mut := sorted(set(ctx.result.edited_cards) | set(ctx.result.created_cards)):
                 _verify_pass2_citations(ctx, mut)
     ctx.result.post_stage1_bundle = ctx.bridge.build_bundle()
+    _bg.require_complete_bundle(ctx.result.post_stage1_bundle, stage="stage1.post_stage1")
     validate_bundle_worklist_kinds(ctx.result.post_stage1_bundle)
     _emit_onboarding_traces(ctx, pre_b, plan.traces)
     ctx.result.short_circuited_cards.extend(

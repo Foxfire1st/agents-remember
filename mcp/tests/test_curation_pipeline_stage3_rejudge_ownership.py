@@ -484,14 +484,10 @@ def _assert_c04_and_c06_guards(tmp_path: Path, ctx: Stage3Inputs) -> None:
         },
     )
     (onb / "link.py.json").symlink_to(outside)
-    assert (
-        stage3_rejudge_context.sidecar_owned_entry_ids(
-            conf_mem,
-            "INV-CONF01",
-            ["../../outside_secret", "src/a\x00b.py", "/etc/passwd", "link.py"],
-        )
-        == frozenset()
-    )
+    for bad_path in ("../../outside_secret", "src/a\x00b.py", "/etc/passwd", "link.py"):
+        with pytest.raises(HarnessAbort) as exc:
+            stage3_rejudge_context.sidecar_owned_entry_ids(conf_mem, "INV-CONF01", [bad_path])
+        assert exc.value.stop_reason is StopReason.SCHEMA_OR_REGISTRY_DRIFT
     assert stage3_rejudge_context.sidecar_owned_entry_ids(
         conf_mem, "INV-CONF01", ["src/good.py"]
     ) == frozenset({"RLZ-SAFE01"})

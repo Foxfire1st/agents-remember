@@ -15,7 +15,9 @@ from agents_remember.application.knowledge_writer.stands_on_patch import parse_p
 from agents_remember.memory_quality.knowledge_validator.family_routes import route_covers
 from agents_remember.models.knowledge_files.history import MOVED_REANCHOR_REQUIREMENT
 
+from .. import bundle_gate as _bg
 from .. import draft as _d
+from .candidate_briefs import build_same_file_items, strip_stage2_internal
 from .dependent_removal import canonical_dependent_removal
 from .dtos import owned_handoff_handles_for_subject
 
@@ -129,14 +131,19 @@ def sanitize_dependent_record(
     out.pop("remove", None)
     out.update(kind="dependent", id=dependent_id, key=dependent_id)
     fields = dict(_d.as_map(out.get("fields")))
-    fields["document"] = document
-    if not any(k in fields for k in ("defer", "redefer", "lift")):
+    deferral_only = any(k in fields for k in ("defer", "redefer", "lift")) and not any(
+        k in fields for k in ("confirmed", "stands_on", "stands_on_patch", "resolveDeferrals")
+    )
+    if deferral_only:
+        fields.pop("document", None)
+    else:
+        fields["document"] = document
         conf = dict(_d.as_map(fields.get("confirmed")))
         conf.setdefault("statement", "Confirmed against current code.")
         fields["confirmed"] = {**conf, "task": leaf_id, "role": "curator"}
     if "stands_on_patch" in fields:
         fields.pop("stands_on", None)
-    if unresolvable_links:
+    if unresolvable_links and not deferral_only:
         patch = dict(_d.as_map(fields.get("stands_on_patch")))
         if rm := _merge_unresolvable_removes(patch, unresolvable_links):
             patch["remove"], fields["stands_on_patch"] = rm, patch
@@ -471,17 +478,10 @@ def cleanup_superseded_same_file_hunks(
 _INV_MEANING_FIELDS = frozenset({"statement", "applicability", "conditions", "exclusions"})
 
 
-def required_cover_ids(kind: Any, anchors: Sequence[_d.Row]) -> list[str]:
-    req = [
-        k
-        for e in anchors
-        if (k := _d.sval(e, "id") or _d.sval(e, "entryId"))
-        and (
-            str(kind) == "stale_invariant"
-            or (_d.sval(e, "entryClass") or _d.sval(e, "class")) in COVERING_CLASSES
-        )
-    ]
-    return sorted(set(req))
+def required_cover_ids(
+    kind: Any, anchors: Sequence[_d.Row], *, facts: Mapping[str, Any] | None = None
+) -> list[str]:
+    return _bg.required_cover_ids_from_anchors(kind, anchors, COVERING_CLASSES, facts=facts)
 
 
 def check_required_covers(
@@ -592,57 +592,16 @@ def check_non_changed_invariant_edits(
             )
 
 
-_S2_INTERNAL_KEYS = frozenset({"_raw_diffs", "_raw_diff", "_raw_brief"})
-
-
-def strip_stage2_internal(items: Sequence[_d.Row], *, restore_diffs: bool) -> list[_d.Row]:
-    out: list[_d.Row] = []
-    for it in items:
-        row = {k: v for k, v in it.items() if k not in _S2_INTERNAL_KEYS}
-        if restore_diffs:
-            if "_raw_diffs" in it:
-                row["diffs"] = dict(it["_raw_diffs"])
-            if "_raw_diff" in it:
-                row["diff"] = it["_raw_diff"]
-        out.append(row)
-    return out
-
-
-def compact_invariant_facts(facts: Mapping[str, Any], shared_diff_files: frozenset[str]) -> _d.Row:
-    out = dict(facts)
-    if shared_diff_files and isinstance(hunks := out.get("hunks"), list):
-        out["hunks"] = [
-            (
-                {**dict(h), "diffText": "(see LEAF SHARED CONTEXT)"}
-                if isinstance(h, Mapping)
-                and _d.sval(h, "path") in shared_diff_files
-                and h.get("diffText")
-                else h
-            )
-            for h in hunks
-        ]
-    return out
-
-
-def build_same_file_items(
-    same_by_file: Mapping[str, Sequence[_d.Row]],
-    file_diffs: Mapping[str, str],
+def compact_invariant_facts(
+    facts: Mapping[str, Any],
     shared_diff_files: frozenset[str],
-    known_outcomes: Mapping[str, Any],
-    linked_paths: dict[str, list[str]],
-) -> tuple[list[_d.Row], dict[str, frozenset[str]]]:
-    sf, owned_map = list[_d.Row](), dict[str, frozenset[str]]()
-    for src, briefs in sorted(same_by_file.items()):
-        raw_d = file_diffs.get(src, "")
-        sh_d = "(see LEAF SHARED CONTEXT)" if src in shared_diff_files else raw_d
-        for b in briefs:
-            if (bid := str(b["id"])) not in known_outcomes:
-                lp = linked_paths.setdefault(bid, [])
-                if src not in lp:
-                    lp.append(src)
-                    lp.sort()
-                key = f"{src}::{bid}"
-                owned_map[key] = frozenset(str(x) for x in (b.get("owned_entry_ids") or ()) if x)
-                it: _d.Row = {"id": key, "path": src, "invariant_id": bid}
-                sf.append(it | {"brief": b, "diff": sh_d, "_raw_diff": raw_d})
-    return sf, owned_map
+    *,
+    full_diff_paths: frozenset[str] = frozenset(),
+    bundle: Mapping[str, Any] | None = None,
+) -> _d.Row:
+    return _bg.compact_clamped_hunks(
+        facts, shared_diff_files, full_diff_paths=full_diff_paths, bundle=bundle
+    )
+
+
+__all_reexports = (build_same_file_items, strip_stage2_internal)

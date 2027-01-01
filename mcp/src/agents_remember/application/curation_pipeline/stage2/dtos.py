@@ -16,6 +16,7 @@ from agents_remember.models.curation_pipeline.contracts import ValidationProblem
 from agents_remember.models.knowledge_files.history import Because
 from agents_remember.models.knowledge_files.ids import RECORD_PREFIXES
 
+from .. import bundle_gate as _bg
 from ..draft import HANDOFF_RECORD_KEYS, HandoffDraft, Row, as_map, as_maps, sval
 from .dependent_removal import (
     DependentRemovalBounds,
@@ -385,11 +386,14 @@ def collect_owned_entry_ids(
     )
     if bundle:
         for li in as_maps(bundle.get("linkedItems")):
-            _add(sval(li, "invariantId"), li.get("anchors"))
+            iid = sval(li, "invariantId")
+            _add(iid, li.get("anchors"))
+            _add(iid, _bg.knowledge_change_anchor_ids(li))
         for wl in as_maps(as_map(bundle.get("obligations")).get("worklistItems")):
             if (iid := sval(wl, "subject")).startswith("INV-"):
                 f = as_map(wl.get("facts"))
                 _add(iid, f.get("entries") or f.get("covers"))
+                _add(iid, _bg.knowledge_change_anchor_ids(f))
     if not has_bundle:
         for h in draft.history if draft is not None else ():
             _add(sval(h, "subject"), h.get("covers"))

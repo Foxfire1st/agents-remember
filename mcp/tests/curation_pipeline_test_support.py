@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import TracebackType
 from typing import Any
@@ -20,8 +20,17 @@ from agents_remember.application.curation_pipeline.stage0.prep import (
     Stage0State,
 )
 from agents_remember.application.knowledge_worklist.code import CodeTrees
+from agents_remember.kernel.git_command import run_git
 from agents_remember.models.curation_pipeline import LLMCallRequest, LLMCallResult
 from agents_remember.models.knowledge_files import canonical_text
+from agents_remember.tasks import TaskDocument, write_task_doc
+from agents_remember.worktrees.worktree_contract import (
+    ContractTask,
+    LeafIdentity,
+    RepoBranchPlan,
+    default_contract,
+    write_contract,
+)
 
 
 @dataclass
@@ -93,7 +102,11 @@ class _StubBridge:
     memory_root: Path
     code_root: Path
     bundle: dict[str, Any] = field(
-        default_factory=lambda: {"obligations": {"worklistItems": []}, "cardReferences": []}
+        default_factory=lambda: {
+            "state": "complete",
+            "obligations": {"worklistItems": []},
+            "cardReferences": [],
+        }
     )
     citation_replies: list[dict[str, Any]] = field(default_factory=lambda: [{"ok": True}])
     route_index_replies: list[dict[str, Any]] = field(default_factory=lambda: [{"ok": True}])
@@ -359,3 +372,136 @@ def _real_bundle_fixture(tmp_path: Path) -> tuple[Path, Path, str, str]:
         encoding="utf-8",
     )
     return code, mem, code_base, mem_base
+
+
+INTEGRITY_LAYOUT = canonical_text({"schema": "ar-memory-layout/v2", "conversion": "1"})
+
+
+def git_blob_oid(repo: Path, rev: str, path: str) -> str:
+    return run_git(repo, ["rev-parse", f"{rev}:{path}"]).stdout.strip()
+
+
+def write_text_files(root: Path, files: dict[str, str]) -> None:
+    for rel, text in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+
+
+def _write_enclosure_task_docs(
+    task_root: Path, leaf_id: str, slug: str, extra_tasks: list[dict[str, Any]] | None
+) -> None:
+    write_task_doc(
+        task_root,
+        TaskDocument.model_validate(
+            {
+                "id": "261112-BUG",
+                "slug": "task",
+                "title": "Bug Fixes",
+                "kind": "master",
+                "repo": "agents-remember",
+                "type": "Master (Code)",
+                "createdAt": "2027-01-01T00:00",
+                "sections": [{"kind": "subTasks", "heading": "Sub-tasks"}],
+            }
+        ),
+    )
+    write_task_doc(
+        task_root,
+        TaskDocument.model_validate(
+            {
+                "id": leaf_id,
+                "slug": slug,
+                "title": "Bundle Integrity",
+                "kind": "subTask",
+                "repo": "agents-remember",
+                "type": "Code",
+                "status": "inProgress",
+                "createdAt": "2027-01-01T00:00",
+            }
+        ),
+    )
+    for extra in extra_tasks or ():
+        write_task_doc(task_root, TaskDocument.model_validate(extra))
+
+
+def write_leaf_enclosure(
+    tmp_path: Path,
+    repos: tuple[Path, Path],
+    bases: tuple[str, str],
+    *,
+    leaf_id: str = "261112-BUG-L120",
+    extra_tasks: list[dict[str, Any]] | None = None,
+) -> tuple[Path, PipelineConfig]:
+    """Create a real converted leaf enclosure + worktrees and return ``(coord_root, cfg)``."""
+    code, mem = repos
+    code_base, mem_base = bases
+    slug = "120_bundle_integrity"
+    coord = tmp_path / "coord"
+    settings_path = tmp_path / "settings.json"
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text(
+        json.dumps(
+            {
+                "coordinationRoot": str(coord),
+                "workspaceRoot": str(tmp_path),
+                "transcriptRoot": str(tmp_path / "transcripts"),
+                "repositories": {"agents-remember": {"path": str(code), "memoryRoot": str(mem)}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    _write_enclosure_task_docs(
+        coord / "tasks" / "agents-remember" / "261112_bug", leaf_id, slug, extra_tasks
+    )
+    ctask = ContractTask(
+        coordination_root=coord,
+        repo_name="agents-remember",
+        name="261112_bug",
+        workflow_kind="light-task",
+        memory_mode="external",
+    )
+    contract = default_contract(
+        ctask,
+        leaf=LeafIdentity(worktree_name=slug, leaf_id=leaf_id, lifecycle_id="lc-120"),
+        code=RepoBranchPlan(
+            repo_path=code, source_branch="main", work_branch=f"ar/{slug}", base_commit=code_base
+        ),
+        memory=RepoBranchPlan(
+            repo_path=mem,
+            source_branch="main",
+            work_branch=f"ar/memory-{slug}",
+            base_commit=mem_base,
+        ),
+    )
+    for repo_dir in (code, mem):
+        _git_fixture(repo_dir, "update-ref", "refs/remotes/origin/main", "HEAD")
+        _git_fixture(
+            repo_dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"
+        )
+        _git_fixture(repo_dir, "config", "agents-remember.defaultBranch", "main")
+    assert contract.memory_worktree is not None
+    contract.code_worktree.parent.mkdir(parents=True, exist_ok=True)
+    _git_fixture(
+        code, "worktree", "add", "-q", "-b", f"ar/{slug}", str(contract.code_worktree), "HEAD"
+    )
+    _git_fixture(
+        mem,
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        f"ar/memory-{slug}",
+        str(contract.memory_worktree),
+        "HEAD",
+    )
+    contract.contract_path.parent.mkdir(parents=True, exist_ok=True)
+    write_contract(contract.contract_path, contract)
+    cfg = replace(
+        _make_cfg(tmp_path / "run"),
+        contract_path=contract.contract_path,
+        config_path=settings_path,
+        code_root=contract.code_worktree,
+        memory_root=contract.memory_worktree,
+    )
+    return coord, replace(cfg, ar=replace(cfg.ar, coordination_root=coord))

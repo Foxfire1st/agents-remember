@@ -415,7 +415,10 @@ def build_stage2b_prompt(
         fd, md = "|".join(LEAF_FAMILY_DISPOSITIONS), "|".join(_hist.MEMBERSHIP_DISPOSITIONS)
         schema = (
             f"`FAM-*`: `disposition` in `{fd}` (DEFAULT `no_impact` MUST leave `records:[]`!), "
-            f"`history_row.examined` MUST list EVERY stored `INV-*` from `required_members`. {FAMILY_NO_BECAUSE_NOTE}\n"
+            "`history_row.examined` MUST list EVERY stored `INV-*` from `required_members` "
+            "(EXCEPT when replacing `fields.members` in `records[]`, where `examined` MUST equal "
+            "the exact union of `base_members` and the replacement `fields.members`, omitting any "
+            f"transient dirty members removed by the replacement). {FAMILY_NO_BECAUSE_NOTE}\n"
             f'`disposition:"changed"` on `FAM-*` REQUIRES BOTH a matching `FAM-*` record in `records[]` updating the changed family fields (e.g. `guarantee`, `members`, `routes`) AND `history_row.effect` in `{effs}` '
             '(EXCEPT when `prior_leaf_changed_row` is present and the family record/members did not change again: NEVER downgrade a `FAM-*` with `prior_leaf_changed_row` to `no_impact`/`assigned`/`rerouted`; emit `disposition:"changed"` carrying its original `effect` and full `required_members` in `examined` with `records:[]`, or include an updated `FAM-*` record in `records[]` if the family changed again, or `retired` if retiring); '
             "emit `records` ONLY on `FAM-*` `changed` or `handoff:*` `assigned`: "
@@ -445,14 +448,15 @@ def build_stage2b_prompt(
             "NEVER inject a `'remove'` key in `record`, and NEVER emit a `'retired'` row. "
             f"Actions: `confirm` (when `document_deleted=false`; for stale non-deferred `stalenessState='stale'` or `document_edited=true`/`renamed`/`unknown`, "
             f"you MUST include BOTH `record` with `confirmed.statement` + `stands_on_patch` AND `history_row` with disposition `changed` + `effect` in `{effs}`), "
-            '`skip_deferred_unedited` (ONLY when `document_state=\'live\'`, `deferred=true`, and `document_edited=false`; set `"record":null,"history_row":null`), '
+            '`skip_deferred_unedited` (ONLY when `document_state=\'live\'`, `deferred=true`, `has_blocking_deferral=false`, and `document_edited=false`; set `"record":null,"history_row":null`), '
             '`retire` (ONLY when `document_deleted=true`; set `"record":null` + `history_row` with disposition `retired` + `effect` `retire`), '
-            "`redefer` (ONLY when `document_state='live'` & `document_edited=false`; `history_row` with disposition `deferred`|`re_deferred`, no `effect`; "
+            "`redefer` (ONLY when `document_state='live'` & `document_edited=false`; deferral-only `record.fields` with `defer`/`redefer`/`lift` — NEVER include confirmation keys `confirmed`/`document`/`stands_on`/`stands_on_patch`/`resolveDeferrals`; "
+            "when `has_blocking_deferral=true`, you MUST resolve every ID in `blocking_deferral_ids` via `action:'redefer'` with `record.fields.redefer` (`disposition:'re_deferred'`) or `record.fields.lift` (`disposition:'deferral_lifted'`), NEVER `skip_deferred_unedited` or unedited `confirm`; "
             "when `document_edited=true`, you MUST use `confirm` with `record` + `disposition:'changed'` + `effect` — NEVER `redefer` or `skip_deferred_unedited`).\n"
             f"{BECAUSE_FIELD_NOTE}{STANDS_ON_LINK_SHAPES_NOTE}"
             'Item: {"id":"<DPD-id>","action":"confirm"|"skip_deferred_unedited"|"retire"|"redefer",'
             '"record":null|{"id":"<DPD-id>","key":"<DPD-id>","kind":"dependent","fields":{"document":"<doc>","confirmed":{"statement":"..."},"stands_on_patch":{"keep_unchanged":true}}},'
-            '"history_row":null|{"subject":"<DPD-id>","disposition":"changed"|"no_impact"|"retired"|"deferred"|"re_deferred","effect":"<eff if changed|retired>","reason":"..."}}\n'
+            '"history_row":null|{"subject":"<DPD-id>","disposition":"changed"|"no_impact"|"retired"|"deferred"|"re_deferred"|"deferral_lifted","effect":"<eff if changed|retired>","reason":"..."}}\n'
         )
     else:
         p1, p2 = "/".join(_hist.RECORD_ROW_PREFIXES), "|".join(_hist.RECORD_DISPOSITIONS)

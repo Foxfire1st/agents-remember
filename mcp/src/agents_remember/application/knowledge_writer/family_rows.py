@@ -8,12 +8,14 @@ revision.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from agents_remember.application.knowledge_writer.family_effect import family_effect_refusal
 from agents_remember.application.knowledge_writer.handoff import ProblemLocation, RowRequest
+from agents_remember.models.knowledge_files.documents import KNOWLEDGE_ROOT
 
 if TYPE_CHECKING:
     from agents_remember.application.knowledge_writer.authoring_rows import HistoryRowAuthoring
@@ -82,7 +84,9 @@ def build_family_row(
         )
         return None
     family_facts = authoring.reached_family_members.get(subject)
-    if not request.examined and not _allows_empty_examined(record, family_facts):
+    if not request.examined and not _allows_empty_examined(
+        authoring, subject, record, family_facts
+    ):
         authoring.problem(
             where,
             "a family row names every member the curator examined",
@@ -96,19 +100,43 @@ def build_family_row(
     return row
 
 
+def _base_family_is_empty(authoring: HistoryRowAuthoring, subject: str) -> bool:
+    """Return True iff ``subject`` exists in ``K_B`` with an empty ``members`` list."""
+
+    state = authoring.state
+    base_files = (
+        state.recorded_card_base_files(authoring.memory_base)
+        if authoring.memory_base
+        else (None if state.base is None else state.base.files)
+    )
+    if not base_files:
+        return False
+    prefix = f"{KNOWLEDGE_ROOT}/families/{subject}"
+    for path, raw in base_files.items():
+        if not (path.startswith(prefix) and path.endswith(".json")):
+            continue
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return False
+        if isinstance(doc, Mapping) and doc.get("id") == subject:
+            base_members = doc.get("members")
+            return isinstance(base_members, list) and len(base_members) == 0
+    return False
+
+
 def _allows_empty_examined(
-    record: Mapping[str, Any], family_facts: ReachedFamilyFacts | None
+    authoring: HistoryRowAuthoring,
+    subject: str,
+    record: Mapping[str, Any],
+    family_facts: ReachedFamilyFacts | None,
 ) -> bool:
-    """An empty examined list is admitted only when both the worklist item and produced record have
-    no members, so a member added in the same batch cannot hide behind a stale worklist."""
+    """Admit empty ``examined`` when the produced record has no members and ``K_B`` had none."""
 
     members = record.get("members")
-    return (
-        family_facts is not None
-        and family_facts.empty
-        and isinstance(members, (list, tuple))
-        and len(members) == 0
-    )
+    if family_facts is None or not (isinstance(members, (list, tuple)) and len(members) == 0):
+        return False
+    return family_facts.empty or _base_family_is_empty(authoring, subject)
 
 
 def _resolve_examined(

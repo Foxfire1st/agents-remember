@@ -13,6 +13,7 @@ from agents_remember.memory_quality.converted_cards import is_overview
 from agents_remember.memory_quality.knowledge_validator.family_routes import route_covers
 
 from .. import batching as _b
+from .. import bundle_gate as _bg
 from .. import config as _cfg
 from .. import draft as _d
 from ..ar_bridge import InProcessARBridge
@@ -319,11 +320,15 @@ def _add_bundle_linked_paths(exact: set[str], bundle: Mapping[str, Any], rec_ids
     for li in _d.as_maps(bundle.get("linkedItems")):
         if _d.sval(li, "invariantId") in rec_ids:
             _add_link_paths(exact, [*_d.as_maps(li.get("anchors")), *_d.as_maps(li.get("hunks"))])
+            exact.update(
+                _norm_rel(p) for p in _bg.knowledge_change_anchor_paths(li) if _norm_rel(p)
+            )
     for wl in _d.as_maps(_d.as_map(bundle.get("obligations")).get("worklistItems")):
         if _d.sval(wl, "subject") not in rec_ids:
             continue
         facts = _d.as_map(wl.get("facts"))
         _add_link_paths(exact, _d.as_maps(facts.get("entries") or facts.get("covers")))
+        exact.update(_norm_rel(p) for p in _bg.knowledge_change_anchor_paths(facts) if _norm_rel(p))
         exact.update(p for k in ("path", "sourcePath") if (p := _norm_rel(_d.sval(facts, k))))
         exact.update(
             p for s in (facts.get("sources") or ()) if isinstance(s, str) and (p := _norm_rel(s))
@@ -341,13 +346,13 @@ def _add_draft_and_sidecar_paths(exact: set[str], ctx: Stage3Inputs, rec_ids: se
     if not (inv_ids and ctx.cfg.memory_root.is_dir()):
         return
     for raw_p in ctx.stage0.file_diffs:
-        np = _norm_rel(raw_p)
-        sc = ctx.cfg.memory_root / "onboarding" / f"{np}.json"
-        if sc.is_file() and any(
-            _d.sval(rel, "invariant") in inv_ids
-            for rel in _d.as_maps(_d.read_json_dict(sc).get("realizes"))
+        if raw_p == "":
+            continue
+        doc = _bg.load_confined_onboarding_sidecar_json(ctx.cfg.memory_root, raw_p)
+        if doc is not None and any(
+            _d.sval(rel, "invariant") in inv_ids for rel in _d.as_maps(doc.get("realizes"))
         ):
-            exact.add(np)
+            exact.add(raw_p)
 
 
 def collect_structured_scoped_linkage(

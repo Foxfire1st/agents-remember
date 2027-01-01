@@ -19,13 +19,16 @@ __all__ = [
     "canonical_dependent_removal",
     "check_forbidden_record_removes",
     "decide_dependent_action",
+    "deferral_record_allows_lift",
     "dependent_action_error_message",
     "draft_touches_dependent_or_remove",
     "has_spoofed_remove",
     "is_canonical_dependent_removal",
     "item_action_obs",
     "item_document_state",
+    "merge_obligation_deferrals",
     "normalize_dependent_subject",
+    "validate_blocking_deferral_reply",
     "validate_outgoing_draft_dependent_removals",
 ]
 
@@ -205,6 +208,128 @@ def is_canonical_dependent_removal(rec: Mapping[str, Any], dependent_id: str) ->
         and isinstance(fields, Mapping)
         and len(fields) == 0
     )
+
+
+def _deferral_ids_from_entry(entry: Mapping[str, Any]) -> list[str]:
+    ids = [s for x in (entry.get("deferralIds") or ()) if (s := str(x).strip())]
+    if not ids and (single := _d.sval(entry, "deferralId")):
+        ids.append(single)
+    return list(dict.fromkeys(ids))
+
+
+def merge_obligation_deferrals(obs: Mapping[str, Any], by_id: dict[str, _d.Row]) -> None:
+    """Join blocking due deferrals into Stage 2B candidates; keep warning-only rows non-blocking."""
+    defs = _d.as_map(obs.get("deferrals"))
+    for entry in _d.as_maps(defs.get("blocking")):
+        did = _d.sval(entry, "recordId")
+        if not did:
+            continue
+        b_ids = _deferral_ids_from_entry(entry)
+        cur = dict(by_id.get(did, {}))
+        if not cur.get("document") and (doc_p := _d.sval(entry, "document")):
+            cur["document"] = doc_p
+        cur["deferred"], cur["hasBlockingDeferral"] = True, True
+        cur["deferralIds"] = list(dict.fromkeys([*(cur.get("deferralIds") or ()), *b_ids]))
+        cur["blockingDeferralIds"] = list(
+            dict.fromkeys([*(cur.get("blockingDeferralIds") or ()), *b_ids])
+        )
+        b_list = list(cur.get("blockingDeferrals") or ())
+        b_list.append(
+            {
+                "code": _d.sval(entry, "code"),
+                "deferralIds": b_ids,
+                "owner": _d.sval(entry, "owner"),
+                "condition": dict(_d.as_map(entry.get("condition"))),
+                "passage": _d.sval(entry, "passage"),
+                "reason": _d.sval(entry, "reason"),
+                "message": _d.sval(entry, "message"),
+            }
+        )
+        cur["blockingDeferrals"] = b_list
+        by_id[did] = cur
+    for entry in _d.as_maps(defs.get("warnings")):
+        if (did := _d.sval(entry, "recordId")) in by_id:
+            w_ids = _deferral_ids_from_entry(entry)
+            cur = dict(by_id[did])
+            cur["warningDeferralIds"] = list(
+                dict.fromkeys([*(cur.get("warningDeferralIds") or ()), *w_ids])
+            )
+            by_id[did] = cur
+
+
+_REDEFER_FORBIDDEN_FIELDS: Final[tuple[str, ...]] = (
+    "confirmed",
+    "document",
+    "stands_on",
+    "stands_on_patch",
+    "resolveDeferrals",
+)
+
+
+def _deferral_op_target_ids(raw: Any) -> list[str]:
+    items = [raw] if isinstance(raw, Mapping) else (raw if isinstance(raw, list) else [])
+    return [tid for one in items if isinstance(one, Mapping) and (tid := _d.sval(one, "targetId"))]
+
+
+def deferral_record_allows_lift(rec: Mapping[str, Any] | None) -> bool:
+    """Return True when a dependent deferral-only record carries a ``lift`` operation."""
+    return rec is not None and _d.as_map(rec.get("fields")).get("lift") is not None
+
+
+def validate_blocking_deferral_reply(
+    bag: Any,
+    item: Mapping[str, Any],
+    act: DependentAction,
+    rec: Mapping[str, Any] | None,
+) -> None:
+    """Enforce deferral-only ``redefer`` hygiene and blocking due-deferral target coverage."""
+    dep_id = _d.sval(item, "id")
+    if act is DependentAction.REDEFER and rec is not None:
+        rec_fields = _d.as_map(rec.get("fields"))
+        if bad_keys := [k for k in _REDEFER_FORBIDDEN_FIELDS if k in rec_fields]:
+            bag.add(
+                "redefer_forbids_confirmation_fields",
+                f"{dep_id} action='redefer' forbids confirmation fields {bad_keys}; "
+                "emit deferral-only fields (defer/redefer/lift)",
+                sec="records",
+            )
+    if not item.get("has_blocking_deferral"):
+        return
+    b_ids = list(item.get("blocking_deferral_ids") or item.get("deferral_ids") or ())
+    if act is DependentAction.SKIP_DEFERRED_UNEDITED:
+        bag.add(
+            "blocking_deferral_forbids_skip",
+            f"{dep_id} has blocking due deferral(s) {b_ids}; skip_deferred_unedited is forbidden "
+            "— use action='redefer' with fields.redefer or fields.lift",
+        )
+    elif act is DependentAction.CONFIRM and item_document_state(item) is DocumentState.LIVE:
+        bag.add(
+            "blocking_deferral_requires_redefer_or_lift",
+            f"{dep_id} has blocking due deferral(s) {b_ids} on an unedited live document; "
+            "use action='redefer' with fields.redefer (disposition='re_deferred') or "
+            "fields.lift (disposition='deferral_lifted')",
+        )
+    elif act is DependentAction.REDEFER:
+        f = _d.as_map(rec.get("fields")) if rec is not None else {}
+        if not any(f.get(k) is not None for k in ("redefer", "lift")):
+            bag.add(
+                "blocking_deferral_requires_op",
+                f"{dep_id} blocking due deferral(s) {b_ids} require record.fields.redefer or "
+                "record.fields.lift",
+                sec="records",
+            )
+            return
+        targeted = set(_deferral_op_target_ids(f.get("redefer"))) | set(
+            _deferral_op_target_ids(f.get("lift"))
+        )
+        req_blocking = list(item.get("blocking_deferral_ids") or ())
+        if req_blocking and (missing := sorted(set(req_blocking) - targeted)):
+            bag.add(
+                "blocking_deferral_target_mismatch",
+                f"{dep_id} blocking due deferral(s) {missing} must be targeted by "
+                f"record.fields.redefer or record.fields.lift (targeted={sorted(targeted)})",
+                sec="records",
+            )
 
 
 def draft_touches_dependent_or_remove(draft: _d.HandoffDraft) -> bool:

@@ -31,21 +31,22 @@ def _try_align(ctx: Stage3Inputs, problems: Sequence[Any]) -> bool:
 
 def _bundle_family_facts(
     bundle: Mapping[str, Any],
-) -> tuple[dict[str, _d.Row], dict[str, list[str]], frozenset[str]]:
+) -> tuple[dict[str, _d.Row], dict[str, list[str]], dict[str, list[str]], frozenset[str]]:
     fam_cat = {
         fid: f
         for f in _d.catalog_items(bundle.get("familyCatalog"))
         if (fid := _d.sval(f, "id")).startswith("FAM-")
     }
     wl_members: dict[str, list[str]] = {}
+    wl_base: dict[str, list[str]] = {}
     for w in _d.as_maps(_d.as_map(bundle.get("obligations")).get("worklistItems")):
-        if (
-            w.get("kind") == "reached_family"
-            and (fid := _d.sval(w, "subject")).startswith("FAM-")
-            and (ms := _fh.stored_family_member_ids(w))
-        ):
-            wl_members[fid] = list(dict.fromkeys([*wl_members.get(fid, ()), *ms]))
-    return fam_cat, wl_members, _fh.bundle_guarantee_changed_families(bundle)
+        if w.get("kind") == "reached_family" and (fid := _d.sval(w, "subject")).startswith("FAM-"):
+            if ms := _fh.stored_family_member_ids(w):
+                wl_members[fid] = list(dict.fromkeys([*wl_members.get(fid, ()), *ms]))
+            has_b, b_ids = _fh.base_family_member_ids(w)
+            if has_b:
+                wl_base[fid] = list(dict.fromkeys([*wl_base.get(fid, ()), *b_ids]))
+    return fam_cat, wl_members, wl_base, _fh.bundle_guarantee_changed_families(bundle)
 
 
 def _affected_family_ids(ctx: Stage3Inputs, aff: _d.Row, problems: Sequence[Any]) -> set[str]:
@@ -81,19 +82,21 @@ def _build_stored_family_info(
     fid: str,
     cat_doc: Mapping[str, Any],
     wl_members: Sequence[str] = (),
+    wl_base_members: Sequence[str] | None = None,
 ) -> _d.Row | None:
     stored = _d.load_stored_record(ctx.cfg.memory_root, fid) or {}
     s_members = _fh.stored_family_member_ids({"members": stored.get("members") or ()}) or (
         _fh.stored_family_member_ids({"members": cat_doc.get("members") or ()})
     )
-    base_members = _fh.stored_family_member_ids({"members": cat_doc.get("baseMembers") or ()})
-    draft_rec = next((r for r in ctx.draft.records if _d.sval(r, "id") == fid), None)
-    d_members = (
-        _fh.stored_family_member_ids(_d.as_map(draft_rec.get("fields")))
-        if draft_rec is not None
-        else []
-    )
-    req_members = list(dict.fromkeys([*s_members, *base_members, *wl_members, *d_members]))
+    has_cat_base, cat_base = _fh.base_family_member_ids(cat_doc)
+    has_base = has_cat_base or wl_base_members is not None
+    base_members = cat_base if has_cat_base else list(wl_base_members or ())
+    has_repl, d_members = _fh.proposed_family_member_replacement(fid, ctx.draft.records)
+    if has_repl:
+        effective_base = base_members if has_base else s_members
+        req_members = list(dict.fromkeys([*effective_base, *d_members]))
+    else:
+        req_members = list(dict.fromkeys([*s_members, *base_members, *wl_members]))
     rev = (
         stored.get("revision")
         if _fh._is_int(stored.get("revision"))
@@ -107,6 +110,8 @@ def _build_stored_family_info(
         "members": s_members,
         "required_members": req_members,
     }
+    if has_base:
+        info["base_members"] = base_members
     if g := _d.sval(stored, "guarantee") or _d.sval(cat_doc, "guarantee"):
         info["guarantee"] = g
     if rts := stored.get("routes") or cat_doc.get("routes"):
@@ -122,7 +127,7 @@ def _select_writer_repair_context(
     if not fam_ids:
         return aff, {}, {}
     bundle = ctx.stage1.post_stage1_bundle or ctx.stage0.bundle
-    fam_cat, wl_members, gchanged = _bundle_family_facts(bundle)
+    fam_cat, wl_members, wl_base, gchanged = _bundle_family_facts(bundle)
     prior_all = _fh.load_prior_leaf_changed_families(
         ctx.cfg.memory_root, ctx.stage0.leaf_id, guarantee_changed_fids=gchanged
     )
@@ -130,7 +135,7 @@ def _select_writer_repair_context(
     prior_for_fams: dict[str, _d.Row] = {}
     for fid in sorted(fam_ids):
         if info := _build_stored_family_info(
-            ctx, fid, fam_cat.get(fid) or {}, wl_members.get(fid, ())
+            ctx, fid, fam_cat.get(fid) or {}, wl_members.get(fid, ()), wl_base.get(fid)
         ):
             stored_fams[fid] = info
         if fid in prior_all:

@@ -317,8 +317,11 @@ leaf:
   digest. A pair already on disk with the exact bytes is reused; a stale or partial pair is
   replaced atomically, and an over-budget pair is refused with no file left behind.
 - The lossless JSON holds `invariantCatalog` and `familyCatalog` (each record's prose,
-  `recordPath` and candidate-first lifecycle `status` once), one `linkedItems[]` record per
-  touched/stale worklist item with its anchors and ordered `hunks[]`, `unexplainedHunks[]`,
+  `recordPath` and candidate-first lifecycle `status` once; `familyCatalog` entries also emit
+  `baseMembers` whenever the candidate family's member set differs from base `K_B`, omitting it
+  when unchanged), one `linkedItems[]` record per
+  touched/stale worklist item with its anchors (including prior-pass `added`, `retired`, and
+  `reanchored` entries) and ordered `hunks[]`, `unexplainedHunks[]`,
   optional `formalImpact` and `formalImpactSummary` when formal records or `proofRequiredTargets`
   apply, and a separate `obligations` projection covering non-invariant worklist kinds with `recordPath`,
   action cues, and JSON-only `standsOnTargets` on non-stale `changed_document` dependent items,

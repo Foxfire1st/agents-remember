@@ -21,8 +21,11 @@ from ..stage1.targets import PathLstatState, inspect_confined_lstat
 from .dependent_removal import (
     DependentRemovalBounds,
     DocumentState,
+    deferral_record_allows_lift,
     draft_touches_dependent_or_remove,
     item_document_state,
+    merge_obligation_deferrals,
+    validate_blocking_deferral_reply,
     validate_outgoing_draft_dependent_removals,
 )
 
@@ -32,9 +35,11 @@ __all__ = [
     "authorized_deleted_dependent_ids",
     "classify_dependent_document",
     "collect_dependent_candidates",
+    "deferral_record_allows_lift",
     "guard_outgoing_draft_dependent_removals",
     "scan_code_deletion_evidence",
     "stage3_dep_removal_bounds",
+    "validate_blocking_deferral_reply",
     "verify_dependent_removal_authority",
 ]
 
@@ -282,8 +287,9 @@ def _hydrate_stored_dependent_facts(
         return facts
     out = dict(facts)
     dids = [_d.sval(d, "id") for d in _d.as_maps(stored.get("deferrals")) if _d.sval(d, "id")]
-    if dids and not out.get("deferralIds"):
-        out["deferred"], out["deferralIds"] = True, dids
+    if dids:
+        out["deferred"] = True
+        out["deferralIds"] = list(dict.fromkeys([*(out.get("deferralIds") or ()), *dids]))
     cur_doc = _d.sval(stored, "document").lstrip("/")
     fact_doc = _d.sval(out, "document").lstrip("/")
     fact_rec = _d.sval(out, "recordedDocument").lstrip("/") or fact_doc
@@ -345,16 +351,24 @@ def _build_dependent_work_item(
     doc_state, eff_doc = classify_dependent_document(
         doc_p, ws.code_root, evidence, recorded_doc=rec_p, hints=(ed_hint, del_hint)
     )
-    dids = [str(z) for z in (eff_facts.get("deferralIds") or ()) if str(z).strip()]
+    b_dids = [str(z) for z in (eff_facts.get("blockingDeferralIds") or ()) if str(z).strip()]
+    dids = list(
+        dict.fromkeys(
+            [*(str(z) for z in (eff_facts.get("deferralIds") or ()) if str(z).strip()), *b_dids]
+        )
+    )
+    has_blocking = bool(b_dids or eff_facts.get("hasBlockingDeferral"))
     return {
         "id": did,
         "document": eff_doc,
         "document_state": doc_state.value,
         "document_deleted": doc_state is DocumentState.DELETED,
         "document_edited": doc_state in (DocumentState.EDITED, DocumentState.RENAMED),
-        "deferred": bool(eff_facts.get("deferred")),
+        "deferred": bool(eff_facts.get("deferred") or dids),
         "stale": _d.sval(eff_facts, "stalenessState") == "stale",
         "deferral_ids": dids,
+        "blocking_deferral_ids": b_dids,
+        "has_blocking_deferral": has_blocking,
         "facts": eff_facts,
         "existing_stands_on": load_stands_on(ws.memory_root, did),
         "unresolvable_links": list(eff_facts.get("unresolvableLinks") or ()),
@@ -366,7 +380,7 @@ def collect_dependent_candidates(
     wl: Sequence[_d.Row],
     load_stands_on: Callable[[Path, str], list[_d.Row]],
 ) -> list[_d.Row]:
-    """Collect and classify Stage 2B dependents, including fresh-link deleted documents."""
+    """Collect and classify Stage 2B dependents, including deleted docs and blocking deferrals."""
     by_id: dict[str, _d.Row] = {}
     for w in wl:
         if (
@@ -379,6 +393,7 @@ def collect_dependent_candidates(
     for x in _d.as_maps(obs.get("touchedStaleDependents")):
         if d := _d.sval(x, "recordId") or _d.sval(x, "id") or _d.sval(x, "dependentId"):
             by_id[d] = _merge_dependent_facts(by_id.get(d, {}), x)
+    merge_obligation_deferrals(obs, by_id)
     evidence = scan_code_deletion_evidence(ws.code_root, ws.base_commit, ws.file_diffs, ws.bundle)
     _scan_deleted_candidate_dependents(ws, evidence, by_id)
     mem_present = (ws.memory_root / "knowledge").is_dir() or (ws.memory_root / ".git").exists()

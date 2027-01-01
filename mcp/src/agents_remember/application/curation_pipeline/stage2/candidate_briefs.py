@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Final
 
 from .. import config as _cfg
+from ..bundle_gate import (
+    knowledge_change_anchor_ids,
+    knowledge_change_anchor_paths,
+    load_confined_onboarding_sidecar_json,
+)
 from ..draft import Row, as_map, as_maps, read_json_dict, sval
 from ..prompts import compact_json
 from ..stage0.prep import is_test_file
@@ -185,7 +191,9 @@ def load_same_file_live_invariants(
             continue
         locs: dict[str, list[Any]] = {}
         entry_ids: dict[str, list[str]] = {}
-        sc = read_json_dict(memory_root / "onboarding" / f"{src}.json")
+        sc = load_confined_onboarding_sidecar_json(memory_root, src)
+        if sc is None:
+            continue
         for rel in as_maps(sc.get("realizes")):
             if (iid := sval(rel, "invariant")) in by_id:
                 loc = as_map(rel.get("anchor")).get("locator") or rel.get("locator")
@@ -202,3 +210,180 @@ def load_same_file_live_invariants(
                 for i in sorted(locs)
             ]
     return per_file, by_id
+
+
+_S2_INTERNAL_KEYS = frozenset({"_raw_diffs", "_raw_diff", "_raw_brief"})
+
+
+def strip_stage2_internal(items: Sequence[Row], *, restore_diffs: bool) -> list[Row]:
+    out: list[Row] = []
+    for it in items:
+        row = {k: v for k, v in it.items() if k not in _S2_INTERNAL_KEYS}
+        if restore_diffs:
+            if "_raw_diffs" in it:
+                row["diffs"] = dict(it["_raw_diffs"])
+            if "_raw_diff" in it:
+                row["diff"] = it["_raw_diff"]
+        out.append(row)
+    return out
+
+
+def build_same_file_items(
+    same_by_file: Mapping[str, Sequence[Row]],
+    file_diffs: Mapping[str, str],
+    shared_diff_files: frozenset[str],
+    known_outcomes: Mapping[str, Any],
+    linked_paths: dict[str, list[str]],
+) -> tuple[list[Row], dict[str, frozenset[str]]]:
+    sf, owned_map = list[Row](), dict[str, frozenset[str]]()
+    for src, briefs in sorted(same_by_file.items()):
+        raw_d = file_diffs.get(src, "")
+        sh_d = "(see LEAF SHARED CONTEXT)" if src in shared_diff_files else raw_d
+        for b in briefs:
+            if (bid := str(b["id"])) not in known_outcomes:
+                lp = linked_paths.setdefault(bid, [])
+                if src not in lp:
+                    lp.append(src)
+                    lp.sort()
+                key = f"{src}::{bid}"
+                owned_map[key] = frozenset(str(x) for x in (b.get("owned_entry_ids") or ()) if x)
+                sf.append(
+                    {
+                        "id": key,
+                        "path": src,
+                        "invariant_id": bid,
+                        "brief": b,
+                        "diff": sh_d,
+                        "_raw_diff": raw_d,
+                    }
+                )
+    return sf, owned_map
+
+
+@dataclass
+class MergedInvariantSource:
+    iid: str
+    kind: Any
+    owned: frozenset[str]
+    required_cover_ids: list[str]
+    paths: set[str]
+    hunks: list[Row]
+    facts: Row
+
+
+def _hunk_key(hunk: Mapping[str, Any]) -> tuple[str, str, str]:
+    loc = sval(hunk, "hunkSubject") or sval(hunk, "diffBlockHeader") or str(hunk.get("baseSpan"))
+    return sval(hunk, "path"), loc, sval(hunk, "diffText")[:64]
+
+
+def _merge_anchor_rows(existing: list[Row], incoming: Sequence[Row]) -> list[Row]:
+    by_id: dict[str, int] = {}
+    out: list[Row] = []
+    for raw in (*existing, *incoming):
+        row = dict(raw)
+        eid = sval(row, "entryId") or sval(row, "id")
+        if not eid:
+            out.append(row)
+        elif eid not in by_id:
+            by_id[eid] = len(out)
+            out.append(row)
+        else:
+            prev = out[by_id[eid]]
+            out[by_id[eid]] = {
+                **row,
+                **prev,
+                **(
+                    {"knowledgeChange": row["knowledgeChange"]}
+                    if row.get("knowledgeChange") and not prev.get("knowledgeChange")
+                    else {}
+                ),
+            }
+    return out
+
+
+def _merge_kc_groups(
+    existing: Mapping[str, Any], incoming: Mapping[str, Any]
+) -> dict[str, list[Row]]:
+    ex_src = (
+        as_map(existing.get("knowledgeChanges")) if "knowledgeChanges" in existing else existing
+    )
+    in_src = (
+        as_map(incoming.get("knowledgeChanges")) if "knowledgeChanges" in incoming else incoming
+    )
+    merged: dict[str, list[Row]] = {}
+    for key in ("added", "retired", "reanchored"):
+        seen: set[str] = set()
+        items: list[Row] = []
+        for raw in (*as_maps(ex_src.get(key)), *as_maps(in_src.get(key))):
+            eid = sval(raw, "id") or sval(raw, "entryId")
+            if eid and eid in seen:
+                continue
+            if eid:
+                seen.add(eid)
+            items.append(dict(raw))
+        merged[key] = items
+    return merged
+
+
+def merge_invariant_source_rows(
+    rows: Sequence[tuple[str, Any, list[Row], Mapping[str, Any], list[Row]]],
+    required_cover_fn: Callable[..., list[str]],
+) -> list[MergedInvariantSource]:
+    """Merge all open ``linkedItems``/worklist rows per ``INV-*`` matching gate predicates 1:1."""
+    buckets: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for iid, kind, ents, facts, hunks in rows:
+        if not iid:
+            continue
+        row_owned = {k for e in ents if (k := sval(e, "id") or sval(e, "entryId"))} | set(
+            knowledge_change_anchor_ids(facts)
+        )
+        row_req = set(required_cover_fn(kind, ents, facts=facts))
+        row_paths = (
+            {p for e in ents if (p := sval(e, "path"))}
+            | {p for h in hunks if (p := sval(h, "path"))}
+            | knowledge_change_anchor_paths(facts)
+        )
+        if iid not in buckets:
+            order.append(iid)
+            buckets[iid] = {
+                "kind": kind,
+                "owned": set(row_owned),
+                "req": set(row_req),
+                "paths": set(row_paths),
+                "hunks": [dict(h) for h in hunks],
+                "hunk_keys": {_hunk_key(h) for h in hunks},
+                "facts": dict(facts),
+                "anchors": [dict(e) for e in (as_maps(facts.get("anchors")) or ents)],
+            }
+            continue
+        cur = buckets[iid]
+        cur["owned"].update(row_owned)
+        cur["req"].update(row_req)
+        cur["paths"].update(row_paths)
+        for h in hunks:
+            hk = _hunk_key(h)
+            if hk not in cur["hunk_keys"]:
+                cur["hunk_keys"].add(hk)
+                cur["hunks"].append(dict(h))
+        cur["anchors"] = _merge_anchor_rows(cur["anchors"], as_maps(facts.get("anchors")) or ents)
+        cur_facts = cur["facts"]
+        kc = _merge_kc_groups(cur_facts, facts)
+        if any(kc.values()):
+            cur_facts["knowledgeChanges"] = kc
+        if cur["anchors"]:
+            cur_facts["anchors"] = cur["anchors"]
+        if cur["hunks"]:
+            cur_facts["hunks"] = cur["hunks"]
+    return [
+        MergedInvariantSource(
+            iid=iid,
+            kind=buckets[iid]["kind"],
+            owned=frozenset(buckets[iid]["owned"]),
+            required_cover_ids=sorted(buckets[iid]["req"]),
+            paths=buckets[iid]["paths"],
+            hunks=buckets[iid]["hunks"],
+            facts=buckets[iid]["facts"],
+        )
+        for iid in order
+    ]

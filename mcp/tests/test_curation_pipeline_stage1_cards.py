@@ -101,6 +101,7 @@ def test_large_card_heading_range_batching_without_card_slicing(tmp_path: Path) 
         memory_root=cfg.memory_root,
         code_root=cfg.code_root,
         bundle={
+            "state": "complete",
             "obligations": {
                 "worklistItems": [
                     {
@@ -113,7 +114,7 @@ def test_large_card_heading_range_batching_without_card_slicing(tmp_path: Path) 
                     }
                 ],
                 "referenceAnchors": {"bySidecar": []},
-            }
+            },
         },
     )
     stage0 = _make_stage0(bundle=bridge.bundle, file_diffs={"evidence-lifecycle.toml": "+x = 1\n"})
@@ -301,6 +302,7 @@ def test_stage1_cards_small_batch_and_onboarding_traces(tmp_path: Path) -> None:
     (cfg.code_root / "src" / "a.py").write_text("def work(): pass\n", encoding="utf-8")
     card_rel = "onboarding/src/a.py.md"
     bundle = {
+        "state": "complete",
         "obligations": {
             "worklistItems": [
                 {
@@ -355,6 +357,7 @@ def test_stage1_cards_small_batch_and_onboarding_traces(tmp_path: Path) -> None:
 
     # Real producer onboarding_trace facts (markdown/sources/satisfiedBy/route overview) + Pass-2 failure handling.
     real_bundle = {
+        "state": "complete",
         "obligations": {
             "worklistItems": [
                 {
@@ -369,7 +372,7 @@ def test_stage1_cards_small_batch_and_onboarding_traces(tmp_path: Path) -> None:
                     "facts": {"markdown": "onboarding/src/done.py.md", "sources": ["src/done.py"]},
                 },
             ]
-        }
+        },
     }
     tr_map, _ = stage1_cards.collect_stage1_targets(real_bundle)
     assert "onboarding/overview.md" in tr_map and "onboarding/src/done.py.md" not in tr_map
@@ -875,6 +878,7 @@ def test_truncated_judgment_anchors_and_chunked_large_card(tmp_path: Path) -> No
         for n in range(1, 64)
     ]
     bundle = {
+        "state": "complete",
         "obligations": {
             "worklistItems": [],
             "referenceAnchors": {
@@ -889,7 +893,7 @@ def test_truncated_judgment_anchors_and_chunked_large_card(tmp_path: Path) -> No
                     }
                 ]
             },
-        }
+        },
     }
 
     seen_labels: list[str] = []

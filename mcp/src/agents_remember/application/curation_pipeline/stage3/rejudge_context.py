@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .. import bundle_gate as _bg
 from .. import draft as _d
 from ..stage2 import closure as _cl
 from ..stage2.dtos import owned_handoff_handles_for_subject
@@ -134,8 +135,10 @@ def extract_bundle_cover_maps(
             continue
         anchors = _d.as_maps(li.get("anchors"))
         kind = li.get("worklistItemKind") or "touched_invariant"
-        owned.setdefault(iid, set()).update(_extract_id_list(anchors))
-        if req := _cl.required_cover_ids(kind, anchors):
+        owned.setdefault(iid, set()).update(
+            [*_extract_id_list(anchors), *_bg.knowledge_change_anchor_ids(li)]
+        )
+        if req := _cl.required_cover_ids(kind, anchors, facts=li):
             required.setdefault(iid, set()).update(req)
     for wl in _d.as_maps(_d.as_map(bundle.get("obligations")).get("worklistItems")):
         iid = _d.sval(wl, "subject")
@@ -144,9 +147,11 @@ def extract_bundle_cover_maps(
         kind = wl.get("kind")
         facts = _d.as_map(wl.get("facts"))
         ents = _d.as_maps(facts.get("entries") or facts.get("covers"))
-        owned.setdefault(iid, set()).update(_extract_id_list(ents))
+        owned.setdefault(iid, set()).update(
+            [*_extract_id_list(ents), *_bg.knowledge_change_anchor_ids(facts)]
+        )
         if kind in ("touched_invariant", "stale_invariant") and (
-            req := _cl.required_cover_ids(kind, ents)
+            req := _cl.required_cover_ids(kind, ents, facts=facts)
         ):
             required.setdefault(iid, set()).update(req)
     return (
@@ -222,42 +227,18 @@ def draft_entry_paths_for_subject(inv_id: str, entries: Sequence[Mapping[str, An
 
 
 def _confined_sidecar_path(onb_root: Path, raw_p: str) -> Path | None:
-    rel = raw_p.strip()
-    if not rel or rel.startswith("/") or "\x00" in rel or "\\" in rel:
-        return None
-    parts = rel.split("/")
-    if any(seg in ("", ".", "..") for seg in parts):
-        return None
-    cur = onb_root
-    for seg in (*parts[:-1], f"{parts[-1]}.json"):
-        cur = cur / seg
-        if cur.is_symlink():
-            return None
-    try:
-        resolved = cur.resolve(strict=True)
-        resolved.relative_to(onb_root)
-    except (OSError, ValueError):
-        return None
-    return resolved if resolved.is_file() else None
+    return _bg.confined_sidecar_under_root(onb_root, raw_p)[0]
 
 
 def _scan_sidecars_by_invariant(
     memory_root: Path, candidate_paths: Iterable[str]
 ) -> dict[str, frozenset[str]]:
-    """Scan each confined candidate scratch sidecar at most once, indexing owned IDs by invariant."""
-    onb_dir = memory_root / "onboarding"
-    if onb_dir.is_symlink() or not onb_dir.is_dir():
-        return {}
-    try:
-        onb_root = onb_dir.resolve(strict=True)
-    except OSError:
-        return {}
+    """Scan each confined candidate scratch sidecar at most once, failing closed on unsafe/bad JSON."""
     by_inv: dict[str, set[str]] = {}
-    for raw_p in sorted({p.strip() for p in candidate_paths if p and p.strip()}):
-        sc = _confined_sidecar_path(onb_root, raw_p)
-        if sc is None:
+    for raw_p in sorted({p for p in candidate_paths if isinstance(p, str) and p != ""}):
+        doc = _bg.load_confined_onboarding_sidecar_json(memory_root, raw_p)
+        if doc is None:
             continue
-        doc = _d.read_json_dict(sc)
         for key in ("realizes", "proves"):
             for entry in _d.as_maps(doc.get(key)):
                 if (iid := _d.sval(entry, "invariant")) and (eid := _d.sval(entry, "id")):

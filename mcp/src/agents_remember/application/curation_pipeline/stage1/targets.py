@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,10 +19,14 @@ from agents_remember.memory_quality.converted_cards import card_sidecar_path, is
 from agents_remember.models.curation_pipeline import records as _rec
 from agents_remember.worktrees.modules import onboarding_trace as _ot
 
+from .. import bundle_gate as _bg
 from .. import draft as _d
 from . import renderer as _r
 
 PathLstatState = _rec.PathLstatState
+os = _bg.os
+inspect_confined_lstat = _bg.inspect_confined_lstat
+_confined_rel_parts = _bg._confined_rel_parts
 CardPresence = _rec.CardPresence
 ScopeActionKind = _rec.ScopeActionKind
 Stage1TargetObs = _rec.Stage1TargetObs
@@ -77,58 +79,6 @@ class _BundleScan:
     base_memory_unreadable: bool
 
 
-def _confined_rel_parts(rel_path: str) -> tuple[str, ...] | None:
-    if not rel_path or "\0" in rel_path or "\\" in rel_path or rel_path.startswith("/"):
-        return None
-    parts = tuple(rel_path.split("/"))
-    return None if any(p in ("", ".", "..") for p in parts) else parts
-
-
-def _lstat_mode(path: Path) -> tuple[int | None, PathLstatState | None]:
-    try:
-        return os.lstat(path).st_mode, None
-    except FileNotFoundError:
-        return None, PathLstatState.ABSENT
-    except OSError:
-        return None, PathLstatState.UNCONFINED_OR_ERROR
-
-
-def _walk_confined_parents(
-    root: Path, parents: tuple[str, ...]
-) -> tuple[Path, PathLstatState | None]:
-    cur = root
-    for part in parents:
-        cur = cur / part
-        mode, early = _lstat_mode(cur)
-        if early is not None or mode is None:
-            return cur, early or PathLstatState.UNCONFINED_OR_ERROR
-        if stat.S_ISLNK(mode):
-            return cur, PathLstatState.UNCONFINED_OR_ERROR
-        if not stat.S_ISDIR(mode):
-            return cur, PathLstatState.NON_REGULAR
-    return cur, None
-
-
-def inspect_confined_lstat(root: Path, rel_path: str) -> PathLstatState:
-    """Walk every path component under ``root`` with ``os.lstat`` without following symlinks."""
-    parts = _confined_rel_parts(rel_path)
-    try:
-        root_ok = parts is not None and stat.S_ISDIR(os.stat(root).st_mode)
-    except OSError:
-        root_ok = False
-    if not root_ok or parts is None:
-        return PathLstatState.UNCONFINED_OR_ERROR
-    cur, early = _walk_confined_parents(root, parts[:-1])
-    if early is not None:
-        return early
-    mode, leaf_early = _lstat_mode(cur / parts[-1])
-    if leaf_early is not None or mode is None:
-        return leaf_early or PathLstatState.UNCONFINED_OR_ERROR
-    if not stat.S_ISLNK(mode) and stat.S_ISREG(mode):
-        return PathLstatState.REGULAR_FILE
-    return PathLstatState.NON_REGULAR
-
-
 def _card_presence(root: Path, crel: str) -> CardPresence:
     st = inspect_confined_lstat(root, crel)
     if st is PathLstatState.ABSENT:
@@ -164,7 +114,11 @@ def _uncovered_trace_sources(wl: Sequence[_d.Row], unexp: Sequence[_d.Row]) -> l
 
 
 def _collect_traces_and_refs(
-    wl: Sequence[_d.Row], unexp: Sequence[_d.Row], by_sc: Sequence[_d.Row]
+    wl: Sequence[_d.Row],
+    unexp: Sequence[_d.Row],
+    by_sc: Sequence[_d.Row],
+    *,
+    memory_root: Path | None = None,
 ) -> tuple[dict[str, _d.Row], dict[str, _d.Row], dict[str, _d.Row]]:
     all_wl_traces = {
         crel: it
@@ -186,7 +140,7 @@ def _collect_traces_and_refs(
         c: e
         for e in by_sc
         if (int(e.get("judgmentCount") or 0) > 0 or bool(e.get("judgmentAnchors")))
-        and (c := _r.as_onboarding_rel(_d.sval(e, "document")))
+        and (c := _bg.sidecar_entry_card_rel(e, memory_root=memory_root))
     }
     return all_wl_traces, traces, refs
 
@@ -312,8 +266,12 @@ def _scan_bundle(bundle: Mapping[str, Any], roots: Stage1TargetRoots) -> _Bundle
     wl = _d.as_maps(obs.get("worklistItems"))
     unexp = _d.as_maps(bundle.get("unexplainedHunks") or obs.get("unexplainedHunks"))
     by_sc = _d.as_maps(_d.as_map(obs.get("referenceAnchors")).get("bySidecar"))
-    all_wl_traces, full_traces, refs = _collect_traces_and_refs(wl, unexp, by_sc)
-    all_by_sc = frozenset(c for e in by_sc if (c := _r.as_onboarding_rel(_d.sval(e, "document"))))
+    all_wl_traces, full_traces, refs = _collect_traces_and_refs(
+        wl, unexp, by_sc, memory_root=roots.memory_root
+    )
+    all_by_sc = frozenset(
+        c for e in by_sc if (c := _bg.sidecar_entry_card_rel(e, memory_root=roots.memory_root))
+    )
     git_ren, git_non_del, ren_unreadable = _git_tree_renames_and_non_deletions(
         roots.code_root, roots.base_commit
     )

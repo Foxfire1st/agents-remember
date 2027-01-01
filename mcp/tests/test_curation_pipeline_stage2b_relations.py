@@ -885,12 +885,25 @@ def test_dependent_confirm_requires_changed_and_admitted_effect_never_coerced() 
         err_confirm_deleted is not None
         and "deleted_document_requires_retire" in err_confirm_deleted
     )
+    deferral_only_rec = {
+        "key": "DPD-Q4APMS",
+        "kind": "dependent",
+        "id": "DPD-Q4APMS",
+        "fields": {
+            "defer": {
+                "passage": "Section 1",
+                "reason": "Deferred for follow-up.",
+                "owner": "worker",
+                "condition": {"note": "follow up later"},
+            }
+        },
+    }
     assert (
         stage2_relations._validate_dependent_reply(
             item,
             {
                 "action": "redefer",
-                "record": bad_no_impact["record"],
+                "record": deferral_only_rec,
                 "history_row": {
                     "subject": "DPD-Q4APMS",
                     "disposition": "deferred",
@@ -905,7 +918,7 @@ def test_dependent_confirm_requires_changed_and_admitted_effect_never_coerced() 
             item,
             {
                 "action": "redefer",
-                "record": bad_no_impact["record"],
+                "record": deferral_only_rec,
                 "history_row": {
                     "subject": "DPD-Q4APMS",
                     "disposition": "changed",

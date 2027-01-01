@@ -838,6 +838,7 @@ def test_provenance_host_seat_telemetry_finally_isolation_and_resource_bounds(
             memory_root=cfg.memory_root,
             code_root=cfg.code_root,
             bundle={
+                "state": "complete",
                 "gitMeta": {"baseCommit": "abc123"},
                 "obligations": {"worklistItems": []},
                 "cardReferences": [],

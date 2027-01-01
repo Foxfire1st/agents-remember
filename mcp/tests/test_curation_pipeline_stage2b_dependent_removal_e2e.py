@@ -1107,8 +1107,8 @@ def test_c07_real_ar_bridge_refuses_symlink_broken_symlink_and_spoofed_remove_be
             ".gitignore": ".agents-remember/\n",
             LAYOUT_MARKER_PATH: _LAYOUT,
             "onboarding/overview.md": "# Overview\n",
-            "knowledge/dependents/DPD-LIVE99-live.json": canonical_text(
-                _dep_doc("DPD-LIVE99", "docs/live.md", link, code_base)
+            "knowledge/dependents/DPD-AA9999-live.json": canonical_text(
+                _dep_doc("DPD-AA9999", "docs/live.md", link, code_base)
             ),
             "knowledge/dependents/DPD-SYM999-sym.json": canonical_text(
                 _dep_doc("DPD-SYM999", "docs/sym.md", link, code_base)
@@ -1134,23 +1134,23 @@ def test_c07_real_ar_bridge_refuses_symlink_broken_symlink_and_spoofed_remove_be
         assert err is not None and "retire_requires_deleted_document" in err
 
     spoof_row = {
-        "subject": "DPD-LIVE99",
+        "subject": "DPD-AA9999",
         "disposition": "changed",
         "effect": "clarify",
         "reason": "x",
     }
     spoof_err = stage2_relations._validate_dependent_reply(
-        {"id": "DPD-LIVE99", "document": "docs/live.md", "document_state": "live"},
+        {"id": "DPD-AA9999", "document": "docs/live.md", "document_state": "live"},
         {
             "action": "confirm",
-            "record": _dr.canonical_dependent_removal("DPD-LIVE99"),
+            "record": _dr.canonical_dependent_removal("DPD-AA9999"),
             "history_row": spoof_row,
         },
     )
     assert spoof_err is not None and "spoofed_dependent_remove" in spoof_err
 
     stage0 = replace(_make_stage0(bundle=bundle), leaf_id=_LEAF, base_commit=code_base)
-    for did in ("DPD-LIVE99", "DPD-SYM999", "DPD-BRK999"):
+    for did in ("DPD-AA9999", "DPD-SYM999", "DPD-BRK999"):
         bad_draft = HandoffDraft(
             records=[_dr.canonical_dependent_removal(did)], history=[_retire_row(did)]
         )
@@ -1169,5 +1169,5 @@ def test_c07_real_ar_bridge_refuses_symlink_broken_symlink_and_spoofed_remove_be
         assert exc.value.stop_reason is _cfg.StopReason.GATE_FAILED
         assert "stage3_dep_guard" in str(exc.value)
     assert bridge.stats.call_counts.get("leaf_write_report", 0) == 0
-    for fname in ("DPD-LIVE99-live.json", "DPD-SYM999-sym.json", "DPD-BRK999-broken.json"):
+    for fname in ("DPD-AA9999-live.json", "DPD-SYM999-sym.json", "DPD-BRK999-broken.json"):
         assert (cfg.memory_root / "knowledge/dependents" / fname).is_file()

@@ -37,6 +37,89 @@ def stored_family_member_ids(fam: Mapping[str, Any]) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+def base_family_member_ids(fam: Mapping[str, Any]) -> tuple[bool, list[str]]:
+    """Return ``(known, base_member_ids)`` from a ``familyCatalog`` entry (never worklist revs)."""
+    if "baseMembers" in fam:
+        return True, stored_family_member_ids({"members": fam.get("baseMembers") or ()})
+    raw_members = fam.get("members")
+    if (
+        isinstance(raw_members, Sequence)
+        and not isinstance(raw_members, (str, bytes))
+        and not any(isinstance(m, Mapping) for m in raw_members)
+    ):
+        return True, stored_family_member_ids({"members": raw_members})
+    return False, []
+
+
+def proposed_family_member_replacement(
+    tid: str, recs: Sequence[Mapping[str, Any]]
+) -> tuple[bool, list[str]]:
+    """Return ``(has_replacement, proposed_members)`` when ``recs`` replaces ``fields.members``."""
+    has_replacement = False
+    proposed: list[str] = []
+    for r in recs:
+        if _d.sval(r, "id") != tid or _d.sval(r, "kind") not in ("", "family"):
+            continue
+        fields = _d.as_map(r.get("fields"))
+        if "members" in fields and isinstance(fields.get("members"), (list, tuple)):
+            has_replacement = True
+            proposed = stored_family_member_ids({"members": fields.get("members") or ()})
+    return has_replacement, proposed
+
+
+def expected_family_examined_members(
+    item: Mapping[str, Any], tid: str, recs: Sequence[Mapping[str, Any]]
+) -> list[str]:
+    """Compute required ``examined`` member IDs: ``base U proposed`` on replacement, else ``K_B U K_C``."""
+    has_repl, proposed = proposed_family_member_replacement(tid, recs)
+    if has_repl:
+        if "base_members" in item:
+            base = [str(m).strip() for m in (item.get("base_members") or ()) if str(m).strip()]
+        else:
+            has_b, b_ids = base_family_member_ids(
+                _d.as_map(item.get("family")) or _d.as_map(item.get("facts"))
+            )
+            base = b_ids if has_b else list(item.get("required_members") or ())
+        return list(dict.fromkeys([*base, *proposed]))
+    req = list(
+        item.get("required_members") or stored_family_member_ids(_d.as_map(item.get("family")))
+    )
+    return list(dict.fromkeys([*req, *proposed]))
+
+
+def merge_family_entry(
+    by_id: dict[str, _d.Row],
+    head: tuple[str, str],
+    req_members: list[str],
+    facts: Mapping[str, Any],
+    *,
+    base_members: Sequence[str] | None = None,
+) -> None:
+    """Merge family worklist/catalog membership and route-condition facts by family ID."""
+    fid, kind = head
+    if fid not in by_id:
+        row: _d.Row = {
+            "id": fid,
+            "kind": kind,
+            "required_members": list(dict.fromkeys(req_members)),
+            "facts": dict(facts),
+        }
+        if base_members is not None:
+            row["base_members"] = list(dict.fromkeys(base_members))
+        by_id[fid] = row
+        return
+    ex = by_id[fid]
+    ex["required_members"] = list(dict.fromkeys([*ex.get("required_members", ()), *req_members]))
+    if base_members is not None and "base_members" not in ex:
+        ex["base_members"] = list(dict.fromkeys(base_members))
+    if kind == "family_route_condition":
+        conds = list(ex.get("route_conditions") or ())
+        conds.append(dict(facts))
+        ex["route_conditions"] = conds
+    else:
+        ex["facts"] = {**dict(facts), **dict(_d.as_map(ex.get("facts")))}
+
+
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 

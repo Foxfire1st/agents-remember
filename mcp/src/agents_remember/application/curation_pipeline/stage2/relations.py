@@ -111,14 +111,6 @@ def _check_map_list(bag: _dtos.ProblemBag, ans: Mapping[str, Any], name: str) ->
     return True
 
 
-def _proposed_family_members(tid: str, recs: Sequence[_d.Row]) -> list[str]:
-    out: list[str] = []
-    for r in recs:
-        if _d.sval(r, "id") == tid and _d.sval(r, "kind") in ("", "family"):
-            out.extend(_fh.stored_family_member_ids(_d.as_map(r.get("fields"))))
-    return out
-
-
 def _check_family_row(
     bag: _dtos.ProblemBag,
     item: Mapping[str, Any],
@@ -134,15 +126,17 @@ def _check_family_row(
     examined = {s for x in (hrow.get("examined") or ()) if (s := str(x).strip())}
     if any(x.startswith("handoff:") for x in examined):
         bag.add("handoff_in_examined", "examined[] forbids handoff:*", "examined")
-    req = [
-        *(
-            item.get("required_members")
-            or _fh.stored_family_member_ids(_d.as_map(item.get("family")))
-        ),
-        *_proposed_family_members(tid, recs),
-    ]
+    has_repl, _ = _fh.proposed_family_member_replacement(tid, recs)
+    req = _fh.expected_family_examined_members(item, tid, recs)
     if missing := sorted(set(req) - examined):
         bag.add("incomplete_family_examined", f"examined[] missing {missing}", "examined")
+    if has_repl and (extra := sorted(examined - set(req))):
+        bag.add(
+            "extra_family_examined",
+            f"examined[] includes non-member(s) {extra} removed by replacement fields.members "
+            f"(expected exact base U proposed: {sorted(req)})",
+            "examined",
+        )
     bag.extend(_dtos.validate_because_problems(hrow, subject=tid))
 
 
@@ -206,7 +200,7 @@ def _check_dependent_row(
         bag.add(
             "missing_dependent_history",
             f"{act!r} requires a non-null singular 'history_row' JSON object "
-            f"({{'subject':'{dep_id}','disposition':'changed'|'no_impact'|'retired'|'deferred'|'re_deferred',"
+            f"({{'subject':'{dep_id}','disposition':'changed'|'no_impact'|'retired'|'deferred'|'re_deferred'|'deferral_lifted',"
             "'effect':'<if changed|retired>','reason':'...'}}); NEVER null or plural 'history_rows'",
         )
         return
@@ -221,8 +215,17 @@ def _check_dependent_row(
         if disp != "retired" or eff != "retire":
             bag.add("dependent_retire_requires_retire", "retire needs retired+retire", "effect")
     elif req_disp is _dr.RequiredDisposition.DEFERRED_OR_RE_DEFERRED:
-        if disp not in ("deferred", "re_deferred") or eff:
-            bag.add("dependent_redefer_requires_deferred", "redefer forbids effect", "effect")
+        allowed = (
+            ("deferral_lifted",)
+            if _de.deferral_record_allows_lift(rec)
+            else ("deferred", "re_deferred")
+        )
+        if disp not in allowed or eff:
+            bag.add(
+                "dependent_redefer_requires_deferred",
+                f"expected {allowed} without effect",
+                "effect",
+            )
     elif req_disp is _dr.RequiredDisposition.CHANGED or rec is not None:
         if disp != "changed" or eff not in _CONFIRM_EFFECT_SET:
             bag.add(
@@ -294,6 +297,7 @@ def _validate_dependent_reply(item: Mapping[str, Any], ans: Mapping[str, Any]) -
         return bag.format()
     raw_hrow = ans.get("history_row")
     rec = _check_dependent_record_input(bag, act_str, ans, decision)
+    _de.validate_blocking_deferral_reply(bag, item, act, rec)
     if act is _dr.DependentAction.SKIP_DEFERRED_UNEDITED:
         if raw_hrow is not None:
             bag.add("skip_forbids_history_row", "skip_deferred_unedited requires history_row=null")
@@ -403,29 +407,7 @@ def _proposal_summary(entry: Mapping[str, Any]) -> _d.Row:
     }
 
 
-def _merge_family_entry(
-    by_id: dict[str, _d.Row],
-    fid: str,
-    kind: str,
-    req_members: list[str],
-    facts: Mapping[str, Any],
-) -> None:
-    if fid not in by_id:
-        by_id[fid] = {
-            "id": fid,
-            "kind": kind,
-            "required_members": list(dict.fromkeys(req_members)),
-            "facts": dict(facts),
-        }
-        return
-    ex = by_id[fid]
-    ex["required_members"] = list(dict.fromkeys([*ex.get("required_members", ()), *req_members]))
-    if kind == "family_route_condition":
-        conds = list(ex.get("route_conditions") or ())
-        conds.append(dict(facts))
-        ex["route_conditions"] = conds
-    else:
-        ex["facts"] = {**dict(facts), **dict(_d.as_map(ex.get("facts")))}
+_merge_family_entry = _fh.merge_family_entry
 
 
 def _collect_wl_families(
@@ -442,16 +424,14 @@ def _collect_wl_families(
             continue
         if k in ("reached_family", "family_route_condition"):
             fid = family_of(s) if "#" in s else s
-            f = _d.as_map(w.get("facts"))
+            f, cdoc = _d.as_map(w.get("facts")), cat_by_id.get(fid) or {}
             req_m = list(
-                dict.fromkeys(
-                    [
-                        *_stored_family_member_ids(w),
-                        *_stored_family_member_ids(cat_by_id.get(fid) or {}),
-                    ]
-                )
+                dict.fromkeys([*_stored_family_member_ids(w), *_stored_family_member_ids(cdoc)])
             )
-            _merge_family_entry(fam_by_id, fid, k, req_m, f)
+            has_cb, c_base = _fh.base_family_member_ids(cdoc)
+            has_wb, w_base = _fh.base_family_member_ids(w)
+            b_m = c_base if has_cb else (w_base if has_wb else None)
+            _merge_family_entry(fam_by_id, (fid, k), req_m, f, base_members=b_m)
             if k == "family_route_condition" and "route_conditions" not in fam_by_id[fid]:
                 fam_by_id[fid]["route_conditions"] = [dict(f)]
         elif k == "unassigned_invariant" and s not in unassigned:
@@ -478,8 +458,13 @@ def _collect_family_items(
     _collect_wl_families(wl, {_d.sval(f, "id"): f for f in all_cat}, fam_by_id, unassigned)
     for fam in (*fam_cat, *_disk_spillover_families(inp.cfg.memory_root, active)):
         if (fid := _d.sval(fam, "id")) and fid not in fam_by_id:
+            has_b, b_ids = _fh.base_family_member_ids(fam)
             _merge_family_entry(
-                fam_by_id, fid, "reached_family", _stored_family_member_ids(fam), fam
+                fam_by_id,
+                (fid, "reached_family"),
+                _stored_family_member_ids(fam),
+                fam,
+                base_members=b_ids if has_b else None,
             )
     gchanged = _fh.bundle_guarantee_changed_families(inp.bundle)
     prior_changed = load_prior_leaf_changed_families(

@@ -11,6 +11,7 @@ from agents_remember.models.knowledge.effect import ADMITTED_EFFECT_LABELS
 from agents_remember.models.knowledge_files import unexplained as _unexp
 
 from .. import batching as _batch
+from .. import bundle_gate as _bg
 from .. import draft as _d
 from .. import prompts as _pr
 from ..config import PipelineConfig, merge_strip_roots
@@ -342,33 +343,29 @@ def _collect_invariant_rows(
         if (k := _d.sval(c, "id"))
     }
     raw_by_id, owned_by_inv = dict[str, _d.Row](), dict[str, frozenset[str]]()
-    for iid, kind, ents, facts, hunks in _invariant_source_rows(inp.bundle):
-        if not iid or iid in raw_by_id:
-            continue
-        owned = frozenset(k for e in ents if (k := _d.sval(e, "id") or _d.sval(e, "entryId")))
+    merged_rows = _cb.merge_invariant_source_rows(
+        _invariant_source_rows(inp.bundle), _cl.required_cover_ids
+    )
+    for m in merged_rows:
+        iid, owned, ps = m.iid, m.owned, m.paths
         owned_by_inv[iid] = owned
-        ps = {p for e in ents if (p := _d.sval(e, "path"))} | {
-            p for h in hunks if (p := _d.sval(h, "path"))
-        }
         if ps:
             res.linked_paths_by_inv[iid] = sorted(ps)
-        diffs = {p: s0.file_diffs[p] for p in sorted(ps) if p in s0.file_diffs}
-        for h in hunks:
-            if (p := _d.sval(h, "path")) and p not in diffs and (dt := _d.sval(h, "diffText")):
-                diffs[p] = dt
+        diffs = _bg.resolve_invariant_hunk_diffs(iid, m.hunks, ps, s0.file_diffs, bundle=inp.bundle)
         sh = {
             p: ("(see LEAF SHARED CONTEXT)" if p in s0.shared_diff_files else t)
             for p, t in diffs.items()
         }
         base_doc, brief_doc = res.stored_base_by_id.get(iid) or {}, cat.get(iid) or {}
-        cfacts = _cl.compact_invariant_facts(facts, s0.shared_diff_files)
-        rec: _d.Row = {"id": iid, "kind": kind, "brief": {} if base_doc else brief_doc}
+        cfacts = _cl.compact_invariant_facts(
+            m.facts, s0.shared_diff_files, full_diff_paths=frozenset(diffs), bundle=inp.bundle
+        )
+        rec: _d.Row = {"id": iid, "kind": m.kind, "brief": {} if base_doc else brief_doc}
         rec |= {"base": base_doc, "facts": cfacts, "_raw_brief": brief_doc}
-        req_c = _cl.required_cover_ids(kind, ents)
         res.owned_entry_ids_by_inv[iid] = sorted(owned)
-        if req_c:
-            res.required_cover_ids_by_inv[iid] = req_c
-        rec |= {"owned_entry_ids": sorted(owned), "required_cover_ids": req_c}
+        if m.required_cover_ids:
+            res.required_cover_ids_by_inv[iid] = m.required_cover_ids
+        rec |= {"owned_entry_ids": sorted(owned), "required_cover_ids": m.required_cover_ids}
         raw_by_id[iid] = rec | {"diffs": sh, "_raw_diffs": diffs}
     return raw_by_id, owned_by_inv
 
@@ -494,19 +491,19 @@ def _collect_unexplained_items(inp: Stage2Inputs) -> list[_d.Row]:
     s0, items = inp.stage0, list[_d.Row]()
     by_gid: dict[str, _d.Row] = {}
     seen_rows: set[str] = set()
-    raw_src: list[tuple[Mapping[str, Any], Any, str, str, str]] = []
+    raw_src: list[tuple[Mapping[str, Any], Any, str, str]] = []
     for u in _d.as_maps(inp.bundle.get("unexplainedHunks")):
         if _admits_no_invariant(u) and (rsubj := _canonical_unexp_row_subject(u)):
             k = u.get("worklistItemKind") or "unexplained_hunk"
             gid = _d.sval(u, "identicalGroupId", rsubj)
-            raw_src.append((u, k, _d.sval(u, "path"), gid, _d.sval(u, "diffText")))
+            raw_src.append((u, k, _d.sval(u, "path"), gid))
     for wl in _d.as_maps(_d.as_map(inp.bundle.get("obligations")).get("worklistItems")):
         if wl.get("kind") in ("unexplained_hunk", "unexplained_file") and _admits_no_invariant(wl):
             f = _d.as_map(wl.get("facts"))
             if rsubj := _canonical_unexp_row_subject(wl):
                 gid = _d.sval(f, "identicalGroupId", rsubj)
-                raw_src.append((wl, wl.get("kind"), _d.sval(f, "path"), gid, ""))
-    for rec, kind, path, gid, diff_txt in raw_src:
+                raw_src.append((wl, wl.get("kind"), _d.sval(f, "path"), gid))
+    for rec, kind, path, gid in raw_src:
         rsubj = _canonical_unexp_row_subject(rec)
         if not rsubj or rsubj in seen_rows:
             continue
@@ -515,10 +512,11 @@ def _collect_unexplained_items(inp: Stage2Inputs) -> list[_d.Row]:
             by_gid[gid].setdefault("_group_row_subjects", []).append(rsubj)
             continue
         facts = dict(_d.as_map(rec.get("facts")) or rec)
-        raw_d = diff_txt or s0.file_diffs.get(path, "")
-        sh_d = (
-            "(see LEAF SHARED CONTEXT)" if not diff_txt and path in s0.shared_diff_files else raw_d
+        raw_d, sh_d, clamped = _bg.resolve_stage2_hunk_diff(
+            rec, path, (s0.file_diffs, s0.shared_diff_files), bundle=inp.bundle, subject=rsubj
         )
+        if clamped and "diffText" in facts:
+            facts["diffText"] = sh_d if path in s0.shared_diff_files else "(see diff)"
         it: _d.Row = {"id": rsubj, "kind": kind, "path": path, "facts": facts, "diff": sh_d}
         it |= {"_raw_diff": raw_d, "_group_row_subjects": [rsubj]}
         by_gid[gid] = it

@@ -42,6 +42,7 @@ from agents_remember.worktrees.integration.closeout import curator_coherence_pub
 from agents_remember.worktrees.knowledge_gate import closed_out_memory
 from agents_remember.worktrees.worktree_contract import WorktreeContract, load_contract
 
+from . import bundle_gate as _bg
 from . import config as _cfg
 from . import draft as _d
 from . import scratch_routes as _sr
@@ -293,9 +294,11 @@ class InProcessARBridge:
             built, _ = _kcb.view.build_for_request(req)
         except (_kcb.view.BundleRefusal, _kcb.view.BundleIncomplete) as err:
             _cfg.abort(_SR.SCHEMA_OR_REGISTRY_DRIFT, f"curation bundle refused: {err}")
+        doc = dict(built.document)
+        _bg.require_complete_bundle(doc, stage="ar_bridge.build_bundle")
         self._bundle_path.parent.mkdir(parents=True, exist_ok=True)
         self._bundle_path.write_bytes(built.json_bytes)
-        return dict(built.document)
+        return doc
 
     def _scratch_questions(
         self, tx: MemoryTransaction | None
