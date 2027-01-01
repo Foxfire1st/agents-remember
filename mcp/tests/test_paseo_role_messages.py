@@ -1184,6 +1184,27 @@ class RoleMessageTests(RoleToolsTestCase):
         self.assertTrue(manager_delivered["ok"])
         self.assertIn("matching manager via task_document_ref", self.received(manager)[-1])
 
+    def test_matching_agent_id_accepts_supported_role_alias_and_refuses_different_role(self) -> None:
+        _inv_req, investigator = self.started("investigator", status="idle")
+        _caller_req, caller_id = self.started("reviewer", status="running")
+        caller = binding("reviewer", caller_id)
+        inv_sel = selection_of("investigator")
+
+        delivered = self.message(
+            caller,
+            agent_id=investigator,
+            role="system-specialist",
+            **inv_sel,
+            text="alias match",
+        )
+        self.assertTrue(delivered["ok"])
+        self.assertIn("alias match", self.received(investigator)[-1])
+
+        self.refusal(
+            self.message(caller, agent_id=investigator, role="worker", text="wrong role"),
+            "recipient-not-found",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

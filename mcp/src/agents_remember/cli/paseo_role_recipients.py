@@ -34,7 +34,7 @@ from agents_remember.cli.role_message_delivery import (
 from agents_remember.controlplane.held_store_discovery import EXECUTIONS_DIRECTORY
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.models.role_agents import RoleMessageCall
-from agents_remember.models.role_identity import LEAF_ROLES, TASKLESS_ROLES
+from agents_remember.models.role_identity import LEAF_ROLES, TASKLESS_ROLES, canonical_role
 from agents_remember.models.role_launcher import RoleSelection
 from agents_remember.tasks.document_refs import TaskDocumentRefError
 
@@ -70,7 +70,10 @@ def _verify_id_matches_selection(recipient: _Recipient, call: RoleMessageCall) -
     raw_selection = recipient.receipt.get("selection")
     sel = raw_selection if isinstance(raw_selection, dict) else {}
     receipt_role = sel.get("role") or recipient.receipt.get("role")
-    if call.role is not None and call.role != receipt_role:
+    if call.role is not None and (
+        not isinstance(receipt_role, str)
+        or canonical_role(call.role) != canonical_role(receipt_role)
+    ):
         raise _not_found(
             f"Agent {recipient.agent_id} is {receipt_role!r}, not {call.role!r}.",
             recipientAgentId=recipient.agent_id,
