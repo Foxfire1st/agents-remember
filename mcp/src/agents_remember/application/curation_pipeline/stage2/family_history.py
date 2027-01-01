@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -317,6 +317,8 @@ def _collect_member_path_entries(
     path_entries: dict[tuple[str, str], list[str]] = {}
     for e in draft.entries:
         paths = {p for t in _d.as_maps(e.get("target")) if (p := _d.sval(t, "path"))}
+        if not paths and (top_p := _d.sval(e, "path")):
+            paths = {top_p}
         if not paths:
             continue
         eid = _d.sval(e, "id")
@@ -377,33 +379,50 @@ def _record_synthesized_family_prov(
 ) -> None:
     if provenance is None or not fid:
         return
-    if any(i.item_kind == kind and i.item_key == fid for i in provenance.items):
+    trig_e = set(trigger_entry_ids)
+    matches = (
+        [i for i in provenance.items if i.item_kind == "entry" and i.item_key in trig_e]
+        if trig_e
+        else []
+    )
+    if not matches and trigger_members:
+        trig_m = set(trigger_members)
+        matches = [i for i in provenance.items if i.item_kind == "history" and i.item_key in trig_m]
+    existing_idx = next(
+        (
+            idx
+            for idx in range(len(provenance.items) - 1, -1, -1)
+            if provenance.items[idx].item_kind == kind and provenance.items[idx].item_key == fid
+        ),
+        None,
+    )
+    if existing_idx is not None:
+        cur = provenance.items[existing_idx]
+        extra = [
+            m.source_call_id
+            for m in matches
+            if m.source_call_id and m.source_call_id != cur.source_call_id
+        ]
+        if extra:
+            merged = tuple(dict.fromkeys([*cur.parent_call_ids, *extra]))
+            if merged != cur.parent_call_ids:
+                provenance.items[existing_idx] = replace(cur, parent_call_ids=merged)
         return
     other = "history" if kind == "record" else "record"
     src = next(
         (i for i in reversed(provenance.items) if i.item_kind == other and i.item_key == fid),
         None,
     )
-    parents: tuple[str, ...] = ()
-    if src is not None:
-        parents = src.parent_call_ids
-    else:
-        trig_e = set(trigger_entry_ids)
-        matches = [i for i in provenance.items if i.item_kind == "entry" and i.item_key in trig_e]
-        if not matches and trigger_members:
-            trig_m = set(trigger_members)
-            matches = [
-                i for i in provenance.items if i.item_kind == "history" and i.item_key in trig_m
-            ]
+    if src is None:
         if not matches:
             return
         src = matches[-1]
-        extra = [
-            m.source_call_id
-            for m in matches
-            if m.source_call_id and m.source_call_id != src.source_call_id
-        ]
-        parents = tuple(dict.fromkeys([*src.parent_call_ids, *extra]))
+    extra = [
+        m.source_call_id
+        for m in matches
+        if m.source_call_id and m.source_call_id != src.source_call_id
+    ]
+    parents = tuple(dict.fromkeys([*src.parent_call_ids, *extra]))
     args = (src.source_call_id, src.phase, src.prompt_sha256, src.model_reasoning)
     provenance.record(_d.ProvenanceItem(kind, fid, *args, parents))
 
@@ -552,6 +571,9 @@ def sync_family_member_routes(
             handled.add(fid)
         if unc:
             trig_e, trig_m = _trigger_ids_for_uncovered(all_m, unc, path_entries)
+            _record_synthesized_family_prov(
+                fid, provenance, kind="record", trigger_entry_ids=trig_e, trigger_members=trig_m
+            )
             updates.append((fid, unc, base, trig_e, trig_m))
     updates.extend(
         _apply_stored_family_routes(

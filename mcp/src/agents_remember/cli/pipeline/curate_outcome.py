@@ -8,7 +8,8 @@ emission, and post-commit delivery intent draining.
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Callable, Mapping
+import json
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -296,20 +297,34 @@ def _outcome_review_round(
     return None
 
 
+def _str_paths(raw: Any) -> list[str]:
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return []
+    return [s for item in raw if isinstance(item, str) and (s := item.strip())]
+
+
 def _outcome_surviving_work(phases: Mapping[str, Any], *, overall_ok: bool) -> str:
     if overall_ok:
         return ""
+    pub = phases.get("publication")
+    if not isinstance(pub, Mapping):
+        return ""
+    delta = pub.get("promotedDelta")
+    delta_map = delta if isinstance(delta, Mapping) else {}
+    modified = _str_paths(pub.get("promotedModified"))
+    created = _str_paths(pub.get("promotedCreated"))
+    written = _str_paths(delta_map.get("written"))
+    removed = _str_paths(delta_map.get("removed"))
     parts: list[str] = []
-    for sk in ("stage1_scoped_repair", "stage1_cards"):
-        if not isinstance(sp := phases.get(sk), Mapping):
-            continue
-        for lbl, key in (
-            ("edited", "editedCards"),
-            ("created", "createdCards"),
-            ("deleted", "deletedCards"),
-        ):
-            if vals := sp.get(key):
-                parts.append(f"{lbl}={list(vals)}")
+    if modified or created:
+        if modified:
+            parts.append(f"edited={modified}")
+        if created:
+            parts.append(f"created={created}")
+    elif written:
+        parts.append(f"edited={written}")
+    if removed:
+        parts.append(f"deleted={removed}")
     return ", ".join(parts)
 
 
@@ -323,7 +338,7 @@ def _build_completed_outcome(
     comp_ok = result.ok if result.computation_ok is None else result.computation_ok
     flushed = result.evidence_flushed
     trees_ok = code_tree != "unreadable" and memory_tree != "unreadable"
-    overall_ok = comp_ok and flushed and inner_ok and trees_ok
+    overall_ok = result.ok and comp_ok and flushed and inner_ok and trees_ok
     stop = (
         "unreadable_candidate_tree"
         if not trees_ok
@@ -363,6 +378,10 @@ def _build_completed_outcome(
         outcome["reviewRound"] = rev_round
     if surviving_work:
         outcome["survivingWork"] = surviving_work
+    if isinstance(partial_ext := phases.get("publication_partial_effects"), Mapping):
+        outcome["partialExternalEffects"] = dict(partial_ext)
+    if isinstance(rb_errs := phases.get("rollback_errors"), list) and rb_errs:
+        outcome["rollbackErrors"] = list(rb_errs)
     return outcome, overall_ok
 
 
@@ -478,10 +497,36 @@ def _exception_failure_outcome(
     latest = _read_receipt_safe(receipt_path)
     inner_ok = latest is not None and not pipeline_inner_seat_ids(latest)
     stop = "terminated" if isinstance(error, TerminationRequested) else "backend_error"
-    return _failure_outcome(
-        stop,
-        f"{type(error).__name__}: {error}",
-        code_root,
-        memory_root,
-        innerSeatsArchived=inner_ok,
+    detail = f"{type(error).__name__}: {error}"
+    extra: dict[str, Any] = {"innerSeatsArchived": inner_ok}
+    run_res = getattr(error, "run_result", None)
+    phases = (
+        run_res.phases
+        if isinstance(run_res, CurationRunResult) and isinstance(run_res.phases, Mapping)
+        else {}
     )
+    partial = phases.get("publication_partial_effects")
+    if not isinstance(partial, Mapping):
+        raw_p = getattr(error, "partial_external_effects", None)
+        partial = (
+            raw_p.to_summary()
+            if hasattr(raw_p, "to_summary")
+            else (raw_p if isinstance(raw_p, Mapping) else None)
+        )
+    if isinstance(partial, Mapping):
+        extra["partialExternalEffects"] = dict(partial)
+        tag = f"uncompensated_open_questions={json.dumps(dict(partial), sort_keys=True)}"
+        if tag not in detail:
+            detail = f"{detail}; {tag}"
+    rb_errs = phases.get("rollback_errors") or getattr(error, "rollback_errors", None)
+    if isinstance(rb_errs, (list, tuple)) and rb_errs:
+        extra["rollbackErrors"] = list(rb_errs)
+        rtag = f"rollback_errors={json.dumps(list(rb_errs))}"
+        if rtag not in detail:
+            detail = f"{detail}; {rtag}"
+    if isinstance(run_res, CurationRunResult):
+        if run_res.checkpoint_path:
+            extra["checkpointPath"] = run_res.checkpoint_path
+        if surv := _outcome_surviving_work(phases, overall_ok=False):
+            extra["survivingWork"] = surv
+    return _failure_outcome(stop, detail, code_root, memory_root, **extra)

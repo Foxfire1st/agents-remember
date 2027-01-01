@@ -479,11 +479,11 @@ class InProcessARBridge:
         prep = self.curator_coherence({"action": "prepare", "contract_path": cpath})
         if not prep.get("ok") or not prep.get("preparedBindingDigest"):
             return fail, dict(prep)
-        if eff is not None and (cerr := _sr.verify_live_coherence_candidates(prep, eff)):
+        if eff is not None and (cerr := _sr.verify_live_coherence_prepare(prep, eff)):
             return fail, {"error": cerr}
-        pay = {**dict(staged_request), "action": "publish", "contract_path": cpath}
-        pay["expected_prepared_binding_digest"] = str(prep["preparedBindingDigest"])
-        pay["caller"] = self._declared_caller()
+        pay = _sr.build_live_coherence_publish_payload(
+            staged_request, cpath, prep, self._declared_caller(), eff
+        )
         ev = dict(eff.evidence_digests) if eff is not None else None
         req = CuratorCoherenceRequest.model_validate(pay)
         pub = _ccp.publish_curator_coherence(live_c, req, expected_evidence_digests=ev)

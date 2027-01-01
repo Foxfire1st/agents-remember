@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -340,15 +341,15 @@ def _assert_c08_contract_and_dir_oserror_fail_closed(
     )
     assert _de.stage3_dep_removal_bounds(ctx_brk).authorized == frozenset()
 
-    # Directory scan OSError sets unreadable_unknown=True and fails closed.
-    orig_glob = Path.glob
+    # Directory scan OSError via os.scandir sets unreadable_unknown=True and fails closed.
+    orig_scandir = os.scandir
 
-    def _boom_glob(self: Path, pattern: str) -> Any:
-        if pattern == "DPD-*.json":
-            raise OSError("permission denied")
-        return orig_glob(self, pattern)
+    def _boom_scandir(path: Any = ".") -> Any:
+        if Path(path).name == "dependents":
+            raise PermissionError("permission denied")
+        return orig_scandir(path)
 
-    monkeypatch.setattr(Path, "glob", _boom_glob)
+    monkeypatch.setattr(os, "scandir", _boom_scandir)
     _, _, _, unk = _de._collect_disk_dependent_docs(cfg_m.memory_root)
     assert unk is True
 

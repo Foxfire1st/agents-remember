@@ -950,49 +950,14 @@ def _e2e_stage2b_reply(items_by_id: dict[str, dict[str, Any]]) -> dict[str, Any]
     return {"items": out}
 
 
-def test_e2e_stage2b_real_git_bundle_write_handoff_mqc_kic(tmp_path: Path) -> None:
-    """Full E2E: fresh deletion, stale deletion, deferred deletion, rename+stale, live edit."""
-    world, base_commit, cand_commit, mem_base = _build_e2e_world(tmp_path)
-    leaf_id = "261112-BUG-L118"
-    built, _ = build_for_request(
-        BundleRequest(
-            code_repository=world.code,
-            base=base_commit,
-            candidate=cand_commit,
-            memory_repository=world.memory,
-            memory_base=mem_base,
-            memory_candidate=mem_base,
-            owner=leaf_id,
-        )
-    )
-    bundle = built.document
-    wl_changed = {
-        w["subject"]: w
-        for w in bundle["obligations"]["worklistItems"]
-        if w["kind"] == "changed_document"
-    }
-    assert set(wl_changed) == {"DPD-AA1111", "DPD-BB2222", "DPD-CC3333", "DPD-DD4444", "DPD-EE5555"}
-    for rid in ("DPD-AA1111", "DPD-BB2222", "DPD-CC3333"):
-        assert wl_changed[rid]["facts"]["documentDeleted"] is True
-    assert wl_changed["DPD-DD4444"]["facts"]["document"] == "docs/new_renamed.md"
-    assert "documentDeleted" not in wl_changed["DPD-DD4444"]["facts"]
-
-    cfg = replace(_make_cfg(tmp_path / "pipe"), code_root=world.code, memory_root=world.memory)
-    stage0 = replace(
-        _make_stage0(bundle=bundle),
-        leaf_id=leaf_id,
-        base_commit=base_commit,
-        changed_files=[
-            "src/changing.py",
-            "docs/fresh.md",
-            "docs/stale.md",
-            "docs/deferred.md",
-            "docs/new_renamed.md",
-            "docs/live_edited.md",
-        ],
-    )
-    ws = _de.DependentWorkspaceInputs(
-        world.code, world.memory, base_commit, stage0.file_diffs, bundle, stage0.changed_files
+def _run_e2e_stage2b_write(e2e: SimpleNamespace) -> tuple[HandoffDraft, Stage2Result]:
+    world, cfg, stage0, bundle, ws, leaf_id = (
+        e2e.world,
+        e2e.cfg,
+        e2e.stage0,
+        e2e.bundle,
+        e2e.ws,
+        e2e.leaf_id,
     )
     collected = {
         it["id"]: it
@@ -1028,7 +993,6 @@ def test_e2e_stage2b_real_git_bundle_write_handoff_mqc_kic(tmp_path: Path) -> No
     recs_by_id = {r["id"]: r for r in draft.records}
     for rid in ("DPD-AA1111", "DPD-BB2222", "DPD-CC3333"):
         assert recs_by_id[rid] == _dr.canonical_dependent_removal(rid)
-
     write_result = write_knowledge(
         WriteRequest(
             memory_root=world.memory,
@@ -1048,12 +1012,23 @@ def test_e2e_stage2b_real_git_bundle_write_handoff_mqc_kic(tmp_path: Path) -> No
     for fname in ("DPD-AA1111-fresh.json", "DPD-BB2222-stale.json", "DPD-CC3333-deferred.json"):
         assert not (world.memory / "knowledge" / "dependents" / fname).exists()
     renamed_stored = json.loads(
-        (world.memory / "knowledge" / "dependents" / "DPD-DD4444-renamed.json").read_text(
-            encoding="utf-8"
-        )
+        (world.memory / "knowledge" / "dependents" / "DPD-DD4444-renamed.json").read_text("utf-8")
     )
     assert renamed_stored["document"] == "docs/new_renamed.md"
+    return draft, res2b
 
+
+def _assert_e2e_post_write_gates(e2e: SimpleNamespace) -> None:
+    world, cfg, stage0, bundle, ws, wl_changed, leaf_id = (
+        e2e.world,
+        e2e.cfg,
+        e2e.stage0,
+        e2e.bundle,
+        e2e.ws,
+        e2e.wl_changed,
+        e2e.leaf_id,
+    )
+    base_commit, cand_commit, mem_base = e2e.commits
     cand_tree = knowledge_tree_from_directory(world.memory)
     base_tree = knowledge_tree_from_git(world.memory, mem_base)
     code_tree = code_tree_from_working_directory(world.code)
@@ -1061,7 +1036,6 @@ def test_e2e_stage2b_real_git_bundle_write_handoff_mqc_kic(tmp_path: Path) -> No
     assert mqc.refusals == (), mqc.refusals
     kic = validate_tree(cand_tree, bases=[], code=code_tree)
     assert kic.refusals == (), kic.refusals
-
     mem_cand = commit_all(world.memory, "stage2b candidate write")
     post_built, _ = build_for_request(
         BundleRequest(
@@ -1080,8 +1054,6 @@ def test_e2e_stage2b_real_git_bundle_write_handoff_mqc_kic(tmp_path: Path) -> No
         if w["kind"] == "changed_document"
     }
     assert post_subjects == {"DPD-DD4444", "DPD-EE5555"}
-
-    # Even against the stale pre-write worklist, Stage 2B omits already-removed deleted DPD-*.
     post_collected = {
         it["id"]
         for it in _de.collect_dependent_candidates(
@@ -1089,8 +1061,6 @@ def test_e2e_stage2b_real_git_bundle_write_handoff_mqc_kic(tmp_path: Path) -> No
         )
     }
     assert post_collected.isdisjoint({"DPD-AA1111", "DPD-BB2222", "DPD-CC3333"})
-
-    # Real gate predicate: all 5 changed_document items (3 retired + renamed + edited) pass!
     post_side = KnowledgeSide.from_tree("K_C", mem_cand, cand_tree)
     leaf_hist = next(h for h in post_side.parsed.history_files.values() if h.owner_id == leaf_id)
     gate_ctx = GateContext(
@@ -1101,13 +1071,70 @@ def test_e2e_stage2b_real_git_bundle_write_handoff_mqc_kic(tmp_path: Path) -> No
     )
     for rid, item in wl_changed.items():
         assert changed_document_open(item, gate_ctx) is None, rid
-
-    # Stage 3 repair bounds accurately report all 3 deleted DPD-* as authorized & already_removed.
     fake_ctx = SimpleNamespace(
-        cfg=cfg,
+        cfg=SimpleNamespace(
+            code_root=cfg.code_root, memory_root=cfg.memory_root, contract_path=None
+        ),
         stage0=stage0,
         stage1=SimpleNamespace(post_stage1_bundle=post_built.document),
     )
     s3_bounds = _de.stage3_dep_removal_bounds(fake_ctx)
     assert s3_bounds.authorized == frozenset({"DPD-AA1111", "DPD-BB2222", "DPD-CC3333"})
     assert s3_bounds.already_removed == frozenset({"DPD-AA1111", "DPD-BB2222", "DPD-CC3333"})
+
+
+def test_e2e_stage2b_real_git_bundle_write_handoff_mqc_kic(tmp_path: Path) -> None:
+    """Full E2E: fresh deletion, stale deletion, deferred deletion, rename+stale, live edit."""
+    world, base_commit, cand_commit, mem_base = _build_e2e_world(tmp_path)
+    leaf_id = "261112-BUG-L118"
+    built, _ = build_for_request(
+        BundleRequest(
+            code_repository=world.code,
+            base=base_commit,
+            candidate=cand_commit,
+            memory_repository=world.memory,
+            memory_base=mem_base,
+            memory_candidate=mem_base,
+            owner=leaf_id,
+        )
+    )
+    bundle = built.document
+    wl_changed = {
+        w["subject"]: w
+        for w in bundle["obligations"]["worklistItems"]
+        if w["kind"] == "changed_document"
+    }
+    assert set(wl_changed) == {"DPD-AA1111", "DPD-BB2222", "DPD-CC3333", "DPD-DD4444", "DPD-EE5555"}
+    for rid in ("DPD-AA1111", "DPD-BB2222", "DPD-CC3333"):
+        assert wl_changed[rid]["facts"]["documentDeleted"] is True
+    assert wl_changed["DPD-DD4444"]["facts"]["document"] == "docs/new_renamed.md"
+    assert "documentDeleted" not in wl_changed["DPD-DD4444"]["facts"]
+    cfg = replace(_make_cfg(tmp_path / "pipe"), code_root=world.code, memory_root=world.memory)
+    stage0 = replace(
+        _make_stage0(bundle=bundle),
+        leaf_id=leaf_id,
+        base_commit=base_commit,
+        changed_files=[
+            "src/changing.py",
+            "docs/fresh.md",
+            "docs/stale.md",
+            "docs/deferred.md",
+            "docs/new_renamed.md",
+            "docs/live_edited.md",
+        ],
+    )
+    ws = _de.DependentWorkspaceInputs(
+        world.code, world.memory, base_commit, stage0.file_diffs, bundle, stage0.changed_files
+    )
+    e2e = SimpleNamespace(
+        world=world,
+        commits=(base_commit, cand_commit, mem_base),
+        cfg=cfg,
+        stage0=stage0,
+        bundle=bundle,
+        ws=ws,
+        wl_changed=wl_changed,
+        leaf_id=leaf_id,
+    )
+    _run_e2e_stage2b_write(e2e)
+    _assert_e2e_post_write_gates(e2e)

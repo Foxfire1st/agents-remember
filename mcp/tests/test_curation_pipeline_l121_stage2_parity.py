@@ -63,13 +63,13 @@ def test_stage2_p1_and_c06_ungrounded_downgrade_remove_covers_and_merge() -> Non
     d_e, _, _, h_e, _ = stage2_knowledge.prepare_invariant_payload("INV-1", base_ans, p_empty)
     assert d_e == "no_impact" and h_e["disposition"] == "no_impact"
 
-    # C-06(a): remove:True cover does NOT preserve required cover and is stripped on downgrade.
+    # Ungrounded remove:True on a required cover strips remove:True and preserves the required cover on moved.
     ans_rm_req = {
         **base_ans,
         "history_row": {**base_ans["history_row"], "covers": [{"id": "RLZ-1", "remove": True}]},
     }
     d_rm, _, _, h_rm, _ = stage2_knowledge.prepare_invariant_payload("INV-1", ans_rm_req, p_moved)
-    assert d_rm == "no_impact" and h_rm["covers"] == []
+    assert d_rm == "moved" and h_rm["covers"] == [{"id": "RLZ-1"}]
 
     ans_rm_extra = {
         **base_ans,

@@ -458,25 +458,31 @@ def _run_scoped_patch_loop(
     _cfg.abort(reason, f"stage3_review_repair_knowledge: patch failed: {detail}")
 
 
+def _entry_allowed_in_repair_scope(
+    entry: Mapping[str, Any], allowed_recs: frozenset[str], allowed_hist: frozenset[str]
+) -> bool:
+    eid = _d.sval(entry, "id")
+    if not eid:
+        return False
+    inv = _d.sval(entry, "invariant_id") or _d.sval(entry, "invariant")
+    if not inv:
+        return f"handoff:{eid}" in allowed_hist
+    if inv.startswith("INV-"):
+        return inv in allowed_recs
+    if inv.startswith("handoff:"):
+        return inv in allowed_hist
+    return False
+
+
 def build_repair_patch_scope(
     ctx: _rej.Stage3Inputs, bounds: tuple[frozenset[str], frozenset[str], frozenset[str]]
 ) -> _d.PatchScope:
     allowed_recs, allowed_hist, allowed_rejudge = bounds
-    allowed_ho = {
-        s.removeprefix("handoff:")
-        for s in (allowed_recs | allowed_hist)
-        if s.startswith("handoff:")
-    }
     ok_e = frozenset(
-        i
+        eid
         for e in ctx.draft.entries
-        if (i := _d.sval(e, "id"))
-        and (
-            (inv := _d.sval(e, "invariant_id") or _d.sval(e, "invariant")) in allowed_recs
-            or (
-                not inv and (i in allowed_ho or i in allowed_recs or f"handoff:{i}" in allowed_hist)
-            )
-        )
+        if (eid := _d.sval(e, "id"))
+        and _entry_allowed_in_repair_scope(e, allowed_recs, allowed_hist)
     )
     non_inv_removals = frozenset(s for s in allowed_hist if not s.startswith("INV-"))
     return _d.PatchScope(allowed_recs, allowed_hist, allowed_rejudge, ok_e, non_inv_removals)

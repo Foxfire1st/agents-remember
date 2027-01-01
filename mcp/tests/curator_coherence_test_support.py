@@ -14,6 +14,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from agents_remember.memory_quality.curator_checklist import write_quality_pair_files
 from agents_remember.memory_quality.quality_identity import measured_report_sha256
 from agents_remember.models.declared_caller import DeclaredCaller
 from agents_remember.models.lifecycles.curator_coherence import (
@@ -126,7 +127,6 @@ def write_curator_attestation(
         source_candidates if source_candidates is not None else _previous_candidates(previous)
     )
     report.parent.mkdir(parents=True, exist_ok=True)
-    report.write_text(text, encoding="utf-8")
     assert contract.memory_worktree is not None
     (contract.memory_worktree / "onboarding").mkdir(parents=True, exist_ok=True)
     pair = resolve_memory_candidate_pair(
@@ -163,10 +163,8 @@ def write_curator_attestation(
             report_sha256=report_sha256,
         ).model_dump(mode="json"),
     }
-    attestation_path.write_text(
-        json.dumps(attestation, sort_keys=True, separators=(",", ":")) + "\n",
-        encoding="utf-8",
-    )
+    att_text = json.dumps(attestation, sort_keys=True, separators=(",", ":")) + "\n"
+    write_quality_pair_files(report, text, att_text)
     return attestation_path
 
 

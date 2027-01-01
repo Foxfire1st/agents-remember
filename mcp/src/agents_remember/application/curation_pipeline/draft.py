@@ -129,15 +129,21 @@ def _cover_identity(item: Any) -> str:
     return f"raw:{json.dumps(item, sort_keys=True, ensure_ascii=False)}"
 
 
+def _is_removing_cover(item: Any) -> bool:
+    return isinstance(item, Mapping) and item.get("remove") is True
+
+
 def _merge_cover_items(first: Any, second: Any, *, prefer_second: bool) -> Any:
+    lo, hi = (first, second) if prefer_second else (second, first)
+    if _is_removing_cover(first) or _is_removing_cover(second):
+        return copy.deepcopy(dict(hi) if isinstance(hi, Mapping) else hi)
     if isinstance(first, Mapping) and isinstance(second, Mapping):
-        lo, hi = (first, second) if prefer_second else (second, first)
         return {**copy.deepcopy(dict(lo)), **copy.deepcopy(dict(hi))}
-    if isinstance(second, Mapping):
-        return copy.deepcopy(dict(second))
-    if isinstance(first, Mapping):
-        return copy.deepcopy(dict(first))
-    return copy.deepcopy(second if prefer_second else first)
+    if isinstance(hi, Mapping):
+        return copy.deepcopy(dict(hi))
+    if isinstance(lo, Mapping):
+        return copy.deepcopy(dict(lo))
+    return copy.deepcopy(hi)
 
 
 def merge_history_rows(existing: Row, incoming: Row) -> Row:

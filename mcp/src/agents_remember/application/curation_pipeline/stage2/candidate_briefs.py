@@ -215,7 +215,9 @@ def load_same_file_live_invariants(
     return per_file, by_id
 
 
-_S2_INTERNAL_KEYS = frozenset({"_raw_diffs", "_raw_diff", "_raw_brief"})
+_S2_INTERNAL_KEYS = frozenset(
+    {"_raw_diffs", "_raw_diff", "_raw_brief", "_entry_set_change_ids", "_reanchored_cover_ids"}
+)
 
 
 def strip_stage2_internal(items: Sequence[Row], *, restore_diffs: bool) -> list[Row]:
@@ -404,3 +406,135 @@ def merge_invariant_source_rows(
         )
         for iid in order
     ]
+
+
+@dataclass(frozen=True, slots=True)
+class DowngradeGuard:
+    """Writer-compatibility context checked before downgrading ungrounded invariant replies."""
+
+    entry_set_change_ids: frozenset[str] = frozenset()
+    reanchored_cover_ids: frozenset[str] | None = None
+    memory_root: Path | None = None
+    code_root: Path | None = None
+
+
+def classify_fact_cover_changes(facts: Mapping[str, Any]) -> tuple[frozenset[str], frozenset[str]]:
+    set_changes, reanchored = set[str](), set[str]()
+    kc = as_map(facts.get("knowledgeChanges")) if "knowledgeChanges" in facts else facts
+    for key in ("added", "retired"):
+        set_changes.update(
+            eid for it in as_maps(kc.get(key)) if (eid := sval(it, "id") or sval(it, "entryId"))
+        )
+    reanchored.update(
+        eid
+        for it in as_maps(kc.get("reanchored"))
+        if (eid := sval(it, "id") or sval(it, "entryId"))
+    )
+    for anc in as_maps(facts.get("anchors") or facts.get("entries") or facts.get("covers")):
+        if not (eid := sval(anc, "id") or sval(anc, "entryId")):
+            continue
+        cls, kchg = (
+            sval(anc, "entryClass") or sval(anc, "class"),
+            sval(anc, "knowledgeChange"),
+        )
+        if cls in ("added", "retired", "deleted") or kchg in ("added", "retired", "deleted"):
+            set_changes.add(eid)
+        elif cls in ("moved", "reanchored", "shifted", "edited") or kchg == "reanchored":
+            reanchored.add(eid)
+    return frozenset(set_changes), frozenset(reanchored)
+
+
+def sidecar_entry_present(memory_root: Path, entry_id: str) -> bool:
+    onb = memory_root / "onboarding"
+    if not onb.is_dir():
+        return False
+    for sidecar in sorted(onb.rglob("*.json")):
+        if sidecar.name.endswith(".index.json"):
+            continue
+        doc = read_json_dict(sidecar)
+        if any(
+            sval(it, "id") == entry_id
+            for sec in ("realizes", "proves")
+            for it in as_maps(doc.get(sec))
+        ):
+            return True
+    return False
+
+
+def _non_removing_path_covers(ans: Mapping[str, Any]) -> dict[str, str]:
+    covers = as_map(ans.get("history_row")).get("covers")
+    if not isinstance(covers, list):
+        return {}
+    out: dict[str, str] = {}
+    for c in covers:
+        if isinstance(c, Mapping) and c.get("remove") is not True:
+            cid, path = sval(c, "id"), sval(c, "path")
+            if cid and path:
+                out[cid] = path
+    return out
+
+
+def _path_cover_resolvable(code_root: Path | None, rel_path: str | None) -> bool:
+    if not rel_path:
+        return False
+    pure = PurePosixPath(rel_path)
+    if pure.is_absolute() or ".." in pure.parts:
+        return False
+    if code_root is None:
+        return True
+    base = code_root.resolve()
+    target = (base / rel_path).resolve()
+    return target.is_relative_to(base) and target.is_file()
+
+
+def downgrade_incompatibility_reason(
+    ans: Mapping[str, Any],
+    req_ids: Sequence[str],
+    guard: DowngradeGuard | None = None,
+) -> str | None:
+    """Return refusal reason if downgrading an ungrounded reply to ``moved`` breaks writer rules."""
+    if not req_ids:
+        return None
+    g = guard or DowngradeGuard()
+    if bad := [cid for cid in req_ids if cid in g.entry_set_change_ids]:
+        return f"cannot downgrade ungrounded disposition to 'moved': required cover(s) {bad} are added/retired entry-set changes"
+    if g.memory_root is not None and (
+        missing := [cid for cid in req_ids if not sidecar_entry_present(g.memory_root, cid)]
+    ):
+        return f"cannot downgrade ungrounded disposition to 'moved': required cover(s) {missing} are absent from candidate memory"
+    if g.reanchored_cover_ids is not None:
+        path_covers = _non_removing_path_covers(ans)
+        unresolved = [
+            cid
+            for cid in req_ids
+            if cid not in g.reanchored_cover_ids
+            and not _path_cover_resolvable(g.code_root, path_covers.get(cid))
+        ]
+        if unresolved:
+            return f"cannot downgrade ungrounded disposition to 'moved': required cover(s) {unresolved} lack re-anchored or resolvable path covers"
+        if not any(cid in g.reanchored_cover_ids for cid in req_ids):
+            return "cannot downgrade ungrounded disposition to 'moved': no required cover is re-anchored for writer validation"
+    return None
+
+
+def clean_downgraded_covers(covers: Any, *, required_ids: Sequence[str], disp: str) -> list[Any]:
+    cleaned: list[Any] = []
+    present: set[str] = set()
+    for item in covers if isinstance(covers, list) else ():
+        if isinstance(item, Mapping):
+            if "handoff" in item or item.get("remove") is True:
+                continue
+            entry = dict(item)
+            if disp == "no_impact":
+                entry.pop("path", None)
+            if cid := sval(entry, "id"):
+                present.add(cid)
+            cleaned.append(entry)
+        elif isinstance(item, str) and (cid := item.strip()):
+            present.add(cid)
+            cleaned.append(cid)
+    for req_id in required_ids:
+        if req_id not in present:
+            cleaned.append({"id": req_id})
+            present.add(req_id)
+    return cleaned

@@ -234,8 +234,27 @@ class LeafQuestions:
         return str(getattr(self._resolved(), "destination", self.contract.task_root))
 
     @property
+    def tracks_ownership(self) -> bool:
+        return bool(getattr(self._resolved(), "tracks_ownership", False))
+
+    @property
     def written_paths(self) -> tuple[str, ...]:
         return tuple(getattr(self._resolved(), "written_paths", ()))
+
+    @property
+    def last_owned_changes(self) -> tuple[Any, ...]:
+        return tuple(getattr(self._resolved(), "last_owned_changes", ()))
+
+    @property
+    def last_written_digests(self) -> dict[str, tuple[str | None, str]]:
+        raw = getattr(self._resolved(), "last_written_digests", None)
+        return dict(raw) if isinstance(raw, Mapping) else {}
+
+    def revert_owned(self, changes: Any) -> str | None:
+        revert = getattr(self._resolved(), "revert_owned", None)
+        if not callable(revert):
+            return "openQuestions port does not support owned-change compensation"
+        return revert(changes)
 
     def _resolved(self) -> OpenQuestions:
         if self._port is None:

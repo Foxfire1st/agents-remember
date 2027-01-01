@@ -42,6 +42,7 @@ from .lease import (
     TerminationRequested,
     acquire_curation_writer_lease,
     defer_sigterm_during_commit,
+    shield_sigterm,
     sigterm_received,
 )
 from .publisher import (
@@ -86,6 +87,8 @@ class TreeDelta:
     candidate_tree: str
     written: tuple[str, ...] = ()
     removed: tuple[str, ...] = ()
+    modified: tuple[str, ...] = ()
+    created: tuple[str, ...] = ()
 
     @property
     def is_empty(self) -> bool:
@@ -101,13 +104,16 @@ class TreeDelta:
 
 @dataclass(frozen=True, slots=True)
 class ScratchCoherenceBinding:
-    """Exact code/memory trees, candidates digest, and cited evidence hashes from scratch."""
+    """Exact code/memory trees, semantic prepare identities, candidates digest, and evidence hashes."""
 
     prepared_binding_digest: str
     code_tree: str
     scratch_memory_tree: str
     candidates_digest: str
     evidence_digests: tuple[tuple[str, str], ...] = ()
+    task_intent_digest: str | None = None
+    task_topology_fingerprint: str | None = None
+    predecessor_authority_digest: str | None = None
 
 
 @dataclass(slots=True)
@@ -198,17 +204,29 @@ def diff_tree_delta(repo: Path, pre_tree: str, candidate_tree: str) -> TreeDelta
         )
     tokens = proc.stdout.split("\0")
     written: list[str] = []
+    modified: list[str] = []
+    created: list[str] = []
     removed: list[str] = []
     for idx in range(0, len(tokens) - 1, 2):
         header, rel = tokens[idx], tokens[idx + 1]
         if not header or not rel:
             continue
-        (removed if header.rsplit(" ", 1)[-1][:1] == "D" else written).append(rel)
+        status = header.rsplit(" ", 1)[-1][:1]
+        if status == "D":
+            removed.append(rel)
+        else:
+            written.append(rel)
+            if status == "A":
+                created.append(rel)
+            else:
+                modified.append(rel)
     return TreeDelta(
         pre_tree=pre_tree,
         candidate_tree=candidate_tree,
         written=tuple(sorted(set(written))),
         removed=tuple(sorted(set(removed))),
+        modified=tuple(sorted(set(modified))),
+        created=tuple(sorted(set(created))),
     )
 
 
@@ -312,8 +330,8 @@ def _check_shared_json_rows(
     return violations, exempt_inv_sidecars
 
 
-def _atomic_copy_file(src: Path, dst: Path) -> None:
-    write_atomic_bytes(dst, src.read_bytes(), (src.stat().st_mode & 0o777) or 0o644)
+def _write_candidate_bytes(dst: Path, data: bytes, mode: int = 0o644) -> None:
+    write_atomic_bytes(dst, data, mode)
 
 
 class MemoryTransaction:
@@ -335,6 +353,8 @@ class MemoryTransaction:
         self.open_questions_port: OpenQuestions | None = None
         self.authorized_effects = AuthorizedEffects()
         self.last_publication: PublicationResult | None = None
+        self.partial_external_effects: Any = None
+        self.rollback_errors: tuple[str, ...] = ()
         self._owned_lease: Any = None
         self._promoted = False
         self._frozen_delta: TreeDelta | None = None
@@ -461,8 +481,9 @@ class MemoryTransaction:
                 apply_delta_checked(self, state)
                 self._promoted = True
             except BaseException:
-                rollback_live_promotion(self, state)
-                self._promoted = False
+                with shield_sigterm(raise_on_exit=False):
+                    rollback_live_promotion(self, state)
+                    self._promoted = False
                 raise
         return delta
 

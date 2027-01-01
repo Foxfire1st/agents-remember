@@ -23,6 +23,7 @@ from .dependent_removal import (
     dependent_handoff_handles,
     effective_dependent_handoff_aliases,
     has_spoofed_remove,
+    is_ambiguous_unreadable_handoff_subject,
     is_canonical_dependent_removal,
     is_dependent_subject,
     normalize_dependent_subject,
@@ -137,6 +138,10 @@ def _check_one_cover(
         if (bad := sval(cov, "id")) not in owned_ids:
             msg = f"covers[{i}].id {bad[:80]!r} not owned by {bag.target}; {_cover_hint(owned_ids, owned_ho)}"
             bag.add("foreign_cover_id", msg, "covers", i)
+        elif cov.get("remove") is True and disp in ("moved", "no_impact"):
+            bag.add(
+                "invalid_cover_remove", f"covers[{i}] forbids remove=true on {disp!r}", "covers", i
+            )
     elif disp in ("moved", "no_impact"):
         bag.add("dangling_handoff_cover", f"covers[{i}] forbids handoff on {disp!r}", "covers", i)
     elif (bad := sval(cov, "handoff")) not in owned_ho:
@@ -442,8 +447,9 @@ def _check_patch_history_row(
     r: Row,
     ent_src: Sequence[Row],
     owned_map: Mapping[str, frozenset[str]],
-    dep_bounds: DependentRemovalBounds = _EMPTY_DEP_BOUNDS,
+    dep_ctx: tuple[DependentRemovalBounds, tuple[Sequence[Row], ...]] = (_EMPTY_DEP_BOUNDS, ()),
 ) -> list[str]:
+    dep_bounds, rec_groups = dep_ctx
     errs: list[str] = []
     s, d = sval(r, "subject"), sval(r, "disposition")
     is_dep, norm_s = is_dependent_subject(
@@ -467,6 +473,15 @@ def _check_patch_history_row(
                 f"[mismatched_retired_dependent_row] upsert_history[{i}] ({s}) retired row "
                 "requires matching canonical removal record or already-removed candidate DPD-*"
             )
+    elif (
+        not is_dep
+        and (d == "retired" or sval(r, "effect") == "retire")
+        and is_ambiguous_unreadable_handoff_subject(s, dep_bounds, *rec_groups)
+    ):
+        errs.append(
+            f"[ambiguous_retired_handoff_subject] upsert_history[{i}] ({s}) cannot verify "
+            "dependent alias because dependent alias scan failed"
+        )
     if probs := validate_because_problems(r, subject=s, index=i):
         errs.append(format_validation_problems(probs))
     if (raw_cov := r.get("covers")) is not None and raw_cov != []:
@@ -482,23 +497,84 @@ def _rec_tokens(rec: Mapping[str, Any], aliases: Mapping[str, str] | None = None
     return raw | {normalize_dependent_subject(t, aliases) for t in raw}
 
 
+def _norm_tokens(raw_items: Any, aliases: Mapping[str, str]) -> set[str]:
+    return {
+        tok
+        for raw in (raw_items or ())
+        if isinstance(raw, str) and raw.strip()
+        for tok in (raw.strip(), normalize_dependent_subject(raw, aliases))
+    }
+
+
+def _check_retained_dep_records(
+    kept_draft: Sequence[Row], authorized: frozenset[str], eff_aliases: Mapping[str, str]
+) -> list[str]:
+    errs: list[str] = []
+    for r in kept_draft:
+        rid = normalize_dependent_subject(sval(r, "id") or sval(r, "key"), eff_aliases)
+        if has_spoofed_remove(r):
+            if rid not in authorized or not is_canonical_dependent_removal(r, rid):
+                errs.append(
+                    f"[spoofed_dependent_remove] retained draft record {rid!r} holds unauthorized remove"
+                )
+        elif (sval(r, "kind") == "dependent" or rid.startswith("DPD-")) and rid in authorized:
+            errs.append(
+                f"[deleted_dependent_requires_removal] retained draft record {rid!r} cannot confirm/upsert verified-deleted dependent"
+            )
+    return errs
+
+
+def _check_retained_dep_history(
+    patch: Mapping[str, Any],
+    draft: HandoffDraft | None,
+    rows: Sequence[Row],
+    post_recs: Sequence[Row],
+    eff_bounds: DependentRemovalBounds,
+) -> list[str]:
+    errs: list[str] = []
+    eff_aliases, dep_handles = eff_bounds.handoff_aliases, eff_bounds.dependent_handles
+    skip = _norm_tokens(patch.get("remove_history_subjects"), eff_aliases) | {
+        tok
+        for r in rows
+        if (s := sval(r, "subject"))
+        for tok in (s, normalize_dependent_subject(s, eff_aliases))
+    }
+    for h in draft.history if draft else ():
+        hs = sval(h, "subject")
+        is_dep, ns = is_dependent_subject(hs, eff_aliases, dep_handles)
+        if {hs, ns} & skip:
+            continue
+        is_ret = sval(h, "disposition") == "retired" or sval(h, "effect") == "retire"
+        if (
+            is_dep
+            and is_ret
+            and (ns not in eff_bounds.authorized or ns not in eff_bounds.already_removed)
+        ):
+            errs.append(
+                f"[mismatched_retired_dependent_row] retained draft history ({hs}) lacks authorized canonical removal record or prior removal"
+            )
+        elif (
+            not is_dep
+            and is_ret
+            and is_ambiguous_unreadable_handoff_subject(hs, eff_bounds, post_recs)
+        ):
+            errs.append(
+                f"[ambiguous_retired_handoff_subject] retained draft history ({hs}) cannot verify dependent alias because dependent alias scan failed"
+            )
+    return errs
+
+
 def _effective_patch_dep_bounds(
     patch: Mapping[str, Any],
     draft: HandoffDraft | None,
     records: Sequence[Row],
     rows: Sequence[Row],
     base_bounds: DependentRemovalBounds,
-) -> tuple[DependentRemovalBounds, list[str]]:
-    errs: list[str] = []
+) -> tuple[DependentRemovalBounds, list[str], tuple[Row, ...]]:
     seed_aliases = effective_dependent_handoff_aliases(
         base_bounds.handoff_aliases, draft.records if draft else (), records
     )
-    drop_r = {
-        tok
-        for raw in (patch.get("remove_record_keys") or ())
-        if isinstance(raw, str) and raw.strip()
-        for tok in (raw.strip(), normalize_dependent_subject(raw, seed_aliases))
-    }
+    drop_r = _norm_tokens(patch.get("remove_record_keys"), seed_aliases)
     over_r = {tok for r in records for tok in _rec_tokens(r, seed_aliases)}
     kept_draft = [
         r
@@ -508,21 +584,10 @@ def _effective_patch_dep_bounds(
     eff_aliases = effective_dependent_handoff_aliases(
         base_bounds.handoff_aliases, kept_draft, records
     )
-    dep_handles = dependent_handoff_handles(kept_draft, records)
-    for r in kept_draft:
-        rid = normalize_dependent_subject(sval(r, "id") or sval(r, "key"), eff_aliases)
-        if has_spoofed_remove(r):
-            if rid not in base_bounds.authorized or not is_canonical_dependent_removal(r, rid):
-                errs.append(
-                    f"[spoofed_dependent_remove] retained draft record {rid!r} holds unauthorized remove"
-                )
-        elif (sval(r, "kind") == "dependent" or rid.startswith("DPD-")) and (
-            rid in base_bounds.authorized
-        ):
-            errs.append(
-                f"[deleted_dependent_requires_removal] retained draft record {rid!r} cannot "
-                "confirm/upsert verified-deleted dependent"
-            )
+    dep_handles = dependent_handoff_handles(
+        kept_draft, records, base_handles=base_bounds.dependent_handles - drop_r
+    )
+    errs = _check_retained_dep_records(kept_draft, base_bounds.authorized, eff_aliases)
     post_recs = (*kept_draft, *records)
     removed_dpds = base_bounds.already_removed | frozenset(
         rid
@@ -534,33 +599,14 @@ def _effective_patch_dep_bounds(
         and is_canonical_dependent_removal(r, rid)
     )
     eff_bounds = DependentRemovalBounds(
-        base_bounds.authorized, removed_dpds, eff_aliases, dep_handles
+        base_bounds.authorized,
+        removed_dpds,
+        eff_aliases,
+        dep_handles,
+        aliases_unreadable=base_bounds.aliases_unreadable,
     )
-    drop_h = {
-        tok
-        for raw in (patch.get("remove_history_subjects") or ())
-        if isinstance(raw, str) and raw.strip()
-        for tok in (raw.strip(), normalize_dependent_subject(raw, eff_aliases))
-    }
-    over_h = {
-        tok
-        for r in rows
-        if (s := sval(r, "subject"))
-        for tok in (s, normalize_dependent_subject(s, eff_aliases))
-    }
-    for h in draft.history if draft else ():
-        hs = sval(h, "subject")
-        is_dep, ns = is_dependent_subject(hs, eff_aliases, dep_handles)
-        if not is_dep or ({hs, ns} & (drop_h | over_h)):
-            continue
-        if (sval(h, "disposition") == "retired" or sval(h, "effect") == "retire") and (
-            ns not in eff_bounds.authorized or ns not in eff_bounds.already_removed
-        ):
-            errs.append(
-                f"[mismatched_retired_dependent_row] retained draft history ({hs}) lacks "
-                "authorized canonical removal record or prior removal"
-            )
-    return eff_bounds, errs
+    errs.extend(_check_retained_dep_history(patch, draft, rows, post_recs, eff_bounds))
+    return eff_bounds, errs, post_recs
 
 
 def validate_patch_pre(
@@ -581,7 +627,9 @@ def validate_patch_pre(
         owned_by_subject if owned_by_subject is not None else collect_owned_entry_ids(None, draft)
     )
     base_bounds = dep_bounds if dep_bounds is not None else DependentRemovalBounds()
-    eff_bounds, errs = _effective_patch_dep_bounds(patch, draft, records, rows, base_bounds)
+    eff_bounds, errs, post_recs = _effective_patch_dep_bounds(
+        patch, draft, records, rows, base_bounds
+    )
     errs.extend(_check_patch_owner_conflicts(entries, records, draft))
     for i, e in enumerate(entries):
         subj, nr = sval(e, "invariant_id") or sval(e, "id"), not e.get("invariant_id")
@@ -592,7 +640,7 @@ def validate_patch_pre(
             _check_patch_rec(i, r, defined, eff_bounds.authorized, eff_bounds.handoff_aliases)
         )
     for i, r in enumerate(rows):
-        errs.extend(_check_patch_history_row(i, r, ent_src, owned_map, eff_bounds))
+        errs.extend(_check_patch_history_row(i, r, ent_src, owned_map, (eff_bounds, (post_recs,))))
     if not errs and (entries or records or rows):
         norm_h = [normalize_history(r) for r in rows] if normalize_history else rows
         if probs := validate_handoff_payload_problems(entries, records, norm_h):

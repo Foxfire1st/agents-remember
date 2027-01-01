@@ -28,6 +28,7 @@ from agents_remember.application.curation_pipeline.lease import (
     TerminationRequested,
     acquire_curation_writer_lease,
     curation_lease_path,
+    shield_sigterm,
     sigterm_guard,
 )
 from agents_remember.application.curation_pipeline.orchestrator import (
@@ -53,7 +54,8 @@ from agents_remember.cli.pipeline.curate_outcome import (
 from agents_remember.cli.pipeline.delivery_handoff import deliver_candidate_to_reviewer
 from agents_remember.cli.pipeline.formal_routing import (
     check_formal_preflight_for_receipt,
-    directives_from_repair_verdict,
+    directives_from_verdict_spec,
+    load_and_verify_bound_repair_verdict,
 )
 from agents_remember.cli.pipeline.observer_journal import journal_writer_for_receipt
 from agents_remember.cli.pipeline.process_control import (
@@ -211,6 +213,35 @@ def _verify_execution_authority(
         )
 
 
+def _validate_repair_mode_binding(
+    receipt: Mapping[str, Any], repair_verdict_path: Path | None
+) -> None:
+    raw_round = receipt.get("repairRound")
+    if raw_round is not None and (type(raw_round) is not int or raw_round < 1):
+        raise PipelineExecutionError(f"Receipt repairRound {raw_round!r} must be a positive int.")
+    round_num = 1 if raw_round is None else raw_round
+    rec_v = receipt.get("repairVerdictPath")
+    rec_sha = receipt.get("repairVerdictSha256")
+    has_rec_v = isinstance(rec_v, str) and bool(rec_v.strip())
+    has_rec_sha = isinstance(rec_sha, str) and bool(rec_sha.strip())
+    expects_repair = round_num > 1 or has_rec_v or has_rec_sha
+    if not expects_repair and repair_verdict_path is None:
+        return
+    if repair_verdict_path is None:
+        raise PipelineExecutionError(
+            f"Managed repair receipt (round={round_num}) requires --repair-verdict."
+        )
+    if round_num < 2 or not has_rec_v or not has_rec_sha:
+        raise PipelineExecutionError(
+            "Repair execution requires receipt repairRound >= 2, repairVerdictPath, "
+            "and repairVerdictSha256."
+        )
+    if Path(str(rec_v)).resolve() != repair_verdict_path.resolve():
+        raise PipelineExecutionError(
+            "Repair verdict path does not match receipt repairVerdictPath."
+        )
+
+
 def _validate_authorized_receipt_identity(
     receipt: dict[str, Any], *, repair_verdict_path: Path | None, daemonized: bool
 ) -> None:
@@ -245,16 +276,7 @@ def _validate_authorized_receipt_identity(
             raise PipelineExecutionError(
                 "Detached child PID does not match published pipelineProcess."
             )
-    if repair_verdict_path is not None:
-        rec_v = receipt.get("repairVerdictPath")
-        if (
-            not isinstance(rec_v, str)
-            or not rec_v.strip()
-            or Path(rec_v).resolve() != repair_verdict_path.resolve()
-        ):
-            raise PipelineExecutionError(
-                "Repair verdict path does not match receipt repairVerdictPath."
-            )
+    _validate_repair_mode_binding(receipt, repair_verdict_path)
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,6 +303,94 @@ def _make_inner_seat_callback(
     return _on_seat_change
 
 
+def _build_preflight_refusal_result(
+    receipt: Mapping[str, Any], loaded: _LoadedExecutionInputs, detail: str
+) -> CurationRunResult:
+    spec = receipt["pipelineLaunchSpec"]
+    return CurationRunResult(
+        ok=False,
+        state="failed",
+        stop_reason=FORMAL_VERIFICATION_REQUIRED,
+        run_id=str(receipt.get("requestId") or ""),
+        leaf_id=str(spec.get("leafId") or ""),
+        out_dir=loaded.round_dir.as_posix(),
+        phases={
+            "preflight": {"refused": True},
+            "stop": {"reason": FORMAL_VERIFICATION_REQUIRED},
+        },
+        detail=detail,
+        computation_ok=False,
+        evidence_flushed=True,
+        inner_seats_archived=True,
+    )
+
+
+def _make_bound_pipeline_config(
+    receipt: Mapping[str, Any],
+    loaded: _LoadedExecutionInputs,
+    writer: Any,
+    *,
+    verified_verdict: Any = None,
+) -> PipelineConfig:
+    spec = receipt["pipelineLaunchSpec"]
+    return PipelineConfig(
+        contract_path=Path(spec["contractPath"]).resolve(),
+        code_root=loaded.contract.code_worktree.resolve(),
+        memory_root=loaded.memory_root.resolve(),
+        out_dir=loaded.round_dir.resolve(),
+        config_path=loaded.runtime.config_path,
+        ar=PipelineARSettings(
+            repo_id=loaded.contract.repo_name,
+            coordination_root=loaded.runtime.coordination_root,
+        ),
+        event_sink=writer,
+        writer_lease_held=True,
+        receipt_request_id=str(receipt.get("requestId") or ""),
+        receipt_agent_id=str(receipt.get("agentId") or ""),
+        expected_repair_round=(
+            int(receipt.get("repairRound") or 0) if verified_verdict is not None else None
+        ),
+        verified_repair_verdict=verified_verdict,
+    )
+
+
+def _handle_bound_termination(
+    term: TerminationRequested,
+    prior_result: CurationRunResult | None,
+    receipt_path: Path,
+    receipt: Mapping[str, Any],
+    loaded: _LoadedExecutionInputs,
+) -> tuple[CurationRunResult, str, str]:
+    spec = receipt["pipelineLaunchSpec"]
+    finalized = (
+        prior_result
+        if prior_result is not None
+        else (term.run_result if isinstance(term.run_result, CurationRunResult) else None)
+    )
+    if finalized is not None:
+        finalized.ok, finalized.state, finalized.stop_reason = False, "stopped", "terminated"
+        finalized.detail = str(term)
+        finalized.phases["stop"] = {"reason": "TerminationRequested", "detail": str(term)}
+    else:
+        inner_left = pipeline_inner_seat_ids(_read_receipt_safe(receipt_path) or {})
+        finalized = CurationRunResult(
+            ok=False,
+            state="stopped",
+            stop_reason="terminated",
+            run_id=str(receipt.get("requestId") or ""),
+            leaf_id=str(spec.get("leafId") or ""),
+            out_dir=loaded.round_dir.as_posix(),
+            detail=str(term),
+            computation_ok=False,
+            evidence_flushed=False,
+            inner_seats_archived=not inner_left,
+        )
+    with shield_sigterm(raise_on_exit=False):
+        code_tree = _capture_tree(loaded.contract.code_worktree)
+        mem_tree = _capture_tree(loaded.memory_root)
+    return finalized, code_tree, mem_tree
+
+
 def _run_bound_pipeline(
     receipt_path: Path,
     receipt: Mapping[str, Any],
@@ -288,34 +398,20 @@ def _run_bound_pipeline(
     repair_verdict_path: Path | None = None,
 ) -> tuple[CurationRunResult, str, str]:
     spec = receipt["pipelineLaunchSpec"]
-    profile_name = str(spec["profileName"])
     runtime, contract, mem_root = loaded.runtime, loaded.contract, loaded.memory_root
     _verify_execution_authority(receipt_path, receipt, runtime, contract)
+    _validate_repair_mode_binding(receipt, repair_verdict_path)
+    verified_spec = load_and_verify_bound_repair_verdict(receipt, repair_verdict_path)
     settings = load_agentic_settings(runtime.coordination_root, contract.code_worktree)
     preflight = check_formal_preflight_for_receipt(
         runtime,
         receipt,
         contract=contract,
-        repair_directives=directives_from_repair_verdict(repair_verdict_path),
+        repair_directives=directives_from_verdict_spec(verified_spec),
     )
     if preflight.refuse:
         return (
-            CurationRunResult(
-                ok=False,
-                state="failed",
-                stop_reason=FORMAL_VERIFICATION_REQUIRED,
-                run_id=str(receipt.get("requestId") or ""),
-                leaf_id=str(spec.get("leafId") or ""),
-                out_dir=loaded.round_dir.as_posix(),
-                phases={
-                    "preflight": {"refused": True},
-                    "stop": {"reason": FORMAL_VERIFICATION_REQUIRED},
-                },
-                detail=preflight.detail,
-                computation_ok=False,
-                evidence_flushed=True,
-                inner_seats_archived=True,
-            ),
+            _build_preflight_refusal_result(receipt, loaded, preflight.detail),
             _capture_tree(contract.code_worktree),
             _capture_tree(mem_root),
         )
@@ -323,24 +419,14 @@ def _run_bound_pipeline(
     backend = build_backend(
         settings,
         runtime,
-        profile_name,
+        str(spec["profileName"]),
         on_seat_change=_make_inner_seat_callback(receipt_path, receipt),
         verify_exclusion=True,
     )
     if writer is not None and callable(set_cb := getattr(backend, "set_event_callback", None)):
         set_cb(writer.emit)
-    cfg = PipelineConfig(
-        contract_path=Path(spec["contractPath"]).resolve(),
-        code_root=contract.code_worktree.resolve(),
-        memory_root=mem_root.resolve(),
-        out_dir=loaded.round_dir.resolve(),
-        config_path=runtime.config_path,
-        ar=PipelineARSettings(
-            repo_id=contract.repo_name, coordination_root=runtime.coordination_root
-        ),
-        event_sink=writer,
-        writer_lease_held=True,
-    )
+    cfg = _make_bound_pipeline_config(receipt, loaded, writer, verified_verdict=verified_spec)
+    result: CurationRunResult | None = None
     try:
         if repair_verdict_path is not None:
             result = run_scoped_review_repair(
@@ -353,22 +439,7 @@ def _run_bound_pipeline(
             result = run_curation_pipeline(cfg, backend=backend)
         return result, _capture_tree(contract.code_worktree), _capture_tree(mem_root)
     except TerminationRequested as term:
-        finalized = term.run_result if isinstance(term.run_result, CurationRunResult) else None
-        if finalized is None:
-            inner_left = pipeline_inner_seat_ids(_read_receipt_safe(receipt_path) or {})
-            finalized = CurationRunResult(
-                ok=False,
-                state="stopped",
-                stop_reason="terminated",
-                run_id=str(receipt.get("requestId") or ""),
-                leaf_id=str(spec.get("leafId") or ""),
-                out_dir=loaded.round_dir.as_posix(),
-                detail=str(term),
-                computation_ok=False,
-                evidence_flushed=False,
-                inner_seats_archived=not inner_left,
-            )
-        return finalized, _capture_tree(contract.code_worktree), _capture_tree(mem_root)
+        return _handle_bound_termination(term, result, receipt_path, receipt, loaded)
 
 
 @contextlib.contextmanager

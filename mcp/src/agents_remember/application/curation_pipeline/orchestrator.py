@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from typing import Any
 from agents_remember.application.curation_pipeline.backends.factory import build_backend
 from agents_remember.application.curation_pipeline.backends.protocol import CurationModelBackend
 from agents_remember.kernel.agentic_settings import load_agentic_settings
+from agents_remember.kernel.atomic_write import atomic_write_bytes
 
 from . import config as _cfg
 from . import draft as _d
@@ -20,7 +22,7 @@ from . import post_mqc_checkpoint as _ckpt
 from .ar_bridge import InProcessARBridge
 from .batching import BatchModelClient
 from .draft import write_strict_handoff
-from .lease import TerminationRequested
+from .lease import TerminationRequested, defer_sigterm_during_commit, shield_sigterm
 from .prompts import build_system_contract, contract_sha256
 from .stage0.prep import Stage0State, run_stage0
 from .stage1.cards import Stage1Inputs, Stage1Result, run_stage1
@@ -155,7 +157,12 @@ def _run_stages_body(
     try:
         s1 = _timed_env(env, "stage1_cards", lambda: run_stage1(s1_in))
     except BaseException:
-        if s1_in.result.card_failures or s1_in.result.edited_cards or s1_in.result.created_cards:
+        if (
+            s1_in.result.card_failures
+            or s1_in.result.edited_cards
+            or s1_in.result.created_cards
+            or s1_in.result.deleted_cards
+        ):
             env.phases["stage1_cards"] = {
                 "editedCards": list(s1_in.result.edited_cards),
                 "createdCards": list(s1_in.result.created_cards),
@@ -206,6 +213,44 @@ def _promote_tx(
     return pub
 
 
+def _snapshot_artifacts(paths: Sequence[Path]) -> dict[Path, bytes | None]:
+    return {p: (p.read_bytes() if p.is_file() else None) for p in paths}
+
+
+def _restore_artifacts(prior: Mapping[Path, bytes | None]) -> list[str]:
+    errors: list[str] = []
+    with shield_sigterm(raise_on_exit=False):
+        for path, data in prior.items():
+            try:
+                if data is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    atomic_write_bytes(path, data)
+            except OSError as exc:
+                errors.append(f"artifact_restore({path.name}): {type(exc).__name__}: {exc}")
+    return errors
+
+
+def _record_promotion_failure_unwind(
+    env: _StageExecEnv,
+    tx: MemoryTransaction,
+    prior_art: Mapping[Path, bytes | None],
+    *,
+    prior_state: tuple[_d.HandoffDraft, _d.ProvenanceLedger] | None = None,
+) -> None:
+    with shield_sigterm(raise_on_exit=False):
+        if tx.partial_external_effects is not None:
+            env.phases["publication_partial_effects"] = tx.partial_external_effects.to_summary()
+        rb_errs = list(getattr(tx, "rollback_errors", ()) or ())
+        if tx.last_publication is None:
+            env.result.checkpoint_path = ""
+            if prior_state is not None:
+                env.draft, env.provenance = prior_state
+            rb_errs.extend(_restore_artifacts(prior_art))
+        if rb_errs:
+            env.phases["rollback_errors"] = rb_errs
+
+
 def promote_repair_transaction(
     env: _StageExecEnv,
     out: OutputPaths,
@@ -215,34 +260,86 @@ def promote_repair_transaction(
 ) -> None:
     od = env.cfg.out_dir
     arts = (out.handoff, od / _ckpt.CHECKPOINT_FILENAME, od / _ckpt.CHECKPOINT_REFS_FILENAME)
-    prior_art = {p: (p.read_bytes() if p.is_file() else None) for p in arts}
+    prior_art = _snapshot_artifacts(arts)
+    prior_draft, prior_prov = env.draft, env.provenance
+    stgs = (sctx.stage0, sctx.stage1, sctx.stage2)
+    ast = sctx.handle_allocator.to_state()
+    logged = sorted(sctx.logged_ids)
+    delta = tx.freeze_validated_delta()
+    preview_meta = _ckpt.EnvCheckpointMeta(
+        rn,
+        logged,
+        {"repair": {"round": rn}},
+        delta.candidate_tree,
+        ast,
+        env.cfg.receipt_request_id,
+        env.cfg.receipt_agent_id,
+    )
+    _ckpt.verify_stageable_env_checkpoint(
+        replace(env, draft=sctx.draft, provenance=sctx.provenance),
+        stgs,
+        preview_meta,
+        require_git_trees=True,
+    )
 
     def _after(pub: PublicationResult) -> None:
-        env.draft, env.provenance = sctx.draft, sctx.provenance
-        ast = sctx.handle_allocator.to_state()
-        meta = _ckpt.EnvCheckpointMeta(
-            rn, sorted(sctx.logged_ids), {"repair": {"round": rn}}, pub.live_memory_tree, ast
-        )
-        stgs = (sctx.stage0, sctx.stage1, sctx.stage2)
-        env.result.checkpoint_path = _ckpt.write_env_checkpoint(env, stgs, meta)
-        write_strict_handoff(out.handoff, sctx.draft, sctx.provenance, sctx.logged_ids)
+        with shield_sigterm():
+            env.draft, env.provenance = sctx.draft, sctx.provenance
+            meta = _ckpt.EnvCheckpointMeta(
+                rn,
+                logged,
+                {"repair": {"round": rn}},
+                pub.live_memory_tree,
+                ast,
+                env.cfg.receipt_request_id,
+                env.cfg.receipt_agent_id,
+            )
+            env.result.checkpoint_path = _ckpt.write_env_checkpoint(
+                env, stgs, meta, require_git_trees=True
+            )
+            write_strict_handoff(out.handoff, sctx.draft, sctx.provenance, sctx.logged_ids)
 
-    try:
-        _promote_tx(env, tx, after_finalize=_after)
-    except BaseException:
-        if not tx.promoted:
-            env.result.checkpoint_path, env.draft = "", _d.HandoffDraft()
-            for p, data in prior_art.items():
-                p.unlink(missing_ok=True) if data is None else p.write_bytes(data)
-        raise
-    env.result.ok, env.result.state = True, "completed"
-    env.result.stop_reason = _cfg.MODEL_STOP_WORDS[_cfg.StopReason.CLOSED]
-    t = env.client.telemetry
-    env.result.counts = {
-        "repairRound": rn,
-        "itemReasks": t.item_reasks,
-        "llmCalls": len(env.client.calls),
+    with defer_sigterm_during_commit():
+        try:
+            _promote_tx(env, tx, after_finalize=_after)
+        except BaseException:
+            _record_promotion_failure_unwind(
+                env, tx, prior_art, prior_state=(prior_draft, prior_prov)
+            )
+            raise
+        env.result.ok, env.result.state = True, "completed"
+        env.result.stop_reason = _cfg.MODEL_STOP_WORDS[_cfg.StopReason.CLOSED]
+        t = env.client.telemetry
+        env.result.counts = {
+            "repairRound": rn,
+            "itemReasks": t.item_reasks,
+            "llmCalls": len(env.client.calls),
+        }
+
+
+def _populate_round1_stage_phases(
+    env: _StageExecEnv, s1: Stage1Result, s2: Stage2Result, s3: Stage3Result
+) -> dict[str, _d.Row]:
+    env.phases.setdefault("stage1_cards", {}).update(
+        editedCards=list(s1.edited_cards),
+        createdCards=list(s1.created_cards),
+        deletedCards=list(s1.deleted_cards),
+    )
+    env.phases.setdefault("stage2_knowledge", {}).update(
+        invariants=len(s2.invariant_outcomes), families=len(s2.family_outcomes)
+    )
+    s3p = {"writerRepairRounds": s3.writer_repair_rounds, "mqcRepairRounds": s3.mqc_repair_rounds}
+    s3p |= {
+        "coherenceCandidates": s3.coherence_candidates,
+        "coherenceJudgments": s3.coherence_judgments,
     }
+    env.phases.setdefault("stage3_publish", {}).update(s3p)
+    keys = (
+        ("stage1", "stage1_cards"),
+        ("stage2", "stage2_knowledge"),
+        ("stage3", "stage3_publish"),
+    )
+    return {k: dict(env.phases.get(pk) or {}) for k, pk in keys}
 
 
 def _record_round1_outcomes(
@@ -263,18 +360,7 @@ def _record_round1_outcomes(
     cts |= {"batchHalvings": t.batch_halvings, "reasoningExhaustions": t.reasoning_exhaustions}
     cts["quoteDowngrades"] = t.quote_downgrades
     env.result.counts = cts
-    env.phases["stage1_cards"].update(
-        editedCards=len(s1.edited_cards), createdCards=len(s1.created_cards)
-    )
-    env.phases["stage2_knowledge"].update(
-        invariants=len(s2.invariant_outcomes), families=len(s2.family_outcomes)
-    )
-    s3p = {"writerRepairRounds": s3.writer_repair_rounds, "mqcRepairRounds": s3.mqc_repair_rounds}
-    s3p |= {
-        "coherenceCandidates": s3.coherence_candidates,
-        "coherenceJudgments": s3.coherence_judgments,
-    }
-    env.phases["stage3_publish"].update(s3p)
+    _populate_round1_stage_phases(env, s1, s2, s3)
 
 
 def _execute_stages(env: _StageExecEnv) -> None:
@@ -291,19 +377,58 @@ def _execute_stages(env: _StageExecEnv) -> None:
             tx.record_authorized_effects(paths=paths)
             if off := tx.validate_authorized_effects(leaf_id=s0.leaf_id):
                 _cfg.abort(_cfg.StopReason.REPAIR_TARGET_VIOLATION, f"Round 1 off-target: {off}")
-            pub = _promote_tx(env, tx, timed=True)
-    else:
-        s0, s1, s2, s3 = _run_stages_body(env)
+            sums = _populate_round1_stage_phases(env, s1, s2, s3)
+            ids = [c.call_id for c in env.client.calls if getattr(c, "ok", True)]
+            ast = getattr(s3, "allocator_state", {})
+            delta = tx.freeze_validated_delta()
+            preview_meta = _ckpt.EnvCheckpointMeta(
+                1,
+                ids,
+                sums,
+                delta.candidate_tree,
+                ast,
+                env.cfg.receipt_request_id,
+                env.cfg.receipt_agent_id,
+            )
+            _ckpt.verify_stageable_env_checkpoint(
+                env, (s0, s1, s2), preview_meta, require_git_trees=True
+            )
+            od = env.cfg.out_dir
+            prior_art = _snapshot_artifacts(
+                (od / _ckpt.CHECKPOINT_FILENAME, od / _ckpt.CHECKPOINT_REFS_FILENAME)
+            )
+
+            def _after_r1(staged_pub: PublicationResult) -> None:
+                with shield_sigterm():
+                    meta = _ckpt.EnvCheckpointMeta(
+                        1,
+                        ids,
+                        sums,
+                        staged_pub.live_memory_tree,
+                        ast,
+                        env.cfg.receipt_request_id,
+                        env.cfg.receipt_agent_id,
+                    )
+                    env.result.checkpoint_path = _ckpt.write_env_checkpoint(
+                        env, (s0, s1, s2), meta, require_git_trees=True
+                    )
+
+            with defer_sigterm_during_commit():
+                try:
+                    pub = _promote_tx(env, tx, after_finalize=_after_r1, timed=True)
+                except BaseException:
+                    _record_promotion_failure_unwind(env, tx, prior_art)
+                    raise
+                _record_round1_outcomes(env, s1, s2, s3, pub)
+        return
+    s0, s1, s2, s3 = _run_stages_body(env)
+    sums = _populate_round1_stage_phases(env, s1, s2, s3)
     _record_round1_outcomes(env, s1, s2, s3, pub)
-    keys = (
-        ("stage1", "stage1_cards"),
-        ("stage2", "stage2_knowledge"),
-        ("stage3", "stage3_publish"),
-    )
-    sums = {k: dict(env.phases.get(pk) or {}) for k, pk in keys}
     ids = [c.call_id for c in env.client.calls if getattr(c, "ok", True)]
     ast = getattr(s3, "allocator_state", {})
-    meta = _ckpt.EnvCheckpointMeta(1, ids, sums, None if pub is None else pub.live_memory_tree, ast)
+    meta = _ckpt.EnvCheckpointMeta(
+        1, ids, sums, None, ast, env.cfg.receipt_request_id, env.cfg.receipt_agent_id
+    )
     env.result.checkpoint_path = _ckpt.write_env_checkpoint(env, (s0, s1, s2), meta)
 
 
@@ -354,8 +479,17 @@ def _run_managed_curation(
     except Exception as exc:
         res.ok, res.state = False, "error"
         res.stop_reason = _cfg.MODEL_STOP_WORDS[_cfg.StopReason.BACKEND_ERROR]
-        res.detail = f"{type(exc).__name__}: {exc}"
-        env.phases["stop"] = {"reason": type(exc).__name__, "detail": str(exc)}
+        detail_parts = [f"{type(exc).__name__}: {exc}"]
+        if isinstance(pe := env.phases.get("publication_partial_effects"), Mapping):
+            detail_parts.append(
+                f"uncompensated_open_questions={json.dumps(dict(pe), sort_keys=True)}"
+            )
+        if isinstance(rb := env.phases.get("rollback_errors"), list) and rb:
+            detail_parts.append(f"rollback_errors={json.dumps(rb)}")
+        res.detail = "; ".join(detail_parts)
+        env.phases["stop"] = {"reason": type(exc).__name__, "detail": res.detail}
+        with contextlib.suppress(AttributeError, TypeError):
+            exc.run_result = res  # type: ignore[attr-defined]
         raise
     finally:
         res.phases = env.phases
@@ -426,34 +560,38 @@ def _build_provenance_doc(
     return doc
 
 
-def _finalize_run(env: _StageExecEnv, out: OutputPaths) -> None:
+def _mark_finalize_termination(
+    res: CurationRunResult,
+    term: TerminationRequested,
+    *,
+    phase_key: str,
+    inner_archived: bool,
+    evidence_flushed: bool = False,
+) -> None:
+    res.ok, res.state, res.stop_reason, res.detail = False, "stopped", "terminated", str(term)
+    res.evidence_flushed, res.inner_seats_archived = evidence_flushed, inner_archived
+    res.phases[phase_key] = str(term)
+    res.phases["stop"] = {"reason": "TerminationRequested", "detail": str(term)}
+    term.run_result = res
+
+
+def _flush_handoff_if_needed(env: _StageExecEnv, out: OutputPaths) -> str | None:
+    if out.handoff.exists() or not (env.draft.entries or env.draft.records or env.draft.history):
+        return None
+    logged = set(getattr(env, "prior_logged_call_ids", ())) | {
+        c.call_id for c in env.client.calls if getattr(c, "ok", True)
+    }
+    try:
+        write_strict_handoff(out.handoff, env.draft, env.provenance, logged)
+    except (_cfg.HarnessAbort, ValueError, OSError) as err:
+        return str(err)
+    return None
+
+
+def _write_run_evidence_files(
+    env: _StageExecEnv, out: OutputPaths, fp: _d.Row, herr: str | None, owed: tuple[str, ...]
+) -> None:
     res = env.result
-    res.computation_ok = res.ok
-    try:
-        fp = env.backend.profile_fingerprint()
-    except Exception as exc:
-        fp = {"error": f"{type(exc).__name__}: {exc}"}
-    close_ok = True
-    try:
-        env.client.close()
-    except Exception as exc:
-        close_ok, res.phases["closeError"] = False, f"{type(exc).__name__}: {exc}"
-    owed = tuple(getattr(env.backend, "owed_seat_ids", ()))
-    res.inner_seats_archived = close_ok and not owed
-    herr: str | None = None
-    if not out.handoff.exists() and (env.draft.entries or env.draft.records or env.draft.history):
-        logged = set(getattr(env, "prior_logged_call_ids", ())) | {
-            c.call_id for c in env.client.calls if getattr(c, "ok", True)
-        }
-        try:
-            write_strict_handoff(out.handoff, env.draft, env.provenance, logged)
-        except (_cfg.HarnessAbort, ValueError, OSError) as err:
-            herr = str(err)
-    res.handoff_path = out.handoff.as_posix() if out.handoff.is_file() else ""
-    res.evidence_flushed = herr is None
-    if herr is not None:
-        res.phases["flushError"] = herr
-    _reconcile_finalize_status(res, owed)
     try:
         lines = "".join(
             json.dumps(c.to_document(), ensure_ascii=False) + "\n" for c in env.client.calls
@@ -464,5 +602,41 @@ def _finalize_run(env: _StageExecEnv, out: OutputPaths) -> None:
     except Exception as exc:
         res.evidence_flushed, res.phases["flushError"] = False, str(exc)
         _reconcile_finalize_status(res, owed)
-    ev = {"runId": res.run_id, "ok": res.ok, "stopReason": res.stop_reason}
-    _cfg.emit_pipeline_event(getattr(env.cfg, "event_sink", None), "round_finished", **ev)
+
+
+def _finalize_run(env: _StageExecEnv, out: OutputPaths) -> None:
+    res, stage = env.result, "flushError"
+    if res.computation_ok is None:
+        res.computation_ok = res.ok
+    res.evidence_flushed, res.inner_seats_archived = False, False
+    try:
+        try:
+            fp = env.backend.profile_fingerprint()
+        except Exception as exc:
+            fp = {"error": f"{type(exc).__name__}: {exc}"}
+        stage, close_ok = "closeError", True
+        try:
+            env.client.close()
+        except Exception as exc:
+            close_ok, res.phases["closeError"] = False, f"{type(exc).__name__}: {exc}"
+        owed = tuple(getattr(env.backend, "owed_seat_ids", ()))
+        res.inner_seats_archived, stage = close_ok and not owed, "flushError"
+        herr = _flush_handoff_if_needed(env, out)
+        res.handoff_path = out.handoff.as_posix() if out.handoff.is_file() else ""
+        res.evidence_flushed = herr is None
+        if herr is not None:
+            res.phases["flushError"] = herr
+        _reconcile_finalize_status(res, owed)
+        _write_run_evidence_files(env, out, fp, herr, owed)
+        stage = "sinkError"
+        ev = {"runId": res.run_id, "ok": res.ok, "stopReason": res.stop_reason}
+        _cfg.emit_pipeline_event(getattr(env.cfg, "event_sink", None), "round_finished", **ev)
+    except TerminationRequested as term:
+        _mark_finalize_termination(
+            res,
+            term,
+            phase_key=stage,
+            inner_archived=res.inner_seats_archived,
+            evidence_flushed=res.evidence_flushed if stage == "sinkError" else False,
+        )
+        raise

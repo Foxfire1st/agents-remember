@@ -51,26 +51,47 @@ def acquire_curation_writer_lease(coordination_root: Path, memory_root: Path) ->
 
 
 class _SigtermState:
-    """Main-thread lock-free SIGTERM deferral state for detached curation execution."""
+    """Main-thread lock-free SIGTERM deferral and critical-section shield state."""
 
     def __init__(self) -> None:
         self.installed = False
-        self.in_commit = False
+        self._commit_depth = 0
+        self._critical_depth = 0
         self.commit_started_at: float | None = None
         self.sigterm_received = False
         self.sigterm_received_at: float | None = None
         self._previous_handler: Any = None
+
+    @property
+    def in_commit(self) -> bool:
+        return self._commit_depth > 0
+
+    @in_commit.setter
+    def in_commit(self, value: bool) -> None:
+        self._commit_depth = max(self._commit_depth, 1) if value else 0
+
+    @property
+    def in_critical(self) -> bool:
+        return self._critical_depth > 0
+
+    def _defer_expired(self, now: float) -> bool:
+        started = self.commit_started_at
+        return started is not None and (now - started) >= COMMIT_DEFER_SECONDS
+
+    def _sigterm_due_outside_critical(self) -> bool:
+        if self._commit_depth == 0:
+            return True
+        return self._defer_expired(time.monotonic())
 
     def handle(self, _signum: int, _frame: Any) -> None:
         now = time.monotonic()
         self.sigterm_received = True
         if self.sigterm_received_at is None:
             self.sigterm_received_at = now
-        if self.in_commit:
-            started = self.commit_started_at
-            elapsed = now - started if started is not None else 0.0
-            if elapsed < COMMIT_DEFER_SECONDS:
-                return
+        if self._critical_depth > 0:
+            return
+        if self._commit_depth > 0 and not self._defer_expired(now):
+            return
         raise TerminationRequested("SIGTERM received; stopping guided curation run cleanly.")
 
     def install(self) -> None:
@@ -78,7 +99,8 @@ class _SigtermState:
             return
         self.sigterm_received = False
         self.sigterm_received_at = None
-        self.in_commit = False
+        self._commit_depth = 0
+        self._critical_depth = 0
         self.commit_started_at = None
         self._previous_handler = signal.getsignal(signal.SIGTERM)
         signal.signal(signal.SIGTERM, self.handle)
@@ -90,7 +112,8 @@ class _SigtermState:
         previous = self._previous_handler
         self._previous_handler = None
         self.installed = False
-        self.in_commit = False
+        self._commit_depth = 0
+        self._critical_depth = 0
         self.commit_started_at = None
         if previous is not None:
             signal.signal(signal.SIGTERM, previous)
@@ -111,21 +134,57 @@ def sigterm_guard() -> Generator[None]:
 
 @contextmanager
 def defer_sigterm_during_commit(*, allow_already_received: bool = False) -> Generator[None]:
-    """Defer SIGTERM while a transactional commit runs, raising right after."""
+    """Defer SIGTERM while a transactional commit runs, raising right after outermost exit."""
     if not _SIGTERM_STATE.installed:
         yield
         return
-    if _SIGTERM_STATE.sigterm_received and not allow_already_received:
+    outermost = _SIGTERM_STATE._commit_depth == 0
+    if outermost and _SIGTERM_STATE.sigterm_received and not allow_already_received:
         raise TerminationRequested("SIGTERM already received before commit started.")
-    _SIGTERM_STATE.commit_started_at = time.monotonic()
-    _SIGTERM_STATE.in_commit = True
+    if outermost:
+        _SIGTERM_STATE.commit_started_at = time.monotonic()
+    _SIGTERM_STATE._commit_depth += 1
+    primary_exc: BaseException | None = None
     try:
         yield
+    except BaseException as exc:
+        primary_exc = exc
+        raise
     finally:
-        _SIGTERM_STATE.in_commit = False
-        _SIGTERM_STATE.commit_started_at = None
-        if _SIGTERM_STATE.sigterm_received:
-            raise TerminationRequested("SIGTERM deferred during commit; exiting after commit.")
+        _SIGTERM_STATE._commit_depth = max(0, _SIGTERM_STATE._commit_depth - 1)
+        if _SIGTERM_STATE._commit_depth == 0:
+            _SIGTERM_STATE.commit_started_at = None
+            if (
+                primary_exc is None
+                and _SIGTERM_STATE._critical_depth == 0
+                and _SIGTERM_STATE.sigterm_received
+            ):
+                raise TerminationRequested("SIGTERM deferred during commit; exiting after commit.")
+
+
+@contextmanager
+def shield_sigterm(*, raise_on_exit: bool = True) -> Generator[None]:
+    """Shield a short atomic rename/bookkeeping or rollback window from interrupting SIGTERM."""
+    if not _SIGTERM_STATE.installed:
+        yield
+        return
+    _SIGTERM_STATE._critical_depth += 1
+    primary_exc: BaseException | None = None
+    try:
+        yield
+    except BaseException as exc:
+        primary_exc = exc
+        raise
+    finally:
+        _SIGTERM_STATE._critical_depth = max(0, _SIGTERM_STATE._critical_depth - 1)
+        if (
+            raise_on_exit
+            and primary_exc is None
+            and _SIGTERM_STATE._critical_depth == 0
+            and _SIGTERM_STATE.sigterm_received
+            and _SIGTERM_STATE._sigterm_due_outside_critical()
+        ):
+            raise TerminationRequested("SIGTERM deferred during critical section; exiting cleanly.")
 
 
 def sigterm_received() -> bool:
@@ -141,6 +200,7 @@ __all__ = [
     "acquire_curation_writer_lease",
     "curation_lease_path",
     "defer_sigterm_during_commit",
+    "shield_sigterm",
     "sigterm_guard",
     "sigterm_received",
 ]

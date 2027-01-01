@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
 
 from agents_remember.models.knowledge.effect import ADMITTED_EFFECT_LABELS
@@ -11,6 +12,7 @@ from agents_remember.models.knowledge_files import unexplained as _unexp
 
 from .. import batching as _batch
 from .. import bundle_gate as _bg
+from .. import config as _cfg
 from .. import draft as _d
 from .. import prompts as _pr
 from ..config import PipelineConfig, merge_strip_roots
@@ -89,6 +91,10 @@ class InvariantPrepContext:
     has_owned: bool
     provenance: _d.ProvenanceLedger
     required_cover_ids: Sequence[str] = ()
+    entry_set_change_ids: frozenset[str] = frozenset()
+    reanchored_cover_ids: frozenset[str] | None = None
+    memory_root: Path | None = None
+    code_root: Path | None = None
 
 
 def normalize_invariant_effect(row: _d.Row, disp: str) -> None:
@@ -98,31 +104,21 @@ def normalize_invariant_effect(row: _d.Row, disp: str) -> None:
         row.pop("effect", None)
 
 
-def _preserved_required_covers(required_cover_ids: Sequence[str], covers: Any) -> bool:
-    req = {c.strip() for c in required_cover_ids if isinstance(c, str) and c.strip()}
-    if not req or not isinstance(covers, list):
-        return False
-    present = {
-        cid
-        for c in covers
-        if not (isinstance(c, Mapping) and c.get("remove") is True)
-        and (
-            cid := (
-                c.strip()
-                if isinstance(c, str)
-                else (_d.sval(c, "id") if isinstance(c, Mapping) else "")
-            )
-        )
-    }
-    return req.issubset(present)
+def _required_cover_id_list(required_cover_ids: Sequence[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in required_cover_ids:
+        if isinstance(raw, str) and (cid := raw.strip()) and cid not in seen:
+            seen.add(cid)
+            out.append(cid)
+    return out
 
 
-def _strip_entry_set_cover_edits(covers: Sequence[Any]) -> list[Any]:
-    return [
-        c
-        for c in covers
-        if not (isinstance(c, Mapping) and ("handoff" in c or c.get("remove") is True))
-    ]
+DowngradeGuard = _cb.DowngradeGuard
+_classify_fact_cover_changes = _cb.classify_fact_cover_changes
+_sidecar_entry_present = _cb.sidecar_entry_present
+downgrade_incompatibility_reason = _cb.downgrade_incompatibility_reason
+_clean_downgraded_covers = _cb.clean_downgraded_covers
 
 
 def prepare_invariant_payload(
@@ -133,30 +129,62 @@ def prepare_invariant_payload(
     records = _d.as_maps(ans.get("records"))
     hrow = dict(_d.as_map(ans.get("history_row")) or {"subject": inv_id, "disposition": disp})
     down = False
+    req_ids = _required_cover_id_list(pctx.required_cover_ids)
     dq, rq = _d.sval(ans, "diff_quote"), _d.sval(ans, "record_quote")
     if disp in ("changed", "extended") and not _grounded(dq, rq, pctx.diffs, pctx.corpus):
-        disp = (
-            "moved"
-            if _preserved_required_covers(pctx.required_cover_ids, hrow.get("covers"))
-            else "no_impact"
+        guard = DowngradeGuard(
+            pctx.entry_set_change_ids, pctx.reanchored_cover_ids, pctx.memory_root, pctx.code_root
         )
+        if incompat := downgrade_incompatibility_reason(ans, req_ids, guard):
+            _cfg.abort(_cfg.StopReason.GATE_FAILED, f"stage2_knowledge: {inv_id}: {incompat}")
+        disp = "moved" if req_ids else "no_impact"
         entries, records, down = [], [], True
     hrow.update(subject=inv_id, disposition=disp)
     normalize_invariant_effect(hrow, disp)
-    if disp in ("moved", "no_impact") and isinstance(covs := hrow.get("covers"), list):
-        hrow["covers"] = _strip_entry_set_cover_edits(covs)
+    if disp in ("moved", "no_impact") and (
+        isinstance(hrow.get("covers"), list) or (down and req_ids)
+    ):
+        hrow["covers"] = _clean_downgraded_covers(
+            hrow.get("covers"), required_ids=req_ids if down else (), disp=disp
+        )
     return disp, entries, records, hrow, down
+
+
+def _check_quotes_or_downgrade(
+    bag: _dtos.ProblemBag,
+    ans: Mapping[str, Any],
+    evidence: tuple[str, Mapping[str, str], Sequence[str]],
+    *,
+    check_quotes: bool,
+    downgrade_guard: DowngradeGuard | None,
+) -> None:
+    corpus, diffs, req_cov = evidence
+    disp = _d.sval(ans, "disposition")
+    dq, rq = _d.sval(ans, "diff_quote"), _d.sval(ans, "record_quote")
+    if disp not in ("changed", "extended") or _grounded(dq, rq, diffs, corpus):
+        return
+    if check_quotes:
+        bag.add("ungrounded_quotes", f"{disp!r} needs verbatim quotes", "diff_quote")
+        return
+    if incompat := downgrade_incompatibility_reason(
+        ans, _required_cover_id_list(req_cov), downgrade_guard
+    ):
+        bag.add("incompatible_quote_downgrade", incompat, "disposition")
 
 
 def validate_invariant_reply(
     ans: Mapping[str, Any],
-    evidence: tuple[str, Mapping[str, str], Sequence[str]],
+    evidence: (
+        tuple[str, Mapping[str, str], Sequence[str]]
+        | tuple[str, Mapping[str, str], Sequence[str], DowngradeGuard]
+    ),
     *,
     check_quotes: bool,
     owned_entry_ids: frozenset[str] = frozenset(),
     existing_handoff_handles: frozenset[str] = frozenset(),
 ) -> str | None:
-    corpus, diffs, req_cov = evidence
+    corpus, diffs, req_cov = evidence[0], evidence[1], evidence[2]
+    downgrade_guard = evidence[3] if len(evidence) == 4 else None
     subj, disp = _d.sval(ans, "id"), _d.sval(ans, "disposition")
     bag = _dtos.ProblemBag(subj, "history")
     if disp not in VALID_INVARIANT_DISPOSITIONS:
@@ -164,9 +192,13 @@ def validate_invariant_reply(
     _check_map_lists(bag, ans, ("entries", "records"))
     entries, records = _d.as_maps(ans.get("entries")), _d.as_maps(ans.get("records"))
     hrow = ans.get("history_row") if isinstance(ans.get("history_row"), Mapping) else None
-    dq, rq = _d.sval(ans, "diff_quote"), _d.sval(ans, "record_quote")
-    if check_quotes and disp in ("changed", "extended") and not _grounded(dq, rq, diffs, corpus):
-        bag.add("ungrounded_quotes", f"{disp!r} needs verbatim quotes", "diff_quote")
+    _check_quotes_or_downgrade(
+        bag,
+        ans,
+        (corpus, diffs, req_cov),
+        check_quotes=check_quotes,
+        downgrade_guard=downgrade_guard,
+    )
     if hrow is None:
         bag.add("missing_history_row", "history_row required")
     else:
@@ -306,7 +338,13 @@ def _collect_invariant_rows(
         res.owned_entry_ids_by_inv[iid] = sorted(owned)
         if m.required_cover_ids:
             res.required_cover_ids_by_inv[iid] = m.required_cover_ids
-        rec |= {"owned_entry_ids": sorted(owned), "required_cover_ids": m.required_cover_ids}
+        set_chg, reanch = _classify_fact_cover_changes(m.facts)
+        rec |= {
+            "owned_entry_ids": sorted(owned),
+            "required_cover_ids": m.required_cover_ids,
+            "_entry_set_change_ids": set_chg,
+            "_reanchored_cover_ids": reanch,
+        }
         raw_by_id[iid] = rec | {"diffs": sh, "_raw_diffs": diffs}
     return raw_by_id, owned_by_inv
 
@@ -323,7 +361,18 @@ def _run_invariants(
 
     def _val(it: Mapping[str, Any], ans: Mapping[str, Any], cq: bool) -> str | None:
         r = raw_by_id[str(it["id"])]
-        ev = (quote_corpus(r["_raw_brief"], r["base"]), r["_raw_diffs"], r["required_cover_ids"])
+        guard = DowngradeGuard(
+            r["_entry_set_change_ids"],
+            r["_reanchored_cover_ids"],
+            inp.cfg.memory_root,
+            inp.cfg.code_root,
+        )
+        ev = (
+            quote_corpus(r["_raw_brief"], r["base"]),
+            r["_raw_diffs"],
+            r["required_cover_ids"],
+            guard,
+        )
         return validate_invariant_reply(
             ans, ev, check_quotes=cq, owned_entry_ids=owned_by_inv[str(it["id"])]
         )
@@ -342,6 +391,10 @@ def _run_invariants(
             bool(r["owned_entry_ids"]),
             prov,
             r["required_cover_ids"],
+            entry_set_change_ids=r["_entry_set_change_ids"],
+            reanchored_cover_ids=r["_reanchored_cover_ids"],
+            memory_root=inp.cfg.memory_root,
+            code_root=inp.cfg.code_root,
         )
         disp, ents, recs, hrow, down = prepare_invariant_payload(iid, ans, prep)
         if down:

@@ -20,6 +20,7 @@ from .. import draft as _d
 from .. import orchestrator as _orch
 from .. import post_mqc_checkpoint as _ckpt
 from ..apply import abort_on_card_failures
+from ..ar_bridge import leaf_document_ref
 from ..stage1.cards import Stage1Inputs, run_scoped_card_directives
 from ..stage1.renderer import card_to_trace_subject
 from ..stage2.dtos import LocalHandleAllocator
@@ -53,6 +54,10 @@ class RepairVerdictSpec:
     all_sealed_finding_ids: tuple[str, ...] = ()
     verdict_file_sha256: str = ""
     verdict_file_text: str = ""
+    leaf_id: str = ""
+    contract_path: str = ""
+    receipt_request_id: str = ""
+    receipt_agent_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,25 +89,57 @@ def _rows_of(doc: Mapping[str, Any]) -> list[_d.Row]:
     return _d.as_maps(doc.get("rows") or doc.get("history"))
 
 
-def load_repair_verdict_spec(path: Path) -> RepairVerdictSpec:
-    doc, sv = _d.read_json_dict(path), _d.sval
-    if doc.get("schema") != _VERDICT_SCHEMA:
-        _cfg.abort(_SR.SCHEMA_OR_REGISTRY_DRIFT, f"invalid verdict schema: {path}")
+def parse_repair_verdict_bytes(raw: bytes, *, source: Path | str = "<bytes>") -> RepairVerdictSpec:
+    try:
+        loaded = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+        _cfg.abort(_SR.SCHEMA_OR_REGISTRY_DRIFT, f"invalid verdict JSON ({source}): {err}")
+    if not isinstance(loaded, dict) or loaded.get("schema") != _VERDICT_SCHEMA:
+        _cfg.abort(_SR.SCHEMA_OR_REGISTRY_DRIFT, f"invalid verdict schema: {source}")
+    doc, sv = loaded, _d.sval
     rem = tuple(s for x in (doc.get("remainingFindingIds") or ()) if (s := str(x).strip()))
-    raw = [f for f in _d.as_maps(doc.get("sealedFindings")) if sv(f, "findingId")]
-    if not rem or not raw:
+    raw_f = [f for f in _d.as_maps(doc.get("sealedFindings")) if sv(f, "findingId")]
+    if not rem or not raw_f:
         _cfg.abort(_SR.SCHEMA_OR_REGISTRY_DRIFT, "verdict lacks findings")
     pdir = _ckpt.parse_repair_directives
     sf = tuple(
         SealedFindingSpec(sv(f, "findingId"), sv(f, "description"), pdir(f.get("directives")))
-        for f in raw
+        for f in raw_f
     )
     aids = tuple(str(x) for x in (doc.get("allSealedFindingIds") or ()))
     c_p, v_p = Path(str(doc["checkpointPath"])), Path(sv(doc, "verdictFilePath"))
     sha, txt = sv(doc, "verdictFileSha256"), str(doc.get("verdictFileText") or "")
-    rv, rp = int(doc["reviewRound"]), int(doc["repairRound"])
+    rv, rp = doc.get("reviewRound"), doc.get("repairRound")
+    if type(rv) is not int or rv < 1 or type(rp) is not int or rp < 2:
+        _cfg.abort(
+            _SR.SCHEMA_OR_REGISTRY_DRIFT,
+            f"invalid repair verdict rounds (reviewRound={rv!r}, repairRound={rp!r})",
+        )
     mt, ct, vr = str(doc["expectedMemoryTree"]), sv(doc, "expectedCodeTree"), sv(doc, "verdictRef")
-    return RepairVerdictSpec(rv, rp, mt, ct, c_p, vr, v_p, rem, sf, aids, sha, txt)
+    lid, cpath = sv(doc, "leafId"), sv(doc, "contractPath")
+    if not lid or not cpath:
+        _cfg.abort(_SR.SCHEMA_OR_REGISTRY_DRIFT, f"verdict lacks leafId or contractPath: {source}")
+    r_req, r_ag = sv(doc, "receiptRequestId"), sv(doc, "receiptAgentId")
+    if bool(r_req) != bool(r_ag):
+        _cfg.abort(_SR.SCHEMA_OR_REGISTRY_DRIFT, f"verdict has partial receipt identity: {source}")
+    return RepairVerdictSpec(
+        rv, rp, mt, ct, c_p, vr, v_p, rem, sf, aids, sha, txt, lid, cpath, r_req, r_ag
+    )
+
+
+def load_verified_repair_verdict(verdict_path: Path, expected_sha: str = "") -> RepairVerdictSpec:
+    """Read verdict bytes once, verify SHA-256 when supplied, and parse ``RepairVerdictSpec``."""
+    try:
+        raw_verdict = verdict_path.read_bytes()
+    except OSError as err:
+        _cfg.abort(_SR.SCHEMA_OR_REGISTRY_DRIFT, f"unreadable verdict file ({verdict_path}): {err}")
+    if expected_sha and hashlib.sha256(raw_verdict).hexdigest() != expected_sha:
+        _cfg.abort(_SR.CHECKPOINT_DRIFT, "verdict SHA-256 mismatch")
+    return parse_repair_verdict_bytes(raw_verdict, source=verdict_path)
+
+
+def load_repair_verdict_spec(path: Path) -> RepairVerdictSpec:
+    return load_verified_repair_verdict(path)
 
 
 def _resolve_row_ids(mem: Path, row_ids: set[str]) -> dict[str, tuple[str, str]]:
@@ -265,16 +302,61 @@ def _verify_tx_confinement(
         _cfg.abort(_SR.REPAIR_TARGET_VIOLATION, f"{label}: {bad}")
 
 
-def _execute_repair_body(
-    env: _orch._StageExecEnv, out: _orch.OutputPaths, verdict_path: Path, expected_sha: str
+def _verify_verdict_and_checkpoint_identity(
+    env: _orch._StageExecEnv,
+    v: RepairVerdictSpec,
+    ckpt: _ckpt.PostMqcCheckpoint,
 ) -> None:
-    if expected_sha and hashlib.sha256(verdict_path.read_bytes()).hexdigest() != expected_sha:
-        _cfg.abort(_SR.CHECKPOINT_DRIFT, "verdict SHA-256 mismatch")
-    v, c = load_repair_verdict_spec(verdict_path), env.cfg
-    rn = v.repair_round
+    c, live_c = env.cfg, env.bridge.contract
+    exp_leaf, exp_contract = live_c.leaf_id.strip(), c.contract_path.resolve().as_posix()
+    if not v.leaf_id or v.leaf_id != exp_leaf:
+        _cfg.abort(_SR.CHECKPOINT_DRIFT, f"verdict leaf_id mismatch ({v.leaf_id!r})")
+    if not v.contract_path or Path(v.contract_path).resolve().as_posix() != exp_contract:
+        _cfg.abort(_SR.CHECKPOINT_DRIFT, f"verdict contract_path mismatch ({v.contract_path!r})")
+    exp_round = c.expected_repair_round
+    if exp_round is not None:
+        if type(exp_round) is not int or exp_round < 2:
+            _cfg.abort(_SR.CHECKPOINT_DRIFT, f"invalid expected repair round ({exp_round!r})")
+        if v.repair_round != exp_round:
+            _cfg.abort(
+                _SR.CHECKPOINT_DRIFT,
+                f"verdict repair_round mismatch (expected={exp_round}, observed={v.repair_round})",
+            )
+    v_req, v_ag = v.receipt_request_id.strip(), v.receipt_agent_id.strip()
+    c_req, c_ag = c.receipt_request_id.strip(), c.receipt_agent_id.strip()
+    if bool(v_req) != bool(v_ag) or bool(c_req) != bool(c_ag):
+        _cfg.abort(_SR.CHECKPOINT_DRIFT, "partial receipt identity on repair run or verdict")
+    if c_req and (v_req != c_req or v_ag != c_ag):
+        _cfg.abort(_SR.CHECKPOINT_DRIFT, "verdict receipt identity mismatch")
+    prior_round = (exp_round or v.repair_round) - 1
+    expect = _ckpt.CheckpointIdentityExpectation(
+        leaf_id=exp_leaf,
+        contract_path=c.contract_path,
+        expected_prior_round=prior_round,
+        task_doc_rel=leaf_document_ref(live_c) or "",
+        receipt_request_id=c_req or v_req,
+        receipt_agent_id=c_ag or v_ag,
+    )
+    _ckpt.verify_checkpoint_identity(ckpt, expect)
+
+
+def _execute_repair_body(
+    env: _orch._StageExecEnv,
+    out: _orch.OutputPaths,
+    verdict_path: Path,
+    expected_sha: str,
+) -> None:
+    bound = env.cfg.verified_repair_verdict
+    v = (
+        bound
+        if isinstance(bound, RepairVerdictSpec)
+        else load_verified_repair_verdict(verdict_path, expected_sha)
+    )
+    c, rn = env.cfg, v.repair_round
     env.client.call_id_prefix = f"r{rn}-"
     env.phases["review_context"] = {"reviewRound": v.review_round, "repairRound": rn}
     ckpt = _ckpt.load_post_mqc_checkpoint(v.checkpoint_path)
+    _verify_verdict_and_checkpoint_identity(env, v, ckpt)
     _ckpt.verify_checkpoint_live_trees(
         ckpt,
         code_root=c.code_root,

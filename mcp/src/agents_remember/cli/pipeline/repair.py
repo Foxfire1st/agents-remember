@@ -322,6 +322,10 @@ def _write_repair_verdict_artifact(
         raise FileExistsError(verdict_path.as_posix())
     payload = {
         "schema": REPAIR_VERDICT_SCHEMA,
+        "leafId": trigger.contract.leaf_id,
+        "contractPath": trigger.contract.contract_path.resolve().as_posix(),
+        "receiptRequestId": str(receipt.get("requestId") or ""),
+        "receiptAgentId": str(receipt.get("agentId") or ""),
         "reviewRound": trigger.review_round,
         "repairRound": trigger.next_repair_round,
         "expectedMemoryTree": trigger.expected_memory_tree,
