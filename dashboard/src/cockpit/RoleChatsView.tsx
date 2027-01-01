@@ -75,7 +75,12 @@ export interface RoleChatsViewProps {
   selectionComplete: boolean;
   controls: Controls;
   options: OptionsFlowState;
-  optionReads: { catalogRefresh: number; optionsRefresh: number; waitForLaunch: () => void };
+  optionReads: {
+    catalogRefresh: number;
+    optionsRefresh: number;
+    settingsRevision: number;
+    waitForLaunch: () => void;
+  };
   activeRequests: Record<string, RoleTasklessActiveRequest | undefined>;
   report: RoleReportContent | null;
   onCloseReport: () => void;
@@ -175,6 +180,20 @@ function selectedLeafTaskSignal(
   return `${match.stage}|${match.activity ?? ''}|${match.eventAt ?? ''}|${match.stepsDone}/${match.stepsTotal}|${waiting}`;
 }
 
+function settledOptionsMeta(
+  displayOptions: ReturnType<typeof resolveOptionsDisplay>['options'],
+  optionsState: OptionsFlowState['optionsState'],
+  optionsRefresh: number,
+) {
+  if (!displayOptions || optionsState?.optionsRefresh !== optionsRefresh) {
+    return { metadataGeneration: undefined, metadataSettingsRevision: undefined };
+  }
+  return {
+    metadataGeneration: optionsState.catalogRefresh,
+    metadataSettingsRevision: optionsState.settingsRevision,
+  };
+}
+
 function useRoleChatsPresentation(props: RoleChatsViewProps) {
   const {
     options,
@@ -211,13 +230,16 @@ function useRoleChatsPresentation(props: RoleChatsViewProps) {
     savedCatalog,
     rememberedRoleDefaults(documentScope),
   );
+  const meta = settledOptionsMeta(
+    display.options,
+    options.optionsState,
+    props.optionReads.optionsRefresh,
+  );
   const modelOptions = useShownModelOptions({
     catalog,
     selection,
     scope: documentScope,
-    metadataGeneration: display.options && options.optionsState?.optionsRefresh === props.optionReads.optionsRefresh
-      ? options.optionsState.catalogRefresh
-      : undefined,
+    ...meta,
     active,
     ...props.optionReads,
   });

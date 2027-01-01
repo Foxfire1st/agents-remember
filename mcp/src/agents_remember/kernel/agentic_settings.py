@@ -186,42 +186,56 @@ __all__ = [
     "parse_gate_delegation",
     "require_user_agentic_settings_path",
     "user_agentic_settings_path",
+    "validate_agentic_settings_layers",
 ]
 
 
-def load_agentic_settings(
-    coordination_root: Path,
-    repo_root: Path | None = None,
-) -> AgenticSettings:
-    """Read + merge the global (and optional repo-local) agentic settings, per use.
-
-    Each present file's ``orchestration`` block is validated individually first
-    so key/type errors name the offending file; the merged block is then parsed
-    into the typed models. Absent files contribute nothing (defaults apply).
-    """
+def _collect_validated_layers(
+    layer_inputs: list[tuple[str, Path, dict[str, Any] | None]],
+) -> tuple[list[tuple[str, Path, dict[str, Any]]], list[str]]:
     tagged_layers: list[tuple[str, Path, dict[str, Any]]] = []
     role_alias_notices: list[str] = []
-    paths = [("global", require_user_agentic_settings_path(coordination_root))]
-    if repo_root is not None:
-        paths.append(("local", agentic_settings_path(repo_root)))
-    for layer, path in paths:
-        data = _read_settings_file(path)
+    for layer, path, data in layer_inputs:
         if data is None:
             continue
         orchestration, aliases = _validated_orchestration_block(data, path)
         role_alias_notices.extend(f"{path}: {key}" for key in aliases)
         if layer == "local":
             _refuse_repository_role_authority(orchestration, path)
-        if layer == "local" and "gateDelegation" in orchestration:
-            # Gate posture is workspace-wide enforcement state: the boot snapshot
-            # reads the GLOBAL file only, so a repo-local value would validate and
-            # then silently do nothing -- a fail-open shape. Refuse it loudly.
-            raise AgenticSettingsError(
-                "orchestration.gateDelegation is global-layer only (the boot "
-                "snapshot reads the user's settings file); remove it from the "
-                f"repo-local settings: {path}"
-            )
+            if "gateDelegation" in orchestration:
+                # Gate posture is workspace-wide enforcement state: the boot snapshot
+                # reads the GLOBAL file only, so a repo-local value would validate and
+                # then silently do nothing -- a fail-open shape. Refuse it loudly.
+                raise AgenticSettingsError(
+                    "orchestration.gateDelegation is global-layer only (the boot "
+                    "snapshot reads the user's settings file); remove it from the "
+                    f"repo-local settings: {path}"
+                )
         tagged_layers.append((layer, path, orchestration))
+    return tagged_layers, role_alias_notices
+
+
+def validate_agentic_settings_layers(
+    user_data: dict[str, Any] | None,
+    user_source: Path,
+    *,
+    repo_data: dict[str, Any] | None = None,
+    repo_source: Path | None = None,
+    emit_alias_warnings: bool = True,
+) -> AgenticSettings:
+    """Validate and merge in-memory global and optional repo-local settings layers strictly.
+
+    Each present layer's ``orchestration`` block is validated individually first so errors name
+    its source, repository-layer authority limits are enforced before merge, blocked local
+    curator overrides are stripped when user-layer curator resolves ``curator-pipeline``, and
+    the merged block is parsed strictly with origins, extra args, and step-up distinctness.
+    """
+    layer_inputs: list[tuple[str, Path, dict[str, Any] | None]] = [
+        ("global", user_source, user_data),
+    ]
+    if repo_source is not None:
+        layer_inputs.append(("local", repo_source, repo_data))
+    tagged_layers, role_alias_notices = _collect_validated_layers(layer_inputs)
 
     layers = _strip_blocked_local_curator(tagged_layers)
     merged: dict[str, Any] = {}
@@ -241,8 +255,32 @@ def load_agentic_settings(
                 settings.resolved_role_knobs(role, level),
                 f"{source}: orchestration.rolesPerLevel.{level}.{role}",
             )
-    _warn_role_aliases(role_alias_notices)
+    if emit_alias_warnings:
+        _warn_role_aliases(role_alias_notices)
     return settings
+
+
+def load_agentic_settings(
+    coordination_root: Path,
+    repo_root: Path | None = None,
+) -> AgenticSettings:
+    """Read + merge the global (and optional repo-local) agentic settings, per use.
+
+    Each present file's ``orchestration`` block is validated individually first
+    so key/type errors name the offending file; the merged block is then parsed
+    into the typed models. Absent files contribute nothing (defaults apply).
+    """
+    user_path = require_user_agentic_settings_path(coordination_root)
+    user_data = _read_settings_file(user_path)
+    repo_path = agentic_settings_path(repo_root) if repo_root is not None else None
+    repo_data = _read_settings_file(repo_path) if repo_path is not None else None
+    return validate_agentic_settings_layers(
+        user_data,
+        user_path,
+        repo_data=repo_data,
+        repo_source=repo_path,
+        emit_alias_warnings=True,
+    )
 
 
 def _warn_role_aliases(notices: list[str]) -> None:

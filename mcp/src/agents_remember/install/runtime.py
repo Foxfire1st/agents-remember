@@ -171,8 +171,12 @@ def _close_user_settings_permissions(path: Path) -> None:
 
     The file keeps mode 444 and the folder holding it keeps mode 555, so no
     process of the account can replace, remove or extend either without the
-    user opening them first. The product never opens them by itself and never
-    changes the file's content. Raises :class:`OSError` on a filesystem that
+    user opening them first. ``install``, ``user_settings_init``, ``server_info``,
+    and all read/validation paths never change permissions; ``POST /api/settings/user``
+    is the sole carved-out surface permitted to transiently add owner-write on the
+    verified owner directory file descriptor around a pre-moded atomic replace
+    (zero-millisecond writable window on ``settings.json``) and restore the exact
+    directory mode in ``finally:``. Raises :class:`OSError` on a filesystem that
     cannot take the modes; the caller reports that and goes on.
     """
     os.chmod(path, 0o444)

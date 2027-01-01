@@ -123,8 +123,8 @@ The plug-in is `ar-plugin`, a plug-in for the host that Agents Remember ships an
 ### Dashboard
 
 The dashboard is the local web page that `agents-remember dashboard` serves, by default at
-`http://127.0.0.1:8765/`. It has four tabs: "Chats", "Operations", "Knowledge" and
-"File Viewer". The dashboard's server is the process that `agents-remember dashboard` starts and
+`http://127.0.0.1:8765/`. It has five tabs: "Chats", "Operations", "Knowledge",
+"File Viewer" and "Settings". The dashboard's server is the process that `agents-remember dashboard` starts and
 that serves the page. [The dashboard](dashboard.md) describes each tab.
 
 ### Attention bell

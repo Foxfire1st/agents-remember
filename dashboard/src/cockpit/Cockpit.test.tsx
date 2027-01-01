@@ -15,6 +15,7 @@ import { EventRiver } from '../panels/EventRiver';
 import { FileViewer } from '../panels/file-viewer/FileViewer';
 import { LifecycleList } from '../panels/lifecycle-list/LifecycleList';
 import { NotesReaderViewer } from '../panels/notes-reader/NotesReaderViewer';
+import { SettingsPanel } from '../panels/settings/SettingsPanel';
 import {
   analytics,
   taskEntry,
@@ -726,15 +727,15 @@ describe('canonical Chats route: full-bleed keep-alive cockpit (S5)', () => {
   });
 });
 
-describe('visible tab contract (MIK-R79)', () => {
-  it('opens Chats, orders four tabs, and mounts hidden pages only through injected initialView', () => {
+describe('visible tab contract (MIK-R79; five-tab settings shell)', () => {
+  it('opens Chats, orders five tabs, and mounts hidden pages only through injected initialView', () => {
     seed('engine-fleet');
     const view = render(<CockpitShell />);
     expect(
       [...view.getByRole('radiogroup', { name: 'Views' }).querySelectorAll('[role=radio]')].map(
         (row) => row.textContent,
       ),
-    ).toEqual(['Chats', 'Operations', 'Knowledge', 'File Viewer']);
+    ).toEqual(['Chats', 'Operations', 'Knowledge', 'File Viewer', 'Settings']);
     expect(view.container.querySelector('main')?.dataset.view).toBe('chats');
     for (const id of ['engine-room', 'memory-mirror', 'topology', 'hangar'])
       expect(view.queryByTestId(id)).toBeNull();
@@ -755,6 +756,7 @@ describe('persistent layers are exported memoized (260721 tab-switch CPU)', () =
       ['DetailPanel', DetailPanel],
       ['EngineRoom', EngineRoom],
       ['FileViewer', FileViewer],
+      ['SettingsPanel', SettingsPanel],
       ['AttentionQueue', AttentionQueue],
       ['LifecycleList', LifecycleList],
       ['EventRiver', EventRiver],

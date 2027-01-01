@@ -45,6 +45,7 @@ from agents_remember.cli.paseo_host import PaseoHost
 from agents_remember.cli.role_launch_archive import LeafAgentArchive
 from agents_remember.cli.role_launch_routes import register_role_launch_routes
 from agents_remember.cli.role_registry_recovery import registration_facts
+from agents_remember.cli.settings.routes import register_settings_routes
 from agents_remember.controlplane.durable_store import declare_process_role
 from agents_remember.kernel.primitives.runtime_config import (
     ConfigError,
@@ -271,7 +272,9 @@ def _bound_worktree_watch(config: McpRuntimeConfig, build: Any) -> Any:
     return watch
 
 
-def serving_collaborators(config: McpRuntimeConfig) -> ServingCollaborators:
+def serving_collaborators(
+    config: McpRuntimeConfig, *, include_settings_routes: bool = True
+) -> ServingCollaborators:
     """The collaborators one dashboard app is composed with, bound to this configuration.
 
     The review and knowledge-reader adapters are ``application``-rank callables and ``serving``
@@ -414,6 +417,8 @@ def serving_collaborators(config: McpRuntimeConfig) -> ServingCollaborators:
         register_developer_chat_routes(
             app, config, leaf_memory_root=partial(_review_memory_root, config)
         )
+        if include_settings_routes and not getattr(app.state, "ar_replay_mode", False):
+            register_settings_routes(app, config)
 
     from agents_remember.cli.held_reset_delivery import reset_delivery_ports  # noqa: PLC0415
     from agents_remember.cli.pipeline.recovery_index import (  # noqa: PLC0415
@@ -938,7 +943,7 @@ def _build_app(
         sim.config,
         cadence=ProjectionCadence(interval=args.interval),
         replay=ProjectionReplay(now=sim.clock.now, before_tick=sim.feeder.feed),
-        collaborators=serving_collaborators(config),
+        collaborators=serving_collaborators(config, include_settings_routes=False),
     )
     return _DashboardApp(app, sim)
 

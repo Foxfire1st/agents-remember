@@ -224,7 +224,7 @@ Agents Remember removes the folder when the enclosure's work has ended.
 | Path | What it is | Written by |
 | --- | --- | --- |
 | `~/.config/agents-remember/agents-remember-settings.json` | the settings file | you; the first Bootstrap start adds the `paseoRuntime` block |
-| `~/.config/agents-remember/settings.json` | the user settings file | the Bootstrap role agent, with the tool `user_settings_init` |
+| `~/.config/agents-remember/settings.json` | the user settings file | the Bootstrap role agent, with the tool `user_settings_init` (create-only), and the live dashboard **Settings** tab (`POST /api/settings/user`), which saves allowlisted edits atomically via a pinned directory descriptor (`dirfd`) under the [read-only protection contract](settings-json.md#closing-the-users-file-to-writing) (file mode `444` / folder mode `555` at rest, transiently adding owner-write on `dirfd` only around a pre-moded atomic swap and restoring the original directory mode afterwards; locked read-only when the Paseo host is offline) |
 | `<workspace-root>/.agents-remember/role-executions/` | scratch and report folders of role agents | `runtime_install` and `role_start` |
 | `<workspace-root>/.gitignore` | one added line | `runtime_install` |
 | the host's files (section [What the install does for the host](#what-the-install-does-for-the-host)) | Node, the host program and the host's home | the install |
