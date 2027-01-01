@@ -8,10 +8,13 @@ import type {
 } from '../../data/settingsApi';
 
 export type EffectiveRoleLevel = 'leaf' | 'master' | 'portfolio';
+export type SettingsSectionId = 'roles' | 'curator-pipeline' | 'workflow' | 'installation';
+export type InstructionMode = 'append' | 'overwrite';
 
 export interface SettingsRoleMeta {
   id: string;
   label: string;
+  subtitle?: string;
   effectiveLevel: EffectiveRoleLevel | null;
   supportsStepUp: boolean;
   supportsAfterTries: boolean;
@@ -106,7 +109,8 @@ export const SETTINGS_ROLES: readonly SettingsRoleMeta[] = [
   },
   {
     id: 'review-presenter',
-    label: 'Review Presenter (Explainer)',
+    label: 'Review Presenter',
+    subtitle: 'explainer',
     effectiveLevel: null,
     supportsStepUp: false,
     supportsAfterTries: false,
@@ -271,4 +275,149 @@ export function collectEmptyOverwritePaths(draft: EditableSettings): string[] {
     }
   }
   return paths;
+}
+
+const CAUTION_MODE_RE = /bypass|full[-_ ]?access|danger|unrestricted|yolo/i;
+
+export function isCautionMode(mode: string | undefined): boolean {
+  return Boolean(mode && CAUTION_MODE_RE.test(mode));
+}
+
+export function isRoleDirty(
+  roleId: string,
+  operations: readonly { path: string[] }[],
+): boolean {
+  return operations.some(
+    (op) =>
+      (op.path[1] === 'roles' && op.path[2] === roleId) ||
+      (op.path[1] === 'rolesPerLevel' && op.path[3] === roleId),
+  );
+}
+
+const SECTION_BY_OP_GROUP: Readonly<Record<string, SettingsSectionId>> = {
+  roles: 'roles',
+  rolesPerLevel: 'roles',
+  spawn: 'roles',
+  harnesses: 'roles',
+  curatorPipeline: 'curator-pipeline',
+  loops: 'workflow',
+  roleMessageLimit: 'workflow',
+  landing: 'workflow',
+  qualityGate: 'workflow',
+};
+
+export function dirtySectionsForOperations(
+  operations: readonly { path: string[] }[],
+): Record<SettingsSectionId, boolean> {
+  const dirty: Record<SettingsSectionId, boolean> = {
+    roles: false,
+    'curator-pipeline': false,
+    workflow: false,
+    installation: false,
+  };
+  for (const op of operations) {
+    const section = SECTION_BY_OP_GROUP[op.path[1] ?? ''];
+    if (section) dirty[section] = true;
+  }
+  return dirty;
+}
+
+export function roleStepUpHasSecondaryFields(stepUp: RoleStepUpSettings | undefined): boolean {
+  if (!stepUp) return false;
+  return Boolean(
+    stepUp.effort ||
+      stepUp.mode ||
+      effectiveServiceTier(stepUp) ||
+      stepUp.notes ||
+      (stepUp.featureValues && Object.keys(stepUp.featureValues).length > 0),
+  );
+}
+
+const OVERWRITE_SENTINEL = '<overwrite>';
+const LEADING_OVERWRITE_RE = /^(?:[ \t]*\r?\n)*[ \t]*<overwrite>[ \t]*(?:\r?\n|$)/;
+
+export function parseInstructionNotes(notes: string | undefined): {
+  mode: InstructionMode;
+  body: string;
+} {
+  if (typeof notes !== 'string' || notes.length === 0) {
+    return { mode: 'append', body: '' };
+  }
+  const match = LEADING_OVERWRITE_RE.exec(notes);
+  if (!match) return { mode: 'append', body: notes };
+  return { mode: 'overwrite', body: notes.slice(match[0].length) };
+}
+
+export function switchInstructionMode(
+  currentNotes: string | undefined,
+  currentMode: InstructionMode,
+  targetMode: InstructionMode,
+): string | undefined {
+  if (currentMode === targetMode) return currentNotes;
+  const parsed = parseInstructionNotes(currentNotes);
+  if (targetMode === 'overwrite') {
+    return parsed.body.length > 0 ? `${OVERWRITE_SENTINEL}\n${parsed.body}` : OVERWRITE_SENTINEL;
+  }
+  return parsed.body.length > 0 ? parsed.body : undefined;
+}
+
+export function applyInstructionTextChange(
+  currentMode: InstructionMode,
+  rawInput: string,
+): { mode: InstructionMode; notes: string | undefined } {
+  const leading = LEADING_OVERWRITE_RE.exec(rawInput);
+  if (leading) {
+    const body = rawInput.slice(leading[0].length);
+    return {
+      mode: 'overwrite',
+      notes: body.length > 0 ? `${OVERWRITE_SENTINEL}\n${body}` : OVERWRITE_SENTINEL,
+    };
+  }
+  if (currentMode === 'overwrite') {
+    return {
+      mode: 'overwrite',
+      notes: rawInput.length > 0 ? `${OVERWRITE_SENTINEL}\n${rawInput}` : OVERWRITE_SENTINEL,
+    };
+  }
+  return {
+    mode: 'append',
+    notes: rawInput.length > 0 ? rawInput : undefined,
+  };
+}
+
+export function revertRoleInDraft(
+  draft: EditableSettings,
+  base: EditableSettings,
+  roleId: string,
+): void {
+  const baseFlat = base.roles[roleId];
+  if (baseFlat) draft.roles[roleId] = JSON.parse(JSON.stringify(baseFlat)) as RoleRowSettings;
+  else delete draft.roles[roleId];
+
+  const level = roleMetaFor(roleId).effectiveLevel;
+  if (!level) return;
+  const baseLevel = base.rolesPerLevel[level]?.[roleId];
+  if (baseLevel) {
+    if (!draft.rolesPerLevel[level]) draft.rolesPerLevel[level] = {};
+    draft.rolesPerLevel[level][roleId] = JSON.parse(JSON.stringify(baseLevel)) as RoleRowSettings;
+  } else if (draft.rolesPerLevel[level]) {
+    delete draft.rolesPerLevel[level][roleId];
+    if (Object.keys(draft.rolesPerLevel[level]).length === 0) delete draft.rolesPerLevel[level];
+  }
+}
+
+export function clearRoleOverridesInDraft(draft: EditableSettings, roleId: string): void {
+  delete draft.roles[roleId];
+  const level = roleMetaFor(roleId).effectiveLevel;
+  if (level && draft.rolesPerLevel[level]) {
+    delete draft.rolesPerLevel[level][roleId];
+    if (Object.keys(draft.rolesPerLevel[level]).length === 0) delete draft.rolesPerLevel[level];
+  }
+}
+
+export function truncateMiddlePath(path: string, maxLength = 46): string {
+  if (path.length <= maxLength) return path;
+  const keepStart = Math.max(8, Math.floor((maxLength - 1) * 0.42));
+  const keepEnd = Math.max(12, maxLength - 1 - keepStart);
+  return `${path.slice(0, keepStart)}…${path.slice(path.length - keepEnd)}`;
 }

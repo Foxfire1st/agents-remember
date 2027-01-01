@@ -20,7 +20,7 @@ import { css } from "../../styled-system/css";
 // (`remember: false`) and its owner resets it for each review it opens.
 
 export type SidebarSide = "left" | "right";
-export type SidebarPage = "operations" | "knowledge" | "files" | "changeset" | "notes" | "review" | "settings";
+export type SidebarPage = "operations" | "knowledge" | "files" | "changeset" | "notes" | "review";
 
 export function sidebarKey(page: SidebarPage, side: SidebarSide): string {
   return `cockpit.sidebar.${page}.${side}`;

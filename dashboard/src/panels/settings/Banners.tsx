@@ -270,21 +270,43 @@ function StatusNoticeBanners({
   );
 }
 
-export function SettingsBanners({
-  state,
-  conflict,
-  protectionRestoreError,
-  durabilityWarning,
-  saveNotice,
-  errorNotice,
-  validation,
-  removedExtraArgs,
-  onRefreshHost,
-  onReloadFromDisk,
-  onInspectFresh,
-  onApplyClears,
-  onToggleRemoveExtraArgs,
-}: {
+function hasValidationItems(validation: SettingsValidateResponse | null): boolean {
+  if (!validation) return false;
+  return (
+    validation.fieldErrors.length +
+      validation.catalogErrors.length +
+      validation.catalogWarnings.length +
+      validation.dependentClears.length +
+      validation.deferredExtraArgsConflicts.length >
+    0
+  );
+}
+
+function hasAnyBanner(args: {
+  state: SettingsStateResponse | null;
+  conflict: ExternalConflictState | null;
+  protectionRestoreError: ProtectionRestoreError | null;
+  durabilityWarning: string | null;
+  saveNotice: string | null;
+  errorNotice: string | null;
+  validation: SettingsValidateResponse | null;
+}): boolean {
+  const notices = [
+    args.conflict,
+    args.protectionRestoreError,
+    args.durabilityWarning,
+    args.saveNotice,
+    args.errorNotice,
+    args.state?.loadError,
+  ];
+  return (
+    Boolean(args.state && !args.state.hostOnline) ||
+    notices.some(Boolean) ||
+    hasValidationItems(args.validation)
+  );
+}
+
+export function SettingsBanners(props: {
   state: SettingsStateResponse | null;
   conflict: ExternalConflictState | null;
   protectionRestoreError: ProtectionRestoreError | null;
@@ -299,29 +321,32 @@ export function SettingsBanners({
   onApplyClears: (clears: readonly DependentClear[]) => void;
   onToggleRemoveExtraArgs: (path: string, remove: boolean) => void;
 }) {
+  if (!hasAnyBanner(props)) return null;
   return (
     <div className={bannerStack}>
-      <OfflineBanner state={state} onRefreshHost={onRefreshHost} />
-      <LoadErrorBanner state={state} />
-      {conflict ? (
+      <OfflineBanner state={props.state} onRefreshHost={props.onRefreshHost} />
+      <LoadErrorBanner state={props.state} />
+      {props.conflict ? (
         <ConflictBanner
-          conflict={conflict}
-          onReload={onReloadFromDisk}
-          onInspect={onInspectFresh}
+          conflict={props.conflict}
+          onReload={props.onReloadFromDisk}
+          onInspect={props.onInspectFresh}
         />
       ) : null}
-      {protectionRestoreError ? <RestoreErrorBanner error={protectionRestoreError} /> : null}
+      {props.protectionRestoreError ? (
+        <RestoreErrorBanner error={props.protectionRestoreError} />
+      ) : null}
       <StatusNoticeBanners
-        durabilityWarning={durabilityWarning}
-        errorNotice={errorNotice}
-        saveNotice={saveNotice}
+        durabilityWarning={props.durabilityWarning}
+        errorNotice={props.errorNotice}
+        saveNotice={props.saveNotice}
       />
-      {validation ? (
+      {props.validation ? (
         <ValidationBanner
-          validation={validation}
-          removedExtraArgs={removedExtraArgs}
-          onApplyClears={onApplyClears}
-          onToggleRemoveExtraArgs={onToggleRemoveExtraArgs}
+          validation={props.validation}
+          removedExtraArgs={props.removedExtraArgs}
+          onApplyClears={props.onApplyClears}
+          onToggleRemoveExtraArgs={props.onToggleRemoveExtraArgs}
         />
       ) : null}
     </div>

@@ -207,7 +207,7 @@ describe('Settings save cross-tab RoleChatsPane invalidation', () => {
 
     // Save in Settings -> forgets remembered defaults and bumps settingsRevision.
     const callsBeforeSave = roleOptionsCalls;
-    fireEvent.click(view.getByRole('button', { name: 'Save' }));
+    fireEvent.click(view.getByRole('button', { name: /^Save/ }));
     await waitFor(() => expect(view.getByTestId('settings-save-notice')).toBeTruthy());
     expect(rememberedRoleDefaults({ role: 'architect' })).toBeUndefined();
     expect(dashboardStore.getState().settingsRevision).toBe(1);

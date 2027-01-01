@@ -19,8 +19,10 @@ import { dashboardStore } from '../../data/store';
 import { applyDependentClears, buildSettingsOperations } from './draftOps';
 import {
   checkExtraArgsConflict,
+  clearRoleOverridesInDraft,
   cloneEditableSettings,
   collectEmptyOverwritePaths,
+  revertRoleInDraft,
   SETTINGS_ROLES,
 } from './model';
 
@@ -396,6 +398,43 @@ function useSettingsRevalidation(args: {
   return revalidateKeepingDraft;
 }
 
+function useRoleDraftActions(
+  setters: SettingsSetters,
+  loadedStateRef: { current: SettingsStateResponse | null },
+  draftMutationGenRef: { current: number },
+  validateSeqRef: { current: number },
+) {
+  const mutateRoleDraft = useCallback(
+    (mutator: (cloned: EditableSettings, base: EditableSettings) => void) => {
+      const base = loadedStateRef.current?.settings;
+      if (!base) return;
+      setters.setDraft((current) => {
+        if (!current) return current;
+        const cloned = cloneEditableSettings(current);
+        mutator(cloned, base);
+        setters.setRemovedExtraArgs((prev) =>
+          pruneExtraArgsRemovals(cloned, loadedStateRef.current, prev),
+        );
+        return cloned;
+      });
+      invalidateDraftValidation(setters, draftMutationGenRef, validateSeqRef);
+    },
+    [draftMutationGenRef, loadedStateRef, setters, validateSeqRef],
+  );
+
+  const revertRoleDraft = useCallback(
+    (roleId: string) => mutateRoleDraft((cloned, base) => revertRoleInDraft(cloned, base, roleId)),
+    [mutateRoleDraft],
+  );
+
+  const clearRoleOverrides = useCallback(
+    (roleId: string) => mutateRoleDraft((cloned) => clearRoleOverridesInDraft(cloned, roleId)),
+    [mutateRoleDraft],
+  );
+
+  return { revertRoleDraft, clearRoleOverrides };
+}
+
 function useDraftActions(
   loadedState: SettingsStateResponse | null,
   selectedRepo: string | null,
@@ -406,6 +445,8 @@ function useDraftActions(
   draftMutationGenRef: { current: number },
   validateSeqRef: { current: number },
 ) {
+  const roleActions = useRoleDraftActions(setters, loadedStateRef, draftMutationGenRef, validateSeqRef);
+
   const updateDraft = useCallback(
     (mutator: (next: EditableSettings) => void) => {
       setters.setDraft((current) => {
@@ -467,7 +508,14 @@ function useDraftActions(
     [draftMutationGenRef, setters, validateSeqRef],
   );
 
-  return { updateDraft, toggleRemoveExtraArgs, discardDraft, inspectFreshConflict, applyClears };
+  return {
+    updateDraft,
+    toggleRemoveExtraArgs,
+    discardDraft,
+    ...roleActions,
+    inspectFreshConflict,
+    applyClears,
+  };
 }
 
 function useInitialSettingsLoader(

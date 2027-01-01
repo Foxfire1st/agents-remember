@@ -90,7 +90,6 @@ of each sidebar per page and side.
 | Operations | "Task list sidebar", "River and chat sidebar" |
 | Knowledge | "Tree sidebar", "Outline sidebar" |
 | File Viewer | "Explorer sidebar" |
-| Settings | "Settings sections sidebar" |
 | Notes reader | "Notes sidebar" or "Requirements sidebar" |
 | Change-set page | "Changed files sidebar" |
 | Review page | "Tree sidebar", "Chat sidebar" |
@@ -100,8 +99,9 @@ The chat sidebar of the review page is the one exception: it is closed each time
 ### Narrow screens
 
 At a width of 40rem and less the body of the dashboard is one column. The Knowledge page then
-shows a button "Browse" or "Document" that switches between the tree and the document, the
-Settings section rail stacks above its active section, and a diff starts in the inline form.
+shows a button "Browse" or "Document" that switches between the tree and the document, a diff
+starts in the inline form, and the Settings "Agent Roles" tab switches between its roster and
+"Role Inspector" with "← Back to roles" (all two-pane Settings tabs stack at 64rem and less).
 
 ## Chats
 
@@ -729,69 +729,108 @@ replay or simulation mode.
 
 ### Top bar, diff and save
 
-The sticky action bar shows the resolved user settings file path, a live host status chip
-("Host: Online" or "Host: Offline"), a protection status chip ("Protected" or "Unlocked"), the
-unsaved change count, and four actions:
+The single-row sticky top header places the horizontal section tabs on the left ("Agent Roles",
+"Curator Pipeline", "Workflow & Gates", and "Installation" with a "Read-only" badge; each tab
+shows its count or status badge plus an amber dot for unsaved changes or a red dot for validation
+errors) and a compact utility bar on the right. The utility bar shows a live host indicator
+("Host Online" or "Host Offline"), a protection status chip ("Protected at rest" or "Unlocked"),
+a conditional "N unsaved" badge and "Fix error" jump button when a validation error blocks saving,
+and five actions:
 
+- **"Catalog ↻"** (accessible name "Refresh catalog") refreshes the host harness and model catalog
+  once for the entire Settings tab.
 - **"Review JSON diff"** sends the pending typed path operations (`set` and `remove`, never
-  `null`) to `POST /api/settings/user/validate` and opens an inline unified JSON diff preview
-  together with any validation errors, catalog warnings, dependent-field clears, or preserved
-  Claude `extraArgs` removal confirmations. Any subsequent edit invalidates and closes the open
-  diff immediately.
-- **"Discard"** reverts the draft to the last loaded disk state.
+  `null`) to `POST /api/settings/user/validate` and opens a non-modal inline diff preview
+  ("JSON Diff · N changed path(s)", closed by default, dismissed with "Hide diff" or Escape with
+  focus returned to "Review JSON diff") together with any validation errors, catalog warnings,
+  dependent-field clears, or preserved Claude `extraArgs` removal confirmations. Any subsequent
+  edit invalidates and closes the open diff immediately.
+- **"Discard"** reverts the draft (including any invalid local inputs) to the last loaded disk
+  state.
 - **"Reload"** reads fresh state from disk.
-- **"Save"** writes the validated patch through `POST /api/settings/user` with the raw-bytes ETag
-  and a memory-only runtime `X-AR-Settings-Token`. Saving leaves untouched top-level, deferred,
-  and inert keys verbatim on disk, transiently unlocks only the verified directory descriptor
-  around a pre-moded atomic replace so `settings.json` stays `444` inside a `555` folder at rest,
-  and immediately invalidates remembered launcher defaults and mounted "Chats" option caches
-  without a page reload.
+- **"Save"** (or **"Save all · N"** when changes are pending) writes the validated patch through
+  `POST /api/settings/user` with the raw-bytes ETag and a memory-only runtime
+  `X-AR-Settings-Token`. Saving leaves untouched top-level, deferred, and inert keys verbatim on
+  disk, transiently unlocks only the verified directory descriptor around a pre-moded atomic
+  replace so `settings.json` stays `444` inside a `555` folder at rest, and immediately
+  invalidates remembered launcher defaults and mounted "Chats" option caches without a page
+  reload.
 
 When the file changed on disk since the page loaded (HTTP 409), the banner keeps your unsaved
 draft intact and offers "Inspect fresh state" and "Reload from disk". If saving succeeded but
 restoring directory protection failed, a persistent amber warning displays the exact close
-command with a copy button.
+command with a "Copy command" button.
+
+A slim bottom status footer displays the copyable user settings file path (middle-truncated when
+narrow, full path in its hover text and clipboard), the at-rest protection summary ("Protected at
+rest (444/555) — Save atomically updates & relocks" or "Unlocked at rest — close protection via
+Installation tab command", hidden at 40rem and less), and the catalog freshness stamp
+("Catalog: <source> · <HH:MM:SS>").
 
 ### Host-offline read-only lock
 
 When the Paseo host is offline or unconfigured (verified by a fresh read-only liveness check on
-both load and save), all editable controls and "Save" lock read-only and a banner reads "Host is
-offline — settings are locked until the host is back." Your unsaved edits stay intact in the
-browser, and "Refresh" rechecks host reachability without discarding them. The "Installation
-(Read-Only)" section remains readable while offline.
+both load and save), all editable controls and "Save" lock read-only and a "Read-only" banner
+reads "Host is offline — settings are locked until the host is back." Your unsaved edits stay
+intact in the browser, and "Refresh" rechecks host reachability without discarding them. The
+"Installation" section remains readable while offline.
 
 ### Sections
 
-The collapsible left rail switches between four sections:
+The horizontal top tablist ("Settings sections") switches between four two-pane sections that sit
+side by side above 64rem and stack vertically at 64rem and less:
 
-- **Agent Roles** (default): edits global defaults (`orchestration.spawn.harness` and custom
-  `orchestration.harnesses`), displays an overview table of all 11 role surfaces (the 9 roles
-  plus `review-presenter` and `consolidation-reviewer`), and opens the focused editor for the
-  selected role. Harness, model, effort, mode, service tier, and feature choices come dynamically
-  from the live Paseo catalog (with case-sensitive Curator Pipeline profiles on Curator only).
-  Permission-bearing features show a "permission" badge and are editable here; `notes` checks for
-  empty `<overwrite>` live; `stepUp` exposes `afterTries` on Worker, Curator, and Consolidator;
-  and Advanced reveals per-level overrides, preserved Claude `extraArgs` (with explicit removal
-  confirmation when switching off Claude), and per-field repository and host-profile provenance.
-- **Curator Pipeline**: selects `orchestration.curatorPipeline.defaultProfile` and adds, edits,
-  renames, or deletes `openai_compatible` and `host_seat` profiles. Each profile displays its
-  live computed `effective_max_tokens` and prompt budget, validates `apiKeyEnv` as an environment
-  variable name (never an inline secret), validates `extraBody` as a JSON object, notes that
-  `claude` is the supported `host_seat` harness on pinned Paseo `0.17.4`, guards against deleting
-  or renaming a profile still referenced by `defaultProfile` or Curator role settings (with
-  one-click atomic reference updates in the same save), and provides a copyable
-  `agents-remember curate --check --profile <id>` command instead of a browser-triggered probe.
-- **Workflow & Quality Gates**: edits per-use runtime-read settings
-  (`orchestration.loops.defaults.maxRounds`, `orchestration.roleMessageLimit`,
-  `orchestration.landing.commitCheckTimeoutSeconds`,
-  `orchestration.qualityGate.masterFullCheck`, and `orchestration.qualityGate.memoryCapBytes`
-  with a human-readable GiB readout) and discloses read-only any preserved top-level, deferred,
-  `extraArgs`, or inert keys present on disk without fake editable controls.
-- **Installation (Read-Only)**: displays an allowlist-redacted summary of
-  `agents-remember-settings.json` (paths, registered repositories, dashboard port/autoStart, tool
-  log bounds, and `paseoRuntime` with provider environment variable names only plus a "redacted"
-  badge — zero secret values, commands, or headers), together with `settings.json` protection
-  status, the honest loopback trust boundary note, and copyable close/edit commands.
+- **Agent Roles** (default): a two-pane Master–Detail console. The left pane pairs a collapsible
+  one-line "Global Defaults" bar ("Spawn: …" for `orchestration.spawn.harness`, removable custom
+  `orchestration.harnesses` chips, "+ Add", and "Edit ▾" / "Done ▴") with the 11-row
+  "Agent Roles Fleet" table covering all 9 roles plus "Review Presenter" (`explainer`) and
+  "Consolidation Reviewer" across "Role", "Model & Harness", "Effort / Mode" (highlighting
+  high-autonomy modes such as `bypass` or `full-access` in amber caution styling), and "Step-Up",
+  with unsaved/error dots and non-user provenance chips ("repo", "host", "host + repo"). The
+  right pane ("Role Inspector") edits the selected role with "Revert <Role> edits" (undoing only
+  unsaved draft edits for that role) and "Clear overrides" (clearing saved overrides back to
+  inherited defaults); live Paseo catalog selectors for "Harness" (with case-sensitive
+  `curator-pipeline` on Curator only), "Model", "Effort", "Mode" (including "Custom mode…"
+  pass-through), and "Service Tier"; an aligned features strip where permission-bearing toggles
+  show an amber "permission" badge and an amber-caution "Default" / "Off" / "On" tri-state control
+  with "Clear override"; a "Step-Up Alternative" strip (omitted on "Review Presenter") with an
+  "Enabled" / "Off" switch, "Harness", "Model", a numeric "After Tries" input in `rounds` (on
+  Worker, Curator, and Consolidator), and a collapsed "More step-up options (effort, mode, tier,
+  features, notes)" disclosure; an "Instructions" block with a byte-safe "Append" / "Overwrite"
+  segmented toggle managing the leading `<overwrite>` marker and blocking Save with an inline
+  alert when "Overwrite" has no replacement text; and a collapsed "ADVANCED · Level Override,
+  Preserved ExtraArgs & Provenance" disclosure covering per-level overrides, preserved Claude
+  `extraArgs` (with explicit removal confirmation when switching off Claude), and per-field
+  repository and host-profile provenance. At 40rem and less, "Agent Roles" uses single-pane
+  drill-in (hiding "Effort / Mode" and "Step-Up" in the roster) and opens "Role Inspector" with
+  "← Back to roles", restoring roster scroll position and focus on return.
+- **Curator Pipeline**: two-pane layout with "Default Profile"
+  (`orchestration.curatorPipeline.defaultProfile`), "Profile Roster", and "Add Curator Profile" on
+  the left, and "Profile Inspector" on the right for adding, editing, renaming, or deleting
+  `openai_compatible` and `host_seat` profiles. Each profile displays its live "Computed Token
+  Budget" (`effective_max_tokens`, optional `harnessOverhead`, protocol margin, and prompt
+  budget), validates `apiKeyEnv` as an environment variable name (never an inline secret), groups
+  `timeoutSeconds` and JSON-object `extraBody` under "ADVANCED · Extra Request Body & Timeout" on
+  `openai_compatible` profiles, notes that `claude` is the supported `host_seat` harness on pinned
+  Paseo `0.17.4`, guards against deleting or renaming a profile still referenced by
+  `defaultProfile` or Curator role settings (with one-click atomic reference updates in the same
+  save), and provides a copyable `agents-remember curate --check --profile <id>` command instead
+  of a browser-triggered probe.
+- **Workflow & Gates**: two-pane layout with grouped per-use runtime-read settings ("Review &
+  Messaging", "Landing", and "Quality Gate") on the left —
+  `orchestration.loops.defaults.maxRounds`, `orchestration.roleMessageLimit`,
+  `orchestration.landing.commitCheckTimeoutSeconds`, the "Master Full-Check Gate" switch
+  (`orchestration.qualityGate.masterFullCheck`), and `orchestration.qualityGate.memoryCapBytes`
+  with a human-readable GiB/MiB readout and "Clear cap" — beside a read-only "Preserved On Disk"
+  panel on the right disclosing any preserved top-level, deferred, `extraArgs`, or inert keys
+  present on disk without fake editable controls.
+- **Installation** ("Read-only"): two-pane read-only layout displaying an allowlist-redacted
+  summary of `agents-remember-settings.json` ("Installation · agents-remember-settings.json", with
+  "Read-only" and "redacted" badges) on the left — paths, registered repositories, dashboard
+  port/autoStart, tool log bounds, and "Paseo Runtime" with provider environment variable names
+  only (zero secret values, commands, or headers) — beside "Protection & Trust Boundary" on the
+  right with `settings.json` `444/555` protection status, the honest loopback trust boundary note,
+  and copyable "Close Protection Command" and "Manual Edit Unlock Command" blocks.
 
 ## The tray
 
@@ -872,7 +911,9 @@ tab, a selected task, a chat and an open file have none.
 | Review page | `?` | Opens "Reviewer keys". |
 | Knowledge toolbar | Enter | Submits "Commit or branch" or "Record ID". |
 | File Viewer gutter | Enter or Space; Shift+Enter | Adds the line; adds the range. |
-| Settings section rail | ArrowUp, ArrowDown, Home, End | Move focus and switch between Settings sections. |
+| Settings section tabs | ArrowLeft, ArrowRight, ArrowUp, ArrowDown, Home, End | Move focus and switch between Settings sections. |
+| Settings "Agent Roles Fleet" | ArrowUp, ArrowDown, Home, End | Move focus and selection across roles (Enter or Space opens "Role Inspector" on narrow screens). |
+| Settings JSON diff preview | Escape | Closes the preview and returns focus to "Review JSON diff". |
 
 The review keys that are letters do not run while the focus is in a text field.
 
