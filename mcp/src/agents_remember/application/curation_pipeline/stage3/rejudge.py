@@ -21,7 +21,8 @@ from ..stage0.prep import Stage0State
 from ..stage1.cards import Stage1Result
 from ..stage2 import closure as _cl
 from ..stage2 import knowledge as _s2k
-from ..stage2.dtos import LocalHandleAllocator, owned_handoff_handles_for_subject
+from ..stage2.dtos import LocalHandleAllocator
+from . import rejudge_context as _rctx
 
 _MAX_REJUDGMENTS: Final[int] = 8
 
@@ -110,61 +111,7 @@ def _refresh_route_index(ctx: Stage3Inputs) -> _d.Row:
     return dict(rep)
 
 
-def _parse_legacy_where(raw: str) -> tuple[str, str, str]:
-    sec, idx, tgt = "", "", ""
-    if "[" in raw and "]" in raw:
-        head, _, tail = raw.partition("[")
-        num, _, rest = tail.partition("]")
-        if head in ("entries", "records", "history") and num.isdigit():
-            sec, idx = head, num
-            if "(" in rest and ")" in rest:
-                tgt = rest.partition("(")[2].partition(")")[0].strip()
-    return sec, idx, tgt
-
-
-def _prob_dedup_keys(it: Any) -> list[tuple[str, str, str, str]]:
-    if not isinstance(it, Mapping):
-        return [("", "", "", str(it).strip())]
-    s, msg = _d.sval, _d.sval(it, "message")
-    sec, idx, tgt = (
-        s(it, "where_section"),
-        "" if it.get("where_index") is None else str(it.get("where_index")),
-        s(it, "target_id"),
-    )
-    if not sec and (w := s(it, "where")):
-        p_sec, p_idx, p_tgt = _parse_legacy_where(w)
-        sec, idx, tgt = p_sec or w, idx or p_idx, tgt or p_tgt
-    keys = [(sec, idx, tgt, msg)]
-    code = s(it, "code") or s(it, "rule")
-    path_t = tgt or s(it, "path")
-    if code and path_t:
-        keys.append(("rule", code, path_t, msg))
-    return keys
-
-
-def _extract_reply_problems(reply: Mapping[str, Any]) -> list[Any]:
-    ro_keys = {
-        (_d.sval(v, "rule"), _d.sval(v, "path"))
-        for v in _d.as_maps(reply.get("violations"))
-        if v.get("reportOnly")
-    }
-    out: list[Any] = []
-    seen: set[tuple[str, str, str, str]] = set()
-    for vp in _d.as_maps(reply.get("validationProblems")):
-        if (_d.sval(vp, "code"), _d.sval(vp, "target_id")) in ro_keys:
-            continue
-        ks = _prob_dedup_keys(vp)
-        if not any(k in seen for k in ks):
-            seen.update(ks)
-            out.append(vp)
-    for it in (*(reply.get("problems") or ()), *(reply.get("violations") or ())):
-        if it is None or (isinstance(it, Mapping) and it.get("reportOnly")):
-            continue
-        ks = _prob_dedup_keys(it)
-        if not any(k in seen for k in ks):
-            seen.update(ks)
-            out.append(it)
-    return out
+_extract_reply_problems = _rctx.extract_reply_problems
 
 
 def _sync_aligned_moved_outcomes(ctx: Stage3Inputs, aligned: Sequence[str]) -> None:
@@ -226,6 +173,23 @@ def build_scoped_rejudgment_diffs(
                 rel.add(p)
     scoped = {p: stage0.file_diffs[p] for p in sorted(rel) if p in stage0.file_diffs}
     return scoped or dict(stage0.file_diffs)
+
+
+def build_rejudgment_diffs_for_ctx(
+    ctx: Stage3Inputs, inv_id: str, stored_base: Mapping[str, Any] | None = None
+) -> dict[str, str]:
+    """Scope rejudgment diffs using bundle links, stored base, and retained draft entry paths."""
+    all_paths = (
+        *ctx.stage2.linked_paths_by_inv.get(inv_id, ()),
+        *_rctx.draft_entry_paths_for_subject(inv_id, ctx.draft.entries),
+    )
+    return build_scoped_rejudgment_diffs(
+        inv_id,
+        ctx.stage0,
+        ctx.stage1.post_stage1_bundle or ctx.stage0.bundle,
+        stored_base,
+        linked_paths=all_paths,
+    )
 
 
 def _norm_rel(raw: str) -> str:
@@ -494,10 +458,10 @@ def _call_rejudge_validated(
     ctx: Stage3Inputs,
     inv_id: str,
     item: _d.Row,
-    ev: tuple[str, Mapping[str, str], frozenset[str]],
+    ev: tuple[str, Mapping[str, str], _rctx.SubjectCoverEvidence],
     rn: int,
 ) -> tuple[_d.Row, _b.CallRecord]:
-    corpus, diffs, owned = ev
+    corpus, diffs, cev = ev
     s0 = ctx.stage0
     pctx = StagePromptContext(
         s0.leaf_id, s0.task_doc_rel_str, ctx.strip_roots, s0.verified_test_nodeids
@@ -517,21 +481,21 @@ def _call_rejudge_validated(
             phase=ph, slice_label=f"r{rn}_{inv_id}_a{att}", user_prompt=pr, use_shared_prefix=False
         )
         raw = _d.as_maps(_d.as_map(call.parsed_json).get("items"))
-        matched = next((x for x in raw if _d.sval(x, "id") == inv_id), None)
-        if matched is None:
+        matches = [x for x in raw if _d.sval(x, "id") == inv_id]
+        if len(matches) != 1:
             got = [_d.sval(x, "id") for x in raw]
-            err = f"[id_mismatch] expected item id {inv_id!r}, got {got}"
+            code = "duplicate_item_id" if len(matches) > 1 else "id_mismatch"
+            err = f"[{code}] expected exactly 1 item with id {inv_id!r}, got {got}"
         else:
-            ex_ho = owned_handoff_handles_for_subject(inv_id, ctx.draft.entries)
             err = _s2k.validate_invariant_reply(
-                matched,
-                (corpus, diffs, []),
+                matches[0],
+                (corpus, diffs, cev.required_cover_ids),
                 check_quotes=True,
-                owned_entry_ids=owned,
-                existing_handoff_handles=ex_ho,
+                owned_entry_ids=cev.owned_entry_ids,
+                existing_handoff_handles=cev.existing_handoff_handles,
             )
             if err is None:
-                return matched, call
+                return matches[0], call
         if err in seen_errs:
             break
         seen_errs.add(err)
@@ -541,46 +505,55 @@ def _call_rejudge_validated(
 
 
 def _merge_rejudge_covers(
-    ex: Mapping[str, Any], hrow: _d.Row, disp: str, wids: Sequence[str]
+    ex: Mapping[str, Any],
+    hrow: _d.Row,
+    disp: str,
+    wids: Sequence[str],
+    cev: _rctx.SubjectCoverEvidence,
 ) -> None:
     if not (ex_cov := ex.get("covers")):
         return
-    keep_ex = (
-        ex_cov
-        if disp not in ("moved", "no_impact") or wids
-        else [c for c in ex_cov if not (isinstance(c, Mapping) and "handoff" in c)]
-    )
-    hrow["covers"] = _merge_preserving_sibling_covers(keep_ex, hrow.get("covers") or ())
+    allow_ho = disp not in ("moved", "no_impact") or bool(wids)
+    keep_ex = [
+        c
+        for c in ex_cov
+        if (
+            ((k := _cover_key(c))[0] == "id" and k[1] in cev.owned_entry_ids)
+            or (k[0] == "handoff" and allow_ho and k[1] in cev.existing_handoff_handles)
+        )
+    ]
+    if keep_ex:
+        hrow["covers"] = _merge_preserving_sibling_covers(keep_ex, hrow.get("covers") or ())
 
 
 def _rejudge_one_invariant(
     ctx: Stage3Inputs, inv_id: str, req_info: tuple[str, str], rn: int
 ) -> tuple[list[_d.Row], list[_d.Row], list[_d.Row], _d.CallOrigin]:
     trigger, reason = req_info
-    s0, prov = ctx.stage0, ctx.provenance
-    base = ctx.stage2.stored_base_by_id.get(inv_id) or {}
-    diffs = build_scoped_rejudgment_diffs(
-        inv_id,
-        s0,
-        ctx.stage1.post_stage1_bundle or s0.bundle,
-        base,
-        linked_paths=ctx.stage2.linked_paths_by_inv.get(inv_id, ()),
+    prov = ctx.provenance
+    base = (
+        ctx.stage2.stored_base_by_id.get(inv_id)
+        or _d.load_stored_record(ctx.cfg.memory_root, inv_id)
+        or {}
     )
+    diffs = build_rejudgment_diffs_for_ctx(ctx, inv_id, base)
     ex = next((copy.deepcopy(h) for h in ctx.draft.history if _d.sval(h, "subject") == inv_id), {})
     out_d = (ctx.stage2.invariant_outcomes.get(inv_id) or {}).get("disposition")
     before = str(prov.baseline_dispositions.get(inv_id) or ex.get("disposition") or out_d or "")
-    owned = frozenset(
-        str(c["id"] if isinstance(c, Mapping) else c).strip()
-        for c in (ex.get("covers") or ())
-        if (isinstance(c, Mapping) and c.get("id")) or isinstance(c, str)
-    )
+    cev = _rctx.resolve_subject_cover_evidence(ctx, inv_id, base)
     item: _d.Row = {"id": inv_id, "kind": "rejudgment", "trigger": trigger, "base": base}
-    item["existing_history_row"], item["diffs"] = ex, diffs
+    item |= {"existing_history_row": ex, "diffs": diffs}
+    item |= {
+        "owned_entry_ids": sorted(cev.owned_entry_ids),
+        "required_cover_ids": list(cev.required_cover_ids),
+        "existing_handoff_handles": sorted(cev.existing_handoff_handles),
+    }
     if reason:
         item["repair_reason"] = reason
     corpus = _s2k.quote_corpus(None, base)
-    ans, call = _call_rejudge_validated(ctx, inv_id, item, (corpus, diffs, owned), rn)
-    prep = _s2k.InvariantPrepContext(before or "moved", diffs, corpus, bool(owned), prov)
+    ans, call = _call_rejudge_validated(ctx, inv_id, item, (corpus, diffs, cev), rn)
+    has_owned = bool(cev.owned_entry_ids or cev.existing_handoff_handles)
+    prep = _s2k.InvariantPrepContext(before or "moved", diffs, corpus, has_owned, prov)
     disp, ents, raw_r, hrow, _ = _s2k.prepare_invariant_payload(inv_id, ans, prep)
     recs = [
         _cl.sanitize_record_for_store(
@@ -594,7 +567,7 @@ def _rejudge_one_invariant(
         for w in (raw_w if isinstance(raw_w, list) else ())
         if isinstance(w, str) and w.strip()
     ]
-    _merge_rejudge_covers(ex, hrow, disp, wids)
+    _merge_rejudge_covers(ex, hrow, disp, wids, cev)
     nh = [_cl.normalize_history_row_for_handoff(hrow)]
     be, br, bh, _ = ctx.handle_allocator.bind_item_handles(
         f"rejudge:r{rn}:{inv_id}", ents, recs, nh
@@ -622,7 +595,9 @@ def _execute_rejudgments(
     seen: set[str] = set()
     for req in requests:
         subj = _d.sval(req, "subject")
-        if not subj.startswith("INV-") or subj in seen or (known and subj not in known):
+        if not subj.startswith("INV-") or subj in seen:
+            continue
+        if known and subj not in known and _d.load_stored_record(ctx.cfg.memory_root, subj) is None:
             continue
         seen.add(subj)
         ordered.append((subj, _d.sval(req, "trigger", "stage3_rejudgment"), _d.sval(req, "reason")))

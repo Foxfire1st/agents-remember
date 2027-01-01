@@ -98,6 +98,44 @@ _ROW_KEYS: Final = frozenset(
 ROLE_SPELLINGS: Final = {"incidental": "support"}
 
 
+_WHERE_SECTIONS: Final[dict[str, ValidationSection]] = {
+    "entries": "entries",
+    "records": "records",
+    "history": "history",
+}
+
+
+def _parse_where_location(
+    where: str,
+) -> tuple[ValidationSection | None, int | None, str | None, str | None]:
+    head, sep, tail = where.partition("[")
+    sec = _WHERE_SECTIONS.get(head)
+    if not sep or sec is None:
+        return None, None, None, None
+    idx_s, close, rest = tail.partition("]")
+    if not close or not (idx_s.isascii() and idx_s.isdigit()) or (idx := int(idx_s)) < 1:
+        return None, None, None, None
+    target: str | None = None
+    fld: str | None = None
+    if rest.startswith(" (") and ")" in rest:
+        tgt, _, after = rest[2:].partition(")")
+        target = tgt.strip() or None
+        rest = after
+    if rest.startswith(".") and (f := rest[1:].strip()):
+        fld = f
+    return sec, idx, fld, target
+
+
+@dataclass(frozen=True)
+class ProblemLocation:
+    """Optional structured location attached to an authoring refusal."""
+
+    where_section: ValidationSection | None = None
+    where_index: int | None = None
+    where_field: str | None = None
+    target_id: str | None = None
+
+
 @dataclass(frozen=True)
 class Problem:
     """One reason the operation is refused: where it was written, and what is wrong."""
@@ -117,7 +155,15 @@ class Problem:
 
     def to_validation_problem(self) -> ValidationProblem:
         d = {k: v for k, v in asdict(self).items() if k != "where"}
-        d["where_section"] = d["where_section"] or "other"
+        if d["where_section"] is None:
+            sec, idx, fld, tgt = _parse_where_location(self.where)
+            d["where_section"] = sec or "other"
+            if d["where_index"] is None and idx is not None:
+                d["where_index"] = idx
+            if d["where_field"] is None and fld is not None:
+                d["where_field"] = fld
+            if d["target_id"] is None and tgt is not None:
+                d["target_id"] = tgt
         return ValidationProblem.model_validate(d)
 
 

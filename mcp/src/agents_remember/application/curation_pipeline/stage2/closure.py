@@ -164,14 +164,14 @@ def sync_attached_invariant_covers(
     known_entries: Sequence[_d.Row] = (),
 ) -> list[_d.Row]:
     by_inv: dict[str, list[str]] = {}
-    for e in draft.entries:
+    for e in (x for x in draft.entries if x.get("target") or x.get("proofs")):
         if (iid := _d.sval(e, "invariant_id")).startswith("INV-") and (eid := _d.sval(e, "id")):
             by_inv.setdefault(iid, []).append(eid)
     all_entries, changes = (*draft.entries, *known_entries), []
     for row in draft.history:
         if not (subj := _d.sval(row, "subject")).startswith("INV-"):
             continue
-        valid_ho = owned_handoff_handles_for_subject(subj, all_entries)
+        valid_ho = owned_handoff_handles_for_subject(subj, all_entries, require_sidecar=True)
         covs = [
             c
             for c in (row.get("covers") or ())

@@ -258,6 +258,7 @@ def test_batching_stage2_and_stage3_validation_invariants(tmp_path: Path) -> Non
                 stored_base_by_id={
                     "INV-2": {"id": "INV-2", "statement": 'Must hold "strict"\nbound'}
                 },
+                owned_entry_ids_by_inv={"INV-2": ["RLZ-2"]},
             ),
             cast(InProcessARBridge, bridge),
             client,

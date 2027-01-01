@@ -140,6 +140,9 @@ def _subject_problems(
                 Problem(
                     f"history[{request.position}]",
                     f"{subject}: it answers no item of the leaf's worklist; {RECOMPUTE}",
+                    where_section="history",
+                    where_index=request.position,
+                    target_id=subject,
                 )
             )
     for row in operation.rows:
@@ -155,7 +158,10 @@ def _subject_problems(
         ):
             problems.append(
                 Problem(
-                    subject, "a record first authored in this leaf needs no row (MIK-R07 rule 6)"
+                    subject,
+                    "a record first authored in this leaf needs no row (MIK-R07 rule 6)",
+                    where_section="history",
+                    target_id=subject,
                 )
             )
     return problems
@@ -187,8 +193,14 @@ def _judgment_problems(operation: Authoring, items: list[Any]) -> list[Problem]:
                 continue
             problem = _hidden_change(operation, raw, items)
             if problem:
+                subject = str(raw["subject"])
                 problems.append(
-                    Problem(str(raw["subject"]), f"{problem}; name the `changed` row again")
+                    Problem(
+                        subject,
+                        f"{problem}; name the `changed` row again",
+                        where_section="history",
+                        target_id=subject,
+                    )
                 )
     return problems
 

@@ -16,7 +16,9 @@ from .. import draft as _d
 from .. import prompts as _pr
 from . import closure as _cl
 from . import dtos as _dtos
+from . import family_history as _fh
 from .candidate_briefs import build_family_candidate_briefs, record_brief_telemetry
+from .family_history import load_prior_leaf_changed_families
 
 if TYPE_CHECKING:
     from .knowledge import Stage2Inputs, Stage2Result
@@ -91,16 +93,7 @@ def _check_membership(
     return bag.format()
 
 
-def _stored_family_member_ids(fam: Mapping[str, Any]) -> list[str]:
-    raw = [*(fam.get("members") or ()), *(_d.as_map(fam.get("facts")).get("members") or ())]
-    out = [
-        v
-        for m in raw
-        if (v := (_d.sval(m, "id") if isinstance(m, Mapping) else str(m).strip())).startswith(
-            "INV-"
-        )
-    ]
-    return list(dict.fromkeys(out))
+_stored_family_member_ids = _fh.stored_family_member_ids
 
 
 def _check_map_list(bag: _dtos.ProblemBag, ans: Mapping[str, Any], name: str) -> bool:
@@ -114,9 +107,22 @@ def _check_map_list(bag: _dtos.ProblemBag, ans: Mapping[str, Any], name: str) ->
     return True
 
 
+def _proposed_family_members(tid: str, recs: Sequence[_d.Row]) -> list[str]:
+    out: list[str] = []
+    for r in recs:
+        if _d.sval(r, "id") == tid and _d.sval(r, "kind") in ("", "family"):
+            out.extend(_fh.stored_family_member_ids(_d.as_map(r.get("fields"))))
+    return out
+
+
 def _check_family_row(
-    bag: _dtos.ProblemBag, item: Mapping[str, Any], tid: str, disp: str, hrow: Mapping[str, Any]
+    bag: _dtos.ProblemBag,
+    item: Mapping[str, Any],
+    head: tuple[str, str],
+    hrow: Mapping[str, Any],
+    recs: Sequence[_d.Row],
 ) -> None:
+    tid, disp = head
     if (hs := _d.sval(hrow, "subject")) and hs != tid:
         bag.add("family_subject_mismatch", f"row subject {hs!r} != {tid!r}", "subject")
     if (hd := _d.sval(hrow, "disposition")) and hd != disp:
@@ -124,7 +130,13 @@ def _check_family_row(
     examined = {s for x in (hrow.get("examined") or ()) if (s := str(x).strip())}
     if any(x.startswith("handoff:") for x in examined):
         bag.add("handoff_in_examined", "examined[] forbids handoff:*", "examined")
-    req = item.get("required_members") or _stored_family_member_ids(_d.as_map(item.get("family")))
+    req = [
+        *(
+            item.get("required_members")
+            or _fh.stored_family_member_ids(_d.as_map(item.get("family")))
+        ),
+        *_proposed_family_members(tid, recs),
+    ]
     if missing := sorted(set(req) - examined):
         bag.add("incomplete_family_examined", f"examined[] missing {missing}", "examined")
     bag.extend(_dtos.validate_because_problems(hrow, subject=tid))
@@ -141,26 +153,31 @@ def _validate_family_reply(item: Mapping[str, Any], ans: Mapping[str, Any]) -> s
         return _check_membership(bag, disp, hrow, recs)
     if disp not in _FAMILY_DISPS:
         bag.add("invalid_family_disposition", f"bad disposition {disp!r}")
+    prior = _d.as_map(item.get("prior_leaf_changed_row"))
+    if (
+        _d.sval(prior, "disposition") == "changed"
+        and disp in _FAMILY_DISPS
+        and disp not in ("changed", "retired")
+    ):
+        peff = _d.sval(prior, "effect") or "clarify"
+        bag.add(
+            "prior_changed_family_cannot_downgrade",
+            f"{tid} has an unlanded governing changed row (effect={peff!r}); "
+            f"cannot downgrade to {disp!r} — emit disposition='changed' with effect={peff!r} "
+            "(with records:[] if unchanged, or an updated FAM-* record if changed again) or 'retired'",
+        )
     if disp == "no_impact" and recs:
         bag.add(
             "no_impact_forbids_records",
             "no_impact leaves FAM-* unchanged; set records:[] (or use disposition='changed' + effect with a fields object)",
             sec="records",
         )
-    if disp == "changed" and not any(
-        (_d.sval(r, "id") or _d.sval(r, "key") or tid) == tid for r in recs
-    ):
-        bag.add(
-            "changed_family_requires_record",
-            f"disposition='changed' on {tid} requires a matching family record in records[] "
-            f"({{'id':'{tid}','key':'{tid}','kind':'family','fields':{{'guarantee':'...'}},'keep':[...]}}) "
-            "or use disposition='no_impact' with records:[]",
-            sec="records",
-        )
+    if disp == "changed":
+        _fh.check_changed_family_record(bag, item, tid, hrow, recs)
     if hrow is None:
         bag.add("missing_family_history_row", "FAM-* needs history_row")
     else:
-        _check_family_row(bag, item, tid, disp, hrow)
+        _check_family_row(bag, item, (tid, disp), hrow, recs)
     if not bag.items and hrow is not None:
         norm = _cl.normalize_history_row_for_handoff(
             {**dict(hrow), "subject": tid, "disposition": disp}
@@ -398,6 +415,22 @@ def _collect_family_items(
             _merge_family_entry(
                 fam_by_id, fid, "reached_family", _stored_family_member_ids(fam), fam
             )
+    gchanged = _fh.bundle_guarantee_changed_families(inp.bundle)
+    prior_changed = load_prior_leaf_changed_families(
+        inp.cfg.memory_root, inp.stage0.leaf_id, guarantee_changed_fids=gchanged
+    )
+    for fid, fam_item in fam_by_id.items():
+        if fid not in prior_changed:
+            continue
+        fam_item["prior_leaf_changed_row"] = _fh.public_prior_family_row(prior_changed[fid])
+        if stored := _d.load_stored_record(inp.cfg.memory_root, fid):
+            fam_item["required_members"] = list(
+                dict.fromkeys(
+                    [*fam_item.get("required_members", ()), *_stored_family_member_ids(stored)]
+                )
+            )
+            if isinstance(rev := stored.get("revision"), int):
+                fam_item["stored_revision"] = rev
     for e in inp.draft.entries:
         if not e.get("invariant_id") and (eid := _d.sval(e, "id")):
             hid = f"handoff:{eid}"

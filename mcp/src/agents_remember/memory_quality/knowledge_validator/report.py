@@ -8,7 +8,7 @@ every refusing violation, and a formatting violation names the formatter command
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -21,6 +21,7 @@ class Violation:
     rule: str
     message: str
     report_only: bool = False
+    subject: str | None = field(default=None, compare=False)
 
     def render(self) -> str:
         marker = " (report-only)" if self.report_only else ""

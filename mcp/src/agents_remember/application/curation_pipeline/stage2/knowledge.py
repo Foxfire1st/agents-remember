@@ -5,7 +5,6 @@ from __future__ import annotations
 import copy
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from pathlib import Path
 from typing import Any
 
 from agents_remember.models.knowledge.effect import ADMITTED_EFFECT_LABELS
@@ -15,10 +14,11 @@ from .. import batching as _batch
 from .. import draft as _d
 from .. import prompts as _pr
 from ..config import PipelineConfig, merge_strip_roots
-from ..stage0.prep import Stage0State, is_test_file
+from ..stage0.prep import Stage0State
 from . import candidate_briefs as _cb
 from . import closure as _cl
 from . import dtos as _dtos
+from .candidate_briefs import load_same_file_live_invariants
 from .relations import run_stage2b
 
 VALID_INVARIANT_DISPOSITIONS = frozenset(_pr.LEAF_INVARIANT_DISPOSITIONS)
@@ -44,6 +44,8 @@ class Stage2Result:
     generic_outcomes: dict[str, _d.Row] = field(default_factory=dict)
     quote_downgrades: list[_d.Row] = field(default_factory=list)
     linked_paths_by_inv: dict[str, list[str]] = field(default_factory=dict)
+    owned_entry_ids_by_inv: dict[str, list[str]] = field(default_factory=dict)
+    required_cover_ids_by_inv: dict[str, list[str]] = field(default_factory=dict)
     max_brief_chars_observed: int = 0
     max_single_brief_chars_observed: int = 0
 
@@ -181,8 +183,7 @@ def validate_invariant_reply(
             )
         )
     for i, r in enumerate(records):
-        f = _d.as_map(r.get("fields"))
-        if "title" in f and (
+        if "title" in (f := _d.as_map(r.get("fields"))) and (
             tp := _dtos.validate_title_problem(
                 f, new_rule=False, section="records", index=i, target_id=subj
             )
@@ -259,44 +260,6 @@ def _validate_unexplained(
         ]
         bag.extend(_dtos.validate_handoff_payload_problems(norm_e, records, norm_h))
     return bag.format()
-
-
-def _is_retired(doc: Mapping[str, Any]) -> bool:
-    return _d.sval(doc, "state").lower() == "retired" or _d.sval(doc, "status").lower() == "retired"
-
-
-def load_same_file_live_invariants(
-    memory_root: Path, changed_paths: Sequence[str]
-) -> tuple[dict[str, list[_d.Row]], dict[str, _d.Row]]:
-    inv_dir, by_id = memory_root / "knowledge" / "invariants", dict[str, _d.Row]()
-    for p in sorted(inv_dir.glob("INV-*.json")) if inv_dir.is_dir() else ():
-        doc = _d.read_json_dict(p)
-        if not _is_retired(doc) and (iid := _d.sval(doc, "id")):
-            by_id[iid] = doc
-    per_file: dict[str, list[_d.Row]] = {}
-    keys = ("id", "title", "statement", "conditions", "exclusions")
-    for src in sorted(set(changed_paths)):
-        if is_test_file(src):
-            continue
-        locs: dict[str, list[Any]] = {}
-        entry_ids: dict[str, list[str]] = {}
-        sc = _d.read_json_dict(memory_root / "onboarding" / f"{src}.json")
-        for rel in _d.as_maps(sc.get("realizes")):
-            if (iid := _d.sval(rel, "invariant")) in by_id:
-                loc = _d.as_map(rel.get("anchor")).get("locator") or rel.get("locator")
-                locs.setdefault(iid, []).append(loc)
-                if rid := _d.sval(rel, "id"):
-                    entry_ids.setdefault(iid, []).append(rid)
-        if locs:
-            per_file[src] = [
-                {
-                    **{k: by_id[i].get(k, "") for k in keys},
-                    "realized_locators_in_file": locs[i],
-                    "owned_entry_ids": sorted(set(entry_ids.get(i, ()))),
-                }
-                for i in sorted(locs)
-            ]
-    return per_file, by_id
 
 
 def _emit2a(
@@ -399,6 +362,9 @@ def _collect_invariant_rows(
         rec: _d.Row = {"id": iid, "kind": kind, "brief": {} if base_doc else brief_doc}
         rec |= {"base": base_doc, "facts": cfacts, "_raw_brief": brief_doc}
         req_c = _cl.required_cover_ids(kind, ents)
+        res.owned_entry_ids_by_inv[iid] = sorted(owned)
+        if req_c:
+            res.required_cover_ids_by_inv[iid] = req_c
         rec |= {"owned_entry_ids": sorted(owned), "required_cover_ids": req_c}
         raw_by_id[iid] = rec | {"diffs": sh, "_raw_diffs": diffs}
     return raw_by_id, owned_by_inv
@@ -451,6 +417,13 @@ def _run_same_file(
     sf, owned_map = _cl.build_same_file_items(
         *args, res.invariant_outcomes, res.linked_paths_by_inv
     )
+
+    for key, ids in owned_map.items():
+        if ids and "::" in key:
+            iid = key.partition("::")[2]
+            res.owned_entry_ids_by_inv[iid] = sorted(
+                set(res.owned_entry_ids_by_inv.get(iid, ())) | set(ids)
+            )
 
     def _val(it: Mapping[str, Any], ans: Mapping[str, Any], cq: bool) -> str | None:
         verdict = _d.sval(ans, "verdict", "not_affected")

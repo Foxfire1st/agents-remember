@@ -20,6 +20,7 @@ from ..prompts import build_stage3_repair_prompt
 from ..stage2 import closure as _cl
 from ..stage2 import dtos as _dtos
 from . import rejudge as _rej
+from . import rejudge_context as _rctx
 
 _MQC_OUT: Final[int] = 250
 
@@ -472,7 +473,7 @@ def _call_and_commit_patch(
         phase=phase, slice_label=slbl, user_prompt=pr, use_shared_prefix=False
     )
     patch = _d.as_map(call.parsed_json)
-    owned = _dtos.collect_owned_entry_ids(ctx.stage0.bundle, ctx.draft)
+    owned = _rctx.collect_stage3_owned_map(ctx, patch)
     if pre := _validate_patch_pre(patch, ctx.draft, owned_by_subject=owned):
         return pre, [], False
     orig = _d.CallOrigin(call.call_id, call.phase, call.prompt_sha256, call.reasoning_text)

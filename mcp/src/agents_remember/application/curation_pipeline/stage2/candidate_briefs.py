@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping, Sequence
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any, Final
 
 from .. import config as _cfg
-from ..draft import Row, sval
+from ..draft import Row, as_map, as_maps, read_json_dict, sval
 from ..prompts import compact_json
+from ..stage0.prep import is_test_file
 
 MAX_CANDIDATE_BRIEF_CHARS: Final[int] = 24_000
 _TIER2_CAP: Final[int] = 220
@@ -163,3 +164,41 @@ def build_family_candidate_briefs(
         return (1 if t1 else 2), (fid,), row
 
     return _build_tiered(families, _cls, max_chars)
+
+
+def _is_retired_doc(doc: Mapping[str, Any]) -> bool:
+    return sval(doc, "state").lower() == "retired" or sval(doc, "status").lower() == "retired"
+
+
+def load_same_file_live_invariants(
+    memory_root: Path, changed_paths: Sequence[str]
+) -> tuple[dict[str, list[Row]], dict[str, Row]]:
+    inv_dir, by_id = memory_root / "knowledge" / "invariants", dict[str, Row]()
+    for p in sorted(inv_dir.glob("INV-*.json")) if inv_dir.is_dir() else ():
+        doc = read_json_dict(p)
+        if not _is_retired_doc(doc) and (iid := sval(doc, "id")):
+            by_id[iid] = doc
+    per_file: dict[str, list[Row]] = {}
+    keys = ("id", "title", "statement", "conditions", "exclusions")
+    for src in sorted(set(changed_paths)):
+        if is_test_file(src):
+            continue
+        locs: dict[str, list[Any]] = {}
+        entry_ids: dict[str, list[str]] = {}
+        sc = read_json_dict(memory_root / "onboarding" / f"{src}.json")
+        for rel in as_maps(sc.get("realizes")):
+            if (iid := sval(rel, "invariant")) in by_id:
+                loc = as_map(rel.get("anchor")).get("locator") or rel.get("locator")
+                locs.setdefault(iid, []).append(loc)
+                if rid := sval(rel, "id"):
+                    entry_ids.setdefault(iid, []).append(rid)
+        if locs:
+            per_file[src] = [
+                {
+                    **{k: by_id[i].get(k, "") for k in keys},
+                    "realized_locators_in_file": locs[i],
+                    "owned_entry_ids": sorted(set(entry_ids.get(i, ()))),
+                }
+                for i in sorted(locs)
+            ]
+    return per_file, by_id

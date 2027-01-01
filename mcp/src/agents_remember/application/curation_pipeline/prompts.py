@@ -344,7 +344,9 @@ def build_stage2a_knowledge_prompt(
         schema = (
             "DEFAULT=`moved`/`no_impact`; `changed`/`extended` need quotes. "
             'ALWAYS include `{"id":"<ENT-id>"}` in `history_row.covers` for EVERY ID in `required_cover_ids` '
-            "(touched/stale existing anchors; do NOT duplicate existing realizations in `entries[].target` — "
+            '(touched/stale existing anchors; use `{"id":"<id>"}` ONLY for stored IDs in `owned_entry_ids` '
+            'and `{"handoff":"<handle>"}` ONLY for local draft handles in `existing_handoff_handles` or '
+            "this reply's `entries[]`; do NOT duplicate existing realizations in `entries[].target` — "
             "re-anchor them via `covers` and only put genuinely NEW targets/proofs in `entries`). "
             "`extended` keeps the stored invariant statement/scope/revision UNCHANGED and REQUIRES at "
             "least one added `entries[]` item (unless an existing handoff entry for this subject is already retained in the draft) "
@@ -414,7 +416,8 @@ def build_stage2b_prompt(
         schema = (
             f"`FAM-*`: `disposition` in `{fd}` (DEFAULT `no_impact` MUST leave `records:[]`!), "
             f"`history_row.examined` MUST list EVERY stored `INV-*` from `required_members`. {FAMILY_NO_BECAUSE_NOTE}\n"
-            f'`disposition:"changed"` on `FAM-*` REQUIRES BOTH a matching `FAM-*` record in `records[]` updating the changed family fields (e.g. `guarantee`, `members`, `routes`) AND `history_row.effect` in `{effs}`; '
+            f'`disposition:"changed"` on `FAM-*` REQUIRES BOTH a matching `FAM-*` record in `records[]` updating the changed family fields (e.g. `guarantee`, `members`, `routes`) AND `history_row.effect` in `{effs}` '
+            '(EXCEPT when `prior_leaf_changed_row` is present and the family record/members did not change again: NEVER downgrade a `FAM-*` with `prior_leaf_changed_row` to `no_impact`/`assigned`/`rerouted`; emit `disposition:"changed"` carrying its original `effect` and full `required_members` in `examined` with `records:[]`, or include an updated `FAM-*` record in `records[]` if the family changed again, or `retired` if retiring); '
             "emit `records` ONLY on `FAM-*` `changed` or `handoff:*` `assigned`: "
             '`{"id":"<FAM-id>","key":"<FAM-id>","kind":"family","fields":{...},"keep":["<unchanged field>",...]}` '
             "(`fields` MUST be a JSON object, NEVER null/omitted; put `keep` beside `fields` without overlapping).\n"
@@ -481,7 +484,7 @@ def build_stage3_repair_prompt(
         "(keep `upsert_entries:[]` for record-field updates; every entry in `upsert_entries` MUST carry `'id'`, include `'invariant_id'` ONLY when targeting an existing stored invariant, and OMIT `'invariant_id'` when repairing a newly authored entry which carries `title`/`statement`/`scope`/`admission`; "
         "NOTE: 'an extended invariant row covers an added entry' means an `extended` row MUST have a new entry in `upsert_entries` + `covers:[{'handoff':'<id>'}]` (unless an existing handoff entry for this subject is already retained in the draft) — NEVER drop `covers` or add `fields.covers`! If no new or retained entry belongs, request fresh rejudgment via `request_fresh_rejudgment_subjects`; "
         "for `update_history` targeting `ROW-*`, look up its exact `subject` and `disposition` in `affected.history` or `row_id_to_subject` and emit THAT `subject` — NEVER `subject:'ROW-...'`; "
-        'for `FAM-*` history rows, include `"examined":["INV-...",...]` listing every stored member from `affected.records` or `problems[].facts.members` (leave `upsert_records:[]` on `no_impact`); '
+        'for `FAM-*` history rows, include `"examined":["INV-...",...]` listing every stored/required member from `context.stored_families`, `affected.records`, or `problems[].facts.members` (leave `upsert_records:[]` on `no_impact` or when restating `context.prior_leaf_changed_rows` with its original `effect` without changing the family record again); '
         f"for `update_record` on an invariant, emit BOTH `upsert_records[]` AND a matching `upsert_history[]` row with `disposition:'changed'` and `effect` in `{effs}`).\n"
     )
     return (

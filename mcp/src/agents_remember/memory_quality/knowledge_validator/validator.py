@@ -157,6 +157,7 @@ def validate_tree(  # noqa: PLR0913 -- conversion_debt names the converted check
             rule=rule.id,
             message=finding.message,
             report_only=_reports_at_route(rule, context, finding),
+            subject=finding.subject,
         )
         for rule in registered_rules()
         for finding in rule.check(context)

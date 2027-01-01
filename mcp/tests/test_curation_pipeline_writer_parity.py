@@ -855,7 +855,15 @@ def test_align_unreanchored_moved_canonical_and_outcome_sync(tmp_path: Path) -> 
                 "reason": "added entry",
             },
         ],
-        entries=[{"id": "s2a-0001", "invariant_id": "INV-WITH-ENTRY"}],
+        entries=[
+            {
+                "id": "s2a-0001",
+                "invariant_id": "INV-WITH-ENTRY",
+                "target": [
+                    {"path": "src/a.py", "locator": {"kind": "file"}, "rationale": "attach"}
+                ],
+            }
+        ],
     )
     prov = ProvenanceLedger(baseline_dispositions={"INV-17MDGK": "moved"})
 

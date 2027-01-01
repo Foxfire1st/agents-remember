@@ -678,7 +678,13 @@ def _family_catalog(inputs: BundleInputs, families: Mapping[str, list[str]]) -> 
         if found is None:
             continue
         record, record_path = found
-        catalog[family] = {
+        base_indexed = inputs.base.parsed.records.get(family)
+        base_members = (
+            list(base_indexed.record.members)
+            if base_indexed is not None and isinstance(base_indexed.record, FamilyRecord)
+            else []
+        )
+        entry: dict[str, Any] = {
             "id": record.id,
             "recordPath": record_path,
             "revision": record.revision,
@@ -689,6 +695,9 @@ def _family_catalog(inputs: BundleInputs, families: Mapping[str, list[str]]) -> 
             "routes": list(record.routes),
             "reachedBy": reached_by,
         }
+        if any(member not in record.members for member in base_members):
+            entry["baseMembers"] = base_members
+        catalog[family] = entry
     return catalog
 
 

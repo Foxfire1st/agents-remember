@@ -387,6 +387,7 @@ def test_stage3_executes_requested_rejudgments_and_rejects_non_deferred_skip(
                 stored_base_by_id={
                     "INV-1": {"id": "INV-1", "statement": 'Requires "positive"\ninput value'}
                 },
+                owned_entry_ids_by_inv={"INV-1": ["RLZ-1"]},
             ),
             cast(InProcessARBridge, bridge),
             client,
@@ -975,6 +976,7 @@ def _assert_writer_abort_and_scoped_rejudgment(
     s2_nine = Stage2Result(
         stored_base_by_id={inv: {"id": inv, "statement": "s"} for inv in nine_ids},
         invariant_outcomes={inv: {"disposition": "moved"} for inv in nine_ids},
+        owned_entry_ids_by_inv={"INV-000001": ["RLZ-OLD1", "RLZ-SIB2"]},
     )
     ctx_nine = stage3_publish.Stage3Inputs(
         cfg=cfg,

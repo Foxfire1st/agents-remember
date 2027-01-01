@@ -29,6 +29,7 @@ from agents_remember.application.knowledge_writer.family_rows import build_famil
 from agents_remember.application.knowledge_writer.handoff import (
     HANDLE_PREFIX,
     CoverRequest,
+    ProblemLocation,
     RowRequest,
 )
 from agents_remember.application.knowledge_writer.history_check import retired_dpd_revision
@@ -153,7 +154,13 @@ class HistoryRowAuthoring:
         handles: dict[str, str]
         _deferral_ops: dict[str, Any]
 
-        def problem(self, where: str, message: str) -> None: ...
+        def problem(
+            self,
+            where: str,
+            message: str,
+            *,
+            location: ProblemLocation | None = None,
+        ) -> None: ...
 
         def mint(self, kind: RecordKind | EntryKind | RowKind) -> str: ...
 

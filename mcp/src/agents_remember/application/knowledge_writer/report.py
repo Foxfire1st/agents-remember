@@ -312,7 +312,9 @@ def _violation_problem(v: Violation) -> ValidationProblem:
         else "other"
     )
     row = {"code": v.rule, "where_section": sec, "where_field": v.field or None}
-    return ValidationProblem.model_validate({**row, "target_id": p or None, "message": v.message})
+    return ValidationProblem.model_validate(
+        {**row, "target_id": v.subject or p or None, "message": v.message}
+    )
 
 
 def _endpoint_line(one: EndpointOutcome) -> str:
