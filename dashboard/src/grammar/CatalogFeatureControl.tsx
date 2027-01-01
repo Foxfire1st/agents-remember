@@ -1,6 +1,6 @@
 import { css, cva } from '../../styled-system/css';
 import { matchesChoice, type RoleFeatureChoice } from '../data/paseoCatalog';
-import { launcherButton, launcherChip, launcherSelect } from './viewTabLook';
+import { launcherChip, launcherSelect } from './viewTabLook';
 
 export type FeatureValue = boolean | string;
 
@@ -19,30 +19,50 @@ const settingsFeatureRow = css({
   flexWrap: 'wrap',
   alignItems: 'center',
   justifyContent: 'space-between',
-  gap: '0.5rem',
-  paddingBlock: '0.35rem',
-  paddingInline: '0.5rem',
+  gap: '0.6rem',
+  paddingBlock: '0.5rem',
+  paddingInline: '0.65rem',
   borderWidth: '1px',
   borderStyle: 'solid',
   borderColor: 'grid',
-  borderRadius: '2px',
+  borderRadius: '3px',
   background: 'bg',
+});
+
+const settingsFeatureMeta = css({
+  display: 'flex',
+  flexDirection: 'column',
+  gap: '0.15rem',
+  minWidth: '0',
+  flex: '1 1 12rem',
 });
 
 const settingsFeatureLabel = css({
   display: 'inline-flex',
+  flexWrap: 'wrap',
   alignItems: 'center',
   gap: '0.4rem',
-  fontSize: '0.76rem',
+  fontSize: '0.78rem',
+  fontWeight: '600',
   color: 'ink',
   minWidth: '0',
 });
 
+const settingsFeatureDesc = css({
+  fontSize: '0.72rem',
+  color: 'muted',
+  lineHeight: '1.35',
+});
+
 const settingsFeatureControlWrap = css({
-  display: 'inline-flex',
-  alignItems: 'center',
-  gap: '0.35rem',
-  minWidth: '0',
+  display: 'flex',
+  flexDirection: 'column',
+  alignItems: 'flex-end',
+  gap: '0.2rem',
+  flexShrink: 0,
+  '@media (max-width: 40rem)': {
+    alignItems: 'flex-start',
+  },
 });
 
 const settingsSelectWrap = css({
@@ -51,48 +71,90 @@ const settingsSelectWrap = css({
 });
 
 const permissionBadge = css({
-  fontSize: '0.64rem',
-  letterSpacing: '0.06em',
+  fontSize: '0.62rem',
+  fontWeight: '700',
+  letterSpacing: '0.08em',
   textTransform: 'uppercase',
   paddingInline: '0.35rem',
   paddingBlock: '0.08rem',
   borderWidth: '1px',
   borderStyle: 'solid',
-  borderColor: 'amber',
+  borderColor: 'oklch(0.82 0.16 75 / 0.55)',
   borderRadius: '2px',
   color: 'amber',
-  background: 'bgPanel',
+  background: 'oklch(0.82 0.16 75 / 0.12)',
 });
 
-const switchButton = cva({
+const triStateGroup = css({
+  display: 'inline-flex',
+  alignItems: 'stretch',
+  borderWidth: '1px',
+  borderStyle: 'solid',
+  borderColor: 'grid',
+  borderRadius: '2px',
+  background: 'bgPanel',
+  overflow: 'hidden',
+});
+
+const triStateButton = cva({
   base: {
     font: 'inherit',
     fontSize: '0.72rem',
-    letterSpacing: '0.06em',
-    textTransform: 'uppercase',
-    paddingInline: '0.6rem',
+    letterSpacing: '0.04em',
+    paddingInline: '0.58rem',
     paddingBlock: '0.24rem',
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderRadius: '2px',
+    border: 'none',
+    borderRightWidth: '1px',
+    borderRightStyle: 'solid',
+    borderRightColor: 'grid',
     cursor: 'pointer',
-    background: 'bgPanel',
-    transition: 'border-color 120ms ease, color 120ms ease',
+    background: 'transparent',
+    color: 'muted',
+    transition: 'background-color 120ms ease, color 120ms ease',
+    '&:last-child': { borderRightWidth: '0' },
+    _hover: { color: 'ink' },
     _focusVisible: {
       outlineWidth: '2px',
       outlineStyle: 'solid',
       outlineColor: 'amber',
-      outlineOffset: '1px',
+      outlineOffset: '-2px',
     },
     _disabled: { opacity: '0.5', cursor: 'not-allowed' },
   },
   variants: {
-    checked: {
-      true: { color: 'mint', borderColor: 'mint' },
-      false: { color: 'muted', borderColor: 'grid' },
+    tone: {
+      idle: { background: 'transparent', color: 'muted' },
+      neutral: { background: 'oklch(0.26 0.02 250)', color: 'ink', fontWeight: '600' },
+      caution: { background: 'amber', color: 'bg', fontWeight: '700', _hover: { color: 'bg' } },
+      active: { background: 'oklch(0.85 0.13 200 / 0.2)', color: 'cyan', fontWeight: '700' },
     },
   },
 });
+
+const clearOverrideLink = css({
+  font: 'inherit',
+  fontSize: '0.68rem',
+  color: 'muted',
+  background: 'transparent',
+  border: 'none',
+  padding: '0',
+  cursor: 'pointer',
+  textDecoration: 'underline',
+  textUnderlineOffset: '2px',
+  _hover: { color: 'ink' },
+  _focusVisible: {
+    outlineWidth: '2px',
+    outlineStyle: 'solid',
+    outlineColor: 'amber',
+    outlineOffset: '2px',
+  },
+  _disabled: { opacity: '0.5', cursor: 'not-allowed' },
+});
+
+const FEATURE_DESCRIPTIONS: Readonly<Record<string, string>> = {
+  auto_accept: 'Automatically approve tool prompts',
+  plan_mode: 'Require plan approval before applying changes',
+};
 
 export function featureValueText(
   feature: RoleFeatureChoice,
@@ -193,6 +255,18 @@ function LauncherFeatureSelect({
   );
 }
 
+type TriStateMode = 'default' | 'off' | 'on';
+
+function resolveTriState(
+  value: FeatureValue | undefined,
+  permissionBearing: boolean,
+): { mode: TriStateMode; onTone: 'idle' | 'caution' | 'active' } {
+  const mode: TriStateMode =
+    value === undefined ? 'default' : value === true || value === 'true' ? 'on' : 'off';
+  const onTone = mode !== 'on' ? 'idle' : permissionBearing ? 'caution' : 'active';
+  return { mode, onTone };
+}
+
 function SettingsToggleFeature({
   feature,
   value,
@@ -206,30 +280,58 @@ function SettingsToggleFeature({
   disabled: boolean;
   onChange: (value: FeatureValue | undefined) => void;
 }) {
-  const effective = value !== undefined ? value === true || value === 'true' : defaultValue === true;
-  const label = value === undefined ? (effective ? 'Default (On)' : 'Default (Off)') : effective ? 'On' : 'Off';
+  const { mode, onTone } = resolveTriState(value, feature.permissionBearing);
+  const defaultLabel = defaultValue === true ? 'On' : 'Off';
   return (
     <div className={settingsFeatureControlWrap}>
-      <button
-        type="button"
-        role="switch"
-        aria-checked={effective}
+      <div
+        role="radiogroup"
         aria-label={feature.label}
-        className={switchButton({ checked: effective })}
-        disabled={disabled}
-        onClick={() => onChange(!effective)}
+        className={triStateGroup}
+        data-testid={`settings-feature-tristate-${feature.id}`}
       >
-        {label}
-      </button>
+        <button
+          type="button"
+          role="radio"
+          aria-checked={mode === 'default'}
+          title={`Default (${defaultLabel})`}
+          className={triStateButton({ tone: mode === 'default' ? 'neutral' : 'idle' })}
+          disabled={disabled}
+          onClick={() => onChange(undefined)}
+        >
+          Default
+        </button>
+        <button
+          type="button"
+          role="radio"
+          aria-checked={mode === 'off'}
+          className={triStateButton({ tone: mode === 'off' ? 'neutral' : 'idle' })}
+          disabled={disabled}
+          onClick={() => onChange(false)}
+        >
+          Off
+        </button>
+        <button
+          type="button"
+          role="radio"
+          aria-checked={mode === 'on'}
+          data-caution={onTone === 'caution' ? 'true' : undefined}
+          className={triStateButton({ tone: onTone })}
+          disabled={disabled}
+          onClick={() => onChange(true)}
+        >
+          On
+        </button>
+      </div>
       {value !== undefined ? (
         <button
           type="button"
-          className={launcherButton({ selected: false })}
+          className={clearOverrideLink}
           aria-label={`Clear ${feature.label}`}
           disabled={disabled}
           onClick={() => onChange(undefined)}
         >
-          Clear
+          Clear override
         </button>
       ) : null}
     </div>
@@ -316,16 +418,20 @@ export function CatalogFeatureControl({
       />
     );
   }
+  const description = FEATURE_DESCRIPTIONS[feature.id];
   return (
     <div className={settingsFeatureRow} data-testid={`settings-feature-${feature.id}`}>
-      <span className={settingsFeatureLabel}>
-        <span>{feature.label}</span>
-        {feature.permissionBearing ? (
-          <span className={permissionBadge} data-testid={`feature-permission-badge-${feature.id}`}>
-            permission
-          </span>
-        ) : null}
-      </span>
+      <div className={settingsFeatureMeta}>
+        <span className={settingsFeatureLabel}>
+          <span>{feature.label}</span>
+          {feature.permissionBearing ? (
+            <span className={permissionBadge} data-testid={`feature-permission-badge-${feature.id}`}>
+              permission
+            </span>
+          ) : null}
+        </span>
+        {description ? <span className={settingsFeatureDesc}>{description}</span> : null}
+      </div>
       {feature.type === 'toggle' ? (
         <SettingsToggleFeature
           feature={feature}

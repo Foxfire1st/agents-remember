@@ -26,16 +26,19 @@ import {
 import {
   codeTextarea,
   commandRow,
+  hairlineGroup,
   subCard,
-  switchFieldRow,
 } from './secondaryStyles';
 import {
+  collapsibleToggle,
   commandCode,
   errorText,
   fieldBox,
   fieldLabel,
   formGrid,
   hintText,
+  recessedBox,
+  sectionTitle,
   statusChip,
   textInput,
 } from './styles';
@@ -83,7 +86,7 @@ function CliCheckRow({ profileId }: { profileId: string }) {
     }
   };
   return (
-    <div className={fieldBox}>
+    <div className={hairlineGroup}>
       <span className={fieldLabel}>CLI Preflight Check · Run In Terminal</span>
       <div className={commandRow}>
         <code className={commandCode} data-testid="curator-cli-check-command">
@@ -174,7 +177,83 @@ function ExtraBodyEditor({
   );
 }
 
-function OpenAiAuthAndOutputFields({
+function isOpenAiAdvancedPopulated(
+  profile: CuratorProfileSettings,
+  invalidExtraBodyDraft: LocalFieldDraft | undefined,
+): boolean {
+  const hasExtraBody = Boolean(profile.extraBody && Object.keys(profile.extraBody).length > 0);
+  const hasCustomTimeout =
+    profile.timeoutSeconds !== undefined && profile.timeoutSeconds !== DEFAULT_TIMEOUT_SECONDS;
+  return hasExtraBody || hasCustomTimeout || Boolean(invalidExtraBodyDraft);
+}
+
+function OpenAiAdvancedDisclosure({
+  profileId,
+  profile,
+  invalidExtraBodyDraft,
+  resetGeneration,
+  disabled,
+  onChange,
+  onExtraBodyDraftChange,
+}: {
+  profileId: string;
+  profile: CuratorProfileSettings;
+  invalidExtraBodyDraft: LocalFieldDraft | undefined;
+  resetGeneration: number;
+  disabled: boolean;
+  onChange: (next: CuratorProfileSettings) => void;
+  onExtraBodyDraftChange: (profileId: string, next: LocalFieldDraft | null) => void;
+}) {
+  const populated = isOpenAiAdvancedPopulated(profile, invalidExtraBodyDraft);
+  const [open, setOpen] = useState(populated);
+
+  useEffect(() => {
+    setOpen(populated);
+  }, [profileId, populated]);
+
+  return (
+    <div className={recessedBox} data-testid="curator-profile-advanced">
+      <button
+        type="button"
+        className={collapsibleToggle}
+        aria-expanded={open}
+        data-testid="curator-profile-advanced-toggle"
+        onClick={() => setOpen((cur) => !cur)}
+      >
+        <span>
+          {open ? '▾' : '▸'} <strong style={{ color: 'var(--ink)' }}>ADVANCED</strong> · Extra
+          Request Body &amp; Timeout
+        </span>
+        {!open && populated ? (
+          <span className={statusChip({ tone: invalidExtraBodyDraft ? 'alarm' : 'info' })}>
+            {invalidExtraBodyDraft ? 'error' : 'configured'}
+          </span>
+        ) : null}
+      </button>
+      {open ? (
+        <div className={hairlineGroup}>
+          <TimeoutInput
+            value={profile.timeoutSeconds}
+            defaultSeconds={DEFAULT_TIMEOUT_SECONDS}
+            disabled={disabled}
+            onChange={(val) => onChange(updateProfileField(profile, 'timeoutSeconds', val))}
+          />
+          <ExtraBodyEditor
+            profileId={profileId}
+            extraBody={profile.extraBody}
+            invalidDraft={invalidExtraBodyDraft}
+            resetGeneration={resetGeneration}
+            disabled={disabled}
+            onChange={(nextBody) => onChange(updateProfileField(profile, 'extraBody', nextBody))}
+            onExtraBodyDraftChange={onExtraBodyDraftChange}
+          />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function OpenAiAuthAndOutputRow({
   profile,
   disabled,
   onChange,
@@ -204,7 +283,7 @@ function OpenAiAuthAndOutputFields({
             secret.
           </span>
         ) : (
-          <span className={hintText}>Environment variable name only; never store secrets here.</span>
+          <span className={hintText}>Environment variable name only; never store secrets.</span>
         )}
       </label>
       <label className={fieldBox}>
@@ -231,31 +310,22 @@ function OpenAiAuthAndOutputFields({
           ))}
         </select>
       </label>
-      <TimeoutInput
-        value={profile.timeoutSeconds}
-        defaultSeconds={DEFAULT_TIMEOUT_SECONDS}
-        disabled={disabled}
-        onChange={(val) => onChange(updateProfileField(profile, 'timeoutSeconds', val))}
-      />
     </>
   );
 }
 
-interface OpenAiCompatibleFieldsProps {
-  profileId: string;
+function OpenAiConnectionGroup({
+  profile,
+  disabled,
+  onChange,
+}: {
   profile: CuratorProfileSettings;
-  invalidExtraBodyDraft: LocalFieldDraft | undefined;
-  resetGeneration: number;
   disabled: boolean;
   onChange: (next: CuratorProfileSettings) => void;
-  onExtraBodyDraftChange: (profileId: string, next: LocalFieldDraft | null) => void;
-}
-
-function OpenAiCompatibleFields(props: OpenAiCompatibleFieldsProps) {
-  const { profileId, profile, disabled, onChange } = props;
-  const effMax = computePromptBudgetReadout(profile).effectiveMaxTokens;
+}) {
   return (
-    <>
+    <div className={fieldBox}>
+      <span className={sectionTitle}>Connection</span>
       <div className={formGrid}>
         <label className={fieldBox}>
           <span className={fieldLabel}>Base URL · baseUrl</span>
@@ -281,6 +351,26 @@ function OpenAiCompatibleFields(props: OpenAiCompatibleFieldsProps) {
             onChange={(event) => onChange(updateProfileField(profile, 'model', event.target.value))}
           />
         </label>
+        <OpenAiAuthAndOutputRow profile={profile} disabled={disabled} onChange={onChange} />
+      </div>
+    </div>
+  );
+}
+
+function OpenAiBudgetGroup({
+  profile,
+  disabled,
+  onChange,
+}: {
+  profile: CuratorProfileSettings;
+  disabled: boolean;
+  onChange: (next: CuratorProfileSettings) => void;
+}) {
+  const effMax = computePromptBudgetReadout(profile).effectiveMaxTokens;
+  return (
+    <div className={hairlineGroup}>
+      <span className={sectionTitle}>Prompt &amp; Token Budget</span>
+      <div className={formGrid}>
         <PositiveIntInput
           label="Max Context · maxContext"
           ariaLabel="Profile maxContext"
@@ -305,15 +395,42 @@ function OpenAiCompatibleFields(props: OpenAiCompatibleFieldsProps) {
           disabled={disabled}
           onChange={(val) => onChange(updateProfileField(profile, 'maxItemsPerBatch', val))}
         />
-        <OpenAiAuthAndOutputFields profile={profile} disabled={disabled} onChange={onChange} />
       </div>
-      <ExtraBodyEditor
-        profileId={profileId}
-        extraBody={profile.extraBody}
-        invalidDraft={props.invalidExtraBodyDraft}
+      <PromptBudgetBanner profile={profile} />
+    </div>
+  );
+}
+
+interface OpenAiCompatibleFieldsProps {
+  profileId: string;
+  profile: CuratorProfileSettings;
+  invalidExtraBodyDraft: LocalFieldDraft | undefined;
+  resetGeneration: number;
+  disabled: boolean;
+  onChange: (next: CuratorProfileSettings) => void;
+  onExtraBodyDraftChange: (profileId: string, next: LocalFieldDraft | null) => void;
+}
+
+function OpenAiCompatibleFields(props: OpenAiCompatibleFieldsProps) {
+  return (
+    <>
+      <OpenAiConnectionGroup
+        profile={props.profile}
+        disabled={props.disabled}
+        onChange={props.onChange}
+      />
+      <OpenAiBudgetGroup
+        profile={props.profile}
+        disabled={props.disabled}
+        onChange={props.onChange}
+      />
+      <OpenAiAdvancedDisclosure
+        profileId={props.profileId}
+        profile={props.profile}
+        invalidExtraBodyDraft={props.invalidExtraBodyDraft}
         resetGeneration={props.resetGeneration}
-        disabled={disabled}
-        onChange={(nextBody) => onChange(updateProfileField(profile, 'extraBody', nextBody))}
+        disabled={props.disabled}
+        onChange={props.onChange}
         onExtraBodyDraftChange={props.onExtraBodyDraftChange}
       />
     </>
@@ -336,10 +453,6 @@ export function CuratorProfileFields(props: CuratorProfileFieldsProps) {
   const { profileId, profile, disabled } = props;
   return (
     <>
-      <div className={switchFieldRow}>
-        <span className={fieldLabel}>Backend Kind</span>
-        <span className={statusChip({ tone: 'info' })}>{profile.kind}</span>
-      </div>
       {profile.kind === 'openai_compatible' ? (
         <OpenAiCompatibleFields
           profileId={profileId}
@@ -351,16 +464,18 @@ export function CuratorProfileFields(props: CuratorProfileFieldsProps) {
           onExtraBodyDraftChange={props.onExtraBodyDraftChange}
         />
       ) : (
-        <HostSeatFields
-          profile={profile}
-          agents={props.agents}
-          customHarnesses={props.customHarnesses}
-          defaultTimeoutSeconds={DEFAULT_TIMEOUT_SECONDS}
-          disabled={disabled}
-          onChange={props.onChange}
-        />
+        <>
+          <HostSeatFields
+            profile={profile}
+            agents={props.agents}
+            customHarnesses={props.customHarnesses}
+            defaultTimeoutSeconds={DEFAULT_TIMEOUT_SECONDS}
+            disabled={disabled}
+            onChange={props.onChange}
+          />
+          <PromptBudgetBanner profile={profile} />
+        </>
       )}
-      <PromptBudgetBanner profile={profile} />
       <CliCheckRow profileId={profileId} />
     </>
   );

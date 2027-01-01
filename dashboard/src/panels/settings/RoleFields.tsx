@@ -14,8 +14,23 @@ import {
 import type { RoleRowSettings, RoleStepUpSettings } from '../../data/settingsApi';
 import { CatalogFeatureControl, type FeatureValue } from '../../grammar/CatalogFeatureControl';
 import { launcherButton, launcherSelect } from '../../grammar/viewTabLook';
-import { effectiveServiceTier, hasEmptyInstructionOverwrite } from './model';
 import {
+  applyInstructionTextChange,
+  effectiveServiceTier,
+  hasEmptyInstructionOverwrite,
+  parseInstructionNotes,
+  switchInstructionMode,
+  type InstructionMode,
+} from './model';
+import {
+  afterTriesBox,
+  afterTriesInput,
+  afterTriesUnit,
+  segmentedGroup,
+  segmentedOption,
+} from './secondaryStyles';
+import {
+  barGroup,
   errorText,
   featureList,
   fieldBox,
@@ -24,19 +39,21 @@ import {
   hintText,
   inlineInputRow,
   notesTextarea,
+  recessedBox,
+  sectionHead,
   textInput,
   warningText,
 } from './styles';
 
-type EditableRow = RoleRowSettings | RoleStepUpSettings;
+export type EditableRow = RoleRowSettings | RoleStepUpSettings;
 
-function setRowStringField(
+export function setRowStringField(
   row: EditableRow,
   field: 'harness' | 'model' | 'effort' | 'mode' | 'notes',
-  value: string,
+  value: string | undefined,
 ): EditableRow {
   const next = { ...row };
-  if (value === '') delete next[field];
+  if (value === undefined || value === '') delete next[field];
   else next[field] = value;
   return next;
 }
@@ -76,7 +93,7 @@ function serviceTierOptions(model: RoleModelChoice | undefined): RoleEffortChoic
   return model?.features?.find((f) => f.id === 'service_tier')?.options ?? [];
 }
 
-function HarnessField({
+export function HarnessField({
   labelPrefix,
   row,
   harnesses,
@@ -133,7 +150,7 @@ function resolveModelSelection(
   };
 }
 
-function ModelField({
+export function ModelField({
   labelPrefix,
   row,
   agent,
@@ -181,7 +198,7 @@ function ModelField({
   );
 }
 
-function EffortField({
+export function EffortField({
   labelPrefix,
   row,
   efforts,
@@ -276,7 +293,7 @@ function resolveModeSelection(value: string, agent: RoleAgentChoice | undefined)
   };
 }
 
-function ModeField({
+export function ModeField({
   labelPrefix,
   row,
   agent,
@@ -340,7 +357,7 @@ function ModeField({
   );
 }
 
-function ServiceTierField({
+export function ServiceTierField({
   labelPrefix,
   row,
   model,
@@ -381,7 +398,7 @@ function ServiceTierField({
   );
 }
 
-function AfterTriesField({
+export function AfterTriesField({
   labelPrefix,
   row,
   disabled,
@@ -395,33 +412,38 @@ function AfterTriesField({
   const raw = row.afterTries;
   return (
     <label className={fieldBox}>
-      <span className={fieldLabel}>After Tries (failed rounds)</span>
-      <input
-        type="number"
-        min={1}
-        step={1}
-        className={textInput}
-        aria-label={`${labelPrefix} after tries`}
-        placeholder="3 (default)"
-        disabled={disabled}
-        value={raw === undefined ? '' : String(raw)}
-        onChange={(event) => {
-          const text = event.target.value.trim();
-          const next = { ...row };
-          if (!text) {
-            delete next.afterTries;
-          } else {
-            const parsed = Number.parseInt(text, 10);
-            if (Number.isInteger(parsed) && parsed >= 1) next.afterTries = parsed;
-          }
-          onChange(next);
-        }}
-      />
+      <span className={fieldLabel}>After Tries</span>
+      <span className={afterTriesBox}>
+        <input
+          type="number"
+          min={1}
+          step={1}
+          className={afterTriesInput}
+          aria-label={`${labelPrefix} after tries`}
+          placeholder="3"
+          disabled={disabled}
+          value={raw === undefined ? '' : String(raw)}
+          onChange={(event) => {
+            const text = event.target.value.trim();
+            const next = { ...row };
+            if (!text) {
+              delete next.afterTries;
+            } else {
+              const parsed = Number.parseInt(text, 10);
+              if (Number.isInteger(parsed) && parsed >= 1) next.afterTries = parsed;
+            }
+            onChange(next);
+          }}
+        />
+        <span className={afterTriesUnit} aria-hidden="true">
+          rounds
+        </span>
+      </span>
     </label>
   );
 }
 
-function RoleFeaturesSection({
+export function RoleFeaturesSection({
   features,
   row,
   disabled,
@@ -432,54 +454,93 @@ function RoleFeaturesSection({
   disabled: boolean;
   onChange: (next: EditableRow) => void;
 }) {
+  const visibleFeatures = features.filter((feature) => feature.id !== 'service_tier');
   const offeredIds = new Set(features.map((f) => f.id));
   const unlistedKeys = Object.keys(row.featureValues ?? {}).filter(
     (key) => key !== 'service_tier' && !offeredIds.has(key),
   );
-  if (features.length === 0 && unlistedKeys.length === 0) return null;
+  if (visibleFeatures.length === 0 && unlistedKeys.length === 0) return null;
   return (
-    <div className={fieldBox}>
-      <span className={fieldLabel}>Features</span>
-      <div className={featureList}>
-        {features.map((feature) => {
-          const value =
-            feature.id === 'service_tier'
-              ? effectiveServiceTier(row)
-              : row.featureValues?.[feature.id];
-          return (
-            <CatalogFeatureControl
-              key={feature.id}
-              feature={feature}
-              defaultValue={feature.value}
-              value={value}
-              disabled={disabled}
-              allowPermissionBearing={true}
-              variant="settings"
-              onChange={(nextVal) => onChange(setRowFeature(row, feature.id, nextVal))}
-            />
-          );
-        })}
-        {unlistedKeys.map((key) => (
-          <div key={key} className={inlineInputRow}>
-            <span className={warningText}>
-              {key}: {String(row.featureValues?.[key])} · no longer listed
-            </span>
-            <button
-              type="button"
-              className={launcherButton({ selected: false })}
-              disabled={disabled}
-              onClick={() => onChange(setRowFeature(row, key, undefined))}
-            >
-              Remove
-            </button>
-          </div>
-        ))}
-      </div>
+    <div className={featureList} data-testid="settings-features-strip">
+      {visibleFeatures.map((feature) => (
+        <CatalogFeatureControl
+          key={feature.id}
+          feature={feature}
+          defaultValue={feature.value}
+          value={row.featureValues?.[feature.id]}
+          disabled={disabled}
+          allowPermissionBearing={true}
+          variant="settings"
+          onChange={(nextVal) => onChange(setRowFeature(row, feature.id, nextVal))}
+        />
+      ))}
+      {unlistedKeys.map((key) => (
+        <div key={key} className={inlineInputRow}>
+          <span className={warningText}>
+            {key}: {String(row.featureValues?.[key])} · no longer listed
+          </span>
+          <button
+            type="button"
+            className={launcherButton({ selected: false })}
+            disabled={disabled}
+            onClick={() => onChange(setRowFeature(row, key, undefined))}
+          >
+            Remove
+          </button>
+        </div>
+      ))}
     </div>
   );
 }
 
-function NotesField({
+function InstructionModeToggle({
+  labelPrefix,
+  mode,
+  disabled,
+  onSelect,
+}: {
+  labelPrefix: string;
+  mode: InstructionMode;
+  disabled: boolean;
+  onSelect: (target: InstructionMode) => void;
+}) {
+  const caption =
+    mode === 'overwrite' ? 'Replaces baseline on next launch' : 'Appended below baseline';
+  return (
+    <div className={barGroup}>
+      <div
+        role="radiogroup"
+        aria-label={`${labelPrefix} instruction mode`}
+        className={segmentedGroup}
+        data-testid="settings-instructions-mode"
+      >
+        <button
+          type="button"
+          role="radio"
+          aria-checked={mode === 'append'}
+          className={segmentedOption({ selected: mode === 'append' })}
+          disabled={disabled}
+          onClick={() => onSelect('append')}
+        >
+          Append
+        </button>
+        <button
+          type="button"
+          role="radio"
+          aria-checked={mode === 'overwrite'}
+          className={segmentedOption({ selected: mode === 'overwrite' })}
+          disabled={disabled}
+          onClick={() => onSelect('overwrite')}
+        >
+          Overwrite
+        </button>
+      </div>
+      <span className={hintText}>{caption}</span>
+    </div>
+  );
+}
+
+export function NotesField({
   labelPrefix,
   row,
   disabled,
@@ -490,29 +551,119 @@ function NotesField({
   disabled: boolean;
   onChange: (next: EditableRow) => void;
 }) {
+  const parsed = parseInstructionNotes(row.notes);
   const emptyOverwrite = hasEmptyInstructionOverwrite(row.notes);
+
+  const handleModeSwitch = (target: InstructionMode) => {
+    if (target === parsed.mode) return;
+    const nextNotes = switchInstructionMode(row.notes, parsed.mode, target);
+    onChange(setRowStringField(row, 'notes', nextNotes));
+  };
+
   return (
-    <label className={fieldBox}>
-      <span className={fieldLabel}>Instructions (notes)</span>
+    <div className={recessedBox} data-testid="settings-instructions-block">
+      <div className={sectionHead}>
+        <span className={fieldLabel}>Instructions</span>
+        <InstructionModeToggle
+          labelPrefix={labelPrefix}
+          mode={parsed.mode}
+          disabled={disabled}
+          onSelect={handleModeSwitch}
+        />
+      </div>
       <textarea
         className={notesTextarea}
         aria-label={`${labelPrefix} instructions`}
         disabled={disabled}
-        placeholder="Appended to role baseline. Start the first non-empty line with <overwrite> to replace baseline instructions."
-        value={row.notes ?? ''}
-        onChange={(event) => onChange(setRowStringField(row, 'notes', event.target.value))}
+        placeholder={
+          parsed.mode === 'overwrite'
+            ? 'Replacement instructions that replace the role baseline on next launch.'
+            : 'Additional instructions appended below the role baseline.'
+        }
+        value={parsed.body}
+        onChange={(event) => {
+          const result = applyInstructionTextChange(parsed.mode, event.target.value);
+          onChange(setRowStringField(row, 'notes', result.notes));
+        }}
       />
-      <span className={hintText}>
-        Start with <code>&lt;overwrite&gt;</code> on the first non-empty line followed by
-        replacement text to replace the baseline instructions.
-      </span>
       {emptyOverwrite ? (
         <span role="alert" className={errorText} data-testid="settings-empty-overwrite-error">
-          Instructions contain &lt;overwrite&gt; without replacement text; add instructions or
-          remove the tag.
+          Instructions are in Overwrite mode without replacement text; add instructions or switch
+          to Append.
         </span>
       ) : null}
-    </label>
+    </div>
+  );
+}
+
+function RolePrimaryGrid({
+  labelPrefix,
+  row,
+  harnesses,
+  inheritedHarness,
+  modelOptionsPending,
+  disabled,
+  showAfterTries,
+  resolved,
+  isPipeline,
+  onChange,
+}: RoleFieldsProps & {
+  resolved: ReturnType<typeof resolveCatalogChoice>;
+  isPipeline: boolean;
+}) {
+  return (
+    <div className={formGrid}>
+      <HarnessField
+        labelPrefix={labelPrefix}
+        row={row}
+        harnesses={harnesses}
+        inheritedHarness={inheritedHarness}
+        disabled={disabled}
+        onChange={onChange}
+      />
+      <ModelField
+        labelPrefix={labelPrefix}
+        row={row}
+        agent={resolved.agent}
+        models={resolved.models}
+        nativeDefault={resolved.nativeDefaultModel}
+        pending={modelOptionsPending}
+        disabled={disabled}
+        onChange={onChange}
+      />
+      <EffortField
+        labelPrefix={labelPrefix}
+        row={row}
+        efforts={resolved.efforts}
+        defaultEffort={resolved.defaultEffort}
+        disabled={disabled}
+        onChange={onChange}
+      />
+      {!isPipeline ? (
+        <ModeField
+          labelPrefix={labelPrefix}
+          row={row}
+          agent={resolved.agent}
+          disabled={disabled}
+          onChange={onChange}
+        />
+      ) : null}
+      <ServiceTierField
+        labelPrefix={labelPrefix}
+        row={row}
+        model={resolved.model}
+        disabled={disabled}
+        onChange={onChange}
+      />
+      {showAfterTries ? (
+        <AfterTriesField
+          labelPrefix={labelPrefix}
+          row={row as RoleStepUpSettings}
+          disabled={disabled}
+          onChange={onChange}
+        />
+      ) : null}
+    </div>
   );
 }
 
@@ -524,11 +675,13 @@ export interface RoleFieldsProps {
   modelOptionsPending: boolean;
   disabled: boolean;
   showAfterTries?: boolean;
+  includeNotes?: boolean;
   onChange: (next: EditableRow) => void;
 }
 
 export function RoleFields(props: RoleFieldsProps) {
-  const { labelPrefix, row, harnesses, inheritedHarness, modelOptionsPending, disabled, onChange } = props;
+  const { labelPrefix, row, harnesses, inheritedHarness, disabled, includeNotes = true, onChange } =
+    props;
   const effectiveHarness = row.harness || inheritedHarness;
   const resolved = resolveCatalogChoice(harnesses, {
     agentId: effectiveHarness,
@@ -538,65 +691,16 @@ export function RoleFields(props: RoleFieldsProps) {
   const isPipeline = effectiveHarness === CURATOR_PIPELINE_AGENT_ID;
   return (
     <>
-      <div className={formGrid}>
-        <HarnessField
-          labelPrefix={labelPrefix}
-          row={row}
-          harnesses={harnesses}
-          inheritedHarness={inheritedHarness}
-          disabled={disabled}
-          onChange={onChange}
-        />
-        <ModelField
-          labelPrefix={labelPrefix}
-          row={row}
-          agent={resolved.agent}
-          models={resolved.models}
-          nativeDefault={resolved.nativeDefaultModel}
-          pending={modelOptionsPending}
-          disabled={disabled}
-          onChange={onChange}
-        />
-        <EffortField
-          labelPrefix={labelPrefix}
-          row={row}
-          efforts={resolved.efforts}
-          defaultEffort={resolved.defaultEffort}
-          disabled={disabled}
-          onChange={onChange}
-        />
-        {!isPipeline ? (
-          <ModeField
-            labelPrefix={labelPrefix}
-            row={row}
-            agent={resolved.agent}
-            disabled={disabled}
-            onChange={onChange}
-          />
-        ) : null}
-        <ServiceTierField
-          labelPrefix={labelPrefix}
-          row={row}
-          model={resolved.model}
-          disabled={disabled}
-          onChange={onChange}
-        />
-        {props.showAfterTries ? (
-          <AfterTriesField
-            labelPrefix={labelPrefix}
-            row={row as RoleStepUpSettings}
-            disabled={disabled}
-            onChange={onChange}
-          />
-        ) : null}
-      </div>
+      <RolePrimaryGrid {...props} resolved={resolved} isPipeline={isPipeline} />
       <RoleFeaturesSection
         features={resolved.model?.features ?? []}
         row={row}
         disabled={disabled}
         onChange={onChange}
       />
-      <NotesField labelPrefix={labelPrefix} row={row} disabled={disabled} onChange={onChange} />
+      {includeNotes ? (
+        <NotesField labelPrefix={labelPrefix} row={row} disabled={disabled} onChange={onChange} />
+      ) : null}
     </>
   );
 }

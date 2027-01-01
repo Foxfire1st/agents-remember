@@ -7,7 +7,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RoleAgentChoice } from '../../data/paseoCatalog';
 import type { SettingsStateResponse, SettingsValidateResponse } from '../../data/settingsApi';
 import { dashboardStore } from '../../data/store';
-import { sidebarKey } from '../../grammar/SidebarToggle';
 import { SettingsPanel } from './SettingsPanel';
 
 const SAMPLE_AGENTS: RoleAgentChoice[] = [
@@ -315,14 +314,16 @@ describe('SettingsPanel core behavior and safety chrome', () => {
     const view = render(<SettingsPanel active={true} />);
     await waitFor(() => expect(view.getByLabelText('Worker effort')).toBeTruthy());
 
-    // Permission-bearing feature is editable in Settings with an explicit permission badge.
+    // Permission-bearing feature is editable in Settings with an amber-caution tri-state control + permission badge.
     expect(view.getByTestId('feature-permission-badge-plan_mode').textContent).toBe('permission');
-    const planSwitch = view.getByRole('switch', { name: 'Plan mode' });
-    fireEvent.click(planSwitch);
-    expect(planSwitch.getAttribute('aria-checked')).toBe('true');
+    const planGroup = view.getByRole('radiogroup', { name: 'Plan mode' });
+    const planOn = within(planGroup).getByRole('radio', { name: 'On' });
+    fireEvent.click(planOn);
+    expect(planOn.getAttribute('aria-checked')).toBe('true');
+    expect(planOn.getAttribute('data-caution')).toBe('true');
 
     fireEvent.change(view.getByLabelText('Worker effort'), { target: { value: 'max' } });
-    expect(view.getByTestId('settings-dirty-count').textContent).toContain('2 unsaved changes');
+    expect(view.getByTestId('settings-dirty-count').textContent).toContain('2 unsaved');
 
     // Inline JSON diff preview via POST /api/settings/user/validate.
     fireEvent.click(view.getByRole('button', { name: 'Review JSON diff' }));
@@ -331,7 +332,7 @@ describe('SettingsPanel core behavior and safety chrome', () => {
 
     // Save sends typed path ops + X-AR-Settings-Token, never persists token to storage, bumps revision.
     expect(dashboardStore.getState().settingsRevision).toBe(0);
-    fireEvent.click(view.getByRole('button', { name: 'Save' }));
+    fireEvent.click(view.getByRole('button', { name: 'Save all · 2' }));
     await waitFor(() => expect(view.getByTestId('settings-save-notice')).toBeTruthy());
 
     const saveCall = backend.calls.find((c) => c.url === '/api/settings/user');
@@ -364,7 +365,7 @@ describe('SettingsPanel core behavior and safety chrome', () => {
     await waitFor(() => expect(view.getByLabelText('Worker effort')).toBeTruthy());
 
     fireEvent.change(view.getByLabelText('Worker effort'), { target: { value: 'max' } });
-    expect((view.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(false);
+    expect((view.getByRole('button', { name: /^Save/ }) as HTMLButtonElement).disabled).toBe(false);
 
     // Host drops offline on window focus -> draft preserved, editing & Save locked.
     online = false;
@@ -375,7 +376,7 @@ describe('SettingsPanel core behavior and safety chrome', () => {
     expect(view.getByTestId('settings-offline-banner').textContent).toContain(
       'Host is offline — settings are locked until the host is back',
     );
-    expect((view.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((view.getByRole('button', { name: /^Save/ }) as HTMLButtonElement).disabled).toBe(true);
     expect((view.getByLabelText('Worker effort') as HTMLSelectElement).disabled).toBe(true);
     expect((view.getByLabelText('Worker effort') as HTMLSelectElement).value).toBe('max');
 
@@ -384,7 +385,7 @@ describe('SettingsPanel core behavior and safety chrome', () => {
     fireEvent.click(within(view.getByTestId('settings-offline-banner')).getByRole('button', { name: 'Refresh' }));
     await waitFor(() => expect(view.queryByTestId('settings-offline-banner')).toBeNull());
     expect((view.getByLabelText('Worker effort') as HTMLSelectElement).value).toBe('max');
-    expect((view.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(false);
+    expect((view.getByRole('button', { name: /^Save/ }) as HTMLButtonElement).disabled).toBe(false);
   });
 
   it('renders 409 external conflict (preserving draft), protectionRestoreError, and corrupt loadError cleanly', async () => {
@@ -406,7 +407,7 @@ describe('SettingsPanel core behavior and safety chrome', () => {
     const view = render(<SettingsPanel active={true} />);
     await waitFor(() => expect(view.getByLabelText('Worker effort')).toBeTruthy());
     fireEvent.change(view.getByLabelText('Worker effort'), { target: { value: 'max' } });
-    fireEvent.click(view.getByRole('button', { name: 'Save' }));
+    fireEvent.click(view.getByRole('button', { name: /^Save/ }));
 
     await waitFor(() => expect(view.getByTestId('settings-conflict-banner')).toBeTruthy());
     expect((view.getByLabelText('Worker effort') as HTMLSelectElement).value).toBe('max');
@@ -434,7 +435,7 @@ describe('SettingsPanel core behavior and safety chrome', () => {
     const restoreView = render(<SettingsPanel active={true} />);
     await waitFor(() => expect(restoreView.getByLabelText('Worker effort')).toBeTruthy());
     fireEvent.change(restoreView.getByLabelText('Worker effort'), { target: { value: 'max' } });
-    fireEvent.click(restoreView.getByRole('button', { name: 'Save' }));
+    fireEvent.click(restoreView.getByRole('button', { name: /^Save/ }));
     await waitFor(() => expect(restoreView.getByTestId('settings-restore-error')).toBeTruthy());
     expect(restoreView.getByTestId('settings-close-command').textContent).toBe(
       'agents-remember settings-close --force',
@@ -448,7 +449,7 @@ describe('SettingsPanel core behavior and safety chrome', () => {
     const corruptView = render(<SettingsPanel active={true} />);
     await waitFor(() => expect(corruptView.getByTestId('settings-load-error')).toBeTruthy());
     expect(corruptView.getByTestId('settings-load-error').textContent).toContain('Invalid JSON');
-    expect((corruptView.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((corruptView.getByRole('button', { name: /^Save/ }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it('handles off-claude extraArgs prompt, role-specific stepUp/level rules, provenance repo selector, and empty <overwrite> live error', async () => {
@@ -476,7 +477,7 @@ describe('SettingsPanel core behavior and safety chrome', () => {
     // Live empty <overwrite> error disables Save until instructions are supplied.
     fireEvent.change(view.getByLabelText('Worker instructions'), { target: { value: '<overwrite>' } });
     expect(view.getByTestId('settings-empty-overwrite-error')).toBeTruthy();
-    expect((view.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((view.getByRole('button', { name: /^Save/ }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.change(view.getByLabelText('Worker instructions'), {
       target: { value: '<overwrite>\nUse strict types.' },
     });
@@ -493,7 +494,7 @@ describe('SettingsPanel core behavior and safety chrome', () => {
     expect((view.getByLabelText('Worker harness') as HTMLSelectElement).value).toBe('codex');
 
     // Save includes explicit extraArgs remove op.
-    fireEvent.click(view.getByRole('button', { name: 'Save' }));
+    fireEvent.click(view.getByRole('button', { name: /^Save/ }));
     await waitFor(() => expect(view.getByTestId('settings-save-notice')).toBeTruthy());
     const saveCall = backend.calls.find((c) => c.url === '/api/settings/user');
     if (!saveCall) throw new Error('expected save call');
@@ -526,7 +527,7 @@ describe('SettingsPanel core behavior and safety chrome', () => {
     expect(view.queryByLabelText('Reviewer step-up after tries')).toBeNull();
   });
 
-  it('collapses cleanly at <= 40rem, remembers SidebarToggle state, and passes axe-core with zero violations', async () => {
+  it('collapses into Roster->Inspector drill-in at <= 40rem without left rail and passes axe-core with zero violations', async () => {
     const media = {
       matches: true,
       addEventListener: vi.fn(),
@@ -540,17 +541,19 @@ describe('SettingsPanel core behavior and safety chrome', () => {
     await waitFor(() => expect(view.getByTestId('settings-fleet-table')).toBeTruthy());
 
     expect(view.getByTestId('settings-panel').getAttribute('data-narrow')).toBe('true');
-    const toggle = view.getByTestId('sidebar-toggle-settings-left');
-    expect(toggle.getAttribute('aria-expanded')).toBe('true');
-    fireEvent.click(toggle);
-    expect(toggle.getAttribute('aria-expanded')).toBe('false');
-    expect(view.getByTestId('settings-section-rail').getAttribute('aria-hidden')).toBe('true');
-    expect(window.localStorage.getItem(sidebarKey('settings', 'left'))).toBe('0');
-    fireEvent.click(toggle);
+    expect(view.queryByTestId('sidebar-toggle-settings-left')).toBeNull();
+    expect(view.queryByTestId('settings-section-rail')).toBeNull();
+    expect(view.queryByTestId('settings-role-editor')).toBeNull();
+    expect((await axe.run(view.container)).violations).toEqual([]);
 
-    // Run axe-core against the full rendered SettingsPanel.
-    const results = await axe.run(view.container);
-    expect(results.violations).toEqual([]);
+    // Drill into Worker inspector and verify Back to roles + 0 axe violations.
+    fireEvent.click(view.getByTestId('fleet-role-row-worker'));
+    expect(view.getByTestId('settings-role-editor')).toBeTruthy();
+    expect(view.getByTestId('settings-back-to-roles')).toBeTruthy();
+    expect((await axe.run(view.container)).violations).toEqual([]);
+
+    fireEvent.click(view.getByTestId('settings-back-to-roles'));
+    expect(view.getByTestId('settings-fleet-table')).toBeTruthy();
   });
 
   it('supports Discard, Reload, custom mode warnings, global defaults, service tier sync, and one-click dependent clears', async () => {
@@ -588,7 +591,8 @@ describe('SettingsPanel core behavior and safety chrome', () => {
     expect(view.queryByTestId('settings-custom-mode-warning')).toBeNull();
     expect(view.queryByTestId('settings-dirty-count')).toBeNull();
 
-    // Global defaults strip: spawn.harness and custom harnesses add/remove.
+    // Global defaults strip: expands inline to edit spawn.harness and add/remove custom harnesses.
+    fireEvent.click(view.getByTestId('settings-global-defaults-toggle'));
     fireEvent.change(view.getByLabelText('Default spawn harness'), { target: { value: 'codex' } });
     fireEvent.change(view.getByLabelText('New custom harness ID'), { target: { value: 'my-local' } });
     fireEvent.click(view.getByRole('button', { name: 'Add harness' }));

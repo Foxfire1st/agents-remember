@@ -1,6 +1,10 @@
 import { useEffect, useState } from 'react';
 
-import { resolveCatalogChoice, type RoleAgentChoice } from '../../data/paseoCatalog';
+import {
+  CURATOR_PIPELINE_AGENT_ID,
+  resolveCatalogChoice,
+  type RoleAgentChoice,
+} from '../../data/paseoCatalog';
 import type {
   EditableSettings,
   PreservedExtraArgs,
@@ -8,27 +12,51 @@ import type {
   RoleStepUpSettings,
   SettingsProvenance,
 } from '../../data/settingsApi';
-import { launcherButton, launcherChip } from '../../grammar/viewTabLook';
+import { launcherChip } from '../../grammar/viewTabLook';
 import {
   checkExtraArgsConflict,
   effectiveRoleHarness,
   harnessesForRole,
   preservedExtraArgsFor,
+  provenanceBadgeLabel,
   roleMetaFor,
   roleRowHasContent,
+  roleStepUpHasSecondaryFields,
   type ExtraArgsConflictCheck,
   type SettingsRoleMeta,
 } from './model';
 import { ProvenancePanel } from './ProvenancePanel';
-import { RoleFields } from './RoleFields';
+import {
+  AfterTriesField,
+  EffortField,
+  HarnessField,
+  ModeField,
+  ModelField,
+  NotesField,
+  RoleFeaturesSection,
+  RoleFields,
+  ServiceTierField,
+} from './RoleFields';
+import {
+  ghostActionButton,
+  hairlineGroup,
+  inspectorHeading,
+  inspectorIdentityBar,
+  inspectorSubtitle,
+  inspectorTitleGroup,
+  stepUpPrimaryGrid,
+} from './secondaryStyles';
 import {
   bannerBox,
   bannerTitle,
   barGroup,
+  cardBody,
+  cardHeaderBar,
   chipRow,
-  collapsibleBox,
   collapsibleToggle,
+  formGrid,
   hintText,
+  recessedBox,
   sectionCard,
   sectionHead,
   sectionTitle,
@@ -44,12 +72,6 @@ const NO_CONFLICT: ExtraArgsConflictCheck = {
   targetHarness: '',
   flagNames: [],
 };
-
-function formatCatalogStamp(catalog: SettingsCatalogSnapshot): string {
-  const source = catalog.discovery.source;
-  const readAt = catalog.discovery.readAt ? catalog.discovery.readAt.slice(11, 19) : 'never';
-  return `Catalog: ${source} · ${readAt}`;
-}
 
 function ExtraArgsPrompt({
   conflict,
@@ -113,6 +135,142 @@ function PreservedExtraArgsChips({
   );
 }
 
+function StepUpSecondaryFields({
+  labelPrefix,
+  stepUp,
+  resolved,
+  isPipeline,
+  disabled,
+  onChange,
+}: {
+  labelPrefix: string;
+  stepUp: RoleStepUpSettings;
+  resolved: ReturnType<typeof resolveCatalogChoice>;
+  isPipeline: boolean;
+  disabled: boolean;
+  onChange: (next: RoleStepUpSettings) => void;
+}) {
+  return (
+    <div className={hairlineGroup} data-testid="settings-stepup-more-fields">
+      <div className={formGrid}>
+        <EffortField
+          labelPrefix={labelPrefix}
+          row={stepUp}
+          efforts={resolved.efforts}
+          defaultEffort={resolved.defaultEffort}
+          disabled={disabled}
+          onChange={(next) => onChange(next as RoleStepUpSettings)}
+        />
+        {!isPipeline ? (
+          <ModeField
+            labelPrefix={labelPrefix}
+            row={stepUp}
+            agent={resolved.agent}
+            disabled={disabled}
+            onChange={(next) => onChange(next as RoleStepUpSettings)}
+          />
+        ) : null}
+        <ServiceTierField
+          labelPrefix={labelPrefix}
+          row={stepUp}
+          model={resolved.model}
+          disabled={disabled}
+          onChange={(next) => onChange(next as RoleStepUpSettings)}
+        />
+      </div>
+      <RoleFeaturesSection
+        features={resolved.model?.features ?? []}
+        row={stepUp}
+        disabled={disabled}
+        onChange={(next) => onChange(next as RoleStepUpSettings)}
+      />
+      <NotesField
+        labelPrefix={labelPrefix}
+        row={stepUp}
+        disabled={disabled}
+        onChange={(next) => onChange(next as RoleStepUpSettings)}
+      />
+    </div>
+  );
+}
+
+function StepUpEnabledBody(props: {
+  roleMeta: SettingsRoleMeta;
+  stepUp: RoleStepUpSettings;
+  harnesses: RoleAgentChoice[];
+  inheritedHarness: string | undefined;
+  modelOptionsPending: boolean;
+  disabled: boolean;
+  moreOpen: boolean;
+  onToggleMore: () => void;
+  onChange: (next: RoleStepUpSettings) => void;
+}) {
+  const { roleMeta, stepUp, harnesses, inheritedHarness, disabled, moreOpen, onChange } = props;
+  const labelPrefix = `${roleMeta.label} step-up`;
+  const effectiveHarness = stepUp.harness || inheritedHarness;
+  const resolved = resolveCatalogChoice(harnesses, {
+    agentId: effectiveHarness,
+    modelId: stepUp.model,
+    effortId: stepUp.effort,
+  });
+  const isPipeline = effectiveHarness === CURATOR_PIPELINE_AGENT_ID;
+  const onRowChange = (next: RoleRowSettings | RoleStepUpSettings) =>
+    onChange(next as RoleStepUpSettings);
+  return (
+    <>
+      <div className={stepUpPrimaryGrid({ columns: roleMeta.supportsAfterTries ? 'three' : 'two' })}>
+        <HarnessField
+          labelPrefix={labelPrefix}
+          row={stepUp}
+          harnesses={harnesses}
+          inheritedHarness={inheritedHarness}
+          disabled={disabled}
+          onChange={onRowChange}
+        />
+        <ModelField
+          labelPrefix={labelPrefix}
+          row={stepUp}
+          agent={resolved.agent}
+          models={resolved.models}
+          nativeDefault={resolved.nativeDefaultModel}
+          pending={props.modelOptionsPending}
+          disabled={disabled}
+          onChange={onRowChange}
+        />
+        {roleMeta.supportsAfterTries ? (
+          <AfterTriesField
+            labelPrefix={labelPrefix}
+            row={stepUp}
+            disabled={disabled}
+            onChange={onChange}
+          />
+        ) : null}
+      </div>
+      <button
+        type="button"
+        className={collapsibleToggle}
+        aria-expanded={moreOpen}
+        data-testid="settings-stepup-more-toggle"
+        onClick={props.onToggleMore}
+      >
+        <span>
+          {moreOpen ? '▾' : '▸'} More step-up options (effort, mode, tier, features, notes)
+        </span>
+      </button>
+      {moreOpen ? (
+        <StepUpSecondaryFields
+          labelPrefix={labelPrefix}
+          stepUp={stepUp}
+          resolved={resolved}
+          isPipeline={isPipeline}
+          disabled={disabled}
+          onChange={onChange}
+        />
+      ) : null}
+    </>
+  );
+}
+
 function StepUpSection({
   roleMeta,
   stepUp,
@@ -130,25 +288,22 @@ function StepUpSection({
   disabled: boolean;
   onChange: (next: RoleStepUpSettings | undefined) => void;
 }) {
-  const [open, setOpen] = useState(Boolean(stepUp));
+  const hasSecondary = roleStepUpHasSecondaryFields(stepUp);
+  const [moreOpen, setMoreOpen] = useState(hasSecondary);
   useEffect(() => {
-    setOpen(Boolean(stepUp));
-  }, [roleMeta.id, stepUp]);
+    setMoreOpen(hasSecondary);
+  }, [roleMeta.id, hasSecondary]);
 
   if (!roleMeta.supportsStepUp) return null;
   const enabled = stepUp !== undefined;
+
   return (
-    <div className={collapsibleBox} data-testid="settings-stepup-section">
+    <div className={recessedBox} data-testid="settings-stepup-section">
       <div className={sectionHead}>
-        <button
-          type="button"
-          className={collapsibleToggle}
-          aria-expanded={open}
-          onClick={() => setOpen((cur) => !cur)}
-        >
-          <span>Step-Up Alternative {enabled ? '(configured)' : '(none)'}</span>
-          <span>{open ? '▾' : '▸'}</span>
-        </button>
+        <div>
+          <h3 className={sectionTitle}>Step-Up Alternative</h3>
+          <span className={hintText}>Offered after repeated review failures</span>
+        </div>
         <button
           type="button"
           role="switch"
@@ -156,28 +311,22 @@ function StepUpSection({
           aria-label={`Enable step-up for ${roleMeta.label}`}
           className={switchButton({ checked: enabled })}
           disabled={disabled}
-          onClick={() => {
-            if (enabled) {
-              onChange(undefined);
-            } else {
-              onChange({});
-              setOpen(true);
-            }
-          }}
+          onClick={() => onChange(enabled ? undefined : {})}
         >
           {enabled ? 'Enabled' : 'Off'}
         </button>
       </div>
-      {open && enabled ? (
-        <RoleFields
-          labelPrefix={`${roleMeta.label} step-up`}
-          row={stepUp}
+      {enabled ? (
+        <StepUpEnabledBody
+          roleMeta={roleMeta}
+          stepUp={stepUp}
           harnesses={harnesses}
           inheritedHarness={inheritedHarness}
           modelOptionsPending={modelOptionsPending}
           disabled={disabled}
-          showAfterTries={roleMeta.supportsAfterTries}
-          onChange={(nextRow) => onChange(nextRow as RoleStepUpSettings)}
+          moreOpen={moreOpen}
+          onToggleMore={() => setMoreOpen((cur) => !cur)}
+          onChange={onChange}
         />
       ) : null}
     </div>
@@ -209,7 +358,7 @@ function LevelOverrideBox({
 }) {
   if (!roleMeta.effectiveLevel) return null;
   return (
-    <div className={collapsibleBox} data-testid="settings-level-override">
+    <div className={hairlineGroup} data-testid="settings-level-override">
       <h3 className={sectionTitle}>
         Per-Level Override · {roleMeta.effectiveLevel} (orchestration.rolesPerLevel.
         {roleMeta.effectiveLevel}.{roleMeta.id})
@@ -258,30 +407,39 @@ function AdvancedSection(props: AdvancedSectionProps) {
   const levelFlags = roleMeta.effectiveLevel
     ? preservedExtraArgsFor(preservedExtraArgs, roleMeta.id, roleMeta.effectiveLevel)
     : [];
-  const populated =
-    roleRowHasContent(levelRow) ||
-    flatFlags.length > 0 ||
-    levelFlags.length > 0 ||
-    levelConflict.required;
+  const hasLevel = roleRowHasContent(levelRow);
+  const extraCount = flatFlags.length + levelFlags.length;
+  const populated = hasLevel || extraCount > 0 || levelConflict.required;
   const [open, setOpen] = useState(populated);
   useEffect(() => {
     setOpen(populated);
   }, [roleMeta.id, populated]);
 
   return (
-    <div className={collapsibleBox} data-testid="settings-advanced-section">
+    <div className={recessedBox} data-testid="settings-advanced-section">
       <button
         type="button"
         className={collapsibleToggle}
         aria-expanded={open}
         onClick={() => setOpen((cur) => !cur)}
       >
-        <span>Advanced (Level Override, Preserved ExtraArgs, Provenance)</span>
-        <span>{open ? '▾' : '▸'}</span>
+        <span>
+          {open ? '▾' : '▸'} <strong style={{ color: 'var(--ink)' }}>ADVANCED</strong> · Level
+          Override, Preserved ExtraArgs &amp; Provenance
+        </span>
+        {!open && populated ? (
+          <span className={statusChip({ tone: levelConflict.required ? 'warn' : 'info' })}>
+            {extraCount > 0 ? `${extraCount} extraArgs` : 'level override'}
+          </span>
+        ) : null}
       </button>
       {open ? (
         <>
-          <PreservedExtraArgsChips roleMeta={roleMeta} flatFlags={flatFlags} levelFlags={levelFlags} />
+          <PreservedExtraArgsChips
+            roleMeta={roleMeta}
+            flatFlags={flatFlags}
+            levelFlags={levelFlags}
+          />
           <LevelOverrideBox
             roleMeta={roleMeta}
             levelRow={levelRow}
@@ -294,54 +452,32 @@ function AdvancedSection(props: AdvancedSectionProps) {
             onLevelRowChange={props.onLevelRowChange}
             onToggleRemoveExtraArgs={props.onToggleRemoveExtraArgs}
           />
-          <ProvenancePanel
-            roleId={roleMeta.id}
-            level={roleMeta.effectiveLevel}
-            provenance={props.provenance}
-            availableRepos={props.availableRepos}
-            selectedRepo={props.selectedRepo}
-            onSelectRepo={props.onSelectRepo}
-          />
+          <div className={hairlineGroup}>
+            <ProvenancePanel
+              roleId={roleMeta.id}
+              level={roleMeta.effectiveLevel}
+              provenance={props.provenance}
+              availableRepos={props.availableRepos}
+              selectedRepo={props.selectedRepo}
+              onSelectRepo={props.onSelectRepo}
+            />
+          </div>
         </>
       ) : null}
     </div>
   );
 }
 
-function RoleEditorHeader({
-  roleMeta,
-  catalog,
-  catalogRefreshing,
-  onRefreshCatalog,
-}: {
-  roleMeta: SettingsRoleMeta;
-  catalog: SettingsCatalogSnapshot;
-  catalogRefreshing: boolean;
-  onRefreshCatalog: () => void;
-}) {
-  return (
-    <div className={sectionHead}>
-      <h2 className={sectionTitle}>
-        {roleMeta.label} ({roleMeta.id})
-      </h2>
-      <div className={barGroup}>
-        <span
-          className={statusChip({ tone: catalog.discovery.source === 'fresh' ? 'live' : 'quiet' })}
-          data-testid="settings-catalog-freshness"
-        >
-          {formatCatalogStamp(catalog)}
-        </span>
-        <button
-          type="button"
-          className={launcherButton({ selected: false })}
-          disabled={catalogRefreshing}
-          onClick={onRefreshCatalog}
-        >
-          {catalogRefreshing ? 'Refreshing…' : 'Refresh catalog'}
-        </button>
-      </div>
-    </div>
-  );
+function inspectorProvenanceText(
+  provenance: SettingsProvenance,
+  roleMeta: SettingsRoleMeta,
+  hasOverrides: boolean,
+): string {
+  const label = provenanceBadgeLabel(provenance, roleMeta.id, roleMeta.effectiveLevel);
+  if (label === 'host + repo') return 'Host + repo override';
+  if (label === 'repo override') return 'Repo override';
+  if (label === 'host profile') return hasOverrides ? 'User + host profile' : 'Host profile';
+  return hasOverrides ? 'User override' : 'Host default';
 }
 
 function modelIdOrDefault(
@@ -410,16 +546,19 @@ export interface RoleEditorProps {
   draft: EditableSettings;
   catalog: SettingsCatalogSnapshot;
   catalogGeneration: number;
-  catalogRefreshing: boolean;
   preservedExtraArgs: PreservedExtraArgs;
   removedExtraArgs: ReadonlySet<string>;
   provenance: SettingsProvenance;
   availableRepos: string[];
   selectedRepo: string | null;
+  roleDirty: boolean;
   disabled: boolean;
+  narrow?: boolean;
+  onBackToRoles?: () => void;
   onUpdateDraft: (mutator: (next: EditableSettings) => void) => void;
+  onRevertRole: (roleId: string) => void;
+  onClearRoleOverrides: (roleId: string) => void;
   onToggleRemoveExtraArgs: (path: string, remove: boolean) => void;
-  onRefreshCatalog: () => void;
   onSelectRepo: (repoId: string | null) => void;
 }
 
@@ -454,13 +593,166 @@ function makeRoleUpdaters(
   };
 }
 
+function RoleInspectorChrome({
+  roleMeta,
+  provenanceText,
+  roleDirty,
+  hasOverrides,
+  disabled,
+  narrow,
+  onBackToRoles,
+  onRevertRole,
+  onClearRoleOverrides,
+}: {
+  roleMeta: SettingsRoleMeta;
+  provenanceText: string;
+  roleDirty: boolean;
+  hasOverrides: boolean;
+  disabled: boolean;
+  narrow?: boolean;
+  onBackToRoles?: () => void;
+  onRevertRole: () => void;
+  onClearRoleOverrides: () => void;
+}) {
+  return (
+    <>
+      <div className={cardHeaderBar}>
+        <div className={barGroup}>
+          {narrow && onBackToRoles ? (
+            <button
+              type="button"
+              className={ghostActionButton}
+              data-testid="settings-back-to-roles"
+              onClick={onBackToRoles}
+            >
+              ← Back to roles
+            </button>
+          ) : null}
+          <span className={sectionTitle}>Role Inspector</span>
+        </div>
+      </div>
+      <div className={cardBody} style={{ paddingBottom: '0' }}>
+        <div className={inspectorIdentityBar}>
+          <div className={inspectorTitleGroup}>
+            <h2 className={inspectorHeading} data-testid="settings-inspector-title">
+              {roleMeta.label}
+            </h2>
+            {roleMeta.subtitle ? (
+              <span className={inspectorSubtitle}>· {roleMeta.subtitle}</span>
+            ) : null}
+          </div>
+          <div className={barGroup}>
+            <span className={hintText} data-testid="settings-inspector-provenance">
+              {provenanceText}
+            </span>
+            {roleDirty ? (
+              <button
+                type="button"
+                className={ghostActionButton}
+                data-testid="settings-revert-role"
+                disabled={disabled}
+                onClick={onRevertRole}
+              >
+                Revert {roleMeta.label} edits
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className={ghostActionButton}
+              data-testid="settings-clear-role-overrides"
+              disabled={disabled || !hasOverrides}
+              onClick={onClearRoleOverrides}
+            >
+              Clear overrides
+            </button>
+          </div>
+        </div>
+      </div>
+    </>
+  );
+}
+
+function RoleEditorBody({
+  props,
+  roleMeta,
+  row,
+  levelRow,
+  options,
+  updaters,
+  flatConflict,
+  levelConflict,
+}: {
+  props: RoleEditorProps;
+  roleMeta: SettingsRoleMeta;
+  row: RoleRowSettings;
+  levelRow: RoleRowSettings | undefined;
+  options: ReturnType<typeof useRoleEditorOptions>;
+  updaters: ReturnType<typeof makeRoleUpdaters>;
+  flatConflict: ExtraArgsConflictCheck;
+  levelConflict: ExtraArgsConflictCheck;
+}) {
+  return (
+    <div className={cardBody}>
+      <RoleFields
+        labelPrefix={roleMeta.label}
+        row={row}
+        harnesses={options.baseOptions.agents}
+        inheritedHarness={props.draft.spawn.harness}
+        modelOptionsPending={options.baseOptions.pending}
+        disabled={props.disabled}
+        includeNotes={false}
+        onChange={updaters.onBaseChange}
+      />
+      <ExtraArgsPrompt
+        conflict={flatConflict}
+        confirmed={props.removedExtraArgs.has(flatConflict.path)}
+        disabled={props.disabled}
+        onToggle={(remove) => props.onToggleRemoveExtraArgs(flatConflict.path, remove)}
+      />
+      <StepUpSection
+        roleMeta={roleMeta}
+        stepUp={row.stepUp}
+        harnesses={options.stepOptions.agents}
+        inheritedHarness={options.baseEffHarness}
+        modelOptionsPending={options.stepOptions.pending}
+        disabled={props.disabled}
+        onChange={updaters.onStepUpChange}
+      />
+      <NotesField
+        labelPrefix={roleMeta.label}
+        row={row}
+        disabled={props.disabled}
+        onChange={updaters.onBaseChange}
+      />
+      <AdvancedSection
+        roleMeta={roleMeta}
+        levelRow={levelRow}
+        harnesses={options.levelOptions.agents}
+        inheritedLevelHarness={options.baseEffHarness}
+        levelPending={options.levelOptions.pending}
+        preservedExtraArgs={props.preservedExtraArgs}
+        levelConflict={levelConflict}
+        removedExtraArgs={props.removedExtraArgs}
+        provenance={props.provenance}
+        availableRepos={props.availableRepos}
+        selectedRepo={props.selectedRepo}
+        disabled={props.disabled}
+        onLevelRowChange={updaters.onLevelChange}
+        onToggleRemoveExtraArgs={props.onToggleRemoveExtraArgs}
+        onSelectRepo={props.onSelectRepo}
+      />
+    </div>
+  );
+}
+
 export function RoleEditor(props: RoleEditorProps) {
-  const { roleId, draft, preservedExtraArgs, removedExtraArgs, disabled } = props;
+  const { roleId, draft, preservedExtraArgs, roleDirty, disabled } = props;
   const roleMeta = roleMetaFor(roleId);
   const row: RoleRowSettings = draft.roles[roleId] ?? {};
   const level = roleMeta.effectiveLevel;
   const levelRow = level ? draft.rolesPerLevel[level]?.[roleId] : undefined;
-  const { baseEffHarness, baseOptions, stepOptions, levelOptions } = useRoleEditorOptions({
+  const hasOverrides = roleRowHasContent(row) || roleRowHasContent(levelRow);
+  const options = useRoleEditorOptions({
     active: props.active,
     hostOnline: props.hostOnline,
     roleMeta,
@@ -475,58 +767,33 @@ export function RoleEditor(props: RoleEditorProps) {
   const levelConflict = level
     ? checkExtraArgsConflict(draft, preservedExtraArgs, roleId, level)
     : NO_CONFLICT;
+
   return (
     <section
       className={sectionCard}
       aria-label={`Edit ${roleMeta.label} settings`}
       data-testid="settings-role-editor"
     >
-      <RoleEditorHeader
+      <RoleInspectorChrome
         roleMeta={roleMeta}
-        catalog={props.catalog}
-        catalogRefreshing={props.catalogRefreshing}
-        onRefreshCatalog={props.onRefreshCatalog}
+        provenanceText={inspectorProvenanceText(props.provenance, roleMeta, hasOverrides)}
+        roleDirty={roleDirty}
+        hasOverrides={hasOverrides}
+        disabled={disabled}
+        narrow={props.narrow}
+        onBackToRoles={props.onBackToRoles}
+        onRevertRole={() => props.onRevertRole(roleId)}
+        onClearRoleOverrides={() => props.onClearRoleOverrides(roleId)}
       />
-      <RoleFields
-        labelPrefix={roleMeta.label}
+      <RoleEditorBody
+        props={props}
+        roleMeta={roleMeta}
         row={row}
-        harnesses={baseOptions.agents}
-        inheritedHarness={draft.spawn.harness}
-        modelOptionsPending={baseOptions.pending}
-        disabled={disabled}
-        onChange={updaters.onBaseChange}
-      />
-      <ExtraArgsPrompt
-        conflict={flatConflict}
-        confirmed={removedExtraArgs.has(flatConflict.path)}
-        disabled={disabled}
-        onToggle={(remove) => props.onToggleRemoveExtraArgs(flatConflict.path, remove)}
-      />
-      <StepUpSection
-        roleMeta={roleMeta}
-        stepUp={row.stepUp}
-        harnesses={stepOptions.agents}
-        inheritedHarness={baseEffHarness}
-        modelOptionsPending={stepOptions.pending}
-        disabled={disabled}
-        onChange={updaters.onStepUpChange}
-      />
-      <AdvancedSection
-        roleMeta={roleMeta}
         levelRow={levelRow}
-        harnesses={levelOptions.agents}
-        inheritedLevelHarness={baseEffHarness}
-        levelPending={levelOptions.pending}
-        preservedExtraArgs={preservedExtraArgs}
+        options={options}
+        updaters={updaters}
+        flatConflict={flatConflict}
         levelConflict={levelConflict}
-        removedExtraArgs={removedExtraArgs}
-        provenance={props.provenance}
-        availableRepos={props.availableRepos}
-        selectedRepo={props.selectedRepo}
-        disabled={disabled}
-        onLevelRowChange={updaters.onLevelChange}
-        onToggleRemoveExtraArgs={props.onToggleRemoveExtraArgs}
-        onSelectRepo={props.onSelectRepo}
       />
     </section>
   );
