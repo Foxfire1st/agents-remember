@@ -194,7 +194,7 @@ def register_role_agent_tools(server: MCPServer[Any], config: McpRuntimeConfig) 
         timeout_seconds: Annotated[int, Field(ge=1, le=MAX_WAIT_SECONDS)] = DEFAULT_WAIT_SECONDS,
         withdraw_held_message_id: str | None = None,
     ) -> dict[str, object]:
-        """Send a text message to one role agent. Only the host request is promised: without wait, host acceptance; with wait, the consuming turn ends, not AR acceptance. A mid-turn message reaches the running turn, which the host may cancel. Held means queued for delivery when the recipient can take it, not refusal; never resend held. Reference: docs/reference/mcp-tools.md."""
+        """Message a role agent: agent_id, role+refs, or matching both; mismatch refuses. Only the host request is promised: without wait, host acceptance; with wait, the consuming turn ends, not AR acceptance. A mid-turn message reaches the running turn, which the host may cancel. Held means queued for delivery when the recipient can take it, not refusal; never resend held. Reference: docs/reference/mcp-tools.md."""
         call = RoleMessageCall(
             text=text,
             agent_id=agent_id,

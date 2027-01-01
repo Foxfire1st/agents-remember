@@ -804,7 +804,7 @@ section describes the tools.
 | `role_start` | Start one role agent for one selection of task documents. A role agent that calls it becomes the parent of the role agent it starts. Repeating `request_id` reconciles the same role agent and never starts a second. | `role`, `request_id`, the document references that the role requires (`sprint_document_ref`, `master_document_ref`, `task_document_ref`), optional `agent`, `model`, `effort`, `feature_values`, `step_up`, `replaces_agent_id`, `replaces_interrupt_turn=false` |
 | `role_start_set` | Start the role agents of one task in one call: the Worker, the Reviewer and the Curator, or, for a [consolidation task](../roles.md#a-consolidation-task), the Consolidator and the Reviewer (no Worker and no Curator; the task document's `consolidationList` decides). Only the Manager of the task's master can call it. The Worker or the Consolidator opens; the Reviewer (and, on an ordinary task, the Curator) is held, unless `reviewer_message` opens the Reviewer. Repeating `request_id` reconciles the same role agents and opens no held role agent. The tool does not prescribe the order in which the instructions of the roles start the stages. | `request_id`, the three document references, optional `reviewer_message`, the choices for each role in `worker` / `consolidator` / `reviewer` / `curator`, `replaces`, `replaces_interrupt_turn=false` |
 | `user_settings_init` | Preview or create the user settings file with one harness for all roles or a harness for each named role. An existing file is read and never overwritten. The target `host-authority` is refused, because the preparation of the host writes the `paseoRuntime` block. | `target` (required; use `"role-settings"`), optional `harness` or `roles`, `dry_run=false` |
-| `role_message` | Send one text message to one role agent; with `wait`, return its reply. | `text`, `agent_id` or `role` with the document references, optional `body`, `attach`, `wait=false`, `timeout_seconds=300`, `withdraw_held_message_id` |
+| `role_message` | Send one text message to one role agent; with `wait`, return its reply. | `text`, `agent_id` (alone or with matching `role`/document references) or `role` with its required document references, optional `body`, `attach`, `wait=false`, `timeout_seconds=300`, `withdraw_held_message_id` |
 | `retire_child` | Archive a role agent by ID within the caller's scope and record the retirement. | `agent_id`, `role`, optional `sprint_document_ref`, `master_document_ref`, `task_document_ref`, `reason`, `interrupt_turn=false` |
 
 [Tool details](../tool-details.md) explains `role_start_set` and `retire_child` at length. The
@@ -966,8 +966,13 @@ hosts without `/proc`, confirmation verifies `(agentId, requestId)` without ance
 `role_message` sends one text to one role agent. Only a role agent that AR launched can call it
 (AR is short for Agents Remember): a chat without a role is refused `caller-has-no-binding`.
 
-The call names its recipient by `agent_id`, or by `role` with the document references that the
-role's selection requires; an address by role never means the caller itself. The recipient reads
+The call names its recipient by `agent_id`, by `role` with the document references that the
+role's selection requires, or by `agent_id` together with matching `role` and/or document
+references (for a Manager, `task_document_ref` pointing to its `master_document_ref` is
+accepted when `master_document_ref` is omitted or agrees). Any contradiction between `agent_id`
+and supplied `role` or document references, or supplying neither `agent_id` nor `role`, is
+refused `recipient-not-found` fail-closed without delivery; an address by role never means the
+caller itself. Addressing the caller's own `agent_id` is also refused. The recipient reads
 the text behind one line that names the sender:
 `From <role> · <task id or Projects> · agent <sender agent id>`.
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -34,34 +34,164 @@ from agents_remember.cli.role_message_delivery import (
 from agents_remember.controlplane.held_store_discovery import EXECUTIONS_DIRECTORY
 from agents_remember.kernel.primitives.runtime_config import McpRuntimeConfig
 from agents_remember.models.role_agents import RoleMessageCall
-from agents_remember.models.role_identity import LEAF_ROLES, TASKLESS_ROLES
+from agents_remember.models.role_identity import LEAF_ROLES, TASKLESS_ROLES, canonical_role
 from agents_remember.models.role_launcher import RoleSelection
+from agents_remember.models.task_document_ref import TaskDocumentRef
 from agents_remember.tasks.document_refs import TaskDocumentRefError
 
 # More candidates are refused as ambiguous rather than selected without a complete read.
 _CANDIDATE_LIMIT = 24
 _NO_AGENT_STATUSES = frozenset({"stopped", "rejected"})
 _UNFINISHED_START_STATUSES = frozenset({"starting", "unknown"})
+_REF_SLOTS: tuple[tuple[str, str], ...] = (
+    ("sprint_document_ref", "sprintDocumentRef"),
+    ("master_document_ref", "masterDocumentRef"),
+    ("task_document_ref", "taskDocumentRef"),
+)
 
 
 def _resolve_recipient(
     config: McpRuntimeConfig, call: RoleMessageCall, binding: AgentBinding
 ) -> _Recipient:
-    by_selection = call.role is not None
-    if (call.agent_id is not None) == by_selection:
+    if call.agent_id is None and call.role is None:
         raise _not_found(
-            "Name the recipient either with agent_id, or with role plus the task references its "
-            "class requires (sprint_document_ref, master_document_ref, task_document_ref); not "
-            "both and not neither. No other argument names a recipient."
+            "Name the recipient with agent_id, with role plus the task references its class "
+            "requires (sprint_document_ref, master_document_ref, task_document_ref), or with "
+            "agent_id plus matching role and/or document references. Neither agent_id nor role "
+            "was supplied; no other argument names a recipient."
         )
-    recipient = (
-        _recipient_by_selection(config, call, binding.agent_id)
-        if by_selection
-        else _recipient_by_id(config, call)
-    )
+    if call.agent_id is not None:
+        recipient = _recipient_by_id(config, call)
+        _verify_recipient_agreement(recipient, call)
+    else:
+        recipient = _recipient_by_selection(config, call, binding.agent_id)
     if recipient.agent_id == binding.agent_id:
         raise _not_found("The recipient this resolves to is the calling agent itself.")
     return recipient
+
+
+def _verify_recipient_agreement(recipient: _Recipient, call: RoleMessageCall) -> None:
+    """Refuse fail-closed when role or document refs supplied beside agent_id disagree."""
+    supplied_refs: dict[str, TaskDocumentRef] = {}
+    for call_field, _selection_key in _REF_SLOTS:
+        raw = getattr(call, call_field)
+        if raw is not None:
+            supplied_refs[call_field] = _parse_doc_ref(
+                raw, field_name=call_field, agent_id=recipient.agent_id
+            )
+    if call.role is None and not supplied_refs:
+        return
+    recorded_role = _recorded_receipt_role(recipient)
+    if call.role is not None:
+        _verify_role_agreement(recipient, recorded_role, call.role)
+    if supplied_refs:
+        _verify_document_refs(recipient, recorded_role, supplied_refs)
+
+
+def _canonical_nonempty(value: Any) -> str | None:
+    return canonical_role(value) if isinstance(value, str) and value else None
+
+
+def _recorded_receipt_role(recipient: _Recipient) -> str:
+    """Canonical role recorded on the resolved receipt (top-level and selection must agree)."""
+    receipt = recipient.receipt
+    selection = receipt.get("selection")
+    canonical_top = _canonical_nonempty(receipt.get("role"))
+    canonical_sel = _canonical_nonempty(
+        selection.get("role") if isinstance(selection, Mapping) else None
+    )
+    if canonical_top and canonical_sel and canonical_top != canonical_sel:
+        raise _not_found(
+            f"Agent {recipient.agent_id} receipt records conflicting roles "
+            f"{canonical_top!r} and {canonical_sel!r}; cannot verify address agreement.",
+            recipientAgentId=recipient.agent_id,
+        )
+    resolved = canonical_top or canonical_sel
+    if not resolved:
+        raise _not_found(
+            f"Agent {recipient.agent_id} receipt records no role to verify against.",
+            recipientAgentId=recipient.agent_id,
+        )
+    return resolved
+
+
+def _verify_role_agreement(recipient: _Recipient, recorded_role: str, requested_role: str) -> None:
+    normalized = canonical_role(requested_role)
+    if normalized == recorded_role:
+        return
+    requested_label = (
+        f"{requested_role!r} (canonical {normalized!r})"
+        if requested_role != normalized
+        else repr(requested_role)
+    )
+    raise _not_found(
+        f"Agent {recipient.agent_id} has role {recorded_role!r}, which contradicts requested "
+        f"role {requested_label}.",
+        recipientAgentId=recipient.agent_id,
+    )
+
+
+def _parse_doc_ref(value: Any, *, field_name: str, agent_id: str) -> TaskDocumentRef:
+    if isinstance(value, TaskDocumentRef):
+        return value
+    try:
+        return TaskDocumentRef.model_validate(value)
+    except ValidationError as error:
+        raise _not_found(
+            f"Cannot verify {field_name} for agent {agent_id}: invalid document reference "
+            f"({error}).",
+            recipientAgentId=agent_id,
+        ) from error
+
+
+def _expected_ref_for_slot(
+    recorded_role: str,
+    call_field: str,
+    recorded: Mapping[str, TaskDocumentRef | None],
+) -> TaskDocumentRef | None:
+    expected = recorded[call_field]
+    # A manager's selection stores its master document in masterDocumentRef with
+    # taskDocumentRef unset; accept task_document_ref when it names that same master document.
+    if call_field == "task_document_ref" and recorded_role == "manager" and expected is None:
+        return recorded["master_document_ref"]
+    return expected
+
+
+def _verify_document_refs(
+    recipient: _Recipient,
+    recorded_role: str,
+    supplied: dict[str, TaskDocumentRef],
+) -> None:
+    agent_id = recipient.agent_id
+    selection = recipient.receipt.get("selection")
+    if not isinstance(selection, Mapping):
+        raise _not_found(
+            f"Agent {agent_id} receipt has no recorded selection to verify supplied document "
+            "references against.",
+            recipientAgentId=agent_id,
+        )
+    recorded = {
+        call_field: (
+            _parse_doc_ref(raw, field_name=selection_key, agent_id=agent_id)
+            if (raw := selection.get(selection_key)) is not None
+            else None
+        )
+        for call_field, selection_key in _REF_SLOTS
+    }
+    for call_field, supplied_ref in supplied.items():
+        expected_ref = _expected_ref_for_slot(recorded_role, call_field, recorded)
+        if expected_ref is None:
+            raise _not_found(
+                f"Agent {agent_id} ({recorded_role}) has no {call_field} in its recorded "
+                f"selection, contradicting supplied {call_field}={supplied_ref.key}.",
+                recipientAgentId=agent_id,
+            )
+        if supplied_ref != expected_ref:
+            raise _not_found(
+                f"Agent {agent_id} ({recorded_role}) is bound to {expected_ref.key}, which "
+                f"contradicts supplied {call_field}={supplied_ref.key}.",
+                recipientAgentId=agent_id,
+            )
 
 
 def _unfinished_start(recipient: _Recipient) -> _Refused | None:
@@ -150,11 +280,53 @@ def _line_receipts(config: McpRuntimeConfig) -> Iterator[tuple[Path, dict[str, A
                 yield path, receipt
 
 
+def _receipt_path_by_agent_id(config: McpRuntimeConfig, agent_id: str) -> Path | None:
+    """The current (else first archived) receipt path for one agent id on this line."""
+
+    fallback: Path | None = None
+    for path, receipt in _line_receipts(config):
+        if receipt.get("agentId") == agent_id:
+            if path.parent.name != "history":
+                return path
+            fallback = fallback or path
+    return fallback
+
+
 def _readable_receipt(path: Path) -> dict[str, Any] | None:
     try:
         return _read_receipt(path)
     except HTTPException:
         return None
+
+
+def _store_candidates(
+    config: McpRuntimeConfig, call: RoleMessageCall, agent_id: str
+) -> list[tuple[Path, dict[str, Any]]]:
+    """Candidate current receipts for one recipient store, by id whenever agent_id is supplied."""
+
+    if call.agent_id is not None or call.role is None:
+        # A history receipt never owns the current store.
+        return [
+            (path, receipt)
+            for path, receipt in _line_receipts(config)
+            if path.parent.name != "history" and receipt.get("agentId") == agent_id
+        ]
+    try:
+        selection = RoleSelection.model_validate(
+            {
+                "role": call.role,
+                "sprintDocumentRef": call.sprint_document_ref,
+                "masterDocumentRef": call.master_document_ref,
+                "taskDocumentRef": call.task_document_ref,
+            }
+        )
+        if selection.role in TASKLESS_ROLES:
+            return _taskless_execution_receipts(config, selection)
+        path = _receipt_path(config, selection)
+        receipt = _read_receipt(path)
+        return [(path, receipt)] if receipt is not None else []
+    except (ValueError, TaskDocumentRefError, HTTPException):
+        return []
 
 
 def _locate_recipient_store(
@@ -166,32 +338,7 @@ def _locate_recipient_store(
 ) -> tuple[Path, dict[str, Any], str] | None:
     """Find the current store and keep the launch generation selected by this send."""
 
-    if call.role is not None:
-        try:
-            selection = RoleSelection.model_validate(
-                {
-                    "role": call.role,
-                    "sprintDocumentRef": call.sprint_document_ref,
-                    "masterDocumentRef": call.master_document_ref,
-                    "taskDocumentRef": call.task_document_ref,
-                }
-            )
-            if selection.role in TASKLESS_ROLES:
-                candidates = _taskless_execution_receipts(config, selection)
-            else:
-                path = _receipt_path(config, selection)
-                receipt = _read_receipt(path)
-                candidates = [(path, receipt)] if receipt is not None else []
-        except (ValueError, TaskDocumentRefError, HTTPException):
-            return None
-    else:
-        # A history receipt never owns the current store.
-        candidates = [
-            (path, receipt)
-            for path, receipt in _line_receipts(config)
-            if path.parent.name != "history" and receipt.get("agentId") == agent_id
-        ]
-    for path, receipt in candidates:
+    for path, receipt in _store_candidates(config, call, agent_id):
         if receipt.get("agentId") != agent_id:
             continue
         if selected is not None:
