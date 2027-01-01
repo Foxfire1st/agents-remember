@@ -443,11 +443,36 @@ chmod 444 "${XDG_CONFIG_HOME:-$HOME/.config}/agents-remember/settings.json" && c
 ```
 
 The operating system then refuses a test, a helper, a script or code of a task that tries to
-write, replace or remove the file, unless that process has opened the permissions itself. The
-product does not open the permissions of an existing file or folder.
+write, replace or remove the file, unless that process has opened the permissions itself.
+`install`, `user_settings_init`, `server_info`, and all read or dry-run validation paths never
+change file or folder permissions.
 
-Before an edit, open the folder and the file for yourself. The folder is opened with the file
-because an editor that saves by replacing the file makes a new entry in the folder:
+The sole carved-out surface permitted to save changes to a closed `settings.json` is the
+dashboard **Settings** tab (`POST /api/settings/user`), which sends typed allowlisted `set` and
+`remove` operations (never full-file overwrites or `null` values) validated through the same
+strict settings loader while preserving untouched top-level and inert keys verbatim. Under an
+external state-directory lock and after verifying live host reachability, owner UID, and raw
+SHA-256 ETag concurrency, `POST /api/settings/user` pins the user config directory with
+`O_RDONLY | O_DIRECTORY | O_NOFOLLOW`, transiently adds owner-write (`u+w`) on that directory
+descriptor only when closed, writes a private `0600` temporary file, applies `fchmod` to the
+target file mode before closing so `settings.json` has a 0 ms writable window, publishes via
+`dirfd`-anchored `os.replace` (or no-clobber creation when absent), unlinks any leftover temp
+file, and restores the exact original directory mode in `finally:`.
+
+**Trust boundary and crash recovery:** `POST /api/settings/user` enforces positive same-origin
+checks (`Sec-Fetch-Site: same-origin` or matching `Origin`), `Content-Type: application/json`,
+and a constant-time per-daemon runtime `X-AR-Settings-Token` header issued only to same-origin
+`GET /api/settings/state` requests (`Cache-Control: no-store`). Those checks defend against
+browser cross-origin requests and accidental local scripts; they are not a defense against a
+hostile process running as the same local user with loopback HTTP access. Because an
+uninterruptible kill (`SIGKILL`) or power loss bypasses `finally:`, `server_info` reports any
+residual open folder or file under `openUserSettings` with the exact close command below, and an
+`OSError` while restoring the directory mode is surfaced directly in the save response with the
+same close command.
+
+Before a manual edit in your own editor, open the folder and the file for yourself. The folder is
+opened with the file because an editor that saves by replacing the file makes a new entry in the
+folder:
 
 ```sh
 chmod u+w "${XDG_CONFIG_HOME:-$HOME/.config}/agents-remember" "${XDG_CONFIG_HOME:-$HOME/.config}/agents-remember/settings.json"

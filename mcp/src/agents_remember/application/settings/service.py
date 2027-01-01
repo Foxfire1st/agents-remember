@@ -38,6 +38,7 @@ from agents_remember.kernel.settings.allowlist import (
 )
 from agents_remember.kernel.settings.patcher import apply_settings_operations
 from agents_remember.kernel.settings.projection import (
+    extract_preserved_deferred_keys,
     extract_preserved_extra_args,
     extract_preserved_top_level_keys,
     project_editable_settings,
@@ -107,6 +108,7 @@ def get_settings_state(
         settings=project_editable_settings(snapshot.document),
         preservedExtraArgs=extract_preserved_extra_args(snapshot.document),
         preservedTopLevelKeys=extract_preserved_top_level_keys(snapshot.document),
+        preservedDeferredKeys=extract_preserved_deferred_keys(snapshot.document),
         unusedKeys=unused_keys,
         loadError=load_error,
         repoId=repo_id,

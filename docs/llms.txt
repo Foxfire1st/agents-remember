@@ -26,7 +26,7 @@ this file uses.
 - **Host.** The program that runs role agents and shows their chats. It is Paseo. Agents Remember
   installs a pinned version of it and starts it. The host supports Linux x86_64 only.
 - **Dashboard.** The local web page that `agents-remember dashboard` serves, by default at
-  `http://127.0.0.1:8765/`. It has the tabs "Chats", "Operations", "Knowledge" and "File Viewer".
+  `http://127.0.0.1:8765/`. It has the tabs "Chats", "Operations", "Knowledge", "File Viewer" and "Settings".
 - **Memory repository.** The Git repository `<coordination-root>/memory-repos/ar-<id>` of one code
   repository; `<id>` is the key of the code repository under `repositories` in the settings file.
   It holds the cards under `onboarding/`, the knowledge records under `knowledge/`, and the

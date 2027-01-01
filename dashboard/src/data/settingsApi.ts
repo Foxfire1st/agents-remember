@@ -64,6 +64,27 @@ export interface RoleRowSettings {
   stepUp?: RoleStepUpSettings;
 }
 
+export type CuratorProfileKind = 'openai_compatible' | 'host_seat';
+export type StructuredOutputMode = 'json_schema' | 'json_object' | 'none';
+
+export interface CuratorProfileSettings {
+  kind: CuratorProfileKind;
+  baseUrl?: string;
+  harness?: string;
+  model?: string;
+  effort?: string;
+  maxContext?: number;
+  maxTokens?: number;
+  maxItemsPerBatch?: number;
+  apiKeyEnv?: string;
+  extraBody?: Record<string, unknown>;
+  structuredOutput?: StructuredOutputMode;
+  reuseSession?: boolean;
+  harnessOverheadTokens?: number;
+  maxMessageChars?: number;
+  timeoutSeconds?: number;
+}
+
 export interface EditableSettings {
   roles: Record<string, RoleRowSettings>;
   rolesPerLevel: Record<string, Record<string, RoleRowSettings>>;
@@ -71,7 +92,7 @@ export interface EditableSettings {
   harnesses: Record<string, Record<string, never>>;
   curatorPipeline: {
     defaultProfile?: string;
-    profiles?: Record<string, Record<string, unknown>>;
+    profiles?: Record<string, CuratorProfileSettings>;
   };
   loops: { defaults?: { maxRounds?: number } };
   roleMessageLimit: number | null;
@@ -112,6 +133,47 @@ export interface SettingsProvenance {
   };
 }
 
+interface AppSettingsProvider {
+  envKeys: string[];
+  redacted: true;
+}
+
+interface AppSettingsEmbedEntry {
+  dashboardOrigin: string;
+  frameBaseUrl: string;
+}
+
+export interface AppSettingsPaseoRuntime {
+  installPrefix: string | null;
+  home: string | null;
+  listen: string | null;
+  embed: AppSettingsEmbedEntry[];
+  providers: Record<string, AppSettingsProvider>;
+  redacted: true;
+}
+
+interface AppSettingsDashboard {
+  autoStart: boolean;
+  port: number;
+}
+
+interface AppSettingsToolLog {
+  keepDays: number;
+  maxBytes: number;
+  enclosureMaxBytes: number;
+}
+
+export interface AppSettingsProjection {
+  configPath: string;
+  coordinationRoot: string;
+  workspaceRoot: string;
+  repositories: string[];
+  dashboard: AppSettingsDashboard;
+  toolLog: AppSettingsToolLog;
+  paseoRuntime: AppSettingsPaseoRuntime | null;
+  redacted: true;
+}
+
 export interface SettingsStateResponse {
   ok: boolean;
   userPath: string;
@@ -123,11 +185,13 @@ export interface SettingsStateResponse {
   settings: EditableSettings;
   preservedExtraArgs: PreservedExtraArgs;
   preservedTopLevelKeys: string[];
+  preservedDeferredKeys?: string[];
   unusedKeys: string[];
   loadError: string | null;
   repoId: string | null;
   availableRepos: string[];
   provenance: SettingsProvenance;
+  appSettings?: AppSettingsProjection;
   writeToken: string | null;
 }
 

@@ -89,6 +89,28 @@ def extract_preserved_top_level_keys(raw_doc: Mapping[str, Any]) -> list[str]:
     return sorted(key for key in raw_doc if key != "orchestration")
 
 
+def extract_preserved_deferred_keys(raw_doc: Mapping[str, Any]) -> list[str]:
+    """List preserved non-v1 deferred ``orchestration.*`` keys present on disk."""
+    orchestration = raw_doc.get("orchestration")
+    if not isinstance(orchestration, dict):
+        return []
+    found: list[str] = []
+    for key in ("concurrency", "gateDelegation"):
+        if key in orchestration:
+            found.append(f"orchestration.{key}")
+    loops = orchestration.get("loops")
+    if isinstance(loops, dict):
+        defaults = loops.get("defaults")
+        if isinstance(defaults, dict):
+            for key in ("complexity", "reviewerReuse"):
+                if key in defaults:
+                    found.append(f"orchestration.loops.defaults.{key}")
+        for key in ("perLevel", "perMaster"):
+            if key in loops:
+                found.append(f"orchestration.loops.{key}")
+    return sorted(found)
+
+
 def _empty_editable_projection() -> dict[str, Any]:
     return {
         "roles": {},

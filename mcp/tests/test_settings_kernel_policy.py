@@ -22,6 +22,7 @@ from agents_remember.kernel.settings import (
     check_curator_profile_references,
     compute_curator_prompt_budget,
     detect_deferred_extra_args_conflicts,
+    extract_preserved_deferred_keys,
     has_empty_instruction_overwrite,
     validate_candidate_document,
     validate_operation_batch,
@@ -594,3 +595,32 @@ def test_curator_prompt_budget_constants_and_formula_are_single_owned() -> None:
     with pytest.raises(CurationBackendError) as kernel_err:
         compute_curator_prompt_budget(10_000, 4_000)
     assert str(gate_err.value) == str(kernel_err.value)
+
+
+def test_extract_preserved_deferred_keys_lists_non_v1_orchestration_entries() -> None:
+    doc = {
+        "$comment": "preserved top-level",
+        "languages": {"python": {"enabled": True}},
+        "orchestration": {
+            "gateDelegation": {"policy": "all-human"},
+            "concurrency": {"maxParallelLeaves": 2},
+            "loops": {
+                "defaults": {
+                    "maxRounds": 5,
+                    "reviewerReuse": "delta-verify",
+                    "complexity": {"fullLoopAt": "high"},
+                },
+                "perLevel": {"leaf": {"loop": "scored"}},
+                "perMaster": {"demo": {"leaf": {"loop": "full"}}},
+            },
+        },
+    }
+    assert extract_preserved_deferred_keys(doc) == [
+        "orchestration.concurrency",
+        "orchestration.gateDelegation",
+        "orchestration.loops.defaults.complexity",
+        "orchestration.loops.defaults.reviewerReuse",
+        "orchestration.loops.perLevel",
+        "orchestration.loops.perMaster",
+    ]
+    assert extract_preserved_deferred_keys({}) == []

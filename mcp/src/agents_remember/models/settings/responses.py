@@ -145,6 +145,7 @@ class SettingsStateResponseDTO(BaseModel):
     settings: dict[str, Any]
     preserved_extra_args: dict[str, Any] = Field(alias="preservedExtraArgs")
     preserved_top_level_keys: list[str] = Field(alias="preservedTopLevelKeys")
+    preserved_deferred_keys: list[str] = Field(default_factory=list, alias="preservedDeferredKeys")
     unused_keys: list[str] = Field(alias="unusedKeys")
     load_error: str | None = Field(default=None, alias="loadError")
     repo_id: str | None = Field(default=None, alias="repoId")

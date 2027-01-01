@@ -670,7 +670,8 @@ def test_save_to_next_role_launch_resolution_round_trip(tmp_path: Path) -> None:
     initial = {
         "$comment": "preserved comment",
         "orchestration": {
-            "roles": {"worker": {"harness": "claude", "model": "claude-opus", "effort": "high"}}
+            "gateDelegation": {"policy": "all-human"},
+            "roles": {"worker": {"harness": "claude", "model": "claude-opus", "effort": "high"}},
         },
     }
     raw = (json.dumps(initial, indent=2) + "\n").encode("utf-8")
@@ -685,6 +686,7 @@ def test_save_to_next_role_launch_resolution_round_trip(tmp_path: Path) -> None:
             "/api/settings/state",
             headers={"Origin": "http://127.0.0.1:9123", "Sec-Fetch-Site": "same-origin"},
         ).json()
+        assert state["preservedDeferredKeys"] == ["orchestration.gateDelegation"]
         token = state["writeToken"]
         etag = state["etag"]
 

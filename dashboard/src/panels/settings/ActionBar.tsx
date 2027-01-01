@@ -78,6 +78,7 @@ function ActionBarStatus({
 
 function ActionBarButtons({
   dirtyCount,
+  canDiscard,
   canReviewDiff,
   canSave,
   saving,
@@ -89,6 +90,7 @@ function ActionBarButtons({
   onSave,
 }: {
   dirtyCount: number;
+  canDiscard: boolean;
   canReviewDiff: boolean;
   canSave: boolean;
   saving: boolean;
@@ -118,7 +120,7 @@ function ActionBarButtons({
       <button
         type="button"
         className={launcherButton({ selected: false })}
-        disabled={dirtyCount === 0 || saving}
+        disabled={!canDiscard || saving}
         onClick={onDiscard}
       >
         Discard
@@ -147,6 +149,7 @@ export function SettingsActionBar({
   rail,
   state,
   dirtyCount,
+  canDiscard,
   canSave,
   saving,
   validating,
@@ -159,6 +162,7 @@ export function SettingsActionBar({
   rail: SidebarState;
   state: SettingsStateResponse | null;
   dirtyCount: number;
+  canDiscard?: boolean;
   canSave: boolean;
   saving: boolean;
   validating: boolean;
@@ -174,6 +178,7 @@ export function SettingsActionBar({
       <ActionBarStatus rail={rail} state={state} />
       <ActionBarButtons
         dirtyCount={dirtyCount}
+        canDiscard={canDiscard ?? dirtyCount > 0}
         canReviewDiff={canReviewDiff}
         canSave={canSave}
         saving={saving}

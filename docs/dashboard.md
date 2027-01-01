@@ -60,7 +60,7 @@ reload to update", reload the page in the browser.
 
 ### The tab bar
 
-The tab bar holds four tabs in this order. The dashboard opens on "Chats".
+The tab bar holds five tabs in this order. The dashboard opens on "Chats".
 
 | Tab | Page |
 | --- | --- |
@@ -68,15 +68,16 @@ The tab bar holds four tabs in this order. The dashboard opens on "Chats".
 | "Operations" | The task list, the task document, and the event river or the chat of the selected document. The review page opens inside this tab. |
 | "Knowledge" | The reader of a repository's knowledge. |
 | "File Viewer" | A code file, a picture or a video beside its card. |
+| "Settings" | The user settings editor for agent roles, Curator Pipeline profiles, workflow and quality gates, and read-only installation status. |
 
 Beside the tabs stands the button "Tray (n)", where n is the number of picks in the tray. It is
 not a tab; see [The tray](#the-tray).
 
 Each tab keeps its page loaded while another tab shows. A user who returns to a tab finds the
-page as it was left: the chat, the selected task, the knowledge view, the open file, the change
-set of the Operations page with the file and the filter it had, and the notes document it showed.
-A view whose task the task list does not hold gives way to the task view, and a press on
-"Operations" while that tab is open returns to the task view.
+page as it was left: the chat, the selected task, the knowledge view, the open file, any unsaved
+Settings draft, the change set of the Operations page with the file and the filter it had, and
+the notes document it showed. A view whose task the task list does not hold gives way to the task
+view, and a press on "Operations" while that tab is open returns to the task view.
 
 ### Sidebar toggles
 
@@ -89,6 +90,7 @@ of each sidebar per page and side.
 | Operations | "Task list sidebar", "River and chat sidebar" |
 | Knowledge | "Tree sidebar", "Outline sidebar" |
 | File Viewer | "Explorer sidebar" |
+| Settings | "Settings sections sidebar" |
 | Notes reader | "Notes sidebar" or "Requirements sidebar" |
 | Change-set page | "Changed files sidebar" |
 | Review page | "Tree sidebar", "Chat sidebar" |
@@ -98,8 +100,8 @@ The chat sidebar of the review page is the one exception: it is closed each time
 ### Narrow screens
 
 At a width of 40rem and less the body of the dashboard is one column. The Knowledge page then
-shows a button "Browse" or "Document" that switches between the tree and the document, and a
-diff starts in the inline form.
+shows a button "Browse" or "Document" that switches between the tree and the document, the
+Settings section rail stacks above its active section, and a diff starts in the inline form.
 
 ## Chats
 
@@ -199,8 +201,9 @@ holds the role for the selected task and while "Retry" is offered.
 #### Where the choices come from
 
 The launcher loads the list of available harnesses and models. It asks the host for options only
-for the provider and model on show. The panel keeps each answer until "Refresh" and reuses it when
-you return to that choice or when the panel rereads options after a start.
+for the provider and model on show. The panel keeps each answer until "Refresh" or a save from
+the Settings tab, and reuses it when you return to that choice or when the panel rereads options
+after a start.
 
 While the model list is loading or the host cannot answer, the saved list stays selectable.
 If fresh options for the shown model are pending or unavailable, a new "Start" keeps the selection and
@@ -717,6 +720,79 @@ Resting the pointer on a line of code shows "⊕" in the gutter. A click on it a
 the tray, and a click with Shift adds the range from the last added line. A line in the tray
 shows "✓".
 
+## Settings
+
+The "Settings" tab inspects and edits the user settings file (`~/.config/agents-remember/settings.json`).
+It loads lazily on first activation and keeps any unsaved draft across tab switches. Its backend
+API routes (`/api/settings/*`) are mounted only on a live loopback dashboard and are excluded in
+replay or simulation mode.
+
+### Top bar, diff and save
+
+The sticky action bar shows the resolved user settings file path, a live host status chip
+("Host: Online" or "Host: Offline"), a protection status chip ("Protected" or "Unlocked"), the
+unsaved change count, and four actions:
+
+- **"Review JSON diff"** sends the pending typed path operations (`set` and `remove`, never
+  `null`) to `POST /api/settings/user/validate` and opens an inline unified JSON diff preview
+  together with any validation errors, catalog warnings, dependent-field clears, or preserved
+  Claude `extraArgs` removal confirmations. Any subsequent edit invalidates and closes the open
+  diff immediately.
+- **"Discard"** reverts the draft to the last loaded disk state.
+- **"Reload"** reads fresh state from disk.
+- **"Save"** writes the validated patch through `POST /api/settings/user` with the raw-bytes ETag
+  and a memory-only runtime `X-AR-Settings-Token`. Saving leaves untouched top-level, deferred,
+  and inert keys verbatim on disk, transiently unlocks only the verified directory descriptor
+  around a pre-moded atomic replace so `settings.json` stays `444` inside a `555` folder at rest,
+  and immediately invalidates remembered launcher defaults and mounted "Chats" option caches
+  without a page reload.
+
+When the file changed on disk since the page loaded (HTTP 409), the banner keeps your unsaved
+draft intact and offers "Inspect fresh state" and "Reload from disk". If saving succeeded but
+restoring directory protection failed, a persistent amber warning displays the exact close
+command with a copy button.
+
+### Host-offline read-only lock
+
+When the Paseo host is offline or unconfigured (verified by a fresh read-only liveness check on
+both load and save), all editable controls and "Save" lock read-only and a banner reads "Host is
+offline — settings are locked until the host is back." Your unsaved edits stay intact in the
+browser, and "Refresh" rechecks host reachability without discarding them. The "Installation
+(Read-Only)" section remains readable while offline.
+
+### Sections
+
+The collapsible left rail switches between four sections:
+
+- **Agent Roles** (default): edits global defaults (`orchestration.spawn.harness` and custom
+  `orchestration.harnesses`), displays an overview table of all 11 role surfaces (the 9 roles
+  plus `review-presenter` and `consolidation-reviewer`), and opens the focused editor for the
+  selected role. Harness, model, effort, mode, service tier, and feature choices come dynamically
+  from the live Paseo catalog (with case-sensitive Curator Pipeline profiles on Curator only).
+  Permission-bearing features show a "permission" badge and are editable here; `notes` checks for
+  empty `<overwrite>` live; `stepUp` exposes `afterTries` on Worker, Curator, and Consolidator;
+  and Advanced reveals per-level overrides, preserved Claude `extraArgs` (with explicit removal
+  confirmation when switching off Claude), and per-field repository and host-profile provenance.
+- **Curator Pipeline**: selects `orchestration.curatorPipeline.defaultProfile` and adds, edits,
+  renames, or deletes `openai_compatible` and `host_seat` profiles. Each profile displays its
+  live computed `effective_max_tokens` and prompt budget, validates `apiKeyEnv` as an environment
+  variable name (never an inline secret), validates `extraBody` as a JSON object, notes that
+  `claude` is the supported `host_seat` harness on pinned Paseo `0.17.4`, guards against deleting
+  or renaming a profile still referenced by `defaultProfile` or Curator role settings (with
+  one-click atomic reference updates in the same save), and provides a copyable
+  `agents-remember curate --check --profile <id>` command instead of a browser-triggered probe.
+- **Workflow & Quality Gates**: edits per-use runtime-read settings
+  (`orchestration.loops.defaults.maxRounds`, `orchestration.roleMessageLimit`,
+  `orchestration.landing.commitCheckTimeoutSeconds`,
+  `orchestration.qualityGate.masterFullCheck`, and `orchestration.qualityGate.memoryCapBytes`
+  with a human-readable GiB readout) and discloses read-only any preserved top-level, deferred,
+  `extraArgs`, or inert keys present on disk without fake editable controls.
+- **Installation (Read-Only)**: displays an allowlist-redacted summary of
+  `agents-remember-settings.json` (paths, registered repositories, dashboard port/autoStart, tool
+  log bounds, and `paseoRuntime` with provider environment variable names only plus a "redacted"
+  badge — zero secret values, commands, or headers), together with `settings.json` protection
+  status, the honest loopback trust boundary note, and copyable close/edit commands.
+
 ## The tray
 
 The tray collects picks and sends them with a message to the chat of a role agent. The button
@@ -796,6 +872,7 @@ tab, a selected task, a chat and an open file have none.
 | Review page | `?` | Opens "Reviewer keys". |
 | Knowledge toolbar | Enter | Submits "Commit or branch" or "Record ID". |
 | File Viewer gutter | Enter or Space; Shift+Enter | Adds the line; adds the range. |
+| Settings section rail | ArrowUp, ArrowDown, Home, End | Move focus and switch between Settings sections. |
 
 The review keys that are letters do not run while the focus is in a text field.
 

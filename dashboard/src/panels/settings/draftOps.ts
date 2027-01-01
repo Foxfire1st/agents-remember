@@ -1,10 +1,12 @@
 import type {
+  CuratorProfileSettings,
   DependentClear,
   EditableSettings,
   RoleRowSettings,
   RoleStepUpSettings,
   SettingsPatchOperation,
 } from '../../data/settingsApi';
+import { cleanCuratorProfile, fieldsForProfileKind } from './curatorPipelineModel';
 import { cloneEditableSettings, effectiveServiceTier, roleMetaFor } from './model';
 
 const SCALAR_ROLE_FIELDS = ['harness', 'model', 'effort', 'mode', 'notes'] as const;
@@ -168,6 +170,126 @@ function diffRolesPerLevel(
   }
 }
 
+function pushBooleanDiff(
+  ops: SettingsPatchOperation[],
+  path: string[],
+  baseVal: boolean | undefined,
+  draftVal: boolean | undefined,
+): void {
+  if (baseVal === draftVal) return;
+  if (draftVal === undefined) {
+    if (baseVal !== undefined) ops.push({ op: 'remove', path });
+    return;
+  }
+  ops.push({ op: 'set', path, value: draftVal });
+}
+
+function stableJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${JSON.stringify(k)}:${stableJson(v)}`);
+  return `{${entries.join(',')}}`;
+}
+
+function diffSameKindCuratorProfile(
+  ops: SettingsPatchOperation[],
+  path: string[],
+  baseProfile: CuratorProfileSettings,
+  draftProfile: CuratorProfileSettings,
+): void {
+  const cleanBase = cleanCuratorProfile(baseProfile);
+  const cleanDraft = cleanCuratorProfile(draftProfile);
+  for (const field of fieldsForProfileKind(draftProfile.kind)) {
+    if (field === 'kind') continue;
+    const baseVal = cleanBase[field];
+    const draftVal = cleanDraft[field];
+    if (stableJson(baseVal) === stableJson(draftVal)) continue;
+    if (draftVal === undefined) ops.push({ op: 'remove', path: [...path, field] });
+    else ops.push({ op: 'set', path: [...path, field], value: draftVal });
+  }
+}
+
+function diffSingleCuratorProfile(
+  ops: SettingsPatchOperation[],
+  profileId: string,
+  baseProfile: CuratorProfileSettings | undefined,
+  draftProfile: CuratorProfileSettings | undefined,
+): void {
+  const path = ['orchestration', 'curatorPipeline', 'profiles', profileId];
+  if (!baseProfile && draftProfile) {
+    ops.push({ op: 'set', path, value: cleanCuratorProfile(draftProfile) });
+    return;
+  }
+  if (baseProfile && !draftProfile) {
+    ops.push({ op: 'remove', path });
+    return;
+  }
+  if (!baseProfile || !draftProfile) return;
+  if (baseProfile.kind !== draftProfile.kind) {
+    ops.push({ op: 'set', path, value: cleanCuratorProfile(draftProfile) });
+    return;
+  }
+  diffSameKindCuratorProfile(ops, path, baseProfile, draftProfile);
+}
+
+function diffCuratorPipeline(
+  ops: SettingsPatchOperation[],
+  base: EditableSettings['curatorPipeline'],
+  draft: EditableSettings['curatorPipeline'],
+): void {
+  pushScalarDiff(
+    ops,
+    ['orchestration', 'curatorPipeline', 'defaultProfile'],
+    base.defaultProfile,
+    draft.defaultProfile,
+  );
+  const baseProfiles = base.profiles ?? {};
+  const draftProfiles = draft.profiles ?? {};
+  const ids = new Set([...Object.keys(baseProfiles), ...Object.keys(draftProfiles)]);
+  for (const id of [...ids].sort()) {
+    diffSingleCuratorProfile(ops, id, baseProfiles[id], draftProfiles[id]);
+  }
+}
+
+function diffWorkflowAndQualityGate(
+  ops: SettingsPatchOperation[],
+  base: EditableSettings,
+  draft: EditableSettings,
+): void {
+  pushScalarDiff(
+    ops,
+    ['orchestration', 'loops', 'defaults', 'maxRounds'],
+    base.loops.defaults?.maxRounds,
+    draft.loops.defaults?.maxRounds,
+  );
+  pushScalarDiff(
+    ops,
+    ['orchestration', 'roleMessageLimit'],
+    base.roleMessageLimit ?? undefined,
+    draft.roleMessageLimit ?? undefined,
+  );
+  pushScalarDiff(
+    ops,
+    ['orchestration', 'landing', 'commitCheckTimeoutSeconds'],
+    base.landing.commitCheckTimeoutSeconds,
+    draft.landing.commitCheckTimeoutSeconds,
+  );
+  pushBooleanDiff(
+    ops,
+    ['orchestration', 'qualityGate', 'masterFullCheck'],
+    base.qualityGate.masterFullCheck,
+    draft.qualityGate.masterFullCheck,
+  );
+  pushScalarDiff(
+    ops,
+    ['orchestration', 'qualityGate', 'memoryCapBytes'],
+    base.qualityGate.memoryCapBytes,
+    draft.qualityGate.memoryCapBytes,
+  );
+}
+
 /**
  * Compute minimal, strictly non-overlapping typed path operations between `base` and `draft`.
  */
@@ -185,6 +307,8 @@ export function buildSettingsOperations(
     diffRoleRow(ops, ['orchestration', 'roles', role], role, base.roles[role], draft.roles[role]);
   }
   diffRolesPerLevel(ops, base.rolesPerLevel, draft.rolesPerLevel);
+  diffCuratorPipeline(ops, base.curatorPipeline, draft.curatorPipeline);
+  diffWorkflowAndQualityGate(ops, base, draft);
 
   for (const dotted of [...removedExtraArgs].sort()) {
     const segments = dotted.split('.');

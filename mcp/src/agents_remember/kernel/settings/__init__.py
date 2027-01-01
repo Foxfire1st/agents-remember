@@ -19,6 +19,7 @@ from agents_remember.kernel.settings.patcher import (
     apply_settings_operations,
 )
 from agents_remember.kernel.settings.projection import (
+    extract_preserved_deferred_keys,
     extract_preserved_extra_args,
     extract_preserved_top_level_keys,
     project_editable_settings,
@@ -60,6 +61,7 @@ __all__ = [
     "check_curator_profile_references",
     "compute_curator_prompt_budget",
     "detect_deferred_extra_args_conflicts",
+    "extract_preserved_deferred_keys",
     "extract_preserved_extra_args",
     "extract_preserved_top_level_keys",
     "has_empty_instruction_overwrite",

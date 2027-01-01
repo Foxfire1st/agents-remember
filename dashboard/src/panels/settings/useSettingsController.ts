@@ -81,6 +81,8 @@ function mergeRevalidatedState(
     hostStatusDetail: fresh.hostStatusDetail,
     protection: fresh.protection,
     provenance: fresh.provenance,
+    appSettings: fresh.appSettings,
+    preservedDeferredKeys: fresh.preservedDeferredKeys,
     repoId: fresh.repoId,
     availableRepos: fresh.availableRepos,
     writeToken: fresh.writeToken,
