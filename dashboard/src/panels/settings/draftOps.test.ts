@@ -12,7 +12,17 @@ import {
   parseExtraBodyJson,
   renameProfileInDraft,
 } from './curatorPipelineModel';
-import { cloneEditableSettings, hasEmptyInstructionOverwrite } from './model';
+import {
+  applyInstructionTextChange,
+  clearRoleOverridesInDraft,
+  cloneEditableSettings,
+  dirtySectionsForOperations,
+  hasEmptyInstructionOverwrite,
+  isCautionMode,
+  parseInstructionNotes,
+  revertRoleInDraft,
+  switchInstructionMode,
+} from './model';
 
 function baseSettings(): EditableSettings {
   return {
@@ -211,5 +221,80 @@ describe('settings draft path operations', () => {
       "agents-remember curate --check --profile 'team'\\''s profile'",
     );
     expect(formatBytesHuman(8_589_934_592)).toBe('8.00 GiB');
+  });
+
+  it('maps byte-safe Append/Overwrite instructions, caution modes, section dirtiness, and per-role revert/clear', () => {
+    // Parse existing append & overwrite payloads without touching inline non-sentinel text.
+    expect(parseInstructionNotes(undefined)).toEqual({ mode: 'append', body: '' });
+    expect(parseInstructionNotes('Keep concise.')).toEqual({ mode: 'append', body: 'Keep concise.' });
+    expect(parseInstructionNotes('<overwrite>\nReplace all.')).toEqual({
+      mode: 'overwrite',
+      body: 'Replace all.',
+    });
+    expect(parseInstructionNotes('  \n<overwrite>\r\nLine 1\r\nLine 2')).toEqual({
+      mode: 'overwrite',
+      body: 'Line 1\r\nLine 2',
+    });
+    expect(parseInstructionNotes('<overwrite> inline text')).toEqual({
+      mode: 'append',
+      body: '<overwrite> inline text',
+    });
+
+    // Clicking the already-active mode is a byte-identical no-op.
+    const exotic = '\n  <overwrite>  \r\nExact body\r\n';
+    expect(switchInstructionMode(exotic, 'overwrite', 'overwrite')).toBe(exotic);
+    expect(switchInstructionMode('Keep concise.', 'append', 'append')).toBe('Keep concise.');
+
+    // Switching Append <-> Overwrite round-trips cleanly and exposes empty overwrite.
+    expect(switchInstructionMode('Keep concise.', 'append', 'overwrite')).toBe(
+      '<overwrite>\nKeep concise.',
+    );
+    expect(switchInstructionMode('<overwrite>\nKeep concise.', 'overwrite', 'append')).toBe(
+      'Keep concise.',
+    );
+    expect(switchInstructionMode(undefined, 'append', 'overwrite')).toBe('<overwrite>');
+    expect(hasEmptyInstructionOverwrite(switchInstructionMode(undefined, 'append', 'overwrite'))).toBe(
+      true,
+    );
+
+    // Pasting <overwrite> auto-flips to overwrite without double prefixing.
+    expect(applyInstructionTextChange('append', '<overwrite>\nStrict')).toEqual({
+      mode: 'overwrite',
+      notes: '<overwrite>\nStrict',
+    });
+    expect(applyInstructionTextChange('overwrite', '<overwrite>\nStrict')).toEqual({
+      mode: 'overwrite',
+      notes: '<overwrite>\nStrict',
+    });
+    expect(applyInstructionTextChange('overwrite', '')).toEqual({
+      mode: 'overwrite',
+      notes: '<overwrite>',
+    });
+
+    // Caution modes & per-role revert vs clear.
+    expect(isCautionMode('bypass')).toBe(true);
+    expect(isCautionMode('bypassPermissions')).toBe(true);
+    expect(isCautionMode('full-access')).toBe(true);
+    expect(isCautionMode('auto')).toBe(false);
+
+    const base = baseSettings();
+    const draft = cloneEditableSettings(base);
+    draft.roles.worker.effort = 'max';
+    draft.roles.reviewer = { harness: 'codex', model: 'gpt-5' };
+    draft.loops.defaults = { maxRounds: 8 };
+    const ops = buildSettingsOperations(base, draft, new Set());
+    expect(dirtySectionsForOperations(ops)).toEqual({
+      roles: true,
+      'curator-pipeline': false,
+      workflow: true,
+      installation: false,
+    });
+
+    revertRoleInDraft(draft, base, 'worker');
+    expect(draft.roles.worker.effort).toBe('high');
+    expect(draft.roles.reviewer?.model).toBe('gpt-5');
+
+    clearRoleOverridesInDraft(draft, 'worker');
+    expect(draft.roles.worker).toBeUndefined();
   });
 });

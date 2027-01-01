@@ -215,17 +215,6 @@ const PAGES: PageWalk[] = [
     sidebar: (view) => view.container.querySelector<HTMLElement>('[data-group] > [data-panel]')!,
     mainTakesWidth: panelGroupFilled,
   },
-  {
-    name: 'Settings',
-    page: 'settings',
-    side: 'left',
-    mount: () => render(<SettingsPanel active={true} />),
-    sidebar: (view) => view.getByTestId('settings-section-rail'),
-    mainTakesWidth: (_view, sidebar) => {
-      expect(sidebar.style.display).toBe('none');
-      expect(sidebar.parentElement!.style.gridTemplateColumns).toBe('minmax(0px, 1fr)');
-    },
-  },
 ];
 
 async function drawn(walk: PageWalk, view: RenderResult): Promise<{ toggle: HTMLElement; sidebar: HTMLElement }> {
@@ -266,12 +255,18 @@ describe('every sidebar has the one shared toggle (MIK-R89 v2 rule 8)', () => {
     expect(window.localStorage.getItem(sidebarKey(walk.page, walk.side))).toBe('1');
   });
 
-  it('draws no toggle where a page has no sidebar: the notes reader without a rail', () => {
+  it('draws no toggle where a page has no sidebar: the notes reader without a rail and Settings', async () => {
     const view = render(
       <NotesReaderViewer kind="decisions" repo="repo-a" master="ops" title="Decisions" decisions={[]} onSelectNote={() => {}} onBack={() => {}} />,
     );
     expect(view.getByTestId('notes-reader-viewer')).toBeTruthy();
     expect(view.queryByTestId('sidebar-toggle-notes-left')).toBeNull();
+    view.unmount();
+
+    const settingsView = render(<SettingsPanel active={true} />);
+    await waitFor(() => expect(settingsView.getByTestId('settings-section-tablist')).toBeTruthy());
+    expect(settingsView.queryByTestId('sidebar-toggle-settings-left')).toBeNull();
+    expect(settingsView.queryByTestId('settings-section-rail')).toBeNull();
   });
 });
 

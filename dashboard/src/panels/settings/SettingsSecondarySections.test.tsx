@@ -234,16 +234,17 @@ describe('SettingsPanel secondary sections (Curator Pipeline, Workflow & Quality
       target: { value: 'sk-inline-secret-123' },
     });
     expect(view.getByTestId('curator-apikeyenv-error')).toBeTruthy();
-    expect((view.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((view.getByRole('button', { name: /^Save/ }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.change(view.getByLabelText('Profile apiKeyEnv'), {
       target: { value: 'MY_CURATOR_API_KEY' },
     });
     expect(view.queryByTestId('curator-apikeyenv-error')).toBeNull();
 
-    // extraBody validates JSON object (rejects malformed JSON and arrays), accepts object.
+    // extraBody lives in collapsed Advanced and validates JSON object (rejects arrays), accepts object.
+    fireEvent.click(view.getByTestId('curator-profile-advanced-toggle'));
     fireEvent.change(view.getByLabelText('Profile extraBody JSON'), { target: { value: '[1, 2]' } });
     expect(view.getByTestId('curator-extrabody-error')).toBeTruthy();
-    expect((view.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((view.getByRole('button', { name: /^Save/ }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.change(view.getByLabelText('Profile extraBody JSON'), {
       target: { value: '{"temperature": 0.1}' },
     });
@@ -277,7 +278,7 @@ describe('SettingsPanel secondary sections (Curator Pipeline, Workflow & Quality
     expect(backend.calls.some((call) => call.url.includes('preflight'))).toBe(false);
 
     // Save emits exact non-null ops.
-    fireEvent.click(view.getByRole('button', { name: 'Save' }));
+    fireEvent.click(view.getByRole('button', { name: /^Save/ }));
     await waitFor(() => expect(view.getByTestId('settings-save-notice')).toBeTruthy());
     const saveCall = backend.calls.find((call) => call.url === '/api/settings/user');
     expect(saveCall?.body?.operations).toContainEqual({
@@ -334,7 +335,7 @@ describe('SettingsPanel secondary sections (Curator Pipeline, Workflow & Quality
     fireEvent.click(deleteBtn);
 
     // Save emits atomic removal + reassigned references.
-    fireEvent.click(view.getByRole('button', { name: 'Save' }));
+    fireEvent.click(view.getByRole('button', { name: /^Save/ }));
     await waitFor(() => expect(view.getByTestId('settings-save-notice')).toBeTruthy());
     const saveCall = backend.calls.find((call) => call.url === '/api/settings/user');
     const ops = (saveCall?.body?.operations ?? []) as Array<{ op: string; path: string[]; value?: unknown }>;
@@ -369,15 +370,15 @@ describe('SettingsPanel secondary sections (Curator Pipeline, Workflow & Quality
     fireEvent.change(view.getByLabelText('Role message character limit'), {
       target: { value: '1500' },
     });
-    expect((view.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(false);
+    expect((view.getByRole('button', { name: /^Save/ }) as HTMLButtonElement).disabled).toBe(false);
     fireEvent.change(view.getByLabelText('Max review rounds'), { target: { value: '0' } });
     expect(view.getByTestId('workflow-error-maxRounds')).toBeTruthy();
-    expect((view.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((view.getByRole('button', { name: /^Save/ }) as HTMLButtonElement).disabled).toBe(true);
 
     // Valid edits + GiB readout restore Save enablement.
     fireEvent.change(view.getByLabelText('Max review rounds'), { target: { value: '7' } });
     expect(view.queryByTestId('workflow-error-maxRounds')).toBeNull();
-    expect((view.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(false);
+    expect((view.getByRole('button', { name: /^Save/ }) as HTMLButtonElement).disabled).toBe(false);
     fireEvent.change(view.getByLabelText('Commit check timeout seconds'), {
       target: { value: '1200' },
     });
@@ -401,7 +402,7 @@ describe('SettingsPanel secondary sections (Curator Pipeline, Workflow & Quality
     expect(preserved.textContent).toContain('orchestration.agentNotifier');
     expect(preserved.querySelectorAll('input, select, textarea')).toHaveLength(0);
 
-    fireEvent.click(view.getByRole('button', { name: 'Save' }));
+    fireEvent.click(view.getByRole('button', { name: /^Save/ }));
     await waitFor(() => expect(view.getByTestId('settings-save-notice')).toBeTruthy());
     const saveCall = backend.calls.find((call) => call.url === '/api/settings/user');
     expect(saveCall?.body?.operations).toEqual([
@@ -521,12 +522,12 @@ describe('SettingsPanel secondary sections (Curator Pipeline, Workflow & Quality
     fireEvent.change(view.getByLabelText('Role message character limit'), {
       target: { value: '1500' },
     });
-    expect((view.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(false);
+    expect((view.getByRole('button', { name: /^Save/ }) as HTMLButtonElement).disabled).toBe(false);
     fireEvent.change(view.getByLabelText('Max review rounds'), { target: { value: '0' } });
-    expect((view.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((view.getByRole('button', { name: /^Save/ }) as HTMLButtonElement).disabled).toBe(true);
 
     fireEvent.click(view.getByTestId('settings-nav-roles'));
-    expect((view.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((view.getByRole('button', { name: /^Save/ }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(view.getByTestId('settings-nav-workflow'));
     expect((view.getByLabelText('Max review rounds') as HTMLInputElement).value).toBe('0');
     expect(view.getByTestId('workflow-error-maxRounds')).toBeTruthy();
@@ -539,7 +540,7 @@ describe('SettingsPanel secondary sections (Curator Pipeline, Workflow & Quality
     fireEvent.change(view.getByLabelText('Commit check timeout seconds'), {
       target: { value: '1200' },
     });
-    expect((view.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((view.getByRole('button', { name: /^Save/ }) as HTMLButtonElement).disabled).toBe(true);
 
     // Clicking Discard resets raw text + error alert and allows subsequent valid edits to enable Save.
     fireEvent.click(view.getByRole('button', { name: 'Discard' }));
@@ -548,21 +549,23 @@ describe('SettingsPanel secondary sections (Curator Pipeline, Workflow & Quality
     fireEvent.change(view.getByLabelText('Role message character limit'), {
       target: { value: '1500' },
     });
-    expect((view.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(false);
+    expect((view.getByRole('button', { name: /^Save/ }) as HTMLButtonElement).disabled).toBe(false);
 
     // 2. Curator extraBody invalid input blocks Save across profile switches and resets cleanly on Discard.
     fireEvent.click(view.getByTestId('settings-nav-curator-pipeline'));
     fireEvent.click(view.getByTestId('curator-profile-select-local-qwen'));
+    fireEvent.click(view.getByTestId('curator-profile-advanced-toggle'));
     fireEvent.change(view.getByLabelText('Profile extraBody JSON'), { target: { value: '[1, 2]' } });
     expect(view.getByTestId('curator-extrabody-error')).toBeTruthy();
-    expect((view.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((view.getByRole('button', { name: /^Save/ }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(view.getByTestId('curator-profile-select-claude-seat'));
-    expect((view.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((view.getByRole('button', { name: /^Save/ }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(view.getByTestId('curator-profile-select-local-qwen'));
     expect((view.getByLabelText('Profile extraBody JSON') as HTMLTextAreaElement).value).toBe('[1, 2]');
     fireEvent.click(view.getByRole('button', { name: 'Discard' }));
-    expect((view.getByLabelText('Profile extraBody JSON') as HTMLTextAreaElement).value).toBe('');
     expect(view.queryByTestId('curator-extrabody-error')).toBeNull();
+    fireEvent.click(view.getByTestId('curator-profile-advanced-toggle'));
+    expect((view.getByLabelText('Profile extraBody JSON') as HTMLTextAreaElement).value).toBe('');
 
     // 3. Adding an unsaved profile, opening Delete, and clicking Discard closes the drawer instead of shifting target.
     fireEvent.change(view.getByLabelText('New curator profile ID'), {
