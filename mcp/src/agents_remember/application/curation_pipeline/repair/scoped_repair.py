@@ -85,10 +85,6 @@ class ScopedWorkPlan:
         )
 
 
-def _rows_of(doc: Mapping[str, Any]) -> list[_d.Row]:
-    return _d.as_maps(doc.get("rows") or doc.get("history"))
-
-
 def parse_repair_verdict_bytes(raw: bytes, *, source: Path | str = "<bytes>") -> RepairVerdictSpec:
     try:
         loaded = json.loads(raw.decode("utf-8"))
@@ -150,12 +146,25 @@ def _resolve_row_ids(mem: Path, row_ids: set[str]) -> dict[str, tuple[str, str]]
     for p in sorted(hdir.glob("*.json")) if hdir.is_dir() else ():
         if "converted-reviews" in p.name:
             continue
-        rel = p.relative_to(mem).as_posix()
-        for row in _rows_of(_d.read_json_dict(p)):
-            if (rid := _d.sval(row, "id")) in row_ids and rid not in found:
-                found[rid] = (rel, _d.sval(row, "subject"))
-        if len(found) == len(row_ids):
-            break
+        rel, doc = p.relative_to(mem).as_posix(), _d.read_json_dict(p)
+        raw_rows = doc.get("rows") if "rows" in doc else doc.get("history")
+        if raw_rows is not None and not isinstance(raw_rows, list):
+            _cfg.abort(_SR.REPAIR_TARGET_VIOLATION, f"Malformed history rows list in {rel}.")
+        for row in raw_rows or ():
+            if not isinstance(row, Mapping) or not isinstance(raw_id := row.get("id"), str):
+                continue
+            if (rid := raw_id.strip()) not in row_ids:
+                continue
+            raw_subj = row.get("subject")
+            if not isinstance(raw_subj, str):
+                _cfg.abort(_SR.REPAIR_TARGET_VIOLATION, f"Malformed subject for {rid} in {rel}.")
+            pair = (rel, raw_subj.strip())
+            if rid in found and found[rid] != pair:
+                _cfg.abort(
+                    _SR.REPAIR_TARGET_VIOLATION,
+                    f"Conflicting duplicate ROW-* id {rid}: {found[rid]} vs {pair}.",
+                )
+            found[rid] = pair
     return {rid: found.get(rid, ("", "")) for rid in sorted(row_ids)}
 
 
@@ -179,6 +188,13 @@ def plan_scoped_repair(memory_root: Path, verdict: RepairVerdictSpec) -> ScopedW
     rej = {d.target: f"reviewer_finding:{i}" for i, d in pairs if d.action == "rejudge_invariant"}
     ht = by_act.get("update_history", set())
     hrows = _resolve_row_ids(memory_root, {t for t in ht if t.startswith("ROW-")})
+    if unresolved := sorted(rid for rid, (rel, subj) in hrows.items() if not rel or not subj):
+        _cfg.abort(
+            _SR.REPAIR_TARGET_VIOLATION,
+            f"Unresolved ROW-* update_history directive target(s): {unresolved}; "
+            "each ROW-* target must resolve to an existing history row with a non-empty subject "
+            "under knowledge/history/*.json.",
+        )
     non_row = [t for t in ht if not t.startswith("ROW-")]
     hsubjs = frozenset([*non_row, *(s for _, s in hrows.values() if s)])
     cards = ed | dl
@@ -248,6 +264,15 @@ def _hydrate_canonical_directives(
     return replace(v, sealed_findings=sf)
 
 
+def _require_resolved_history_rows(plan: ScopedWorkPlan) -> dict[str, str]:
+    if bad_rows := sorted(rid for rid, (_, subj) in plan.update_history_rows.items() if not subj):
+        _cfg.abort(
+            _SR.REPAIR_TARGET_VIOLATION,
+            f"Unresolved ROW-* update_history target(s) in repair plan: {bad_rows}.",
+        )
+    return {rid: subj for rid, (_, subj) in plan.update_history_rows.items()}
+
+
 def _apply_directives_in_tx(
     sctx: _rej.Stage3Inputs,
     plan: ScopedWorkPlan,
@@ -287,7 +312,7 @@ def _apply_directives_in_tx(
     if plan.rejudge_invariants:
         _mqc._commit_scoped_rejudgments(sctx, plan.rejudge_invariants, rn, reasons=r_rsn)
     if plan.update_records or plan.update_history_subjects or plan.update_history_rows:
-        rmap = {rid: subj for rid, (_, subj) in plan.update_history_rows.items() if subj}
+        rmap = _require_resolved_history_rows(plan)
         _mqc.run_scoped_directive_patch(
             sctx, plan.directives, plan.patch_bounds(), rn, row_id_to_subject=rmap
         )
@@ -383,7 +408,9 @@ def _execute_repair_body(
         _apply_directives_in_tx(sctx, plan, rn, env=env)
         _verify_tx_confinement(tx, plan, s0.leaf_id, "off-target")
         _mqc._run_mqc_gate(
-            sctx, patch_scope=_mqc.build_repair_patch_scope(sctx, plan.patch_bounds())
+            sctx,
+            patch_scope=_mqc.build_repair_patch_scope(sctx, plan.patch_bounds()),
+            round_num=rn,
         )
         _coh._run_coherence(sctx, attempt_round=rn)
         post_kic = sbr.knowledge_integrity_check()

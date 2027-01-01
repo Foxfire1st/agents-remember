@@ -211,7 +211,7 @@ def build_post_mqc_checkpoint(inp: CheckpointBuildInputs) -> PostMqcCheckpoint:
     r |= {"started_at": p.started_at, "stage_summaries": dict(inp.stage_summaries)}
     r["linked_paths_by_inv"] = _extract_linked_paths(s2, bundle)
     r["owned_entry_ids_by_inv"], r["required_cover_ids_by_inv"] = merge_checkpoint_cover_maps(
-        s2, bundle
+        s2, bundle, memory_root=inp.memory_root
     )
     r["deleted_dependent_docs"] = dict(getattr(s2, "deleted_dependent_docs_by_id", None) or {})
     r["allocator_state"] = copy.deepcopy(dict(inp.allocator_state))

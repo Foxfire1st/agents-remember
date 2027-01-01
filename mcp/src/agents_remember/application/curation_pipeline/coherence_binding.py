@@ -193,7 +193,7 @@ def stage_scratch_coherence_publish(
     if drift_problems:
         return {"ok": False, "state": "drift", "problems": drift_problems}, None, None
     rows, seen, ev_hashes = [], set(), {}
-    for idx, row in enumerate(request.get("judgments") or ()):
+    for idx, row in enumerate(request.get("judgments") or (), 1):
         doc, ev_pair, err = _validate_one_judgment(scratch_contract, idx, row)
         if err is not None or doc is None or ev_pair is None:
             problems.append(err or {"where": f"judgments[{idx}]", "message": "invalid judgment"})

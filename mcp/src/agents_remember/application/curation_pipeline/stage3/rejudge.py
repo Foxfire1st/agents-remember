@@ -8,7 +8,6 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final
 
-from agents_remember.application.curation_pipeline.backends.token_gate import count_tokens
 from agents_remember.memory_quality.converted_cards import is_overview
 from agents_remember.memory_quality.knowledge_validator.family_routes import route_covers
 
@@ -17,7 +16,7 @@ from .. import bundle_gate as _bg
 from .. import config as _cfg
 from .. import draft as _d
 from ..ar_bridge import InProcessARBridge
-from ..prompts import StagePromptContext, build_stage2a_knowledge_prompt, compact_json
+from ..prompts import StagePromptContext, build_stage2a_knowledge_prompt
 from ..stage0.prep import Stage0State
 from ..stage1.cards import Stage1Result
 from ..stage2 import closure as _cl
@@ -25,6 +24,7 @@ from ..stage2 import dependent_evidence as _de
 from ..stage2 import knowledge as _s2k
 from ..stage2.dtos import LocalHandleAllocator
 from . import rejudge_context as _rctx
+from .sidecar_index import CommittedSidecarIndex
 
 _MAX_REJUDGMENTS: Final[int] = 8
 
@@ -58,6 +58,7 @@ class Stage3Inputs:
     result: Stage3Result = field(default_factory=Stage3Result)
     prior_logged_call_ids: frozenset[str] = frozenset()
     allocator: LocalHandleAllocator | None = None
+    sidecar_index: CommittedSidecarIndex | None = None
 
     def __post_init__(self) -> None:
         if self.allocator is None:
@@ -69,6 +70,15 @@ class Stage3Inputs:
             self.allocator = LocalHandleAllocator.from_draft(self.draft, run_tag="s3")
         return self.allocator
 
+    def get_sidecar_index(self) -> CommittedSidecarIndex:
+        if (
+            self.sidecar_index is None
+            or not self.sidecar_index.complete
+            or self.sidecar_index.memory_root != self.cfg.memory_root
+        ):
+            self.sidecar_index = CommittedSidecarIndex.scan_all(self.cfg.memory_root)
+        return self.sidecar_index
+
     @property
     def strip_roots(self) -> tuple[str, ...]:
         return _cfg.merge_strip_roots(self.client, self.cfg)
@@ -78,28 +88,17 @@ class Stage3Inputs:
         return set(self.prior_logged_call_ids) | {c.call_id for c in self.client.calls if c.ok}
 
 
+PackedBatchSpec = _rctx.PackedBatchSpec
+
+
 def run_packed_batches(
     client: _b.BatchModelClient,
     items: list[_d.Row],
-    cfg: tuple[str, int, str, str],
+    cfg: PackedBatchSpec | tuple[str, int, str, str],
     run_batch: Callable[[list[_d.Row], str], None],
     after_batch: Callable[[], None] | None = None,
 ) -> None:
-    shell, out_tok, phase, pfx = cfg
-    overhead = (
-        count_tokens(str(getattr(client, "system_prompt", "") or "")) + count_tokens(shell) + 256
-    )
-    cap = max(1, client.max_items_per_batch)
-    spec = _b.DualBoundSpec(
-        client.prompt_budget, overhead, client.default_max_tokens, out_tok, cap, phase
-    )
-    tel = getattr(client, "telemetry", None) or _b.BatchRunTelemetry()
-    batches = _b.pack_batches(items, render_item=compact_json, spec=spec)
-    for idx, batch in enumerate(batches, 1):
-        lbl = f"{pfx}{idx}_of_{len(batches)}"
-        _b.run_halving_batches(batch, run_batch, telemetry=tel, label_prefix=lbl)
-        if after_batch is not None:
-            after_batch()
+    _rctx.run_packed_batches_impl(client, items, cfg, run_batch, after_batch)
 
 
 def _refresh_route_index(ctx: Stage3Inputs) -> _d.Row:
@@ -137,6 +136,8 @@ def commit_draft_with_align(
         rep = ctx.bridge.write_handoff(hp, commit=True)
         ctx.result.commit = rep
         if rep.get("ok") and rep.get("state") == "written":
+            if ctx.sidecar_index is not None:
+                ctx.sidecar_index.refresh_from_write_reply(ctx.cfg.memory_root, rep, draft.entries)
             if refresh_routes:
                 _refresh_route_index(ctx)
             return True, []

@@ -34,6 +34,7 @@ from agents_remember.application.curation_pipeline.backends.token_gate import (
     compute_prompt_budget,
     count_tokens,
     profile_fingerprint_with_digest,
+    sanitize_extra_body_for_fingerprint,
 )
 from agents_remember.errors import CurationBackendError
 from agents_remember.models.curation_pipeline import (
@@ -143,7 +144,7 @@ class OpenAICompatBackend:
                 "structuredOutput": self._profile.structured_output,
                 "reuseSession": False,
                 "harnessOverheadTokens": 0,
-                "extraBody": dict(sorted(self._profile.extra_body.items())),
+                "extraBody": sanitize_extra_body_for_fingerprint(self._profile.extra_body),
             }
         )
 

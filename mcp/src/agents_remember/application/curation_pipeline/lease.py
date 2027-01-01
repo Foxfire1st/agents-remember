@@ -55,6 +55,7 @@ class _SigtermState:
 
     def __init__(self) -> None:
         self.installed = False
+        self._guard_depth = 0
         self._commit_depth = 0
         self._critical_depth = 0
         self.commit_started_at: float | None = None
@@ -95,8 +96,10 @@ class _SigtermState:
         raise TerminationRequested("SIGTERM received; stopping guided curation run cleanly.")
 
     def install(self) -> None:
-        if self.installed:
+        if self._guard_depth > 0:
+            self._guard_depth += 1
             return
+        self._guard_depth = 1
         self.sigterm_received = False
         self.sigterm_received_at = None
         self._commit_depth = 0
@@ -107,11 +110,16 @@ class _SigtermState:
         self.installed = True
 
     def uninstall(self) -> None:
-        if not self.installed:
+        if self._guard_depth <= 0:
+            return
+        self._guard_depth -= 1
+        if self._guard_depth > 0:
             return
         previous = self._previous_handler
         self._previous_handler = None
         self.installed = False
+        self.sigterm_received = False
+        self.sigterm_received_at = None
         self._commit_depth = 0
         self._critical_depth = 0
         self.commit_started_at = None
@@ -189,7 +197,7 @@ def shield_sigterm(*, raise_on_exit: bool = True) -> Generator[None]:
 
 def sigterm_received() -> bool:
     """Whether SIGTERM has been received under the active guard."""
-    return _SIGTERM_STATE.sigterm_received
+    return _SIGTERM_STATE.installed and _SIGTERM_STATE.sigterm_received
 
 
 __all__ = [

@@ -648,9 +648,13 @@ def _assert_hardening_final_deltas(
         vj_rev, vs_rev = fx.write_repair_verdict_fixture(root / "rev", ck_rev, ct_rev, mt_rev, td)
         cfg_rev = _leaf_cfg(ct, c.config_path, c.coordination_root, root / "r2-rev")
         seen_scopes: list[Any] = []
+        seen_rounds: list[int] = []
 
-        def _write_off_target_in_mqc(sctx: Any, *, patch_scope: Any = None) -> None:
+        def _write_off_target_in_mqc(
+            sctx: Any, *, patch_scope: Any = None, round_num: int = 1
+        ) -> None:
             seen_scopes.append(patch_scope)
+            seen_rounds.append(round_num)
             _w(sctx.cfg.memory_root / _OTH_MD, "# Sneaky out of scope\n")
 
         cj_rev = _w(root / "coh-rev.json", '{"candidates": []}')
@@ -686,6 +690,7 @@ def _assert_hardening_final_deltas(
             res_rev = _run_rep(cfg_rev, vj_rev, vs_rev, fx.build_full_repair_backend())
         eq((res_rev.ok, res_rev.stop_reason, _cap(mw)), (False, "repair_target_violation", mt_rev))
         tc.assertTrue(seen_scopes and seen_scopes[0] is not None)
+        eq(seen_rounds, [2])
 
 
 def _assert_hardening_notes_and_patches(

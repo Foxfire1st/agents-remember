@@ -2,15 +2,25 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from agents_remember.application.curation_pipeline.backends.token_gate import count_tokens
+
+from .. import batching as _b
 from .. import bundle_gate as _bg
+from .. import config as _cfg
 from .. import draft as _d
+from ..prompts import compact_json
 from ..stage2 import closure as _cl
 from ..stage2.dtos import owned_handoff_handles_for_subject
+from .sidecar_index import (
+    CommittedSidecarIndex,
+    scan_owned_entries_by_invariant,
+    validate_candidate_sidecars,
+)
 
 if TYPE_CHECKING:
     from .rejudge import Stage3Inputs
@@ -160,23 +170,39 @@ def extract_bundle_cover_maps(
     )
 
 
+def _merge_inv_str_map(dest: dict[str, set[str]], raw: Any, *, drop_empty: bool = False) -> None:
+    for k, vals in (raw or {}).items():
+        if isinstance(k, str) and k.startswith("INV-"):
+            cleaned = {str(v).strip() for v in (vals or ()) if str(v).strip()}
+            if cleaned or not drop_empty:
+                dest.setdefault(k, set()).update(cleaned)
+
+
 def merge_checkpoint_cover_maps(
-    s2: Any, bundle: Mapping[str, Any] | None
+    s2: Any,
+    bundle: Mapping[str, Any] | None,
+    *,
+    memory_root: Path | None = None,
+    sidecar_index: CommittedSidecarIndex | None = None,
 ) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
     """Combine Stage 2 persisted cover maps with live bundle maps for checkpoint persistence."""
     b_owned, b_req = extract_bundle_cover_maps(bundle)
     owned: dict[str, set[str]] = {k: set(v) for k, v in b_owned.items()}
     required: dict[str, set[str]] = {k: set(v) for k, v in b_req.items()}
-    for k, vals in (getattr(s2, "owned_entry_ids_by_inv", None) or {}).items():
-        if isinstance(k, str) and k.startswith("INV-"):
-            owned.setdefault(k, set()).update(
-                str(v).strip() for v in (vals or ()) if str(v).strip()
-            )
-    for k, vals in (getattr(s2, "required_cover_ids_by_inv", None) or {}).items():
-        if isinstance(k, str) and k.startswith("INV-"):
-            req_vals = {str(v).strip() for v in (vals or ()) if str(v).strip()}
-            if req_vals:
-                required.setdefault(k, set()).update(req_vals)
+    _merge_inv_str_map(owned, getattr(s2, "owned_entry_ids_by_inv", None))
+    scan_invs = set(owned) | {
+        k
+        for attr in ("invariant_outcomes", "stored_base_by_id")
+        for k in (getattr(s2, attr, None) or ())
+        if isinstance(k, str) and k.startswith("INV-")
+    }
+    if memory_root is not None and scan_invs:
+        for k, sc_ids in scan_owned_entries_by_invariant(
+            memory_root, scan_invs, sidecar_index=sidecar_index
+        ).items():
+            if sc_ids:
+                owned.setdefault(k, set()).update(sc_ids)
+    _merge_inv_str_map(required, getattr(s2, "required_cover_ids_by_inv", None), drop_empty=True)
     return (
         {k: sorted(v) for k, v in sorted(owned.items())},
         {k: sorted(v) for k, v in sorted(required.items()) if v},
@@ -226,29 +252,24 @@ def draft_entry_paths_for_subject(inv_id: str, entries: Sequence[Mapping[str, An
     return paths
 
 
-def _scan_sidecars_by_invariant(
-    memory_root: Path, candidate_paths: Iterable[str]
-) -> dict[str, frozenset[str]]:
-    """Scan each confined candidate scratch sidecar at most once, failing closed on unsafe/bad JSON."""
-    by_inv: dict[str, set[str]] = {}
-    for raw_p in sorted({p for p in candidate_paths if isinstance(p, str) and p != ""}):
-        doc = _bg.load_confined_onboarding_sidecar_json(memory_root, raw_p)
-        if doc is None:
-            continue
-        for key in ("realizes", "proves"):
-            for entry in _d.as_maps(doc.get(key)):
-                if (iid := _d.sval(entry, "invariant")) and (eid := _d.sval(entry, "id")):
-                    by_inv.setdefault(iid, set()).add(eid)
-    return {k: frozenset(v) for k, v in by_inv.items()}
-
-
 def sidecar_owned_entry_ids(
-    memory_root: Path, inv_id: str, candidate_paths: Iterable[str]
+    memory_root: Path,
+    inv_id: str,
+    candidate_paths: Iterable[str],
+    *,
+    sidecar_index: CommittedSidecarIndex | None = None,
 ) -> frozenset[str]:
     """Load stored realization/proof IDs owned by ``inv_id`` from confined scratch sidecars."""
     if not inv_id:
         return frozenset()
-    return _scan_sidecars_by_invariant(memory_root, candidate_paths).get(inv_id, frozenset())
+    return scan_owned_entries_by_invariant(
+        memory_root, (inv_id,), candidate_paths, sidecar_index=sidecar_index
+    ).get(inv_id, frozenset())
+
+
+def _ctx_sidecar_index(ctx: Any) -> CommittedSidecarIndex | None:
+    getter = getattr(ctx, "get_sidecar_index", None)
+    return getter() if callable(getter) else None
 
 
 def _resolve_with_maps(
@@ -272,7 +293,9 @@ def _resolve_with_maps(
             | _stored_base_paths(stored_base)
             | set(ctx.stage0.changed_files)
         )
-        sc_owned = sidecar_owned_entry_ids(ctx.cfg.memory_root, inv_id, cand_paths)
+        sc_owned = sidecar_owned_entry_ids(
+            ctx.cfg.memory_root, inv_id, cand_paths, sidecar_index=_ctx_sidecar_index(ctx)
+        )
     ex_ho = owned_handoff_handles_for_subject(inv_id, ctx.draft.entries, require_sidecar=True)
     owned = (
         set(b_owned.get(inv_id, ())) | set(s2_owned.get(inv_id, ())) | set(sc_owned)
@@ -324,7 +347,12 @@ def collect_stage3_owned_map(
         bases[subj] = base
         all_paths.update(ctx.stage2.linked_paths_by_inv.get(subj, ()))
         all_paths.update(_stored_base_paths(base))
-    sc_index = _scan_sidecars_by_invariant(ctx.cfg.memory_root, all_paths)
+    cached = _ctx_sidecar_index(ctx)
+    if cached is not None and cached.complete:
+        validate_candidate_sidecars(ctx.cfg.memory_root, all_paths)
+        sc_index = {s: ids for s in subjects if (ids := cached.owned_ids_for(s))}
+    else:
+        sc_index = scan_owned_entries_by_invariant(ctx.cfg.memory_root, subjects, all_paths)
     cmaps = _CoverMaps(bundle, b_owned, b_req, draft_ids, sc_index)
     out: dict[str, frozenset[str]] = {}
     for subj in sorted(subjects):
@@ -332,3 +360,169 @@ def collect_stage3_owned_map(
         if ev.owned_entry_ids:
             out[subj] = ev.owned_entry_ids
     return out
+
+
+@dataclass(frozen=True, slots=True)
+class PackedBatchSpec:
+    """Prompt-budget and rendering specification for Stage 3 packed batch execution."""
+
+    shell: str
+    out_tokens: int
+    phase: str
+    prefix: str
+    render_item: Callable[[_d.Row], str] = compact_json
+    render_batch: Callable[[list[_d.Row]], str] | None = None
+    extra_overhead: Callable[[], int] | None = None
+
+
+def _coerce_packed_spec(cfg: PackedBatchSpec | tuple[str, int, str, str]) -> PackedBatchSpec:
+    return cfg if isinstance(cfg, PackedBatchSpec) else PackedBatchSpec(*cfg)
+
+
+def pack_exact_batches(
+    items: Sequence[_d.Row],
+    pack_spec: PackedBatchSpec,
+    dual_spec: _b.DualBoundSpec,
+    sys_tok: int,
+) -> list[list[_d.Row]]:
+    """Pack items in O(N) using per-item estimates, then verify each batch's real prompt size."""
+    if not items:
+        return []
+    assert pack_spec.render_batch is not None
+    render_batch = pack_spec.render_batch
+    count_cap = min(
+        max(1, dual_spec.max_items_per_batch),
+        _b.max_items_by_output_budget(dual_spec.max_output_tokens, dual_spec.est_output_per_item),
+    )
+    budget = dual_spec.prompt_budget
+    room = budget - dual_spec.overhead_tokens
+    item_toks = [count_tokens(pack_spec.render_item(it)) for it in items]
+    raw_batches: list[list[_d.Row]] = []
+    cur: list[_d.Row] = []
+    cur_tok = 0
+    for it, tok in zip(items, item_toks, strict=True):
+        if cur and (len(cur) >= count_cap or cur_tok + tok > room):
+            raw_batches.append(cur)
+            cur = [it]
+            cur_tok = tok
+        else:
+            cur.append(it)
+            cur_tok += tok
+    if cur:
+        raw_batches.append(cur)
+    verified: list[list[_d.Row]] = []
+    queue = list(raw_batches)
+    while queue:
+        batch = queue.pop(0)
+        actual = sys_tok + count_tokens(render_batch(batch))
+        if actual <= budget:
+            verified.append(batch)
+        elif len(batch) == 1:
+            raise _cfg.HarnessAbort(
+                _cfg.StopReason.SLICE_OVERFLOW,
+                f"{dual_spec.label}: single item prompt requires {actual} tokens, "
+                f"exceeding prompt_budget {budget} (system={sys_tok})",
+                overflow_kind="prompt_budget",
+            )
+        else:
+            mid = len(batch) // 2
+            queue[0:0] = [batch[:mid], batch[mid:]]
+    return verified
+
+
+def run_packed_batches_impl(
+    client: _b.BatchModelClient,
+    items: list[_d.Row],
+    cfg: PackedBatchSpec | tuple[str, int, str, str],
+    run_batch: Callable[[list[_d.Row], str], None],
+    after_batch: Callable[[], None] | None = None,
+) -> None:
+    """Pack and run Stage 3 batches with exact prompt budgeting and dynamic overhead repacking."""
+    ps = _coerce_packed_spec(cfg)
+    sys_tok = count_tokens(str(getattr(client, "system_prompt", "") or ""))
+    shell_tok = count_tokens(ps.shell)
+    cap = max(1, client.max_items_per_batch)
+    tel = getattr(client, "telemetry", None) or _b.BatchRunTelemetry()
+
+    def _pack(rem: Sequence[_d.Row], extra: int) -> list[list[_d.Row]]:
+        overhead = sys_tok + shell_tok + extra + (0 if ps.render_batch is not None else 256)
+        dual = _b.DualBoundSpec(
+            client.prompt_budget, overhead, client.default_max_tokens, ps.out_tokens, cap, ps.phase
+        )
+        if ps.render_batch is not None:
+            return pack_exact_batches(rem, ps, dual, sys_tok)
+        return _b.pack_batches(rem, render_item=ps.render_item, spec=dual)
+
+    last_extra = ps.extra_overhead() if ps.extra_overhead is not None else 0
+    queue = _pack(items, last_extra)
+    idx = 0
+    while queue:
+        cur_extra = ps.extra_overhead() if ps.extra_overhead is not None else 0
+        if ps.render_batch is not None:
+            if sys_tok + count_tokens(ps.render_batch(queue[0])) > client.prompt_budget:
+                last_extra = max(last_extra, cur_extra)
+                queue = _pack([it for grp in queue for it in grp], last_extra)
+        elif cur_extra > last_extra:
+            last_extra = cur_extra
+            queue = _pack([it for grp in queue for it in grp], last_extra)
+        idx += 1
+        total = idx + len(queue) - 1
+        batch = queue.pop(0)
+        lbl = f"{ps.prefix}{idx}_of_{total}"
+        _b.run_halving_batches(batch, run_batch, telemetry=tel, label_prefix=lbl)
+        if after_batch is not None:
+            after_batch()
+
+
+def _trim_single_feedback(
+    render: Callable[[list[Any]], str],
+    item: Any,
+    *,
+    sys_tok: int,
+    budget: int,
+) -> str | None:
+    text = item if isinstance(item, str) else compact_json(item)
+    lo, hi, best = 1, len(text), None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = render([f"{text[:mid]}..."])
+        if sys_tok + count_tokens(cand) <= budget:
+            best = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
+def fit_feedback_list_to_budget(
+    render: Callable[[list[Any]], str],
+    feedback: Sequence[Any],
+    *,
+    sys_tok: int,
+    budget: int,
+    label: str,
+) -> str:
+    """Render an attempt prompt fitting optional feedback within ``budget``, or fail closed."""
+    items = list(feedback)
+    prompt = render(items)
+    if budget <= 0 or sys_tok + count_tokens(prompt) <= budget:
+        return prompt
+    while len(items) > 1:
+        items = items[1:]
+        prompt = render(items)
+        if sys_tok + count_tokens(prompt) <= budget:
+            return prompt
+    if items and (
+        trimmed := _trim_single_feedback(render, items[-1], sys_tok=sys_tok, budget=budget)
+    ):
+        return trimmed
+    base_prompt = render([])
+    if sys_tok + count_tokens(base_prompt) <= budget:
+        return base_prompt
+    actual = sys_tok + count_tokens(base_prompt)
+    raise _cfg.HarnessAbort(
+        _cfg.StopReason.SLICE_OVERFLOW,
+        f"{label}: prompt requires {actual} tokens, exceeding prompt_budget {budget} "
+        f"(system={sys_tok})",
+        overflow_kind="prompt_budget",
+    )

@@ -13,6 +13,9 @@ from typing import Any
 
 from agents_remember.application.curation_pipeline.backends.factory import build_backend
 from agents_remember.application.curation_pipeline.backends.protocol import CurationModelBackend
+from agents_remember.application.curation_pipeline.backends.token_gate import (
+    sanitize_profile_fingerprint,
+)
 from agents_remember.kernel.agentic_settings import load_agentic_settings
 from agents_remember.kernel.atomic_write import atomic_write_bytes
 
@@ -611,7 +614,7 @@ def _finalize_run(env: _StageExecEnv, out: OutputPaths) -> None:
     res.evidence_flushed, res.inner_seats_archived = False, False
     try:
         try:
-            fp = env.backend.profile_fingerprint()
+            fp = sanitize_profile_fingerprint(env.backend.profile_fingerprint())
         except Exception as exc:
             fp = {"error": f"{type(exc).__name__}: {exc}"}
         stage, close_ok = "closeError", True

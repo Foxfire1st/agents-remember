@@ -247,9 +247,11 @@ consumers = [
   "mcp/tests/test_curation_pipeline_bundle_gate_and_diffs.py",
   "mcp/tests/test_curation_pipeline_checkpoint_and_outcome.py",
   "mcp/tests/test_curation_pipeline_core.py",
+  "mcp/tests/test_curation_pipeline_hardened_e2e_integration.py",
   "mcp/tests/test_curation_pipeline_l121_l118_l120_hardening.py",
   "mcp/tests/test_curation_pipeline_l121_p0_and_stage2_parity.py",
   "mcp/tests/test_curation_pipeline_l121_stage2_parity.py",
+  "mcp/tests/test_curation_pipeline_l123_stage3_and_redaction.py",
   "mcp/tests/test_curation_pipeline_paseo_revisit.py",
   "mcp/tests/test_curation_pipeline_publication_atomicity.py",
   "mcp/tests/test_curation_pipeline_rails.py",
@@ -268,9 +270,12 @@ consumers = [
   "mcp/tests/test_curation_pipeline_stage2b_dependent_removal_e2e.py",
   "mcp/tests/test_curation_pipeline_stage2b_records.py",
   "mcp/tests/test_curation_pipeline_stage2b_relations.py",
+  "mcp/tests/test_curation_pipeline_stage3_coherence_contracts.py",
   "mcp/tests/test_curation_pipeline_stage3_commit.py",
   "mcp/tests/test_curation_pipeline_stage3_fam_and_stage2b_incremental.py",
+  "mcp/tests/test_curation_pipeline_stage3_hardening.py",
   "mcp/tests/test_curation_pipeline_stage3_mqc_coherence.py",
+  "mcp/tests/test_curation_pipeline_stage3_mqc_scoped_diffs.py",
   "mcp/tests/test_curation_pipeline_stage3_rejudge_ownership.py",
   "mcp/tests/test_curation_pipeline_tx_gates_and_confinement.py",
   "mcp/tests/test_curation_pipeline_tx_promotion.py",
@@ -1359,6 +1364,24 @@ consumers = [
 ]
 
 [[artifact]]
+path = "mcp/tests/curation_pipeline_hardened_e2e_support.py"
+kind = "shared-support"
+authority = "internal-hand-authored"
+owner = "paseo-role-tool-fixture-cases"
+category = "integration"
+fidelity = "local-composition"
+cadence = "affected"
+source_version_or_generator = "shared isolated Git worktree, external-memory, and prompt-parsing world builders for hardened L116-L123 curation pipeline E2E integration tests"
+introduced_by = "261112-BUG-L123"
+lifetime = "permanent"
+permanence_rationale = "Keeps test_curation_pipeline_hardened_e2e_integration.py strictly below the 1,200-line armed file_size limit while preserving all seven isolated end-to-end hardened pipeline scenarios."
+replacement_contract = "node:mcp/tests/test_curation_pipeline_hardened_e2e_integration.py::test_hardened_e2e_s7_coherence_1based_redaction_mqc_r2_and_row_fast_fail"
+consumer_scope = "exact"
+consumers = [
+  "mcp/tests/test_curation_pipeline_hardened_e2e_integration.py",
+]
+
+[[artifact]]
 path = "mcp/tests/curation_pipeline_repair_fixtures.py"
 kind = "shared-support"
 authority = "internal-canonical"
@@ -1374,6 +1397,7 @@ replacement_contract = "node:mcp/tests/test_curation_pipeline_review_repair.py::
 consumer_scope = "exact"
 consumers = [
   "mcp/tests/test_curation_pipeline_checkpoint_and_outcome.py",
+  "mcp/tests/test_curation_pipeline_hardened_e2e_integration.py",
   "mcp/tests/test_curation_pipeline_paseo_revisit.py",
   "mcp/tests/test_curation_pipeline_publication_atomicity.py",
   "mcp/tests/test_curation_pipeline_review_repair.py",
@@ -1405,6 +1429,7 @@ consumers = [
   "mcp/tests/test_curation_pipeline_backends.py",
   "mcp/tests/test_curation_pipeline_bundle_gate_and_diffs.py",
   "mcp/tests/test_curation_pipeline_core.py",
+  "mcp/tests/test_curation_pipeline_hardened_e2e_integration.py",
   "mcp/tests/test_curation_pipeline_l121_l118_l120_hardening.py",
   "mcp/tests/test_curation_pipeline_l121_p0_and_stage2_parity.py",
   "mcp/tests/test_curation_pipeline_l121_stage2_parity.py",
@@ -1419,9 +1444,12 @@ consumers = [
   "mcp/tests/test_curation_pipeline_stage2b_dependent_removal_e2e.py",
   "mcp/tests/test_curation_pipeline_stage2b_records.py",
   "mcp/tests/test_curation_pipeline_stage2b_relations.py",
+  "mcp/tests/test_curation_pipeline_stage3_coherence_contracts.py",
   "mcp/tests/test_curation_pipeline_stage3_commit.py",
   "mcp/tests/test_curation_pipeline_stage3_fam_and_stage2b_incremental.py",
+  "mcp/tests/test_curation_pipeline_stage3_hardening.py",
   "mcp/tests/test_curation_pipeline_stage3_mqc_coherence.py",
+  "mcp/tests/test_curation_pipeline_stage3_mqc_scoped_diffs.py",
   "mcp/tests/test_curation_pipeline_stage3_rejudge_ownership.py",
   "mcp/tests/test_curation_pipeline_writer_parity.py",
   "mcp/tests/test_fv3_r01_assumption_materialization.py",
@@ -1728,6 +1756,7 @@ permanence_rationale = "Keeps test_curator_reviewer_replay_integration.py strict
 replacement_contract = "node:mcp/tests/test_curator_reviewer_replay_integration.py::test_replay_mixed_directive_multi_round_to_pass"
 consumer_scope = "exact"
 consumers = [
+  "mcp/tests/test_curation_pipeline_hardened_e2e_integration.py",
   "mcp/tests/test_curator_reviewer_replay_integration.py",
 ]
 
@@ -3137,9 +3166,11 @@ consumers = [
   "mcp/tests/test_curation_pipeline_bundle_gate_and_diffs.py",
   "mcp/tests/test_curation_pipeline_checkpoint_and_outcome.py",
   "mcp/tests/test_curation_pipeline_core.py",
+  "mcp/tests/test_curation_pipeline_hardened_e2e_integration.py",
   "mcp/tests/test_curation_pipeline_l121_l118_l120_hardening.py",
   "mcp/tests/test_curation_pipeline_l121_p0_and_stage2_parity.py",
   "mcp/tests/test_curation_pipeline_l121_stage2_parity.py",
+  "mcp/tests/test_curation_pipeline_l123_stage3_and_redaction.py",
   "mcp/tests/test_curation_pipeline_paseo_revisit.py",
   "mcp/tests/test_curation_pipeline_publication_atomicity.py",
   "mcp/tests/test_curation_pipeline_rails.py",
@@ -3158,9 +3189,12 @@ consumers = [
   "mcp/tests/test_curation_pipeline_stage2b_dependent_removal_e2e.py",
   "mcp/tests/test_curation_pipeline_stage2b_records.py",
   "mcp/tests/test_curation_pipeline_stage2b_relations.py",
+  "mcp/tests/test_curation_pipeline_stage3_coherence_contracts.py",
   "mcp/tests/test_curation_pipeline_stage3_commit.py",
   "mcp/tests/test_curation_pipeline_stage3_fam_and_stage2b_incremental.py",
+  "mcp/tests/test_curation_pipeline_stage3_hardening.py",
   "mcp/tests/test_curation_pipeline_stage3_mqc_coherence.py",
+  "mcp/tests/test_curation_pipeline_stage3_mqc_scoped_diffs.py",
   "mcp/tests/test_curation_pipeline_stage3_rejudge_ownership.py",
   "mcp/tests/test_curation_pipeline_tx_gates_and_confinement.py",
   "mcp/tests/test_curation_pipeline_tx_promotion.py",
