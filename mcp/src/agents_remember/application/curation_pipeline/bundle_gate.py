@@ -205,10 +205,10 @@ def extract_hunk_block_from_diff(full_diff: str, entry: Mapping[str, Any]) -> st
     base_span = _pair_ints(src.get("baseSpan"))
     cand_span = _pair_ints(src.get("candidateSpan"))
     if not (target_hdr or (base_span is not None and cand_span is not None)):
-        return full_diff
+        return None
     blocks = _split_unified_blocks(full_diff)
     if not blocks:
-        return full_diff
+        return None
     if target_hdr:
         for b in blocks:
             if b[4] == target_hdr:
@@ -480,19 +480,30 @@ def read_confined_untracked_diff(code_root: Path, rel_path: str) -> str | None:
 
 
 def _format_recreated_regular_diff(rel_path: str, leaf: Path, base_text: str | None) -> str | None:
-    lns = leaf.read_text(encoding="utf-8", errors="replace").splitlines()
+    cand_text = leaf.read_text(encoding="utf-8", errors="replace")
     if base_text is None:
-        return "\n".join(["--- /dev/null", f"+++ b/{rel_path}", *(f"+{x}" for x in lns)])
+        lns = cand_text.splitlines()
+        hdr = f"@@ -0,0 +1,{len(lns)} @@" if lns else "@@ -0,0 +0,0 @@"
+        tail = (r"\ No newline at end of file",) if lns and not cand_text.endswith("\n") else ()
+        return "\n".join(
+            ["--- /dev/null", f"+++ b/{rel_path}", hdr, *(f"+{x}" for x in lns), *tail]
+        )
+    if base_text == cand_text:
+        return None
     diff_lines = list(
         difflib.unified_diff(
-            base_text.splitlines(),
-            lns,
+            base_text.splitlines(keepends=True),
+            cand_text.splitlines(keepends=True),
             fromfile=f"a/{rel_path}",
             tofile=f"b/{rel_path}",
-            lineterm="",
         )
     )
-    return "\n".join(diff_lines) if diff_lines else None
+    if not diff_lines:
+        return None
+    out_lines = [
+        ln[:-1] if ln.endswith("\n") else f"{ln}\n\\ No newline at end of file" for ln in diff_lines
+    ]
+    return "\n".join(out_lines)
 
 
 def read_confined_recreated_diff(
@@ -554,9 +565,11 @@ def _check_sidecar_leaf(onb_root: Path, leaf: Path, rel: str) -> tuple[Path | No
 
 
 def _validate_sidecar_src(raw_src: str) -> tuple[tuple[str, ...] | None, str | None]:
-    if not isinstance(raw_src, str) or raw_src != raw_src.strip():
-        return None, f"unsafe or invalid relative source path: {raw_src!r}"
-    parts = _confined_rel_parts(raw_src)
+    parts = (
+        _confined_rel_parts(raw_src)
+        if isinstance(raw_src, str) and raw_src == raw_src.strip()
+        else None
+    )
     if parts is None:
         return None, f"unsafe or invalid relative source path: {raw_src!r}"
     return parts, None
@@ -601,10 +614,7 @@ def resolve_confined_onboarding_sidecar(
     onb_root, root_err = _resolve_onboarding_root(memory_root)
     if onb_root is None:
         return None, root_err
-    parent, err = _walk_sidecar_parents(onb_root, parts[:-1])
-    if parent is None:
-        return None, err
-    return _check_sidecar_leaf(onb_root, parent / f"{parts[-1]}.json", raw_src)
+    return confined_sidecar_under_root(onb_root, raw_src)
 
 
 def load_confined_onboarding_sidecar_json(memory_root: Path, raw_src: str) -> dict[str, Any] | None:

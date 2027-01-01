@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from agents_remember.application.curation_pipeline.backends.token_gate import count_tokens
+from agents_remember.application.knowledge_worklist.code import BLOB_DIFF_ARGS
 from agents_remember.memory_quality.knowledge_validator.rules_overviews import is_overview
 
 from .. import bundle_gate as _bg
@@ -146,7 +147,7 @@ def build_shared_prefix_if_fits(inp: SharedPrefixInputs) -> tuple[str, frozenset
 
 
 def _git_text(code_root: Path, *args: str) -> str:
-    p = _d.git_run(code_root, *args, timeout=60)
+    p = _d.git_run(code_root, *args, timeout=60, env={"GIT_DIFF_OPTS": ""})
     if p.returncode != 0:
         err = (p.stderr or p.stdout).decode("utf-8", errors="replace").strip()[:300]
         msg = f"git {' '.join(args[:3])} failed: {err}"
@@ -157,6 +158,16 @@ def _git_text(code_root: Path, *args: str) -> str:
 def _git_base_blob_text(code_root: Path, ref: str, rel: str) -> str | None:
     p = _d.git_run(code_root, "cat-file", "-p", f"{ref}:{rel}", timeout=60)
     return p.stdout.decode("utf-8", errors="replace") if p.returncode == 0 else None
+
+
+_STAGE0_DIFF_ARGS: Final[tuple[str, ...]] = (
+    "-c",
+    "diff.context=3",
+    "-c",
+    "diff.noprefix=false",
+    "--literal-pathspecs",
+    *(("--unified=3" if arg == "--unified=0" else arg) for arg in BLOB_DIFF_ARGS),
+)
 
 
 def capture_file_diffs(code_root: Path, base_commit: str) -> tuple[list[str], dict[str, str]]:
@@ -172,9 +183,7 @@ def capture_file_diffs(code_root: Path, base_commit: str) -> tuple[list[str], di
             base_txt = _git_base_blob_text(code_root, ref, rel) if rel in tr else None
             if (udiff := _bg.read_confined_recreated_diff(code_root, rel, base_txt)) is not None:
                 diffs[rel] = udiff
-        elif out := _git_text(
-            code_root, "--literal-pathspecs", "diff", "--no-color", ref, "--", rel
-        ):
+        elif out := _git_text(code_root, *_STAGE0_DIFF_ARGS, ref, "--", rel):
             diffs[rel] = out
     return changed, diffs
 

@@ -20,8 +20,11 @@ from .. import bundle_gate as _bg
 from ..draft import HANDOFF_RECORD_KEYS, HandoffDraft, Row, as_map, as_maps, sval
 from .dependent_removal import (
     DependentRemovalBounds,
+    dependent_handoff_handles,
+    effective_dependent_handoff_aliases,
     has_spoofed_remove,
     is_canonical_dependent_removal,
+    is_dependent_subject,
     normalize_dependent_subject,
 )
 from .handles import (
@@ -31,6 +34,7 @@ from .handles import (
     StoredId,
     _entry_owner,
     _record_owner,
+    entry_owners_compatible,
     owned_handoff_handles_for_subject,
 )
 
@@ -284,9 +288,15 @@ _PATCH_HIST_KEYS: Final[frozenset[str]] = frozenset(
 )
 
 
-def _check_patch_rec_remove(i: int, rec: Row, rk: str, auth_rem: frozenset[str]) -> list[str]:
+def _check_patch_rec_remove(
+    i: int,
+    rec: Row,
+    rk: str,
+    auth_rem: frozenset[str],
+    aliases: Mapping[str, str] | None = None,
+) -> list[str]:
     errs: list[str] = []
-    rid = normalize_dependent_subject(sval(rec, "id") or sval(rec, "key"))
+    rid = normalize_dependent_subject(sval(rec, "id") or sval(rec, "key"), aliases)
     if "remove" in rec:
         if rk != "dependent":
             errs.append(
@@ -318,6 +328,7 @@ def _check_patch_rec(
     rec: Row,
     defined: set[str],
     auth_rem: frozenset[str] = frozenset(),
+    aliases: Mapping[str, str] | None = None,
 ) -> list[str]:
     errs: list[str] = []
     if bad := sorted(set(rec) & _PATCH_HIST_KEYS):
@@ -326,7 +337,7 @@ def _check_patch_rec(
         errs.append(f"upsert_records[{i}] unknown keys {extra}")
     if (rk := sval(rec, "kind")) and rk not in STAGE2_ALLOWED_RECORD_KINDS:
         errs.append(f"upsert_records[{i}] invalid kind={rk!r}")
-    errs.extend(_check_patch_rec_remove(i, rec, rk, auth_rem))
+    errs.extend(_check_patch_rec_remove(i, rec, rk, auth_rem, aliases))
     f = as_map(rec.get("fields"))
     if bad_f := sorted(set(f) & _PATCH_HIST_KEYS):
         errs.append(f"upsert_records[{i}].fields has history keys {bad_f}")
@@ -410,7 +421,7 @@ def _check_patch_owner_conflicts(
     tag, errs = "[handle_owner_conflict]", list[str]()
     for i, e in enumerate(entries):
         if (eid := sval(e, "id")) and (eid in ex_e or eid in ex_r):
-            if eid in ex_e and ex_e[eid] != _entry_owner(e):
+            if eid in ex_e and not entry_owners_compatible(ex_e[eid], _entry_owner(e)):
                 errs.append(f"{tag} upsert_entries[{i}] id {eid!r} owned by {ex_e[eid][1]!r}")
             elif eid in ex_r:
                 errs.append(f"{tag} upsert_entries[{i}] id {eid!r} collides with record")
@@ -435,10 +446,12 @@ def _check_patch_history_row(
 ) -> list[str]:
     errs: list[str] = []
     s, d = sval(r, "subject"), sval(r, "disposition")
-    norm_s = normalize_dependent_subject(s)
+    is_dep, norm_s = is_dependent_subject(
+        s, dep_bounds.handoff_aliases, dep_bounds.dependent_handles
+    )
     if s.startswith(("hunk:", "file:")) and d and d != "no_invariant":
         errs.append(f"upsert_history[{i}] ({s}) requires no_invariant, got {d!r}")
-    if norm_s.startswith("DPD-") and (d == "retired" or sval(r, "effect") == "retire"):
+    if is_dep and (d == "retired" or sval(r, "effect") == "retire"):
         if d != "retired" or sval(r, "effect") != "retire":
             errs.append(
                 f"[mismatched_retired_dependent_row] upsert_history[{i}] ({s}) requires "
@@ -464,9 +477,9 @@ def _check_patch_history_row(
     return errs
 
 
-def _rec_tokens(rec: Mapping[str, Any]) -> set[str]:
+def _rec_tokens(rec: Mapping[str, Any], aliases: Mapping[str, str] | None = None) -> set[str]:
     raw = {t for t in (sval(rec, "key"), sval(rec, "id")) if t}
-    return raw | {normalize_dependent_subject(t) for t in raw}
+    return raw | {normalize_dependent_subject(t, aliases) for t in raw}
 
 
 def _effective_patch_dep_bounds(
@@ -477,18 +490,27 @@ def _effective_patch_dep_bounds(
     base_bounds: DependentRemovalBounds,
 ) -> tuple[DependentRemovalBounds, list[str]]:
     errs: list[str] = []
+    seed_aliases = effective_dependent_handoff_aliases(
+        base_bounds.handoff_aliases, draft.records if draft else (), records
+    )
     drop_r = {
         tok
         for raw in (patch.get("remove_record_keys") or ())
         if isinstance(raw, str) and raw.strip()
-        for tok in (raw.strip(), normalize_dependent_subject(raw))
+        for tok in (raw.strip(), normalize_dependent_subject(raw, seed_aliases))
     }
-    over_r = {tok for r in records for tok in _rec_tokens(r)}
+    over_r = {tok for r in records for tok in _rec_tokens(r, seed_aliases)}
     kept_draft = [
-        r for r in (draft.records if draft else ()) if not (_rec_tokens(r) & (drop_r | over_r))
+        r
+        for r in (draft.records if draft else ())
+        if not (_rec_tokens(r, seed_aliases) & (drop_r | over_r))
     ]
+    eff_aliases = effective_dependent_handoff_aliases(
+        base_bounds.handoff_aliases, kept_draft, records
+    )
+    dep_handles = dependent_handoff_handles(kept_draft, records)
     for r in kept_draft:
-        rid = normalize_dependent_subject(sval(r, "id") or sval(r, "key"))
+        rid = normalize_dependent_subject(sval(r, "id") or sval(r, "key"), eff_aliases)
         if has_spoofed_remove(r):
             if rid not in base_bounds.authorized or not is_canonical_dependent_removal(r, rid):
                 errs.append(
@@ -507,27 +529,29 @@ def _effective_patch_dep_bounds(
         for r in post_recs
         if sval(r, "kind") == "dependent"
         and r.get("remove") is True
-        and (rid := normalize_dependent_subject(sval(r, "id") or sval(r, "key")))
+        and (rid := normalize_dependent_subject(sval(r, "id") or sval(r, "key"), eff_aliases))
         in base_bounds.authorized
         and is_canonical_dependent_removal(r, rid)
     )
-    eff_bounds = DependentRemovalBounds(base_bounds.authorized, removed_dpds)
+    eff_bounds = DependentRemovalBounds(
+        base_bounds.authorized, removed_dpds, eff_aliases, dep_handles
+    )
     drop_h = {
         tok
         for raw in (patch.get("remove_history_subjects") or ())
         if isinstance(raw, str) and raw.strip()
-        for tok in (raw.strip(), normalize_dependent_subject(raw))
+        for tok in (raw.strip(), normalize_dependent_subject(raw, eff_aliases))
     }
     over_h = {
         tok
         for r in rows
         if (s := sval(r, "subject"))
-        for tok in (s, normalize_dependent_subject(s))
+        for tok in (s, normalize_dependent_subject(s, eff_aliases))
     }
     for h in draft.history if draft else ():
         hs = sval(h, "subject")
-        ns = normalize_dependent_subject(hs)
-        if not ns.startswith("DPD-") or ({hs, ns} & (drop_h | over_h)):
+        is_dep, ns = is_dependent_subject(hs, eff_aliases, dep_handles)
+        if not is_dep or ({hs, ns} & (drop_h | over_h)):
             continue
         if (sval(h, "disposition") == "retired" or sval(h, "effect") == "retire") and (
             ns not in eff_bounds.authorized or ns not in eff_bounds.already_removed
@@ -564,7 +588,9 @@ def validate_patch_pre(
         if probs := validate_entry_problems(e, subject=subj, new_rule=nr, index=i):
             errs.append(format_validation_problems(probs))
     for i, r in enumerate(records):
-        errs.extend(_check_patch_rec(i, r, defined, eff_bounds.authorized))
+        errs.extend(
+            _check_patch_rec(i, r, defined, eff_bounds.authorized, eff_bounds.handoff_aliases)
+        )
     for i, r in enumerate(rows):
         errs.extend(_check_patch_history_row(i, r, ent_src, owned_map, eff_bounds))
     if not errs and (entries or records or rows):

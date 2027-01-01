@@ -226,10 +226,6 @@ def draft_entry_paths_for_subject(inv_id: str, entries: Sequence[Mapping[str, An
     return paths
 
 
-def _confined_sidecar_path(onb_root: Path, raw_p: str) -> Path | None:
-    return _bg.confined_sidecar_under_root(onb_root, raw_p)[0]
-
-
 def _scan_sidecars_by_invariant(
     memory_root: Path, candidate_paths: Iterable[str]
 ) -> dict[str, frozenset[str]]:

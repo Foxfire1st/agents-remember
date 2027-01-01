@@ -111,9 +111,10 @@ def _base_family_is_empty(authoring: HistoryRowAuthoring, subject: str) -> bool:
     )
     if not base_files:
         return False
-    prefix = f"{KNOWLEDGE_ROOT}/families/{subject}"
+    exact = f"{KNOWLEDGE_ROOT}/families/{subject}.json"
+    prefix = f"{KNOWLEDGE_ROOT}/families/{subject}-"
     for path, raw in base_files.items():
-        if not (path.startswith(prefix) and path.endswith(".json")):
+        if path != exact and not (path.startswith(prefix) and path.endswith(".json")):
             continue
         try:
             doc = json.loads(raw.decode("utf-8"))

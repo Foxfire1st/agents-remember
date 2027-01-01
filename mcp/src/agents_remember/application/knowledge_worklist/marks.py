@@ -137,6 +137,17 @@ def _path_or_ancestor_in(path: str, paths: frozenset[str]) -> bool:
     return False
 
 
+def _proper_ancestor_in(path: str, paths: Mapping[str, str]) -> bool:
+    if not path or not paths:
+        return False
+    idx = path.find("/")
+    while idx != -1:
+        if path[:idx] in paths:
+            return True
+        idx = path.find("/", idx + 1)
+    return False
+
+
 def _candidate_tracks_same_document(
     cand_mem: KnowledgeSide | None, record_id: str, recorded: str
 ) -> bool:
@@ -169,8 +180,15 @@ def _resolve_dependent_document(
     in_diff_deleted = recorded in changed and (del_paths is None or recorded in del_paths)
     dir_prefix = f"{recorded.rstrip('/')}/"
     shadowed = any(path.startswith(dir_prefix) for path in candidate_files)
+    ancestor_blocked = _proper_ancestor_in(recorded, candidate_files)
     escaped = _path_or_ancestor_in(recorded, cand_syms)
-    if still_tracks_doc and in_diff_deleted and not shadowed and not escaped:
+    if (
+        still_tracks_doc
+        and in_diff_deleted
+        and not shadowed
+        and not ancestor_blocked
+        and not escaped
+    ):
         return recorded, True
     return None
 

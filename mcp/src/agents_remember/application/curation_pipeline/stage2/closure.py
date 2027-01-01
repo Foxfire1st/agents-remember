@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Mapping, Sequence
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 from agents_remember.application.knowledge_worklist.classify import COVERING_CLASSES
@@ -12,7 +12,6 @@ from agents_remember.application.knowledge_writer import handoff as _ar_ho
 from agents_remember.application.knowledge_writer.handoff import WRITER_OWNED_FIELDS
 from agents_remember.application.knowledge_writer.record_keep import KEEPABLE_FIELDS
 from agents_remember.application.knowledge_writer.stands_on_patch import parse_patch_target
-from agents_remember.memory_quality.knowledge_validator.family_routes import route_covers
 from agents_remember.models.knowledge_files.history import MOVED_REANCHOR_REQUIREMENT
 
 from .. import bundle_gate as _bg
@@ -20,6 +19,12 @@ from .. import draft as _d
 from .candidate_briefs import build_same_file_items, strip_stage2_internal
 from .dependent_removal import canonical_dependent_removal
 from .dtos import owned_handoff_handles_for_subject
+from .family_history import (
+    _apply_stored_family_routes,
+    _flip_family_history,
+    _stored_member_ids,
+    sync_family_member_routes,
+)
 
 _LINK_DROP = (WRITER_OWNED_FIELDS - frozenset({"id"})) | frozenset({"blob", "content", "revision"})
 _SUPERSEDED_HINTS = ("supersed", "already covered", "already answered", "no open unexplained")
@@ -201,180 +206,6 @@ def sync_attached_invariant_covers(
             changes.append(rec)
             if provenance is not None:
                 provenance.deterministic_alignments.append(rec)
-    return changes
-
-
-def _stored_member_ids(base: Mapping[str, Any] | None) -> list[str]:
-    if not base:
-        return []
-    raw = [*(base.get("members") or ()), *(_d.as_map(base.get("facts")).get("members") or ())]
-    return [
-        v
-        for m in raw
-        if (v := (_d.sval(m, "id") if isinstance(m, Mapping) else str(m).strip())).startswith(
-            "INV-"
-        )
-    ]
-
-
-def _add_uncovered_routes(
-    rec: _d.Row, member_paths: Mapping[str, set[str]], mem: Path
-) -> tuple[str, list[str]]:
-    fid = _d.sval(rec, "id")
-    flds = dict(rec["fields"]) if isinstance(rec.get("fields"), dict) else {}
-    base = _d.load_stored_record(mem, fid) if fid else None
-    all_members = list(
-        dict.fromkeys(
-            [
-                *(m for m in (flds.get("members") or ()) if isinstance(m, str)),
-                *_stored_member_ids(base),
-            ]
-        )
-    )
-    need = {p for m in all_members for p in member_paths.get(m, ())}
-    if not need:
-        return fid, []
-    routes = list(flds.get("routes") or (_d.as_map(base).get("routes") or ()))
-    unc = [f for f in sorted(need) if not any(route_covers(r, f) for r in routes)]
-    for f in unc:
-        par = PurePosixPath(f).parent.as_posix()
-        if (rt := "." if par in ("", ".") else par) not in routes:
-            routes.append(rt)
-    if unc:
-        flds["routes"], rec["fields"] = routes, flds
-        if isinstance(keep := rec.get("keep"), list):
-            kept = [k for k in keep if k != "routes"]
-            rec.pop("keep", None)
-            if kept:
-                rec["keep"] = kept
-    return fid, unc
-
-
-def _collect_member_paths(draft: _d.HandoffDraft) -> dict[str, set[str]]:
-    member_paths: dict[str, set[str]] = {}
-    for e in draft.entries:
-        paths = {p for t in _d.as_maps(e.get("target")) if (p := _d.sval(t, "path"))}
-        if not paths:
-            continue
-        if eid := _d.sval(e, "id"):
-            member_paths.setdefault(f"handoff:{eid}", set()).update(paths)
-        if (iid := _d.sval(e, "invariant_id")).startswith("INV-"):
-            member_paths.setdefault(iid, set()).update(paths)
-    return member_paths
-
-
-def _normalize_family_examined(draft: _d.HandoffDraft) -> None:
-    for row in draft.history:
-        if _d.sval(row, "subject").startswith("FAM-") and isinstance(
-            ex := row.get("examined"), list
-        ):
-            row["examined"] = [
-                str(v) for x in ex if (v := x.get("id") if isinstance(x, Mapping) else x)
-            ]
-
-
-_FAMILY_KEEP_NON_ROUTES = ("title", "guarantee", "members", "admission")
-
-
-def _record_synthesized_family_prov(fid: str, provenance: _d.ProvenanceLedger | None) -> None:
-    if provenance is None:
-        return
-    src = next(
-        (i for i in reversed(provenance.items) if i.item_kind == "history" and i.item_key == fid),
-        next((i for i in reversed(provenance.items) if i.item_kind == "entry"), None),
-    )
-    if src is not None:
-        args = (src.source_call_id, src.phase, src.prompt_sha256, src.model_reasoning)
-        provenance.record(_d.ProvenanceItem("record", fid, *args, src.parent_call_ids))
-
-
-def _apply_stored_family_routes(
-    draft: _d.HandoffDraft,
-    member_paths: Mapping[str, set[str]],
-    memory_root: Path,
-    handled_fids: set[str],
-    provenance: _d.ProvenanceLedger | None,
-) -> list[tuple[str, list[str]]]:
-    fdir = memory_root / "knowledge" / "families"
-    if not fdir.is_dir() or not member_paths:
-        return []
-    added: list[tuple[str, list[str]]] = []
-    for p in sorted(fdir.glob("FAM-*.json")):
-        base = _d.read_json_dict(p)
-        fid = _d.sval(base, "id")
-        if (
-            not fid
-            or fid in handled_fids
-            or "retired" in (_d.sval(base, "status").lower(), _d.sval(base, "state").lower())
-        ):
-            continue
-        need = {fp for m in _stored_member_ids(base) for fp in member_paths.get(m, ())}
-        if not need:
-            continue
-        routes = list(base.get("routes") or ())
-        unc = [f for f in sorted(need) if not any(route_covers(r, f) for r in routes)]
-        if not unc:
-            continue
-        for f in unc:
-            par = PurePosixPath(f).parent.as_posix()
-            if (rt := "." if par in ("", ".") else par) not in routes:
-                routes.append(rt)
-        keep = [k for k in _FAMILY_KEEP_NON_ROUTES if base.get(k) is not None]
-        rec: _d.Row = {"kind": "family", "id": fid, "key": fid, "fields": {"routes": routes}}
-        if keep:
-            rec["keep"] = keep
-        draft.upsert_record(rec)
-        _record_synthesized_family_prov(fid, provenance)
-        added.append((fid, unc))
-    return added
-
-
-def _flip_family_history(draft: _d.HandoffDraft, fid: str, unc: list[str]) -> None:
-    found = False
-    for row in draft.history:
-        if _d.sval(row, "subject") == fid:
-            found = True
-            if row.get("disposition") == "no_impact":
-                row["disposition"] = "rerouted"
-    if not found and fid:
-        draft.upsert_history(
-            {
-                "subject": fid,
-                "disposition": "rerouted",
-                "reason": f"Extended family routes for member paths: {', '.join(unc)}",
-            }
-        )
-
-
-def sync_family_member_routes(
-    draft: _d.HandoffDraft,
-    *,
-    memory_root: Path,
-    provenance: _d.ProvenanceLedger | None = None,
-    allow_disposition_flip: bool = True,
-) -> list[_d.Row]:
-    member_paths = _collect_member_paths(draft)
-    _normalize_family_examined(draft)
-    changes: list[_d.Row] = []
-    handled: set[str] = set()
-    updates: list[tuple[str, list[str]]] = []
-    for rec in draft.records:
-        if _d.sval(rec, "kind") != "family":
-            continue
-        fid, unc = _add_uncovered_routes(rec, member_paths, memory_root)
-        if fid:
-            handled.add(fid)
-        if unc:
-            updates.append((fid, unc))
-    updates.extend(
-        _apply_stored_family_routes(draft, member_paths, memory_root, handled, provenance)
-    )
-    for fid, unc in updates:
-        changes.append({"kind": "sync_family_routes", "family": fid, "added_routes": unc})
-        if provenance is not None:
-            provenance.deterministic_alignments.append(changes[-1])
-        if allow_disposition_flip:
-            _flip_family_history(draft, fid, unc)
     return changes
 
 
@@ -604,4 +435,11 @@ def compact_invariant_facts(
     )
 
 
-__all_reexports = (build_same_file_items, strip_stage2_internal)
+__all_reexports = (
+    _apply_stored_family_routes,
+    _flip_family_history,
+    _stored_member_ids,
+    build_same_file_items,
+    strip_stage2_internal,
+    sync_family_member_routes,
+)

@@ -215,11 +215,7 @@ def _check_dependent_row(
         if disp != "retired" or eff != "retire":
             bag.add("dependent_retire_requires_retire", "retire needs retired+retire", "effect")
     elif req_disp is _dr.RequiredDisposition.DEFERRED_OR_RE_DEFERRED:
-        allowed = (
-            ("deferral_lifted",)
-            if _de.deferral_record_allows_lift(rec)
-            else ("deferred", "re_deferred")
-        )
+        allowed = _de.allowed_deferral_dispositions(rec)
         if disp not in allowed or eff:
             bag.add(
                 "dependent_redefer_requires_deferred",
@@ -445,7 +441,9 @@ def _active_family_briefs(inp: Stage2Inputs, res: Stage2Result) -> list[_d.Row]:
         if f.get("id") and not _is_retired(f)
     ]
     active = set(res.invariant_outcomes) | res.same_file_flagged
-    return build_family_candidate_briefs(fam_cat, active_inv_ids=sorted(active))
+    return build_family_candidate_briefs(
+        fam_cat, touched_routes=inp.stage0.changed_files, active_inv_ids=sorted(active)
+    )
 
 
 def _collect_family_items(
@@ -560,6 +558,9 @@ def _run_dependents(
                     _cfg.StopReason.GATE_FAILED,
                     f"stage2_dependents: removal authority failed recheck for {did}",
                 )
+            stored = _d.load_stored_record(ws.memory_root, did)
+            if vdoc := (_d.sval(stored or {}, "document") or _d.sval(item, "document")):
+                res.deleted_dependent_docs_by_id[did] = vdoc
             recs = [_dr.canonical_dependent_removal(did)]
         elif isinstance(rec := ans.get("record"), Mapping):
             unres = item.get("unresolvable_links") or ()

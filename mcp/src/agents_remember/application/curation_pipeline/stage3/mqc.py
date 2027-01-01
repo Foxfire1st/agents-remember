@@ -10,10 +10,6 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final
 
-from agents_remember.application.knowledge_gate.gate import ITEM_OPEN
-from agents_remember.application.knowledge_worklist.registry import ITEM_KINDS
-from agents_remember.application.memory_quality import answer as _mq_ans
-
 from .. import config as _cfg
 from .. import draft as _d
 from ..prompts import build_stage3_repair_prompt
@@ -23,8 +19,14 @@ from ..stage2 import dependent_removal as _dr
 from ..stage2 import dtos as _dtos
 from . import rejudge as _rej
 from . import rejudge_context as _rctx
+from .mqc_findings import (
+    _dedup_key,
+    extract_open_worklist_items,
+    extract_structured_mqc_findings,
+)
 
 _MQC_OUT: Final[int] = 250
+__all_mqc_reexports = (_dedup_key, extract_open_worklist_items, extract_structured_mqc_findings)
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,119 +37,6 @@ class _MqcPatchCommit:
     round_num: int
     patch_scope: _d.PatchScope | None = None
     batch_tag: str = ""
-
-
-def _dedup_key(it: Mapping[str, Any]) -> tuple[str, str, str, str, str]:
-    s = _d.sval
-    doc = s(it, "document") or s(it, "path") or s(it, "subject")
-    iid = s(it, "itemId") or s(it, "item") or s(it, "target_id") or s(it, "id")
-    msg = s(it, "reason") or s(it, "message") or s(it, "id")
-    return (s(it, "check"), doc, s(it, "code"), iid, msg)
-
-
-def _proj(e: Any) -> _d.Row:
-    out: _d.Row = _mq_ans.project_quality_finding(e)
-    if isinstance(e, Mapping) and (raw := _d.sval(e, "item")):
-        out.setdefault("item", raw)
-    return out
-
-
-def _gate_open_ids(findings: Sequence[Mapping[str, Any]], mqc: Mapping[str, Any]) -> set[str]:
-    src = (*(mqc.get("validationProblems") or ()), *findings)
-    return {
-        v
-        for it in src
-        if isinstance(it, Mapping)
-        for k in ("item", "itemId", "target_id")
-        if (v := _d.sval(it, k))
-    }
-
-
-def _is_advisory(it: Mapping[str, Any]) -> bool:
-    return (s := ITEM_KINDS.get(_d.sval(it, "kind"))) is not None and s.advisory
-
-
-def _is_open_non_adv(it: Mapping[str, Any]) -> bool:
-    if _is_advisory(it):
-        return False
-    v = (_d.sval(it, "verdict") or _d.sval(it, "state")).lower()
-    return v not in ("satisfied", "closed", "pass") and (
-        v in ("open", "undecided") or not it.get("satisfiedBy")
-    )
-
-
-def extract_open_worklist_items(
-    mqc: Mapping[str, Any], *, primary_findings: Sequence[Mapping[str, Any]] | None = None
-) -> list[_d.Row]:
-    gate = _d.as_map(mqc.get("knowledgeGate") or mqc.get("knowledgeGateSummary"))
-    if _d.sval(gate, "state").lower() == "pass":
-        return []
-    if not gate and "repairFindings" in mqc and not mqc.get("repairFindings"):
-        return []
-    if "openItemCount" in gate and not int(gate.get("openItemCount") or 0):
-        return []
-    wl = _d.as_map(mqc.get("knowledgeWorklist"))
-    wp = wl.get("path") or gate.get("worklistPath")
-    if isinstance(wl.get("items"), list):
-        raw = _d.as_maps(wl["items"])
-    elif isinstance(wp, str) and wp.strip():
-        raw = _d.as_maps(_d.read_json_dict(Path(wp)).get("items"))
-    else:
-        return []
-    gids = _gate_open_ids(primary_findings or (), mqc)
-    matched = [it for it in raw if _d.sval(it, "id") in gids and not _is_advisory(it)]
-    if not (matched and int(gate.get("openItemCount") or 0) <= len(matched)):
-        seen = {k for it in matched if (k := _d.sval(it, "id"))}
-        matched.extend(
-            it
-            for it in raw
-            if (not (i := _d.sval(it, "id")) or i not in seen) and _is_open_non_adv(it)
-        )
-    ks = ("kind", "id", "subject", "facts")
-    return [
-        {"check": "knowledge-worklist", "code": ITEM_OPEN, **{k: it.get(k) for k in ks}}
-        for it in matched
-    ]
-
-
-def extract_structured_mqc_findings(mqc: Mapping[str, Any]) -> list[_d.Row]:
-    raw = [_proj(e) for e in _d.as_maps(mqc.get("repairFindings"))]
-    raw += [
-        _mq_ans.project_missing_onboarding(r) for r in _d.as_maps(mqc.get("missingOnboardingRows"))
-    ]
-    raw += [_mq_ans.project_stale_route_index(p) for p in (mqc.get("staleRouteIndexes") or ())]
-    if not raw and isinstance(checks := mqc.get("checks"), Mapping):
-        raw = [
-            _proj({"check": str(k), **f})
-            for k, v in checks.items()
-            if isinstance(v, Mapping)
-            for f in _d.as_maps(v.get("findings"))
-        ]
-    if not raw:
-        raw = [_proj(e) for e in (mqc.get("blocking") or mqc.get("problems") or ())]
-    findings = list({_dedup_key(it): it for it in raw}.values())
-    if not (open_it := extract_open_worklist_items(mqc, primary_findings=findings)):
-        return findings
-    gids, by_id = (
-        _gate_open_ids(findings, mqc),
-        {k: it for it in open_it if (k := _d.sval(it, "id"))},
-    )
-    exp: list[_d.Row] = []
-    for it in findings:
-        iid = _d.sval(it, "itemId") or _d.sval(it, "item") or _d.sval(it, "target_id")
-        if iid in by_id:
-            exp.append({**it, **{k: by_id[iid].get(k) for k in ("kind", "subject", "facts")}})
-        elif _d.sval(it, "reason").endswith("..."):
-            exp.append({**it, "openWorklistItems": open_it})
-        else:
-            exp.append(it)
-    seen: set[tuple[str, str, str, str, str]] = {_dedup_key(i) for i in exp}
-    for oi in open_it:
-        iid = _d.sval(oi, "id")
-        if (not iid or iid not in gids) and (dk := _dedup_key(oi)) not in seen:
-            seen.add(dk)
-            exp.append(oi)
-    return exp
 
 
 def _run_prewrite_alignments(ctx: _rej.Stage3Inputs, target: _d.HandoffDraft) -> None:
@@ -172,11 +61,16 @@ def _run_prewrite_alignments(ctx: _rej.Stage3Inputs, target: _d.HandoffDraft) ->
                 )
             f["members"] = ded
     known = ctx.draft.entries if target is not ctx.draft else ()
+    known_h = ctx.draft.history if target is not ctx.draft else ()
     _cl.sync_attached_invariant_covers(
         target, prov, allow_disposition_flip=True, known_entries=known
     )
     _cl.sync_family_member_routes(
-        target, memory_root=ctx.cfg.memory_root, provenance=prov, allow_disposition_flip=True
+        target,
+        memory_root=ctx.cfg.memory_root,
+        provenance=prov,
+        allow_disposition_flip=True,
+        known_history=known_h,
     )
 
 
@@ -310,7 +204,9 @@ def _bind_patch_payload(
     if not (raw_e or raw_r):
         return dict(patch)
     scope = f"patch:r{rn}:{batch_tag}" if batch_tag else f"patch:r{rn}"
-    be, br, bh, _ = ctx.handle_allocator.bind_item_handles(scope, raw_e, raw_r, raw_h)
+    be, br, bh, _ = ctx.handle_allocator.bind_item_handles(
+        scope, raw_e, raw_r, raw_h, allow_new_entry_title_update=True
+    )
     return {**dict(patch), "upsert_entries": be, "upsert_records": br, "upsert_history": bh}
 
 
@@ -361,11 +257,43 @@ def _apply_staged_commit(
     ctx.draft.replace_from(st.draft)
     ctx.allocator = st.allocator
     ctx.stage2.invariant_outcomes.update(st.stage2.invariant_outcomes)
+    ctx.stage2.deleted_dependent_docs_by_id.update(st.stage2.deleted_dependent_docs_by_id)
     p = ctx.provenance
     p.items[:], p.disposition_flips[:] = sp.items, sp.disposition_flips
     p.deterministic_alignments[:] = sp.deterministic_alignments
     p.baseline_dispositions.update(sp.baseline_dispositions)
     p.snapshot_baseline_dispositions(st.draft.to_strict_dict())
+
+
+def _bind_scoped_patch(
+    st: _rej.Stage3Inputs, req: _MqcPatchCommit
+) -> tuple[_d.Row | None, list[str]]:
+    raw_new_ids: list[tuple[int, str]] = []
+    if req.patch_scope is not None:
+        raw_new_ids = [
+            (idx, _d.sval(row, "id"))
+            for idx, row in enumerate(_d.as_maps(req.patch.get("upsert_entries")))
+            if not (_d.sval(row, "invariant_id") or _d.sval(row, "invariant"))
+        ]
+        if pre_errs := [
+            f"unauthorized upsert_entries: {eid!r}"
+            for _, eid in raw_new_ids
+            if not _d._new_entry_id_authorized(eid, req.patch_scope)
+        ]:
+            return None, pre_errs
+    try:
+        bp = _bind_patch_payload(st, req.patch, req.round_num, req.batch_tag)
+    except ValueError as err:
+        return None, [f"patch handle binding failed: {err}"]
+    if req.patch_scope is not None and raw_new_ids:
+        bound_e = _d.as_maps(bp.get("upsert_entries"))
+        if id_errs := [
+            f"unauthorized upsert_entries: handle {raw_id!r} rebound to {bid!r}"
+            for idx, raw_id in raw_new_ids
+            if idx >= len(bound_e) or (bid := _d.sval(bound_e[idx], "id")) != raw_id
+        ]:
+            return None, id_errs
+    return bp, []
 
 
 def _stage_and_commit_mqc_patch(ctx: _rej.Stage3Inputs, req: _MqcPatchCommit) -> list[Any]:
@@ -378,10 +306,9 @@ def _stage_and_commit_mqc_patch(ctx: _rej.Stage3Inputs, req: _MqcPatchCommit) ->
         allocator=copy.deepcopy(ctx.handle_allocator),
     )
     pre_len = len(sp.deterministic_alignments)
-    try:
-        bp = _bind_patch_payload(st, req.patch, req.round_num, req.batch_tag)
-    except ValueError as err:
-        return [f"patch handle binding failed: {err}"]
+    bp, bind_errs = _bind_scoped_patch(st, req)
+    if bind_errs or bp is None:
+        return bind_errs
     res = (
         _d.apply_scoped_repair_patch(st.draft, bp, sp, req.origin, req.patch_scope)
         if req.patch_scope is not None
@@ -535,10 +462,21 @@ def build_repair_patch_scope(
     ctx: _rej.Stage3Inputs, bounds: tuple[frozenset[str], frozenset[str], frozenset[str]]
 ) -> _d.PatchScope:
     allowed_recs, allowed_hist, allowed_rejudge = bounds
+    allowed_ho = {
+        s.removeprefix("handoff:")
+        for s in (allowed_recs | allowed_hist)
+        if s.startswith("handoff:")
+    }
     ok_e = frozenset(
         i
         for e in ctx.draft.entries
-        if (i := _d.sval(e, "id")) and _d.sval(e, "invariant_id") in allowed_recs
+        if (i := _d.sval(e, "id"))
+        and (
+            (inv := _d.sval(e, "invariant_id") or _d.sval(e, "invariant")) in allowed_recs
+            or (
+                not inv and (i in allowed_ho or i in allowed_recs or f"handoff:{i}" in allowed_hist)
+            )
+        )
     )
     non_inv_removals = frozenset(s for s in allowed_hist if not s.startswith("INV-"))
     return _d.PatchScope(allowed_recs, allowed_hist, allowed_rejudge, ok_e, non_inv_removals)

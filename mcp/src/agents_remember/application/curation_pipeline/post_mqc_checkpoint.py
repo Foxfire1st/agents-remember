@@ -43,8 +43,9 @@ _TOP = _pairs(
 _REFS = _pairs(
     "file_diffs:fileDiffs stored_base_by_id:storedBaseById invariant_catalog:invariantCatalog "
     "linked_paths_by_inv:linkedPathsByInv owned_entry_ids_by_inv:ownedEntryIdsByInv "
-    "required_cover_ids_by_inv:requiredCoverIdsByInv shared_prefix:sharedPrefix "
-    "shared_diff_files:sharedDiffFiles shared_has_verified_tests:sharedHasVerifiedTests"
+    "required_cover_ids_by_inv:requiredCoverIdsByInv deleted_dependent_docs:deletedDependentDocs "
+    "shared_prefix:sharedPrefix shared_diff_files:sharedDiffFiles "
+    "shared_has_verified_tests:sharedHasVerifiedTests"
 )
 _PROVS = _pairs(
     "started_at:startedAt provenance_items:items deterministic_alignments:deterministicAlignments "
@@ -83,6 +84,7 @@ class PostMqcCheckpoint:
     linked_paths_by_inv: dict[str, list[str]] = field(default_factory=dict)
     owned_entry_ids_by_inv: dict[str, list[str]] = field(default_factory=dict)
     required_cover_ids_by_inv: dict[str, list[str]] = field(default_factory=dict)
+    deleted_dependent_docs: dict[str, str] = field(default_factory=dict)
     allocator_state: _d.Row = field(default_factory=dict)
     shared_prefix: str = ""
     shared_diff_files: list[str] = field(default_factory=list)
@@ -178,6 +180,7 @@ def build_post_mqc_checkpoint(inp: CheckpointBuildInputs) -> PostMqcCheckpoint:
     r["owned_entry_ids_by_inv"], r["required_cover_ids_by_inv"] = merge_checkpoint_cover_maps(
         s2, bundle
     )
+    r["deleted_dependent_docs"] = dict(getattr(s2, "deleted_dependent_docs_by_id", None) or {})
     r["allocator_state"] = copy.deepcopy(dict(inp.allocator_state))
     r["shared_prefix"] = str(getattr(s0, "shared_prefix", "") or "")
     r["shared_diff_files"] = sorted(getattr(s0, "shared_diff_files", ()) or ())
@@ -277,6 +280,9 @@ def load_post_mqc_checkpoint(path: Path) -> PostMqcCheckpoint:
     raw["linked_paths_by_inv"] = _norm_str_list_map(raw.get("linked_paths_by_inv"))
     raw["owned_entry_ids_by_inv"] = _norm_str_list_map(raw.get("owned_entry_ids_by_inv"))
     raw["required_cover_ids_by_inv"] = _norm_str_list_map(raw.get("required_cover_ids_by_inv"))
+    raw["deleted_dependent_docs"] = {
+        a: str(b) for a, b in _d.as_map(raw.get("deleted_dependent_docs")).items() if a and b
+    }
     raw["allocator_state"] = dict(_d.as_map(raw.get("allocator_state")))
     raw["invariant_catalog"] = dict(_d.as_map(raw["invariant_catalog"]))
     raw["stage_summaries"] = dict(_d.as_map(raw["stage_summaries"]))
@@ -427,6 +433,7 @@ def restore_stage_objects(
         linked_paths_by_inv=copy.deepcopy(ckpt.linked_paths_by_inv),
         owned_entry_ids_by_inv=copy.deepcopy(ckpt.owned_entry_ids_by_inv),
         required_cover_ids_by_inv=copy.deepcopy(ckpt.required_cover_ids_by_inv),
+        deleted_dependent_docs_by_id=dict(ckpt.deleted_dependent_docs),
     )
     rd = ckpt.handoff_draft
     es, rs, hs = (copy.deepcopy(list(rd.get(k) or ())) for k in ("entries", "records", "history"))

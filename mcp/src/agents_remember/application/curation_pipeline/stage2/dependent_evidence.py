@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
@@ -21,10 +21,16 @@ from ..stage1.targets import PathLstatState, inspect_confined_lstat
 from .dependent_removal import (
     DependentRemovalBounds,
     DocumentState,
+    allowed_deferral_dispositions,
     deferral_record_allows_lift,
+    diff_forbids_deletion,
     draft_touches_dependent_or_remove,
+    is_sparse_skipped,
     item_document_state,
     merge_obligation_deferrals,
+    normalize_dependent_subject,
+    parse_diff_tree_entries,
+    parse_dpd_filename_id,
     validate_blocking_deferral_reply,
     validate_outgoing_draft_dependent_removals,
 )
@@ -32,6 +38,7 @@ from .dependent_removal import (
 __all__ = [
     "CodeDeletionEvidence",
     "DependentWorkspaceInputs",
+    "allowed_deferral_dispositions",
     "authorized_deleted_dependent_ids",
     "classify_dependent_document",
     "collect_dependent_candidates",
@@ -43,18 +50,11 @@ __all__ = [
     "verify_dependent_removal_authority",
 ]
 
-_REGULAR_GIT_MODES: Final[frozenset[str]] = frozenset({"100644", "100755"})
 _EMPTY_FS: Final[frozenset[str]] = frozenset()
-_FORBIDDEN_DIFF_PREFIXES: Final[tuple[str, ...]] = (
-    "rename from ",
-    "rename to ",
-    "copy from ",
-    "copy to ",
-    "new file mode ",
-    "new mode 120000",
-    "deleted file mode 120000",
-    "deleted file mode 160000",
-)
+_diff_forbids_deletion = diff_forbids_deletion
+_parse_diff_tree_entries = parse_diff_tree_entries
+_is_sparse_skipped = is_sparse_skipped
+_parse_dpd_filename_id = parse_dpd_filename_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +69,8 @@ class DependentWorkspaceInputs:
     changed_files: Sequence[str] = ()
     contract: WorktreeContract | None = None
     contract_path: Path | None = None
+    verified_deleted_docs: Mapping[str, str] = field(default_factory=dict)
+    contract_error: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,44 +88,6 @@ class CodeDeletionEvidence:
     diff_forbid_paths: frozenset[str]
 
 
-def _diff_forbids_deletion(diff_text: str) -> bool:
-    return any(ln.startswith(_FORBIDDEN_DIFF_PREFIXES) for ln in diff_text.splitlines())
-
-
-def _parse_diff_tree_entries(
-    stdout: str,
-) -> tuple[frozenset[str], dict[str, str], frozenset[str], frozenset[str]]:
-    toks = stdout.split("\0")
-    deleted, ren_map, ren_paths, non_del, i = (
-        set[str](),
-        dict[str, str](),
-        set[str](),
-        set[str](),
-        0,
-    )
-    while i < len(toks):
-        hdr, i = toks[i], i + 1
-        if not hdr.startswith(":"):
-            continue
-        parts = hdr[1:].split(" ")
-        if len(parts) < 5:
-            continue
-        old_mode, st = parts[0], parts[4]
-        if st.startswith(("R", "C")):
-            if i + 1 < len(toks):
-                old_p, new_p = toks[i].lstrip("/"), toks[i + 1].lstrip("/")
-                if st.startswith("R") and old_p and new_p:
-                    ren_map[old_p] = new_p
-                    ren_paths.update((old_p, new_p))
-                non_del.update(p for p in (old_p, new_p) if p)
-            i += 2
-        else:
-            if i < len(toks) and (path := toks[i].lstrip("/")):
-                (deleted if st == "D" and old_mode in _REGULAR_GIT_MODES else non_del).add(path)
-            i += 1
-    return frozenset(deleted), ren_map, frozenset(ren_paths), frozenset(non_del)
-
-
 def _scan_sparse_skip_paths(code_root: Path) -> tuple[frozenset[str], bool]:
     try:
         proc = run_git(code_root, ["ls-files", "-v", "-z"], GitRunnerOptions(timeout=20))
@@ -137,17 +101,6 @@ def _scan_sparse_skip_paths(code_root: Path) -> tuple[frozenset[str], bool]:
         if len(e) >= 3 and e[0] in ("S", "s") and e[1] == " " and e[2:].strip()
     }
     return frozenset(skipped), False
-
-
-def _is_sparse_skipped(path: str, sparse_skip_paths: frozenset[str]) -> bool:
-    return bool(path and sparse_skip_paths) and (
-        path in sparse_skip_paths
-        or any(
-            path.startswith(f"{prefix.rstrip('/')}/")
-            for prefix in sparse_skip_paths
-            if prefix.strip("/")
-        )
-    )
 
 
 def _scan_git_diff_tree(
@@ -438,29 +391,56 @@ def verify_dependent_removal_authority(
     return state is DocumentState.DELETED
 
 
-def _resolve_memory_base_ref(ws: DependentWorkspaceInputs) -> str:
+def _load_ws_contract(ws: DependentWorkspaceInputs) -> tuple[WorktreeContract | None, bool]:
+    if ws.contract_error:
+        return None, True
+    if ws.contract is not None or ws.contract_path is None:
+        return ws.contract, False
+    if not ws.contract_path.is_file():
+        return None, True
+    try:
+        return load_contract(ws.contract_path), False
+    except (AgentsRememberError, OSError, ValueError):
+        return None, True
+
+
+def _resolve_memory_base_ref(ws: DependentWorkspaceInputs) -> tuple[str | None, bool]:
     gm = _d.as_map((ws.bundle or {}).get("gitMeta"))
     if ref := _d.sval(gm, "memoryBaseTree") or _d.sval(gm, "memoryBaseCommit"):
-        return ref
-    contract = ws.contract
-    if contract is None and ws.contract_path is not None and ws.contract_path.is_file():
-        try:
-            contract = load_contract(ws.contract_path)
-        except (AgentsRememberError, OSError, ValueError):
-            contract = None
-    if contract is not None:
-        try:
-            return recorded_memory_base(contract)
-        except (AgentsRememberError, OSError, subprocess.SubprocessError, ValueError):
-            if contract.memory_base_commit:
-                return contract.memory_base_commit
-    return "HEAD"
+        return ref, False
+    contract, err = _load_ws_contract(ws)
+    if err:
+        return None, True
+    if contract is None:
+        return "HEAD", False
+    try:
+        return recorded_memory_base(contract), False
+    except (AgentsRememberError, OSError, subprocess.SubprocessError, ValueError):
+        return None, True
+
+
+def _git_show_dependent_doc(memory_root: Path, ref: str, rel: str) -> tuple[str, str, bool]:
+    try:
+        show = run_git(memory_root, ["show", f"{ref}:{rel}"], GitRunnerOptions(timeout=20))
+    except (OSError, subprocess.SubprocessError):
+        return "", "", True
+    if show.returncode != 0:
+        return "", "", True
+    try:
+        parsed = json.loads(show.stdout)
+    except ValueError:
+        return "", "", False
+    if isinstance(parsed, Mapping):
+        return _d.sval(parsed, "id"), _d.sval(parsed, "document"), False
+    return "", "", False
 
 
 def _base_dependent_documents(ws: DependentWorkspaceInputs) -> tuple[dict[str, str], bool]:
     if not (ws.memory_root / ".git").exists():
         return {}, False
-    ref = _resolve_memory_base_ref(ws)
+    ref, ref_err = _resolve_memory_base_ref(ws)
+    if ref_err or not ref:
+        return {}, True
     try:
         proc = run_git(
             ws.memory_root,
@@ -472,42 +452,92 @@ def _base_dependent_documents(ws: DependentWorkspaceInputs) -> tuple[dict[str, s
     if proc.returncode != 0:
         return {}, True
     docs: dict[str, str] = {}
-    for rel in proc.stdout.split("\0"):
-        if not rel.endswith(".json"):
-            continue
-        try:
-            show = run_git(ws.memory_root, ["show", f"{ref}:{rel}"], GitRunnerOptions(timeout=20))
-        except (OSError, subprocess.SubprocessError):
+    for rel in (r for r in proc.stdout.split("\0") if r.endswith(".json")):
+        did, dp, failed = _git_show_dependent_doc(ws.memory_root, ref, rel)
+        if failed:
             return {}, True
-        if show.returncode != 0:
-            return {}, True
-        try:
-            parsed = json.loads(show.stdout)
-        except ValueError:
-            continue
-        if (
-            isinstance(parsed, Mapping)
-            and (did := _d.sval(parsed, "id"))
-            and (dp := _d.sval(parsed, "document"))
-        ):
+        if did and dp:
             docs[did] = dp
     return docs, False
 
 
-def _collect_disk_dependent_docs(memory_root: Path) -> tuple[dict[str, tuple[str, str]], set[str]]:
+def _collect_disk_dependent_docs(
+    memory_root: Path,
+) -> tuple[dict[str, tuple[str, str]], set[str], set[str], bool]:
     doc_by_id: dict[str, tuple[str, str]] = {}
-    disk_ids: set[str] = set()
+    disk_ids, unreadable_ids, unreadable_unknown = set[str](), set[str](), False
     dep_dir = memory_root / "knowledge" / "dependents"
     if not dep_dir.is_dir():
-        return doc_by_id, disk_ids
+        return doc_by_id, disk_ids, unreadable_ids, unreadable_unknown
+    try:
+        entries = sorted(dep_dir.glob("DPD-*.json"))
+    except OSError:
+        return doc_by_id, disk_ids, unreadable_ids, True
+    for p in entries:
+        fn_id = _parse_dpd_filename_id(p.name)
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            raw = None
+        if not isinstance(raw, Mapping):
+            if fn_id:
+                disk_ids.add(fn_id)
+                unreadable_ids.add(fn_id)
+            else:
+                unreadable_unknown = True
+            continue
+        doc = dict(raw)
+        doc_id = _d.sval(doc, "id")
+        did = doc_id or fn_id
+        if not did.startswith("DPD-"):
+            unreadable_unknown = True
+            continue
+        disk_ids.add(did)
+        if fn_id and fn_id != did:
+            disk_ids.add(fn_id)
+            unreadable_ids.add(fn_id)
+        if doc_id and (dp := _d.sval(doc, "document")):
+            doc_by_id[did] = (dp, dp)
+        else:
+            unreadable_ids.add(did)
+    return doc_by_id, disk_ids, unreadable_ids, unreadable_unknown
+
+
+def _collect_stored_dpd_handoff_aliases(memory_root: Path, leaf_id: str) -> dict[str, str]:
+    if not leaf_id:
+        return {}
+    dep_dir = memory_root / "knowledge" / "dependents"
+    if not dep_dir.is_dir():
+        return {}
+    aliases: dict[str, str] = {}
     for p in sorted(dep_dir.glob("DPD-*.json")):
         doc = _d.read_json_dict(p)
-        did = _d.sval(doc, "id") or p.stem.split("_", 1)[0]
-        if did.startswith("DPD-"):
-            disk_ids.add(did)
-            if dp := _d.sval(doc, "document"):
-                doc_by_id[did] = (dp, dp)
-    return doc_by_id, disk_ids
+        did = _d.sval(doc, "id")
+        if not did.startswith("DPD-"):
+            continue
+        origin = _d.as_map(doc.get("origin"))
+        if _d.sval(origin, "leaf") == leaf_id and (he := _d.sval(origin, "handoffEntry")):
+            aliases[he] = did
+    return aliases
+
+
+def _merge_absent_dependent_docs(
+    doc_by_id: dict[str, tuple[str, str]],
+    ws: DependentWorkspaceInputs,
+    base_docs: Mapping[str, str],
+    blocked_disk: set[str],
+) -> None:
+    for did, dp in (ws.verified_deleted_docs or {}).items():
+        if did.startswith("DPD-") and dp and did not in blocked_disk:
+            doc_by_id[did] = (dp, dp)
+    for did, dp in base_docs.items():
+        if did not in blocked_disk:
+            doc_by_id.setdefault(did, (dp, dp))
+    for w in _d.as_maps(_d.as_map((ws.bundle or {}).get("obligations")).get("worklistItems")):
+        if w.get("kind") == "changed_document" and (did := _d.sval(w, "subject")):
+            f = _d.as_map(w.get("facts"))
+            if did not in blocked_disk and (dp := _d.sval(f, "document")):
+                doc_by_id.setdefault(did, (dp, _d.sval(f, "recordedDocument") or dp))
 
 
 def authorized_deleted_dependent_ids(ws: DependentWorkspaceInputs) -> frozenset[str]:
@@ -515,18 +545,15 @@ def authorized_deleted_dependent_ids(ws: DependentWorkspaceInputs) -> frozenset[
     ev = scan_code_deletion_evidence(ws.code_root, ws.base_commit, ws.file_diffs, ws.bundle)
     if ev.git_unreadable:
         return _EMPTY_FS
-    doc_by_id, disk_ids = _collect_disk_dependent_docs(ws.memory_root)
+    doc_by_id, disk_ids, unreadable_ids, unreadable_unknown = _collect_disk_dependent_docs(
+        ws.memory_root
+    )
+    if unreadable_unknown:
+        return _EMPTY_FS
     base_docs, base_err = _base_dependent_documents(ws)
     if base_err:
         return _EMPTY_FS
-    for did, dp in base_docs.items():
-        if did not in disk_ids:
-            doc_by_id.setdefault(did, (dp, dp))
-    for w in _d.as_maps(_d.as_map((ws.bundle or {}).get("obligations")).get("worklistItems")):
-        if w.get("kind") == "changed_document" and (did := _d.sval(w, "subject")):
-            f = _d.as_map(w.get("facts"))
-            if did not in disk_ids and (dp := _d.sval(f, "document")):
-                doc_by_id.setdefault(did, (dp, _d.sval(f, "recordedDocument") or dp))
+    _merge_absent_dependent_docs(doc_by_id, ws, base_docs, disk_ids | unreadable_ids)
     return frozenset(
         did
         for did, (dp, rec_p) in doc_by_id.items()
@@ -537,39 +564,59 @@ def authorized_deleted_dependent_ids(ws: DependentWorkspaceInputs) -> frozenset[
     )
 
 
-def _ctx_contract(ctx: Any) -> WorktreeContract | None:
+def _ctx_contract(ctx: Any) -> tuple[WorktreeContract | None, bool]:
     bridge = getattr(ctx, "bridge", None)
-    if bridge is None or not hasattr(bridge, "contract"):
-        return None
+    if bridge is None:
+        return None, False
     try:
         contract = bridge.contract
-    except (AgentsRememberError, OSError, ValueError, RuntimeError, AttributeError):
-        return None
-    return contract if isinstance(contract, WorktreeContract) else None
+    except AttributeError:
+        return None, any("contract" in cls.__dict__ for cls in type(bridge).__mro__)
+    except (AgentsRememberError, OSError, ValueError, RuntimeError):
+        return None, True
+    return (contract, False) if isinstance(contract, WorktreeContract) else (None, False)
 
 
 def stage3_dep_removal_bounds(ctx: Any) -> DependentRemovalBounds:
-    """Compute authorized and already-removed deleted ``DPD-*`` IDs for Stage 3 repair."""
+    """Compute authorized, already-removed, and same-owner alias bounds for Stage 3 repair."""
     bundle = ctx.stage1.post_stage1_bundle or ctx.stage0.bundle
+    contract, contract_error = _ctx_contract(ctx)
+    s2 = getattr(ctx, "stage2", None)
+    verified = dict(getattr(s2, "deleted_dependent_docs_by_id", None) or {})
     ws = DependentWorkspaceInputs(
         ctx.cfg.code_root,
         ctx.cfg.memory_root,
         ctx.stage0.base_commit,
         ctx.stage0.file_diffs,
         bundle,
-        contract=_ctx_contract(ctx),
+        contract=contract,
         contract_path=getattr(ctx.cfg, "contract_path", None),
+        verified_deleted_docs=verified,
+        contract_error=contract_error,
     )
     auth = authorized_deleted_dependent_ids(ws)
     mem_present = (ctx.cfg.memory_root / "knowledge").is_dir() or (
         ctx.cfg.memory_root / ".git"
     ).exists()
+    _, disk_ids, unreadable_ids, unreadable_unknown = _collect_disk_dependent_docs(
+        ctx.cfg.memory_root
+    )
     rem = (
-        frozenset(d for d in auth if _d.load_stored_record(ctx.cfg.memory_root, d) is None)
-        if mem_present
+        frozenset(
+            d
+            for d in auth
+            if d not in disk_ids
+            and d not in unreadable_ids
+            and _d.load_stored_record(ctx.cfg.memory_root, d) is None
+        )
+        if mem_present and not unreadable_unknown
         else _EMPTY_FS
     )
-    return DependentRemovalBounds(authorized=auth, already_removed=rem)
+    leaf_id = str(getattr(getattr(ctx, "stage0", None), "leaf_id", "") or "").strip()
+    if not leaf_id and contract is not None:
+        leaf_id = (contract.leaf_id or "").strip()
+    aliases = _collect_stored_dpd_handoff_aliases(ctx.cfg.memory_root, leaf_id)
+    return DependentRemovalBounds(authorized=auth, already_removed=rem, handoff_aliases=aliases)
 
 
 def guard_outgoing_draft_dependent_removals(ctx: Any, draft: _d.HandoffDraft) -> None:
@@ -582,3 +629,18 @@ def guard_outgoing_draft_dependent_removals(ctx: Any, draft: _d.HandoffDraft) ->
             _cfg.StopReason.GATE_FAILED,
             f"stage3_dep_guard: outgoing draft violates dependent removal bounds: {'; '.join(errs)}",
         )
+    s2 = getattr(ctx, "stage2", None)
+    del_map = getattr(s2, "deleted_dependent_docs_by_id", None)
+    if isinstance(del_map, dict):
+        for rec in draft.records:
+            if rec.get("remove") is not True:
+                continue
+            did = normalize_dependent_subject(
+                _d.sval(rec, "id") or _d.sval(rec, "key"), bounds.handoff_aliases
+            )
+            if (
+                did in bounds.authorized
+                and (stored := _d.load_stored_record(ctx.cfg.memory_root, did))
+                and (dp := _d.sval(stored, "document"))
+            ):
+                del_map[did] = dp

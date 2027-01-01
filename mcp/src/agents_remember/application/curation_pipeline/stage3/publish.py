@@ -209,11 +209,33 @@ def _try_carry_forward_family_row(
     )
 
 
+_ENTRY_MEANING_KEYS = frozenset(
+    {
+        "statement",
+        "scope",
+        "scope_updates",
+        "applicability",
+        "conditions",
+        "exclusions",
+        "supersedes",
+        "status",
+    }
+)
+
+
+def _entry_changes_invariant_meaning(entry: Mapping[str, Any]) -> bool:
+    if any(entry.get(k) is not None for k in _ENTRY_MEANING_KEYS):
+        return True
+    flds = _d.as_map(entry.get("fields"))
+    return any(flds.get(k) is not None for k in _ENTRY_MEANING_KEYS)
+
+
 def _carry_forward_restated_family_examined(
     ctx: Stage3Inputs,
     bound: _d.Row,
     stored_fams: Mapping[str, _d.Row],
     prior_fams: Mapping[str, _d.Row],
+    requested_rejudgments: Sequence[Mapping[str, Any]] = (),
 ) -> None:
     raw_hist = bound.get("upsert_history")
     if not isinstance(raw_hist, list) or not prior_fams:
@@ -221,6 +243,28 @@ def _carry_forward_restated_family_examined(
     all_recs = (*ctx.draft.records, *_d.as_maps(bound.get("upsert_records")))
     mutated_fams = {rid for r in all_recs if (rid := _d.sval(r, "id")).startswith("FAM-")}
     mutated_invs = {rid for r in all_recs if (rid := _d.sval(r, "id")).startswith("INV-")}
+    rm_entries = {
+        x.strip() for x in (bound.get("remove_entry_ids") or ()) if isinstance(x, str) and x.strip()
+    }
+    up_entries = _d.as_maps(bound.get("upsert_entries"))
+    over_entries = {k for e in up_entries if (k := _d.sval(e, "id"))}
+    all_entries = (
+        *(e for e in ctx.draft.entries if _d.sval(e, "id") not in (rm_entries | over_entries)),
+        *up_entries,
+    )
+    mutated_invs.update(
+        iid
+        for e in all_entries
+        if (iid := _d.sval(e, "invariant_id") or _d.sval(e, "invariant")).startswith("INV-")
+        and _entry_changes_invariant_meaning(e)
+    )
+    all_rejudges = (
+        *_d.as_maps(bound.get("request_fresh_rejudgment_subjects")),
+        *_d.as_maps(requested_rejudgments),
+    )
+    mutated_invs.update(
+        subj for r in all_rejudges if (subj := _d.sval(r, "subject")).startswith("INV-")
+    )
     fam_ctx = (stored_fams, prior_fams, mutated_fams, mutated_invs)
     for row in raw_hist:
         if isinstance(row, dict):

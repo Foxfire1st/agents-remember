@@ -41,6 +41,7 @@ from agents_remember.application.knowledge_curation_bundle.view import (
 from agents_remember.application.knowledge_gate import evaluate_leaf_gate
 from agents_remember.application.knowledge_worklist.leaf import CandidateTrees
 from agents_remember.application.knowledge_writer import Owner, WriteRequest, write_knowledge
+from agents_remember.application.knowledge_writer import family_rows as kw_family_rows
 from agents_remember.models.knowledge_files import canonical_text
 from agents_remember.models.knowledge_files.documents import LAYOUT_MARKER_PATH
 from agents_remember.worktrees.modules.git import worktree_candidate_tree
@@ -578,3 +579,109 @@ def test_family_base_members_exactness_replacement_and_empty_cycle_end_to_end(
 
     _assert_stage2_stage3_family_replacement(tmp_path, world, bundle, fam_entry)
     _assert_empty_family_transient_cycle_writer_and_gate(tmp_path)
+    _assert_nonempty_family_transient_cycle_writer_and_gate(tmp_path)
+
+
+def _seed_transient_inv_in_kb(world: Any) -> tuple[str, dict[str, Any], str]:
+    fam_path = f"knowledge/families/{BASE_FAMILY}-landing.json"
+    fam = read_json(world.memory, fam_path)
+    assert fam["members"] == [BASE_INVARIANT]
+    inv_src = next((world.memory / "knowledge/invariants").glob(f"{BASE_INVARIANT}*.json"))
+    inv_b = {
+        **json.loads(inv_src.read_text(encoding="utf-8")),
+        "id": "INV-TRAN01",
+        "title": "Transient member",
+        "statement": "Existing invariant transiently added then removed from FAM.",
+    }
+    write_text_files(
+        world.memory,
+        {"knowledge/invariants/INV-TRAN01-transient.json": canonical_text(inv_b)},
+    )
+    base_tip = commit_all(world.memory, "seed INV-TRAN01 outside FAM in K_B")
+    lines = world.contract.read_text(encoding="utf-8").splitlines()
+    in_mem = False
+    for i, ln in enumerate(lines):
+        if ln == "memory:":
+            in_mem = True
+        elif in_mem and ln.startswith("  base_commit:"):
+            lines[i] = f"  base_commit: {base_tip}"
+            break
+    world.contract.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return fam_path, fam, base_tip
+
+
+def _assert_family_base_empty_prefix_guard() -> None:
+    fake_base = type(
+        "_B",
+        (),
+        {
+            "files": {
+                "knowledge/families/FAM-F1EXTRA-other.json": json.dumps(
+                    {"id": "FAM-F1", "members": []}
+                ).encode("utf-8")
+            }
+        },
+    )()
+    fake_auth = cast(
+        Any,
+        type("_A", (), {"memory_base": None, "state": type("_S", (), {"base": fake_base})()})(),
+    )
+    assert kw_family_rows._base_family_is_empty(fake_auth, "FAM-F1") is False
+
+
+def _assert_nonempty_family_transient_cycle_writer_and_gate(tmp_path: Path) -> None:
+    """A->AB->A transient cycle writes cleanly with examined=[A] and passes recomputed leaf gate."""
+    world = build_world(tmp_path / "nonempty_cycle")
+    fam_path, fam, base_tip = _seed_transient_inv_in_kb(world)
+    fam_dirty = {
+        **fam,
+        "revision": 2,
+        "members": [BASE_INVARIANT, "INV-TRAN01"],
+        "guarantee": "Transient draft guarantee.",
+    }
+    write_text_files(world.memory, {fam_path: canonical_text(fam_dirty)})
+    handoff_doc = {
+        "records": [
+            {
+                "key": BASE_FAMILY,
+                "kind": "family",
+                "id": BASE_FAMILY,
+                "fields": {
+                    "members": [BASE_INVARIANT],
+                    "guarantee": "Clarified A-only guarantee.",
+                },
+                "keep": ["title", "routes", "admission"],
+            }
+        ],
+        "history": [
+            {
+                "subject": BASE_FAMILY,
+                "disposition": "changed",
+                "effect": "clarify",
+                "examined": [BASE_INVARIANT],
+                "reason": "Removed transient INV-TRAN01 and clarified family guarantee.",
+            }
+        ],
+    }
+    req = WriteRequest(
+        world.memory,
+        world.code,
+        Owner(task=TASK_ID, kind="leaf", id=LEAF_ID),
+        "notes/handoff.json",
+        handoff_doc,
+        commit=True,
+    )
+    written = write_knowledge(prepare_worklist(req, contract=world.contract))
+    assert written.state == "written", written.render()
+    contract = load_contract(world.contract)
+    cand = CandidateTrees(
+        code=worktree_candidate_tree(world.code, tmp_path / "idx_code_ab"),
+        memory=worktree_candidate_tree(world.memory, tmp_path / "idx_mem_ab"),
+    )
+    gate = evaluate_leaf_gate(contract, cand, parent_memory_tip=base_tip, persist_worklist=False)
+    assert gate is not None
+    open_fam = [
+        f for f in gate.findings if f.code == "knowledge-item-open" and BASE_FAMILY in f.message
+    ]
+    assert open_fam == [], open_fam
+    _assert_family_base_empty_prefix_guard()

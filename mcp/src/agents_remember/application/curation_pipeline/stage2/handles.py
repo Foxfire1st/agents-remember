@@ -97,6 +97,18 @@ def _entry_owner(entry: Mapping[str, Any]) -> tuple[str, str]:
     return ("entry", f"new:{sval(entry, 'title')}")
 
 
+def entry_owners_compatible(existing: tuple[str, str] | None, incoming: tuple[str, str]) -> bool:
+    """Allow in-place edits (including title fixes) on an existing new-entry handle."""
+    if existing is None:
+        return False
+    return existing == incoming or (
+        existing[0] == "entry"
+        and incoming[0] == "entry"
+        and existing[1].startswith("new:")
+        and incoming[1].startswith("new:")
+    )
+
+
 def _record_owner(record: Mapping[str, Any]) -> tuple[str, str]:
     if rid := sval(record, "id"):
         return ("record", f"id:{rid}")
@@ -202,7 +214,11 @@ class LocalHandleAllocator:
                 return ref
 
     def _bind_entries(
-        self, scope: str, entries: Sequence[Mapping[str, Any]]
+        self,
+        scope: str,
+        entries: Sequence[Mapping[str, Any]],
+        *,
+        allow_new_entry_title_update: bool = False,
     ) -> tuple[list[Row], dict[str, str]]:
         amap, bound_e = dict[str, str](), []
         for idx, raw_e in enumerate(entries):
@@ -210,7 +226,14 @@ class LocalHandleAllocator:
             if raw_id in amap:
                 raise ValueError(f"duplicate raw entry id {raw_id!r} in scope {scope!r}")
             own = _entry_owner(e)
-            if raw_id in self._used and self._owners.get(raw_id) == own:
+            existing_own = self._owners.get(raw_id)
+            reuse = raw_id in self._used and (
+                entry_owners_compatible(existing_own, own)
+                if allow_new_entry_title_update
+                else existing_own == own
+            )
+            if reuse:
+                self._owners[raw_id] = own
                 amap[raw_id], e["id"] = raw_id, raw_id
                 bound_e.append(e)
                 continue
@@ -266,8 +289,12 @@ class LocalHandleAllocator:
         entries: Sequence[Mapping[str, Any]],
         records: Sequence[Mapping[str, Any]],
         history_rows: Sequence[Mapping[str, Any]],
+        *,
+        allow_new_entry_title_update: bool = False,
     ) -> tuple[list[Row], list[Row], list[Row], dict[str, str]]:
-        bound_e, amap = self._bind_entries(scope, entries)
+        bound_e, amap = self._bind_entries(
+            scope, entries, allow_new_entry_title_update=allow_new_entry_title_update
+        )
         recs = self._bind_records(scope, records, amap)
         hist = [copy.deepcopy(dict(h)) for h in history_rows]
         if amap:

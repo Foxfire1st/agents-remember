@@ -560,7 +560,9 @@ def _rejudge_one_invariant(
     corpus = _s2k.quote_corpus(None, base)
     ans, call = _call_rejudge_validated(ctx, inv_id, item, (corpus, diffs, cev), rn)
     has_owned = bool(cev.owned_entry_ids or cev.existing_handoff_handles)
-    prep = _s2k.InvariantPrepContext(before or "moved", diffs, corpus, has_owned, prov)
+    prep = _s2k.InvariantPrepContext(
+        before or "moved", diffs, corpus, has_owned, prov, cev.required_cover_ids
+    )
     disp, ents, raw_r, hrow, _ = _s2k.prepare_invariant_payload(inv_id, ans, prep)
     recs = [
         _cl.sanitize_record_for_store(

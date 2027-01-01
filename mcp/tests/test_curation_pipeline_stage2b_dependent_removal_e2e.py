@@ -691,7 +691,10 @@ def test_c04_last_dpd_missing_dependents_dir_and_post_mqc_checkpoint_roundtrip(
     )
     # Stripped gitMeta still recovers memory_base_commit via contract_path recorded_memory_base.
     stripped_ctx = SimpleNamespace(
-        cfg=cfg, stage0=replace(r_stage0, bundle={}), stage1=r_stage1, bridge=None
+        cfg=cfg,
+        stage0=replace(r_stage0, bundle={}),
+        stage1=replace(r_stage1, post_stage1_bundle={}),
+        bridge=None,
     )
     assert _de.stage3_dep_removal_bounds(stripped_ctx) == bounds
 

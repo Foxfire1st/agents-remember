@@ -154,12 +154,15 @@ def build_family_candidate_briefs(
     max_chars: int = MAX_CANDIDATE_BRIEF_CHARS,
 ) -> list[Row]:
     r_set = {r.strip().strip("/") for r in touched_routes if r.strip()}
+    t_routes = r_set | _route_prefixes(list(r_set))
+    if r_set:
+        t_routes.add(".")
     inv_set = set(active_inv_ids)
 
     def _cls(fid: str, raw: Mapping[str, Any]) -> tuple[int, tuple[Any, ...], Row]:
         ms = [s for m in (raw.get("members") or ()) if (s := str(m).strip())]
         rts = {s for r in (raw.get("routes") or ()) if (s := str(r).strip().strip("/"))}
-        t1 = bool(set(ms) & inv_set or rts & r_set)
+        t1 = bool(set(ms) & inv_set or rts & t_routes)
         guar = sval(raw, "guarantee")
         row: Row = {
             "id": fid,
@@ -325,6 +328,33 @@ def _merge_kc_groups(
     return merged
 
 
+def _merge_into_bucket(
+    cur: dict[str, Any],
+    kind: Any,
+    ents: list[Row],
+    facts: Mapping[str, Any],
+    hunks: list[Row],
+) -> None:
+    if str(kind) == "stale_invariant":
+        cur["kind"] = "stale_invariant"
+        if "worklistItemKind" in cur["facts"]:
+            cur["facts"]["worklistItemKind"] = "stale_invariant"
+    for h in hunks:
+        hk = _hunk_key(h)
+        if hk not in cur["hunk_keys"]:
+            cur["hunk_keys"].add(hk)
+            cur["hunks"].append(dict(h))
+    cur["anchors"] = _merge_anchor_rows(cur["anchors"], as_maps(facts.get("anchors")) or ents)
+    cur_facts = cur["facts"]
+    kc = _merge_kc_groups(cur_facts, facts)
+    if any(kc.values()):
+        cur_facts["knowledgeChanges"] = kc
+    if cur["anchors"]:
+        cur_facts["anchors"] = cur["anchors"]
+    if cur["hunks"]:
+        cur_facts["hunks"] = cur["hunks"]
+
+
 def merge_invariant_source_rows(
     rows: Sequence[tuple[str, Any, list[Row], Mapping[str, Any], list[Row]]],
     required_cover_fn: Callable[..., list[str]],
@@ -361,20 +391,7 @@ def merge_invariant_source_rows(
         cur["owned"].update(row_owned)
         cur["req"].update(row_req)
         cur["paths"].update(row_paths)
-        for h in hunks:
-            hk = _hunk_key(h)
-            if hk not in cur["hunk_keys"]:
-                cur["hunk_keys"].add(hk)
-                cur["hunks"].append(dict(h))
-        cur["anchors"] = _merge_anchor_rows(cur["anchors"], as_maps(facts.get("anchors")) or ents)
-        cur_facts = cur["facts"]
-        kc = _merge_kc_groups(cur_facts, facts)
-        if any(kc.values()):
-            cur_facts["knowledgeChanges"] = kc
-        if cur["anchors"]:
-            cur_facts["anchors"] = cur["anchors"]
-        if cur["hunks"]:
-            cur_facts["hunks"] = cur["hunks"]
+        _merge_into_bucket(cur, kind, ents, facts, hunks)
     return [
         MergedInvariantSource(
             iid=iid,

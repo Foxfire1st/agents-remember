@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Final
+
+from agents_remember.models.knowledge_files.documents import split_record_filename
 
 from .. import draft as _d
 
@@ -16,14 +18,18 @@ __all__ = [
     "DependentRemovalBounds",
     "DocumentState",
     "RequiredDisposition",
+    "allowed_deferral_dispositions",
     "canonical_dependent_removal",
     "check_forbidden_record_removes",
     "decide_dependent_action",
     "deferral_record_allows_lift",
     "dependent_action_error_message",
+    "dependent_handoff_handles",
     "draft_touches_dependent_or_remove",
+    "effective_dependent_handoff_aliases",
     "has_spoofed_remove",
     "is_canonical_dependent_removal",
+    "is_dependent_subject",
     "item_action_obs",
     "item_document_state",
     "merge_obligation_deferrals",
@@ -91,10 +97,12 @@ class DependentActionDecision:
 
 @dataclass(frozen=True, slots=True)
 class DependentRemovalBounds:
-    """Authorized deleted ``DPD-*`` IDs and already-removed candidate IDs for Stage 3 repair."""
+    """Authorized deleted ``DPD-*`` IDs, already-removed IDs, and same-owner handoff aliases."""
 
     authorized: frozenset[str] = frozenset()
     already_removed: frozenset[str] = frozenset()
+    handoff_aliases: Mapping[str, str] = field(default_factory=dict)
+    dependent_handles: frozenset[str] = frozenset()
 
 
 def _deny(reason_code: str) -> DependentActionDecision:
@@ -164,10 +172,70 @@ def dependent_action_error_message(dep_id: str, obs: DependentActionObs, code: s
     return msgs.get(code, "skip_deferred_unedited forbidden")
 
 
-def normalize_dependent_subject(raw: str) -> str:
-    """Strip an optional ``handoff:`` alias prefix so ``DPD-*`` checks cannot be bypassed."""
+def normalize_dependent_subject(raw: str, aliases: Mapping[str, str] | None = None) -> str:
+    """Resolve ``handoff:<id|alias>`` to canonical ``DPD-*`` when known; preserve other kinds."""
     cleaned = raw.strip()
-    return cleaned.removeprefix("handoff:") if cleaned.startswith("handoff:") else cleaned
+    if not cleaned.startswith("handoff:"):
+        return cleaned
+    handle = cleaned.removeprefix("handoff:").strip()
+    if aliases and handle in aliases:
+        return aliases[handle]
+    return handle
+
+
+def effective_dependent_handoff_aliases(
+    base_aliases: Mapping[str, str] | None,
+    *record_groups: Sequence[Mapping[str, Any]],
+) -> dict[str, str]:
+    """Merge stored same-owner ``DPD-*`` aliases with bound records, preserving non-DPD kinds."""
+    aliases = {
+        k.strip(): v.strip()
+        for k, v in (base_aliases or {}).items()
+        if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip().startswith("DPD-")
+    }
+    for group in record_groups:
+        for rec in group:
+            rk, rid, kind = _d.sval(rec, "key"), _d.sval(rec, "id"), _d.sval(rec, "kind")
+            if not rk or rk.startswith("DPD-"):
+                continue
+            if rid.startswith("DPD-"):
+                aliases[rk] = rid
+            elif kind and kind != "dependent":
+                aliases.pop(rk, None)
+    return aliases
+
+
+def dependent_handoff_handles(*record_groups: Sequence[Mapping[str, Any]]) -> frozenset[str]:
+    """Return local record keys belonging to ``kind == 'dependent'`` records (including key-only)."""
+    handles: set[str] = set()
+    for group in record_groups:
+        for rec in group:
+            rk, kind = _d.sval(rec, "key"), _d.sval(rec, "kind")
+            if not rk or rk.startswith("DPD-"):
+                continue
+            if kind == "dependent":
+                handles.add(rk)
+            elif kind:
+                handles.discard(rk)
+    return frozenset(handles)
+
+
+def is_dependent_subject(
+    raw: str,
+    aliases: Mapping[str, str] | None = None,
+    dependent_handles: frozenset[str] = frozenset(),
+) -> tuple[bool, str]:
+    """Return ``(is_dependent, normalized_subject)`` for canonical IDs, aliases, and key-only DPDs."""
+    cleaned = raw.strip()
+    norm = normalize_dependent_subject(cleaned, aliases)
+    if norm.startswith("DPD-"):
+        return True, norm
+    if (
+        cleaned.startswith("handoff:")
+        and cleaned.removeprefix("handoff:").strip() in dependent_handles
+    ):
+        return True, norm
+    return False, norm
 
 
 def has_spoofed_remove(rec: Mapping[str, Any]) -> bool:
@@ -271,9 +339,31 @@ def _deferral_op_target_ids(raw: Any) -> list[str]:
     return [tid for one in items if isinstance(one, Mapping) and (tid := _d.sval(one, "targetId"))]
 
 
+def _has_deferral_op(fields: Mapping[str, Any], key: str) -> bool:
+    raw = fields.get(key)
+    if raw is None:
+        return False
+    return bool(raw) if isinstance(raw, (list, Mapping)) else True
+
+
 def deferral_record_allows_lift(rec: Mapping[str, Any] | None) -> bool:
     """Return True when a dependent deferral-only record carries a ``lift`` operation."""
-    return rec is not None and _d.as_map(rec.get("fields")).get("lift") is not None
+    return rec is not None and _has_deferral_op(_d.as_map(rec.get("fields")), "lift")
+
+
+def allowed_deferral_dispositions(rec: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """Return allowed history dispositions matching writer pure/mixed deferral rules."""
+    if rec is None:
+        return ("deferred", "re_deferred")
+    f = _d.as_map(rec.get("fields"))
+    if _has_deferral_op(f, "lift"):
+        return ("deferral_lifted",)
+    has_def, has_redef = _has_deferral_op(f, "defer"), _has_deferral_op(f, "redefer")
+    if has_redef and not has_def:
+        return ("re_deferred",)
+    if has_def and not has_redef:
+        return ("deferred",)
+    return ("deferred", "re_deferred")
 
 
 def validate_blocking_deferral_reply(
@@ -345,13 +435,16 @@ def draft_touches_dependent_or_remove(draft: _d.HandoffDraft) -> bool:
             return True
     return any(
         normalize_dependent_subject(_d.sval(row, "subject")).startswith("DPD-")
+        or _d.sval(row, "disposition") == "retired"
         or _d.sval(row, "effect") == "retire"
         for row in draft.history
     )
 
 
-def _check_outgoing_record(i: int, rec: _d.Row, auth: frozenset[str]) -> tuple[str | None, str]:
-    rid = normalize_dependent_subject(_d.sval(rec, "id") or _d.sval(rec, "key"))
+def _check_outgoing_record(
+    i: int, rec: _d.Row, auth: frozenset[str], aliases: Mapping[str, str] | None = None
+) -> tuple[str | None, str]:
+    rid = normalize_dependent_subject(_d.sval(rec, "id") or _d.sval(rec, "key"), aliases)
     rk = _d.sval(rec, "kind")
     if has_spoofed_remove(rec):
         if rk != "dependent":
@@ -387,17 +480,19 @@ def validate_outgoing_draft_dependent_removals(
     """Validate every outgoing draft record and history row against live dependent bounds."""
     errs: list[str] = []
     draft_removed: set[str] = set()
+    aliases = effective_dependent_handoff_aliases(bounds.handoff_aliases, draft.records)
+    dep_handles = bounds.dependent_handles | dependent_handoff_handles(draft.records)
     for i, rec in enumerate(draft.records):
-        err, rem_id = _check_outgoing_record(i, rec, bounds.authorized)
+        err, rem_id = _check_outgoing_record(i, rec, bounds.authorized, aliases)
         if err:
             errs.append(err)
         elif rem_id:
             draft_removed.add(rem_id)
     eff_removed = bounds.already_removed | draft_removed
     for i, row in enumerate(draft.history):
-        norm_s = normalize_dependent_subject(_d.sval(row, "subject"))
+        is_dep, norm_s = is_dependent_subject(_d.sval(row, "subject"), aliases, dep_handles)
         disp, eff = _d.sval(row, "disposition"), _d.sval(row, "effect")
-        if not norm_s.startswith("DPD-") or (disp != "retired" and eff != "retire"):
+        if not is_dep or (disp != "retired" and eff != "retire"):
             continue
         if disp != "retired" or eff != "retire":
             errs.append(
@@ -446,3 +541,77 @@ def item_action_obs(item: Mapping[str, Any], action: DependentAction) -> Depende
         _d.sval(_d.as_map(item.get("facts")), "stalenessState") == "stale"
     )
     return DependentActionObs(item_document_state(item), bool(item.get("deferred")), stale, action)
+
+
+_REGULAR_GIT_MODES: Final[frozenset[str]] = frozenset({"100644", "100755"})
+_FORBIDDEN_DIFF_PREFIXES: Final[tuple[str, ...]] = (
+    "rename from ",
+    "rename to ",
+    "copy from ",
+    "copy to ",
+    "new file mode ",
+    "new mode 120000",
+    "deleted file mode 120000",
+    "deleted file mode 160000",
+)
+
+
+def diff_forbids_deletion(diff_text: str) -> bool:
+    """Return True when a Stage 0 diff header indicates rename, copy, creation, or mode change."""
+    return any(ln.startswith(_FORBIDDEN_DIFF_PREFIXES) for ln in diff_text.splitlines())
+
+
+def parse_diff_tree_entries(
+    stdout: str,
+) -> tuple[frozenset[str], dict[str, str], frozenset[str], frozenset[str]]:
+    """Parse ``git diff-tree -r --find-renames --find-copies --raw -z`` output (zero regexes)."""
+    toks = stdout.split("\0")
+    deleted, ren_map, ren_paths, non_del, i = (
+        set[str](),
+        dict[str, str](),
+        set[str](),
+        set[str](),
+        0,
+    )
+    while i < len(toks):
+        hdr, i = toks[i], i + 1
+        if not hdr.startswith(":"):
+            continue
+        parts = hdr[1:].split(" ")
+        if len(parts) < 5:
+            continue
+        old_mode, st = parts[0], parts[4]
+        if st.startswith(("R", "C")):
+            if i + 1 < len(toks):
+                old_p, new_p = toks[i].lstrip("/"), toks[i + 1].lstrip("/")
+                if st.startswith("R") and old_p and new_p:
+                    ren_map[old_p] = new_p
+                    ren_paths.update((old_p, new_p))
+                non_del.update(p for p in (old_p, new_p) if p)
+            i += 2
+        else:
+            if i < len(toks) and (path := toks[i].lstrip("/")):
+                (deleted if st == "D" and old_mode in _REGULAR_GIT_MODES else non_del).add(path)
+            i += 1
+    return frozenset(deleted), ren_map, frozenset(ren_paths), frozenset(non_del)
+
+
+def is_sparse_skipped(path: str, sparse_skip_paths: frozenset[str]) -> bool:
+    """Return True if ``path`` or a directory prefix of it has Git skip-worktree set."""
+    return bool(path and sparse_skip_paths) and (
+        path in sparse_skip_paths
+        or any(
+            path.startswith(f"{prefix.rstrip('/')}/")
+            for prefix in sparse_skip_paths
+            if prefix.strip("/")
+        )
+    )
+
+
+def parse_dpd_filename_id(filename: str) -> str:
+    """Extract canonical ``DPD-*`` record ID from a filename via ``split_record_filename``."""
+    try:
+        rid, _slug, ext = split_record_filename(filename)
+    except ValueError:
+        return ""
+    return rid if ext == "json" and rid.startswith("DPD-") else ""
