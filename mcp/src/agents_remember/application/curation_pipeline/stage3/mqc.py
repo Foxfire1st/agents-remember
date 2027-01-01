@@ -10,18 +10,31 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final
 
-from agents_remember.application.knowledge_gate.gate import ITEM_OPEN
-from agents_remember.application.knowledge_worklist.registry import ITEM_KINDS
-from agents_remember.application.memory_quality import answer as _mq_ans
-
 from .. import config as _cfg
 from .. import draft as _d
-from ..prompts import build_stage3_repair_prompt
+from ..prompts import build_stage3_repair_prompt, compact_json, sanitize_prompt_value
 from ..stage2 import closure as _cl
+from ..stage2 import dependent_evidence as _de
+from ..stage2 import dependent_removal as _dr
 from ..stage2 import dtos as _dtos
 from . import rejudge as _rej
+from . import rejudge_context as _rctx
+from .mqc_findings import (
+    CommittedSidecarIndex,
+    _dedup_key,
+    build_mqc_repair_payload,
+    entry_id_from_where,
+    extract_open_worklist_items,
+    extract_structured_mqc_findings,
+    load_affected_sidecar_entries,
+    record_id_from_knowledge_path,
+    refusal_overhead_tokens,
+    render_stage3_repair_prompt_fitted,
+    typed_record_ids,
+)
 
 _MQC_OUT: Final[int] = 250
+__all_mqc_reexports = (_dedup_key, extract_open_worklist_items, extract_structured_mqc_findings)
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,119 +45,6 @@ class _MqcPatchCommit:
     round_num: int
     patch_scope: _d.PatchScope | None = None
     batch_tag: str = ""
-
-
-def _dedup_key(it: Mapping[str, Any]) -> tuple[str, str, str, str, str]:
-    s = _d.sval
-    doc = s(it, "document") or s(it, "path") or s(it, "subject")
-    iid = s(it, "itemId") or s(it, "item") or s(it, "target_id") or s(it, "id")
-    msg = s(it, "reason") or s(it, "message") or s(it, "id")
-    return (s(it, "check"), doc, s(it, "code"), iid, msg)
-
-
-def _proj(e: Any) -> _d.Row:
-    out: _d.Row = _mq_ans.project_quality_finding(e)
-    if isinstance(e, Mapping) and (raw := _d.sval(e, "item")):
-        out.setdefault("item", raw)
-    return out
-
-
-def _gate_open_ids(findings: Sequence[Mapping[str, Any]], mqc: Mapping[str, Any]) -> set[str]:
-    src = (*(mqc.get("validationProblems") or ()), *findings)
-    return {
-        v
-        for it in src
-        if isinstance(it, Mapping)
-        for k in ("item", "itemId", "target_id")
-        if (v := _d.sval(it, k))
-    }
-
-
-def _is_advisory(it: Mapping[str, Any]) -> bool:
-    return (s := ITEM_KINDS.get(_d.sval(it, "kind"))) is not None and s.advisory
-
-
-def _is_open_non_adv(it: Mapping[str, Any]) -> bool:
-    if _is_advisory(it):
-        return False
-    v = (_d.sval(it, "verdict") or _d.sval(it, "state")).lower()
-    return v not in ("satisfied", "closed", "pass") and (
-        v in ("open", "undecided") or not it.get("satisfiedBy")
-    )
-
-
-def extract_open_worklist_items(
-    mqc: Mapping[str, Any], *, primary_findings: Sequence[Mapping[str, Any]] | None = None
-) -> list[_d.Row]:
-    gate = _d.as_map(mqc.get("knowledgeGate") or mqc.get("knowledgeGateSummary"))
-    if _d.sval(gate, "state").lower() == "pass":
-        return []
-    if not gate and "repairFindings" in mqc and not mqc.get("repairFindings"):
-        return []
-    if "openItemCount" in gate and not int(gate.get("openItemCount") or 0):
-        return []
-    wl = _d.as_map(mqc.get("knowledgeWorklist"))
-    wp = wl.get("path") or gate.get("worklistPath")
-    if isinstance(wl.get("items"), list):
-        raw = _d.as_maps(wl["items"])
-    elif isinstance(wp, str) and wp.strip():
-        raw = _d.as_maps(_d.read_json_dict(Path(wp)).get("items"))
-    else:
-        return []
-    gids = _gate_open_ids(primary_findings or (), mqc)
-    matched = [it for it in raw if _d.sval(it, "id") in gids and not _is_advisory(it)]
-    if not (matched and int(gate.get("openItemCount") or 0) <= len(matched)):
-        seen = {k for it in matched if (k := _d.sval(it, "id"))}
-        matched.extend(
-            it
-            for it in raw
-            if (not (i := _d.sval(it, "id")) or i not in seen) and _is_open_non_adv(it)
-        )
-    ks = ("kind", "id", "subject", "facts")
-    return [
-        {"check": "knowledge-worklist", "code": ITEM_OPEN, **{k: it.get(k) for k in ks}}
-        for it in matched
-    ]
-
-
-def extract_structured_mqc_findings(mqc: Mapping[str, Any]) -> list[_d.Row]:
-    raw = [_proj(e) for e in _d.as_maps(mqc.get("repairFindings"))]
-    raw += [
-        _mq_ans.project_missing_onboarding(r) for r in _d.as_maps(mqc.get("missingOnboardingRows"))
-    ]
-    raw += [_mq_ans.project_stale_route_index(p) for p in (mqc.get("staleRouteIndexes") or ())]
-    if not raw and isinstance(checks := mqc.get("checks"), Mapping):
-        raw = [
-            _proj({"check": str(k), **f})
-            for k, v in checks.items()
-            if isinstance(v, Mapping)
-            for f in _d.as_maps(v.get("findings"))
-        ]
-    if not raw:
-        raw = [_proj(e) for e in (mqc.get("blocking") or mqc.get("problems") or ())]
-    findings = list({_dedup_key(it): it for it in raw}.values())
-    if not (open_it := extract_open_worklist_items(mqc, primary_findings=findings)):
-        return findings
-    gids, by_id = (
-        _gate_open_ids(findings, mqc),
-        {k: it for it in open_it if (k := _d.sval(it, "id"))},
-    )
-    exp: list[_d.Row] = []
-    for it in findings:
-        iid = _d.sval(it, "itemId") or _d.sval(it, "item") or _d.sval(it, "target_id")
-        if iid in by_id:
-            exp.append({**it, **{k: by_id[iid].get(k) for k in ("kind", "subject", "facts")}})
-        elif _d.sval(it, "reason").endswith("..."):
-            exp.append({**it, "openWorklistItems": open_it})
-        else:
-            exp.append(it)
-    seen: set[tuple[str, str, str, str, str]] = {_dedup_key(i) for i in exp}
-    for oi in open_it:
-        iid = _d.sval(oi, "id")
-        if (not iid or iid not in gids) and (dk := _dedup_key(oi)) not in seen:
-            seen.add(dk)
-            exp.append(oi)
-    return exp
 
 
 def _run_prewrite_alignments(ctx: _rej.Stage3Inputs, target: _d.HandoffDraft) -> None:
@@ -169,11 +69,16 @@ def _run_prewrite_alignments(ctx: _rej.Stage3Inputs, target: _d.HandoffDraft) ->
                 )
             f["members"] = ded
     known = ctx.draft.entries if target is not ctx.draft else ()
+    known_h = ctx.draft.history if target is not ctx.draft else ()
     _cl.sync_attached_invariant_covers(
         target, prov, allow_disposition_flip=True, known_entries=known
     )
     _cl.sync_family_member_routes(
-        target, memory_root=ctx.cfg.memory_root, provenance=prov, allow_disposition_flip=True
+        target,
+        memory_root=ctx.cfg.memory_root,
+        provenance=prov,
+        allow_disposition_flip=True,
+        known_history=known_h,
     )
 
 
@@ -182,12 +87,14 @@ def _validate_patch_pre(
     draft: _d.HandoffDraft | None = None,
     *,
     owned_by_subject: Mapping[str, frozenset[str]] | None = None,
+    dep_bounds: _dr.DependentRemovalBounds | None = None,
 ) -> list[str]:
     return _dtos.validate_patch_pre(
         patch,
         draft,
         normalize_history=_cl.normalize_history_row_for_handoff,
         owned_by_subject=owned_by_subject,
+        dep_bounds=dep_bounds,
     )
 
 
@@ -211,10 +118,8 @@ def _is_unmatched_inv_problem(p: Mapping[str, Any], r_ids: set[str]) -> bool:
     if _d.sval(p, "code") == "R27.2-new-record":
         return True
     tid = _d.sval(p, "target_id")
-    if not tid.startswith("knowledge/invariants/INV-"):
-        return False
-    stem = tid.rsplit("/", 1)[-1].removesuffix(".json")
-    return "-".join(stem.split("-", 2)[:2]) not in r_ids
+    rid = record_id_from_knowledge_path(tid)
+    return bool(rid and rid.startswith("INV-") and rid not in r_ids)
 
 
 def _select_affected(draft: _d.HandoffDraft, problems: Sequence[Any]) -> _d.Row:
@@ -235,12 +140,15 @@ def _select_affected(draft: _d.HandoffDraft, problems: Sequence[Any]) -> _d.Row:
         targets.update(pt)
         if _is_unmatched_inv_problem(p, r_ids):
             inc_new = True
+        w = sv(p, "where")
+        if w and (eid := entry_id_from_where(w, allow_handoff=True)):
+            targets.add(eid)
         if pt & all_ids:
             continue
         sec, idx = sv(p, "where_section"), p.get("where_index")
         if sec in pos and (z := _cl.resolve_one_based_index(idx, lens[sec])) is not None:
             pos[sec].add(z)
-        elif idx is None and (w := sv(p, "where")):
+        elif idx is None and w:
             for nm, idxs in pos.items():
                 if (
                     w.startswith(f"{nm}[")
@@ -264,36 +172,28 @@ def _select_affected(draft: _d.HandoffDraft, problems: Sequence[Any]) -> _d.Row:
     return {"entries": es, "records": rs, "history": hs}
 
 
-def _typed_record_ids(findings: Sequence[Any]) -> set[str]:
-    pfxs = tuple(f"{p}-" for p in _d.RECORD_SUBDIR_BY_PREFIX)
-    id_keys = ("target_id", "subject", "item", "itemId", "id", "invariant", "invariantId")
-    id_keys += ("family", "familyId", "record", "recordId")
-    out: set[str] = set()
-    for f in _d.as_maps(findings):
-        srcs = (f, _d.as_map(f.get("facts")))
-        for src in srcs:
-            for k in id_keys:
-                if (v := _d.sval(src, k)).startswith(pfxs):
-                    out.add(v.partition("#")[0])
-            for pk in ("document", "path"):
-                parts = _d.sval(src, pk).split("/")
-                if len(parts) == 3 and parts[0] == "knowledge" and parts[2].endswith(".json"):
-                    stem = parts[2].removesuffix(".json")
-                    if stem.startswith(pfxs):
-                        out.add(stem)
-    return out
-
-
 def _select_affected_committed(
-    memory_root: Path, draft: _d.HandoffDraft, findings: Sequence[Any]
+    memory_root: Path,
+    draft: _d.HandoffDraft,
+    findings: Sequence[Any],
+    *,
+    sidecar_index: CommittedSidecarIndex | None = None,
+    candidate_paths: Sequence[str] = (),
 ) -> _d.Row:
     sel = _select_affected(draft, findings)
     docs = [
         d
-        for r in sorted(_typed_record_ids(findings))
+        for r in sorted(typed_record_ids(findings))
         if (d := _d.load_stored_record(memory_root, r))
     ]
-    return {"entries": [], "records": docs, "history": sel["history"]}
+    entries = load_affected_sidecar_entries(
+        memory_root,
+        findings,
+        sel["history"],
+        candidate_paths=candidate_paths,
+        sidecar_index=sidecar_index,
+    )
+    return {"entries": entries, "records": docs, "history": sel["history"]}
 
 
 def _bind_patch_payload(
@@ -305,7 +205,9 @@ def _bind_patch_payload(
     if not (raw_e or raw_r):
         return dict(patch)
     scope = f"patch:r{rn}:{batch_tag}" if batch_tag else f"patch:r{rn}"
-    be, br, bh, _ = ctx.handle_allocator.bind_item_handles(scope, raw_e, raw_r, raw_h)
+    be, br, bh, _ = ctx.handle_allocator.bind_item_handles(
+        scope, raw_e, raw_r, raw_h, allow_new_entry_title_update=True
+    )
     return {**dict(patch), "upsert_entries": be, "upsert_records": br, "upsert_history": bh}
 
 
@@ -356,6 +258,7 @@ def _apply_staged_commit(
     ctx.draft.replace_from(st.draft)
     ctx.allocator = st.allocator
     ctx.stage2.invariant_outcomes.update(st.stage2.invariant_outcomes)
+    ctx.stage2.deleted_dependent_docs_by_id.update(st.stage2.deleted_dependent_docs_by_id)
     p = ctx.provenance
     p.items[:], p.disposition_flips[:] = sp.items, sp.disposition_flips
     p.deterministic_alignments[:] = sp.deterministic_alignments
@@ -363,7 +266,39 @@ def _apply_staged_commit(
     p.snapshot_baseline_dispositions(st.draft.to_strict_dict())
 
 
+def _bind_scoped_patch(
+    st: _rej.Stage3Inputs, req: _MqcPatchCommit
+) -> tuple[_d.Row | None, list[str]]:
+    raw_new_ids: list[tuple[int, str]] = []
+    if req.patch_scope is not None:
+        raw_new_ids = [
+            (idx, _d.sval(row, "id"))
+            for idx, row in enumerate(_d.as_maps(req.patch.get("upsert_entries")))
+            if not (_d.sval(row, "invariant_id") or _d.sval(row, "invariant"))
+        ]
+        if pre_errs := [
+            f"unauthorized upsert_entries: {eid!r}"
+            for _, eid in raw_new_ids
+            if not _d._new_entry_id_authorized(eid, req.patch_scope)
+        ]:
+            return None, pre_errs
+    try:
+        bp = _bind_patch_payload(st, req.patch, req.round_num, req.batch_tag)
+    except ValueError as err:
+        return None, [f"patch handle binding failed: {err}"]
+    if req.patch_scope is not None and raw_new_ids:
+        bound_e = _d.as_maps(bp.get("upsert_entries"))
+        if id_errs := [
+            f"unauthorized upsert_entries: handle {raw_id!r} rebound to {bid!r}"
+            for idx, raw_id in raw_new_ids
+            if idx >= len(bound_e) or (bid := _d.sval(bound_e[idx], "id")) != raw_id
+        ]:
+            return None, id_errs
+    return bp, []
+
+
 def _stage_and_commit_mqc_patch(ctx: _rej.Stage3Inputs, req: _MqcPatchCommit) -> list[Any]:
+    ctx.get_sidecar_index()
     sp = copy.deepcopy(ctx.provenance)
     st = replace(
         ctx,
@@ -373,10 +308,9 @@ def _stage_and_commit_mqc_patch(ctx: _rej.Stage3Inputs, req: _MqcPatchCommit) ->
         allocator=copy.deepcopy(ctx.handle_allocator),
     )
     pre_len = len(sp.deterministic_alignments)
-    try:
-        bp = _bind_patch_payload(st, req.patch, req.round_num, req.batch_tag)
-    except ValueError as err:
-        return [f"patch handle binding failed: {err}"]
+    bp, bind_errs = _bind_scoped_patch(st, req)
+    if bind_errs or bp is None:
+        return bind_errs
     res = (
         _d.apply_scoped_repair_patch(st.draft, bp, sp, req.origin, req.patch_scope)
         if req.patch_scope is not None
@@ -422,6 +356,7 @@ def _commit_scoped_rejudgments(
         {"subject": inv, "trigger": fid, "reason": rmap.get(inv, "")}
         for inv, fid in sorted(rejudge_map.items())
     ]
+    ctx.get_sidecar_index()
     sp = copy.deepcopy(ctx.provenance)
     st = replace(
         ctx,
@@ -460,9 +395,7 @@ def _call_and_commit_patch(
     seen_shas: set[str] | None = None,
 ) -> tuple[list[str], list[Any], bool]:
     lbl, phase, slbl, rn = meta
-    pr = build_stage3_repair_prompt(
-        stage_label=lbl, round_num=rn, payload=payload, strip_roots=ctx.strip_roots
-    )
+    pr = render_stage3_repair_prompt_fitted(ctx.client, ctx.strip_roots, (lbl, rn, phase), payload)
     pr_sha = hashlib.sha256(pr.encode("utf-8")).hexdigest()
     if seen_shas is not None:
         if pr_sha in seen_shas:
@@ -472,8 +405,9 @@ def _call_and_commit_patch(
         phase=phase, slice_label=slbl, user_prompt=pr, use_shared_prefix=False
     )
     patch = _d.as_map(call.parsed_json)
-    owned = _dtos.collect_owned_entry_ids(ctx.stage0.bundle, ctx.draft)
-    if pre := _validate_patch_pre(patch, ctx.draft, owned_by_subject=owned):
+    owned = _rctx.collect_stage3_owned_map(ctx, patch)
+    bounds = _de.stage3_dep_removal_bounds(ctx)
+    if pre := _validate_patch_pre(patch, ctx.draft, owned_by_subject=owned, dep_bounds=bounds):
         return pre, [], False
     orig = _d.CallOrigin(call.call_id, call.phase, call.prompt_sha256, call.reasoning_text)
     btag = slbl.rsplit("_a", 1)[0]
@@ -525,14 +459,31 @@ def _run_scoped_patch_loop(
     _cfg.abort(reason, f"stage3_review_repair_knowledge: patch failed: {detail}")
 
 
+def _entry_allowed_in_repair_scope(
+    entry: Mapping[str, Any], allowed_recs: frozenset[str], allowed_hist: frozenset[str]
+) -> bool:
+    eid = _d.sval(entry, "id")
+    if not eid:
+        return False
+    inv = _d.sval(entry, "invariant_id") or _d.sval(entry, "invariant")
+    if not inv:
+        return f"handoff:{eid}" in allowed_hist
+    if inv.startswith("INV-"):
+        return inv in allowed_recs
+    if inv.startswith("handoff:"):
+        return inv in allowed_hist
+    return False
+
+
 def build_repair_patch_scope(
     ctx: _rej.Stage3Inputs, bounds: tuple[frozenset[str], frozenset[str], frozenset[str]]
 ) -> _d.PatchScope:
     allowed_recs, allowed_hist, allowed_rejudge = bounds
     ok_e = frozenset(
-        i
+        eid
         for e in ctx.draft.entries
-        if (i := _d.sval(e, "id")) and _d.sval(e, "invariant_id") in allowed_recs
+        if (eid := _d.sval(e, "id"))
+        and _entry_allowed_in_repair_scope(e, allowed_recs, allowed_hist)
     )
     non_inv_removals = frozenset(s for s in allowed_hist if not s.startswith("INV-"))
     return _d.PatchScope(allowed_recs, allowed_hist, allowed_rejudge, ok_e, non_inv_removals)
@@ -562,7 +513,13 @@ def run_scoped_directive_patch(
     probs = [
         {"code": d.action, "target_id": d.target, "message": d.reason or d.action} for d in kdirs
     ]
-    aff = _select_affected_committed(ctx.cfg.memory_root, ctx.draft, tgts)
+    aff = _select_affected_committed(
+        ctx.cfg.memory_root,
+        ctx.draft,
+        tgts,
+        sidecar_index=ctx.get_sidecar_index(),
+        candidate_paths=ctx.stage0.changed_files,
+    )
     row_map = {
         rid: subj
         for r in _d.as_maps(aff.get("history"))
@@ -586,10 +543,16 @@ def run_scoped_directive_patch(
 def _run_one_mqc_batch(
     ctx: _rej.Stage3Inputs,
     batch: list[_d.Row],
-    run_meta: tuple[str, int, list[Any], _d.PatchScope | None],
+    run_meta: tuple[str, int, list[Any], _d.PatchScope | None, CommittedSidecarIndex | None],
 ) -> None:
-    label, rn, prior, patch_scope = run_meta
-    aff = _select_affected_committed(ctx.cfg.memory_root, ctx.draft, batch)
+    label, rn, prior, patch_scope, sc_idx = run_meta
+    aff = _select_affected_committed(
+        ctx.cfg.memory_root,
+        ctx.draft,
+        batch,
+        sidecar_index=sc_idx,
+        candidate_paths=ctx.stage0.changed_files,
+    )
     pay: _d.Row = {"context": {"leaf_id": ctx.stage0.leaf_id}, "problems": batch, "affected": aff}
     seen_shas, seen_sigs = set[str](), set[str]()
     for att in (1, 2):
@@ -610,22 +573,55 @@ def _run_one_mqc_batch(
         seen_sigs.add(sig)
 
 
-def _run_mqc_gate(ctx: _rej.Stage3Inputs, *, patch_scope: _d.PatchScope | None = None) -> None:
+def _run_mqc_gate(
+    ctx: _rej.Stage3Inputs, *, patch_scope: _d.PatchScope | None = None, round_num: int = 1
+) -> None:
     if not _mqc_blocking(mqc := _check_mqc(ctx)):
         return
     prior: list[Any] = []
     ctx.result.mqc_repair_rounds = 1
     if f := extract_structured_mqc_findings(mqc):
-        empty = {"context": {"leaf_id": ctx.stage0.leaf_id}, "problems": [], "affected": {}}
+        lid, sr = ctx.stage0.leaf_id, ctx.strip_roots
         shell = build_stage3_repair_prompt(
-            stage_label="MQC REPAIR", round_num=1, payload=empty, strip_roots=ctx.strip_roots
+            stage_label="MQC REPAIR",
+            round_num=round_num,
+            payload=build_mqc_repair_payload(lid, (), {}),
+            strip_roots=sr,
         )
-        cfg_t = (shell, _MQC_OUT, "stage3_mqc_repair", "b")
+        sc_idx = ctx.get_sidecar_index()
+
+        def _aff(sub: Sequence[Any]) -> _d.Row:
+            return _select_affected_committed(
+                ctx.cfg.memory_root,
+                ctx.draft,
+                sub,
+                sidecar_index=sc_idx,
+                candidate_paths=ctx.stage0.changed_files,
+            )
+
+        spec = _rej.PackedBatchSpec(
+            shell,
+            _MQC_OUT,
+            "stage3_mqc_repair",
+            "b",
+            render_item=lambda it: compact_json(
+                sanitize_prompt_value({"problem": it, "affected": _aff([it])}, strip_roots=sr)
+            ),
+            render_batch=lambda sub: build_stage3_repair_prompt(
+                stage_label="MQC REPAIR",
+                round_num=round_num,
+                payload=build_mqc_repair_payload(lid, sub, _aff(sub), prior),
+                strip_roots=sr,
+            ),
+            extra_overhead=lambda: refusal_overhead_tokens(prior, sr),
+        )
         _rej.run_packed_batches(
             ctx.client,
             f,
-            cfg_t,
-            lambda sub, lbl: _run_one_mqc_batch(ctx, sub, (lbl, 1, prior, patch_scope)),
+            spec,
+            lambda sub, lbl: _run_one_mqc_batch(
+                ctx, sub, (lbl, round_num, prior, patch_scope, sc_idx)
+            ),
         )
     if not _mqc_blocking(mqc := _check_mqc(ctx)):
         return

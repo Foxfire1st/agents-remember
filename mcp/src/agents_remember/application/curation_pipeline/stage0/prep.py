@@ -12,8 +12,10 @@ from pathlib import Path
 from typing import Any, Final
 
 from agents_remember.application.curation_pipeline.backends.token_gate import count_tokens
+from agents_remember.application.knowledge_worklist.code import BLOB_DIFF_ARGS
 from agents_remember.memory_quality.knowledge_validator.rules_overviews import is_overview
 
+from .. import bundle_gate as _bg
 from .. import config as _cfg
 from .. import draft as _d
 from ..apply import write_card_markdown
@@ -74,17 +76,18 @@ def run_stage0(
     p1 = bridge.citation_fix(dry_run=False)
     bridge.route_index_refresh(dry_run=False)
     bundle = bridge.build_bundle()
+    _bg.require_complete_bundle(bundle, stage="stage0.initial")
     validate_bundle_worklist_kinds(bundle)
     reloc = _relocate_bundle_overviews(cfg.memory_root, bundle, tx=bridge.transaction)
     if reloc:
-        docs = [p.removeprefix("onboarding/") for p in reloc]
-        rep = bridge.citation_fix(documents=docs, dry_run=False)
+        rep = bridge.citation_fix(documents=list(reloc), dry_run=False)
         bad = ("refused", "unresolved", "unresolvedTargets", "unreadableSidecars", "stale")
         if not rep.get("ok") or any(bool(rep.get(k)) for k in bad):
             _cfg.abort(
                 _cfg.StopReason.SCHEMA_OR_REGISTRY_DRIFT, f"Stage 0 overview fix failed: {rep}"
             )
         bundle = bridge.build_bundle()
+        _bg.require_complete_bundle(bundle, stage="stage0.post_overview_relocation")
         validate_bundle_worklist_kinds(bundle)
     mat_fn = getattr(bridge, "materialize_assumptions", None)
     mat: _d.Row = dict(mat_fn()) if callable(mat_fn) else {}
@@ -95,6 +98,7 @@ def run_stage0(
         )
     if mat.get("wrote"):
         bundle = bridge.build_bundle()
+        _bg.require_complete_bundle(bundle, stage="stage0.post_assumption_materialization")
         validate_bundle_worklist_kinds(bundle)
     base = _d.sval(_d.as_map(bundle.get("gitMeta")), "baseCommit")
     changed, diffs = capture_file_diffs(cfg.code_root, base)
@@ -143,7 +147,7 @@ def build_shared_prefix_if_fits(inp: SharedPrefixInputs) -> tuple[str, frozenset
 
 
 def _git_text(code_root: Path, *args: str) -> str:
-    p = _d.git_run(code_root, *args, timeout=60)
+    p = _d.git_run(code_root, *args, timeout=60, env={"GIT_DIFF_OPTS": ""})
     if p.returncode != 0:
         err = (p.stderr or p.stdout).decode("utf-8", errors="replace").strip()[:300]
         msg = f"git {' '.join(args[:3])} failed: {err}"
@@ -151,20 +155,35 @@ def _git_text(code_root: Path, *args: str) -> str:
     return p.stdout.decode("utf-8", errors="replace")
 
 
+def _git_base_blob_text(code_root: Path, ref: str, rel: str) -> str | None:
+    p = _d.git_run(code_root, "cat-file", "-p", f"{ref}:{rel}", timeout=60)
+    return p.stdout.decode("utf-8", errors="replace") if p.returncode == 0 else None
+
+
+_STAGE0_DIFF_ARGS: Final[tuple[str, ...]] = (
+    "-c",
+    "diff.context=3",
+    "-c",
+    "diff.noprefix=false",
+    "--literal-pathspecs",
+    *(("--unified=3" if arg == "--unified=0" else arg) for arg in BLOB_DIFF_ARGS),
+)
+
+
 def capture_file_diffs(code_root: Path, base_commit: str) -> tuple[list[str], dict[str, str]]:
     if not (ref := base_commit.strip()):
         _cfg.abort(_cfg.StopReason.SCHEMA_OR_REGISTRY_DRIFT, "gitMeta.baseCommit missing")
-    t_out = _git_text(code_root, "diff", "--name-only", ref)
-    u_out = _git_text(code_root, "ls-files", "--others", "--exclude-standard")
-    tr = {ln.strip() for ln in t_out.splitlines() if ln.strip()}
-    un = {ln.strip() for ln in u_out.splitlines() if ln.strip()}
+    t_out = _git_text(code_root, "diff", "--name-only", "-z", ref)
+    u_out = _git_text(code_root, "ls-files", "-z", "--others", "--exclude-standard")
+    tr = {p for p in t_out.split("\0") if p}
+    un = {p for p in u_out.split("\0") if p}
     changed, diffs = sorted(tr | un), {}
     for rel in changed:
-        if rel in un and rel not in tr:
-            if (tgt := code_root / rel).is_file():
-                lns = tgt.read_text(encoding="utf-8", errors="replace").splitlines()
-                diffs[rel] = "\n".join(["--- /dev/null", f"+++ b/{rel}", *(f"+{x}" for x in lns)])
-        elif out := _git_text(code_root, "diff", "--no-color", ref, "--", rel):
+        if rel in un:
+            base_txt = _git_base_blob_text(code_root, ref, rel) if rel in tr else None
+            if (udiff := _bg.read_confined_recreated_diff(code_root, rel, base_txt)) is not None:
+                diffs[rel] = udiff
+        elif out := _git_text(code_root, *_STAGE0_DIFF_ARGS, ref, "--", rel):
             diffs[rel] = out
     return changed, diffs
 
@@ -174,7 +193,7 @@ def _relocate_bundle_overviews(
 ) -> list[str]:
     obs = _d.as_map(bundle.get("obligations"))
     by_sc = _d.as_maps(_d.as_map(obs.get("referenceAnchors")).get("bySidecar"))
-    cands = {_r.as_onboarding_rel(_d.sval(e, "document")) for e in by_sc if e.get("document")}
+    cands = {crel for e in by_sc if (crel := _bg.sidecar_entry_card_rel(e, memory_root=mem))}
     for it in _d.as_maps(obs.get("worklistItems")):
         if it.get("kind") != "onboarding_trace":
             continue
@@ -210,8 +229,8 @@ def is_test_file(path: str) -> bool:
 def scan_test_files(code_root: Path, paths: Sequence[str]) -> dict[str, list[DiscoveredTest]]:
     out: dict[str, list[DiscoveredTest]] = {}
     for rel in sorted(set(paths)):
-        if (tgt := code_root / rel).is_file():
-            src = tgt.read_text(encoding="utf-8", errors="replace")
+        if _bg.inspect_confined_lstat(code_root, rel) is _bg.PathLstatState.REGULAR_FILE:
+            src = (code_root / rel).read_text(encoding="utf-8", errors="replace")
             cs = scan_python_tests(rel, src) if rel.endswith(".py") else scan_ts_js_tests(rel, src)
             if cs:
                 out[rel] = cs

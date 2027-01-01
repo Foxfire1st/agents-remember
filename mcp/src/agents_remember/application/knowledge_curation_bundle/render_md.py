@@ -229,7 +229,7 @@ def _is_pure_unique_match(one: Mapping[str, Any]) -> bool:
         return False
     for anchor in anchors:
         entry_class = anchor.get("entryClass")
-        if entry_class in _MOVED_DISQUALIFIERS:
+        if entry_class in _MOVED_DISQUALIFIERS or anchor.get("knowledgeChange"):
             return False
         if not anchor.get("uniqueMatch") and entry_class not in _PASSIVE_ANCHOR_CLASSES:
             return False
@@ -239,6 +239,7 @@ def _is_pure_unique_match(one: Mapping[str, Any]) -> bool:
 def _is_passive_anchor(anchor: Mapping[str, Any]) -> bool:
     return (
         anchor.get("entryClass") in _PASSIVE_ANCHOR_CLASSES
+        and not anchor.get("knowledgeChange")
         and not anchor.get("uniqueMatch")
         and not anchor.get("renamedTo")
     )
@@ -624,9 +625,11 @@ def _actionable_anchor_lines(anchor: Mapping[str, Any]) -> list[str]:
         else f" [base {format_lines(base)} -> candidate {format_lines(candidate)}]"
     )
     wf_tag = " [whole-file anchor]" if _is_whole_file_anchor(anchor) else ""
+    kc = anchor.get("knowledgeChange")
+    kc_tag = f" [{kc}]" if kc and kc != anchor.get("entryClass") else ""
     lines = [
         f"- anchor `{anchor.get('entryId')}` {_value(anchor.get('entryKind'))} "
-        f"{path_text} ({_value(anchor.get('entryClass'))}){wf_tag}{span_text}"
+        f"{path_text} ({_value(anchor.get('entryClass'))}){kc_tag}{wf_tag}{span_text}"
     ]
     unique_match = _mapping(anchor.get("uniqueMatch"))
     if unique_match:

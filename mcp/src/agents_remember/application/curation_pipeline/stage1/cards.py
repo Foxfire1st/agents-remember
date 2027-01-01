@@ -11,12 +11,11 @@ from typing import Any
 from pydantic import ValidationError
 
 from agents_remember.application.curation_pipeline.backends.token_gate import count_tokens
-from agents_remember.application.knowledge_worklist.unexplained import answering_trace_subjects
 from agents_remember.memory_quality.converted_cards import card_sidecar_path, is_overview
 from agents_remember.models.curation_pipeline.calls import response_schema_for_model
-from agents_remember.worktrees.modules import onboarding_trace as _ot
 
 from .. import batching as _batch
+from .. import bundle_gate as _bg
 from .. import config as _cfg
 from .. import draft as _d
 from ..apply import (
@@ -32,6 +31,11 @@ from ..ar_bridge import InProcessARBridge
 from ..prompts import build_stage1_cards_prompt
 from ..stage0.prep import Stage0State, validate_bundle_worklist_kinds
 from . import renderer as _r
+from . import targets as _t
+
+collect_stage1_targets = _t.collect_stage1_targets
+_trace_card_rel = _t._trace_card_rel
+_uncovered_trace_sources = _t._uncovered_trace_sources
 
 
 @dataclass
@@ -40,6 +44,7 @@ class Stage1Result:
     edited_cards: list[str] = field(default_factory=list)
     created_cards: list[str] = field(default_factory=list)
     deleted_cards: list[str] = field(default_factory=list)
+    short_circuited_cards: list[str] = field(default_factory=list)
     card_failures: dict[str, str] = field(default_factory=dict)
     card_failure_kinds: dict[str, str] = field(default_factory=dict)
     post_stage1_bundle: _d.Row = field(default_factory=dict)
@@ -76,6 +81,7 @@ class _CardWork:
     note_only: bool = False
     repair_reasons: tuple[str, ...] = ()
     required_note_refs: tuple[int, ...] = ()
+    target_obs: _t.Stage1TargetObs | None = None
 
     def to_item(self, shared: frozenset[str] = frozenset()) -> _d.Row:
         sd = {
@@ -106,59 +112,6 @@ class _CardWork:
 def citation_fix_clean(reply: Mapping[str, Any]) -> bool:
     bad = ("refused", "unresolved", "unresolvedTargets", "unreadableSidecars", "stale")
     return bool(reply.get("ok")) and not any(bool(reply.get(k)) for k in bad)
-
-
-def _trace_card_rel(item: Mapping[str, Any]) -> str:
-    facts = _d.as_map(item.get("facts"))
-    if raw := _d.sval(facts, "markdown") or _d.sval(facts, "cardPath"):
-        return _r.as_onboarding_rel(raw)
-    return _r.trace_subject_to_card_rel(_d.sval(item, "subject"))
-
-
-def _uncovered_trace_sources(wl: Sequence[_d.Row], unexp: Sequence[_d.Row]) -> list[str]:
-    out = {
-        s.removeprefix(_ot.SUBJECT_PREFIX).lstrip("/")
-        for s in answering_trace_subjects(it for it in wl if not it.get("satisfiedBy"))
-        if s.startswith(_ot.SUBJECT_PREFIX)
-    }
-    for h in unexp:
-        if (
-            h.get("coverageState") == "uncovered"
-            and not h.get("satisfiedBy")
-            and "onboarding_trace" in (h.get("admits") or ())
-        ):
-            out.add(_d.sval(h, "path").lstrip("/"))
-    return sorted(s for s in out if s)
-
-
-def collect_stage1_targets(
-    bundle: Mapping[str, Any],
-) -> tuple[dict[str, _d.Row], dict[str, _d.Row]]:
-    obs = _d.as_map(bundle.get("obligations"))
-    wl, traces = _d.as_maps(obs.get("worklistItems")), dict[str, _d.Row]()
-    for it in wl:
-        if it.get("kind") != "onboarding_trace":
-            continue
-        facts = _d.as_map(it.get("facts"))
-        if it.get("satisfiedBy") and not facts.get("sidecarUnreadable"):
-            continue
-        if crel := _trace_card_rel(it):
-            traces[crel] = it
-    unexp = _d.as_maps(bundle.get("unexplainedHunks") or obs.get("unexplainedHunks"))
-    for src in _uncovered_trace_sources(wl, unexp):
-        crel, _ = _r.source_to_card_paths(src)
-        facts = {"markdown": crel, "cardPath": crel, "sources": [src], "sourcePath": src}
-        traces.setdefault(
-            crel, {"kind": "onboarding_trace", "subject": _ot.card_subject(src), "facts": facts}
-        )
-    by_sc = _d.as_maps(_d.as_map(obs.get("referenceAnchors")).get("bySidecar"))
-    refs = {
-        c: e
-        for e in by_sc
-        if (int(e.get("judgmentCount") or 0) > 0 or bool(e.get("judgmentAnchors")))
-        and (c := _r.as_onboarding_rel(_d.sval(e, "document")))
-    }
-    return traces, refs
 
 
 def _ref_key(ref: str) -> tuple[int, int, str]:
@@ -442,12 +395,22 @@ def _chunk_work(mem: Path, cp: Path, work: _CardWork, refs: Sequence[str]) -> _C
     rs = set(refs)
     ancs = [a for a in work.anchors if _anchor_num(a) in rs] if rs else []
     sc = _load_sidecar_refs(mem, work.card_rel, refs) if rs else {}
+    acts = work.allowed_actions
+    if work.target_obs is not None:
+        chunk_has_stale = any(r.isdigit() for r in refs)
+        chunk_obs = replace(
+            work.target_obs,
+            card_state=_t.CardPresence.REGULAR_FILE,
+            has_required_stale_refs=chunk_has_stale,
+        )
+        acts = _t.derive_allowed_actions(chunk_obs)
     return replace(
         work,
         existing=cp.read_text(encoding="utf-8"),
         anchors=ancs,
         judgment_refs=tuple(refs),
         sidecar=sc,
+        allowed_actions=acts,
     )
 
 
@@ -538,16 +501,10 @@ def _emit_onboarding_traces(
 
 def _pass2_bad_cards(reply: Mapping[str, Any], fallback_cards: Sequence[str]) -> list[str]:
     out: set[str] = set()
+    fb = frozenset(fallback_cards)
     for key in ("refused", "unresolved", "unresolvedTargets", "unreadableSidecars", "stale"):
         for it in reply.get(key) or ():
-            m = _d.as_map(it)
-            raw = (
-                it
-                if isinstance(it, str)
-                else (_d.sval(m, "document") or _d.sval(m, "card") or _d.sval(m, "path"))
-            )
-            rel = _r.as_onboarding_rel(raw) if raw else ""
-            if (rel := f"{rel[:-5]}.md" if rel.endswith(".json") else rel).endswith(".md"):
+            if (rel := _bg.pass2_bad_card_rel(it, fb)).endswith(".md"):
                 out.add(rel)
     return sorted(out) if out else list(fallback_cards)
 
@@ -559,20 +516,29 @@ def _needs_chunked(w: _CardWork, mtok: int) -> bool:
 
 
 def _build_card_work(
-    ctx: Stage1Inputs, c: str, tr: Mapping[str, Any] | None, ref: Mapping[str, Any] | None
+    ctx: Stage1Inputs,
+    c: str,
+    tr: Mapping[str, Any] | None,
+    ref: Mapping[str, Any] | None,
+    target_obs: _t.Stage1TargetObs | None = None,
 ) -> _CardWork:
     mem = ctx.cfg.memory_root
     p = _r.resolve_confined_card_path(mem, c)
     ex_t = p.read_text(encoding="utf-8") if p.is_file() else None
     ancs, jrefs = _resolve_anchors(ctx, c, ref)
     diffs, sc = _card_source_diffs(c, tr, ref, ctx.stage0), _load_sidecar_refs(mem, c, jrefs)
-    return _fit_card_diffs(ctx, _CardWork(c, ex_t, diffs, ancs, sc, jrefs))
+    acts: tuple[str, ...] | None = None
+    eff_obs = target_obs
+    if eff_obs is not None:
+        has_stale = any(r.isdigit() for r in jrefs)
+        eff_obs = replace(eff_obs, has_required_stale_refs=has_stale)
+        acts = _t.derive_allowed_actions(eff_obs)
+    work = _CardWork(c, ex_t, diffs, ancs, sc, jrefs, allowed_actions=acts, target_obs=eff_obs)
+    return _fit_card_diffs(ctx, work)
 
 
 def _verify_pass2_citations(ctx: Stage1Inputs, mut_cards: Sequence[str]) -> None:
-    rep = ctx.bridge.citation_fix(
-        documents=[c.removeprefix("onboarding/") for c in mut_cards], dry_run=False
-    )
+    rep = ctx.bridge.citation_fix(documents=list(mut_cards), dry_run=False)
     ctx.result.pass2_citation_fix = rep
     if not citation_fix_clean(rep):
         bad = _pass2_bad_cards(rep, mut_cards)
@@ -618,30 +584,47 @@ def run_scoped_card_directives(
             nrefs = tuple(sorted(set(nmap.get(c, ())))) if c in nmap else ()
             sc = _load_sidecar_refs(mem, c, [str(n) for n in nrefs] if nrefs else [])
             diffs = _card_source_diffs(c, None, None, ctx.stage0)
-            acts = ("update", "unchanged") if no else ("update", "create", "unchanged")
+            obs = _t.observe_scoped_card_target(c, ctx.cfg.code_root, mem, note_only=no)
+            acts = _t.derive_allowed_actions(obs)
             rsns = tuple(r for r in rmap.get(c, ()) if r.strip())
-            w = _CardWork(c, ex_t, diffs, [], sc, (), nrefs if no else None, acts, no, rsns, nrefs)
+            w = _CardWork(
+                c, ex_t, diffs, [], sc, (), nrefs if no else None, acts, no, rsns, nrefs, obs
+            )
             _execute_work(ctx, _fit_card_diffs(ctx, w), phase="stage1_scoped_repair")
     return ctx.result
 
 
 def run_stage1(ctx: Stage1Inputs) -> Stage1Result:
-    mem, traces, refs = ctx.cfg.memory_root, *collect_stage1_targets(ctx.stage0.bundle)
-    all_cards = sorted(set(traces) | set(refs))
+    mem = ctx.cfg.memory_root
+    plan = _t.classify_stage1_targets(
+        ctx.stage0.bundle, ctx.cfg.code_root, mem, base_commit=ctx.stage0.base_commit
+    )
+    all_cards = sorted(set(plan.traces) | set(plan.refs))
     pre_b = {c: read_card_pair_bytes(mem, c) for c in all_cards}
     small, large, mtok = [], [], ctx.client.default_max_tokens
     for c in all_cards:
-        w = _build_card_work(ctx, c, traces.get(c), refs.get(c))
+        w = _build_card_work(ctx, c, plan.traces.get(c), plan.refs.get(c), plan.observations.get(c))
         (large if _needs_chunked(w, mtok) else small).append(w)
-    with shared_card_authoring_scope(ctx.cfg.code_root):
-        for w in large:
-            _process_large_card(ctx, w)
-        _process_small_cards(ctx, small)
-        if ctx.result.card_failures:
-            abort_on_card_failures("stage1_cards", ctx.result)
-        if mut := sorted(set(ctx.result.edited_cards) | set(ctx.result.created_cards)):
-            _verify_pass2_citations(ctx, mut)
+    if large or small:
+        with shared_card_authoring_scope(ctx.cfg.code_root):
+            for w in large:
+                _process_large_card(ctx, w)
+            _process_small_cards(ctx, small)
+            if ctx.result.card_failures:
+                abort_on_card_failures("stage1_cards", ctx.result)
+            if mut := sorted(set(ctx.result.edited_cards) | set(ctx.result.created_cards)):
+                _verify_pass2_citations(ctx, mut)
     ctx.result.post_stage1_bundle = ctx.bridge.build_bundle()
+    _bg.require_complete_bundle(ctx.result.post_stage1_bundle, stage="stage1.post_stage1")
     validate_bundle_worklist_kinds(ctx.result.post_stage1_bundle)
-    _emit_onboarding_traces(ctx, pre_b, traces)
+    _emit_onboarding_traces(ctx, pre_b, plan.traces)
+    ctx.result.short_circuited_cards.extend(
+        _t.emit_deleted_uncarded_traces(
+            ctx.draft,
+            ctx.provenance,
+            plan.short_circuited,
+            ctx.result.post_stage1_bundle,
+            _t.Stage1TargetRoots(ctx.cfg.code_root, mem, ctx.stage0.base_commit),
+        )
+    )
     return ctx.result

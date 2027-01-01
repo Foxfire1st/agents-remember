@@ -443,6 +443,12 @@ def _write_receipt(
             "memoryTree": memory_tree,
         }
     if repair_verdict_path is not None:
+        raw_v = json.loads(repair_verdict_path.read_text(encoding="utf-8"))
+        if isinstance(raw_v, dict):
+            raw_v.setdefault("receiptRequestId", req_id)
+            raw_v.setdefault("receiptAgentId", agent_id)
+            repair_verdict_path.write_text(json.dumps(raw_v), encoding="utf-8")
+        receipt["repairRound"] = 2
         receipt["repairVerdictPath"] = repair_verdict_path.as_posix()
         receipt["repairVerdictSha256"] = hashlib.sha256(
             repair_verdict_path.read_bytes()
@@ -687,6 +693,33 @@ def test_trigger3_memory_block_formal_directive_and_held_wake_route_via_delivery
     assert "full-capability Curator" in rev_compact
 
 
+def _write_detached_formal_verdict(tmp_path: Path, env: _PreflightEnv) -> Path:
+    vjson = tmp_path / "detached-repair" / "repair_verdict.json"
+    vjson.write_text(
+        json.dumps(
+            {
+                "schema": REPAIR_VERDICT_SCHEMA,
+                "reviewRound": 1,
+                "repairRound": 2,
+                "checkpointPath": (tmp_path / "detached-repair" / "ckpt.json").as_posix(),
+                "expectedMemoryTree": _tree_sha(env.mem_wt, tmp_path, "det-mem"),
+                "expectedCodeTree": _tree_sha(env.code_wt, tmp_path, "det-code"),
+                "leafId": _LEAF,
+                "contractPath": env.contract.contract_path.as_posix(),
+                "remainingFindingIds": ["MF-2"],
+                "sealedFindings": [
+                    {
+                        "findingId": "MF-2",
+                        "directives": [{"action": "update_record", "target": _FCL_ID}],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return vjson
+
+
 def test_held_wake_and_detached_repair_verdict_refuse_before_mutation(tmp_path: Path) -> None:
     env = _build_env(tmp_path, proof_required=(_INV_ID,))
     before_mem = _tree_sha(env.mem_wt, tmp_path, "before-held")
@@ -755,21 +788,7 @@ def test_held_wake_and_detached_repair_verdict_refuse_before_mutation(tmp_path: 
 
     # Detached repair execution with FCL-* directive in repair_verdict.json also refuses cleanly.
     env2 = _build_env(tmp_path / "detached-repair", base_formal=False)
-    vjson = tmp_path / "detached-repair" / "repair_verdict.json"
-    vjson.write_text(
-        json.dumps(
-            {
-                "schema": REPAIR_VERDICT_SCHEMA,
-                "sealedFindings": [
-                    {
-                        "findingId": "MF-2",
-                        "directives": [{"action": "update_record", "target": _FCL_ID}],
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
+    vjson = _write_detached_formal_verdict(tmp_path, env2)
     rpath2, _ = _write_receipt(
         env2, status="running", intake_mode="standalone-dashboard", repair_verdict_path=vjson
     )

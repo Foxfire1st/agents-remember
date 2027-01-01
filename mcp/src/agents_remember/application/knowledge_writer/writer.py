@@ -271,7 +271,12 @@ def _crossing_problems(document: Any) -> list[Problem]:
         if items
     ]
     problems.extend(
-        Problem(f"records[{record.key}]", CROSSING_ROWS_ONLY)
+        Problem(
+            f"records[{record.key}]",
+            CROSSING_ROWS_ONLY,
+            where_section="records",
+            target_id=record.key,
+        )
         for record in document.records
         if record.record_id is None
     )

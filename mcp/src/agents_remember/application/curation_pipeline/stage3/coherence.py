@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from agents_remember.application.curation_pipeline.backends.token_gate import count_tokens
 from agents_remember.errors import CuratorCoherenceError
 from agents_remember.models.lifecycles.curator_coherence import CuratorCoherenceJudgment
 from agents_remember.worktrees.integration.closeout.curator_coherence_paths import (
@@ -18,10 +19,17 @@ from agents_remember.worktrees.integration.closeout.curator_coherence_paths impo
 from .. import config as _cfg
 from .. import draft as _d
 from ..batching import OUTPUT_TOKENS_COHERENCE, BatchRunTelemetry, run_halving_batches
-from ..prompts import CURATOR_DISPOSITIONS, build_stage3_coherence_prompt
+from ..prompts import (
+    CURATOR_DISPOSITIONS,
+    build_stage3_coherence_prompt,
+    compact_json,
+    sanitize_prompt_value,
+)
+from ..stage2.closure import resolve_one_based_index
 from ..stage2.dtos import EvidenceRef
 from . import coherence_truth as _ct
-from .rejudge import Stage3Inputs, _extract_reply_problems, run_packed_batches
+from . import rejudge_context as _rctx
+from .rejudge import PackedBatchSpec, Stage3Inputs, _extract_reply_problems, run_packed_batches
 
 TupleKey = tuple[str, str, str]
 _VALID_DISP = frozenset(CURATOR_DISPOSITIONS)
@@ -131,7 +139,23 @@ def _judge_coherence_batches(
     if not cands:
         return []
     valid, c = dict[TupleKey, _d.Row](), getattr(ctx.bridge, "contract", None)
-    cfg_t = (_prompt(ctx, coh, []), OUTPUT_TOKENS_COHERENCE, "stage3_coherence", "batch")
+    truth = getattr(coh, "truth_by_pair", {})
+    sr = getattr(ctx, "strip_roots", ())
+
+    def _render_cand(cand: _d.Row) -> str:
+        return compact_json(sanitize_prompt_value(_enrich([cand], truth)[0], strip_roots=sr))
+
+    def _render_batch(sub: list[_d.Row]) -> str:
+        return _prompt(ctx, coh, _enrich(sub, truth))
+
+    spec = PackedBatchSpec(
+        _prompt(ctx, coh, []),
+        OUTPUT_TOKENS_COHERENCE,
+        "stage3_coherence",
+        "batch",
+        render_item=_render_cand,
+        render_batch=_render_batch,
+    )
 
     def _one(sub: list[_d.Row], lbl: str) -> None:
         _judge_one_coherence_batch(ctx, coh, lbl, sub, valid)
@@ -139,7 +163,7 @@ def _judge_coherence_batches(
     run_packed_batches(
         ctx.client,
         cands,
-        cfg_t,
+        spec,
         _one,
         after_batch=lambda: _verify_digests(c, coh.judged_evidence_digests),
     )
@@ -230,11 +254,21 @@ def _retry_missing(
     if not (pend := [c for c in missing if _tuple_key(c) not in valid]):
         return
     pend_keys = {_tuple_key(c) for c in pend}
-    ref: _d.Row = {
-        "missing": len(pend),
-        **({"validation_errors": list(ref_errors)} if ref_errors else {}),
-    }
-    pr = _prompt(ctx, coh, _enrich(pend, getattr(coh, "truth_by_pair", {})), ref)
+    enriched = _enrich(pend, getattr(coh, "truth_by_pair", {}))
+    budget = int(getattr(ctx.client, "prompt_budget", 0) or 0)
+    sys_tok = count_tokens(str(getattr(ctx.client, "system_prompt", "") or ""))
+    pr = _rctx.fit_feedback_list_to_budget(
+        lambda fb: _prompt(
+            ctx,
+            coh,
+            enriched,
+            {"missing": len(pend), **({"validation_errors": fb} if fb else {})},
+        ),
+        ref_errors,
+        sys_tok=sys_tok,
+        budget=budget,
+        label="stage3_coherence_repair",
+    )
     pr_sha = hashlib.sha256(pr.encode("utf-8")).hexdigest()
     seen_shas = getattr(coh, "seen_prompt_shas", None)
     if isinstance(seen_shas, set):
@@ -343,16 +377,14 @@ def _absorb_judgments(
     return errs
 
 
-def _judgment_index_from_problem(p: Mapping[str, Any]) -> int | None:
-    if _d.sval(p, "where_section") == "judgments":
-        idx = p.get("where_index")
-        if isinstance(idx, int) and not isinstance(idx, bool):
-            return idx
+def _judgment_index_from_problem(p: Mapping[str, Any], length: int) -> int | None:
+    if _d.sval(p, "where_section") == "judgments" and (idx := p.get("where_index")) is not None:
+        return resolve_one_based_index(idx, length)
     w = _d.sval(p, "where")
     if w.startswith("judgments["):
-        inn = w[10:].partition("]")[0]
-        if inn.isdigit():
-            return int(inn)
+        inn, sep, _ = w[10:].partition("]")
+        if sep == "]" and inn.isascii() and inn.isdigit() and len(inn) <= 10:
+            return resolve_one_based_index(int(inn), length)
     return None
 
 
@@ -368,7 +400,7 @@ def _offending_candidates(
     ref_list = list(judgs) if judgs is not None else cands
     idx_keys: set[tuple[str, str, str]] = set()
     for p in _d.as_maps(probs):
-        if (idx := _judgment_index_from_problem(p)) is not None and 0 <= idx < len(ref_list):
+        if (idx := _judgment_index_from_problem(p, len(ref_list))) is not None:
             idx_keys.add(_tuple_key(ref_list[idx]))
     off = [
         c

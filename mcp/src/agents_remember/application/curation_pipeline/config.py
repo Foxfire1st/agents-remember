@@ -86,6 +86,10 @@ class PipelineConfig:
     authorization_ref: str = "admitted-curation"
     event_sink: PipelineEventSink | None = None
     writer_lease_held: bool = False
+    receipt_request_id: str = ""
+    receipt_agent_id: str = ""
+    expected_repair_round: int | None = None
+    verified_repair_verdict: Any = None
 
     def __post_init__(self) -> None:
         for name in ("contract_path", "code_root", "memory_root", "out_dir", "config_path"):

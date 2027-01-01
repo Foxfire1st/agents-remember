@@ -23,6 +23,7 @@ from agents_remember.models.curation_pipeline.contracts import StructuredCitatio
 from agents_remember.models.knowledge_files.documents import ONBOARDING_ROOT
 from agents_remember.worktrees.modules import onboarding_trace as _ot
 
+from .. import bundle_gate as _bg
 from ..config import LARGE_CARD_THRESHOLD_BYTES
 
 CardAction = Literal["unchanged", "update", "create", "delete"]
@@ -56,9 +57,8 @@ class CardPlanScope:
     required_note_refs: frozenset[int] = frozenset()
 
 
-def as_onboarding_rel(doc: str) -> str:
-    c = doc.strip().lstrip("/")
-    return "" if not c else (c if c.startswith(f"{ONBOARDING_ROOT}/") else f"{ONBOARDING_ROOT}/{c}")
+def as_onboarding_rel(doc: str, *, onboarding_relative: bool = False) -> str:
+    return _bg.as_onboarding_rel(doc, onboarding_relative=onboarding_relative)
 
 
 def _normalize_card_rel(raw: str) -> str:

@@ -24,6 +24,7 @@ new, and raises nothing.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from typing import Any, Final
 
 from agents_remember.application.knowledge_worklist.knowledge import KnowledgeSide
@@ -36,7 +37,22 @@ from agents_remember.application.knowledge_worklist.registry import (
 from agents_remember.models.knowledge_files.ids import id_pattern
 from agents_remember.models.knowledge_files.records import DependentRecord, WeaknessRecord
 
-__all__ = ["changed_document_items", "mark_items", "weakness_anchor_items"]
+__all__ = [
+    "DeletedDocContext",
+    "changed_document_items",
+    "mark_items",
+    "weakness_anchor_items",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class DeletedDocContext:
+    """Candidate memory, deleted regular-file paths, and candidate symlinks for deleted-doc marks."""
+
+    candidate_memory: KnowledgeSide | None = None
+    deleted_paths: frozenset[str] | None = None
+    candidate_symlinks: frozenset[str] = frozenset()
+
 
 WEAKNESS_ITEM_KIND: Final = "weakness_anchor"
 DOCUMENT_ITEM_KIND: Final = "changed_document"
@@ -108,21 +124,91 @@ def weakness_anchor_items(
     return items
 
 
+def _path_or_ancestor_in(path: str, paths: frozenset[str]) -> bool:
+    if not path or not paths:
+        return False
+    if path in paths:
+        return True
+    idx = path.find("/")
+    while idx != -1:
+        if path[:idx] in paths:
+            return True
+        idx = path.find("/", idx + 1)
+    return False
+
+
+def _proper_ancestor_in(path: str, paths: Mapping[str, str]) -> bool:
+    if not path or not paths:
+        return False
+    idx = path.find("/")
+    while idx != -1:
+        if path[:idx] in paths:
+            return True
+        idx = path.find("/", idx + 1)
+    return False
+
+
+def _candidate_tracks_same_document(
+    cand_mem: KnowledgeSide | None, record_id: str, recorded: str
+) -> bool:
+    if cand_mem is None:
+        return True
+    indexed = cand_mem.parsed.records.get(record_id)
+    if indexed is None:
+        return False
+    return isinstance(indexed.record, DependentRecord) and indexed.record.document == recorded
+
+
+def _resolve_dependent_document(
+    record: DependentRecord,
+    *,
+    changed: set[str],
+    candidate_files: Mapping[str, str] | None,
+    moves: Mapping[str, str],
+    deleted: DeletedDocContext | None,
+) -> tuple[str, bool] | None:
+    recorded = record.document
+    if candidate_files is None or recorded in candidate_files:
+        return (recorded, False) if recorded in changed else None
+    if recorded in moves:
+        moved = moves[recorded]
+        return (moved, False) if moved and moved in changed else None
+    cand_mem = None if deleted is None else deleted.candidate_memory
+    del_paths = None if deleted is None else deleted.deleted_paths
+    cand_syms = frozenset() if deleted is None else deleted.candidate_symlinks
+    still_tracks_doc = _candidate_tracks_same_document(cand_mem, record.id, recorded)
+    in_diff_deleted = recorded in changed and (del_paths is None or recorded in del_paths)
+    dir_prefix = f"{recorded.rstrip('/')}/"
+    shadowed = any(path.startswith(dir_prefix) for path in candidate_files)
+    ancestor_blocked = _proper_ancestor_in(recorded, candidate_files)
+    escaped = _path_or_ancestor_in(recorded, cand_syms)
+    if (
+        still_tracks_doc
+        and in_diff_deleted
+        and not shadowed
+        and not ancestor_blocked
+        and not escaped
+    ):
+        return recorded, True
+    return None
+
+
 def changed_document_items(
     base: KnowledgeSide,
     changed_paths: Iterable[str],
     *,
     candidate_files: Mapping[str, str] | None = None,
     renamed: Mapping[str, str] | None = None,
+    deleted: DeletedDocContext | None = None,
 ) -> list[dict[str, Any]]:
-    """One ``changed_document`` item per base dependent whose document this task changed.
+    """One ``changed_document`` item per base dependent whose document this task changed or deleted.
 
-    ``candidate_files`` is C's own file map. A document C no longer holds is gone: its dependent
-    record is removed with it, so no obligation is raised about the removed subject (MIK-R124
-    rule 5). A document renamed from its recorded path is still the same document, so the item
-    names the path it now stands at and the record is confirmed there -- identity follows the
-    document, not the old path. Without ``candidate_files`` every recorded document is treated as
-    still present, which is the pre-deletion behaviour of the caller that has no code side.
+    ``candidate_files`` is C's own file map. A document renamed from its recorded path is still
+    the same document, so the item names the path it now stands at and the record is confirmed
+    there -- identity follows the document, not the old path. A document absent from C by a
+    deletion in B..C (not a rename and not shadowed by a directory) raises a ``changed_document``
+    item carrying ``documentDeleted: True`` while ``deleted.candidate_memory`` still holds the
+    dependent record, and is omitted once removed (L118-R1 / MIK-R124 rule 5).
     """
 
     changed = set(changed_paths)
@@ -132,25 +218,33 @@ def changed_document_items(
         record = base.parsed.records[record_id].record
         if not isinstance(record, DependentRecord):
             continue
-        document = record.document
-        if candidate_files is not None and document not in candidate_files:
-            document = moves.get(document, "")
-            if not document:
-                continue
-        if document not in changed:
+        resolved = _resolve_dependent_document(
+            record,
+            changed=changed,
+            candidate_files=candidate_files,
+            moves=moves,
+            deleted=deleted,
+        )
+        if resolved is None:
             continue
+        document, doc_deleted = resolved
+        facts: dict[str, Any] = {
+            "document": document,
+            "recordedDocument": record.document,
+            "revision": record.revision,
+            "confirmedTask": record.confirmed.task,
+            "confirmedCommit": record.confirmed.commit,
+        }
+        identities: list[Any] = [record.revision, document]
+        if doc_deleted:
+            facts["documentDeleted"] = True
+            identities.append("deleted")
         items.append(
             {
-                "id": item_id(DOCUMENT_ITEM_KIND, record.id, [record.revision, document]),
+                "id": item_id(DOCUMENT_ITEM_KIND, record.id, identities),
                 "kind": DOCUMENT_ITEM_KIND,
                 "subject": record.id,
-                "facts": {
-                    "document": document,
-                    "recordedDocument": record.document,
-                    "revision": record.revision,
-                    "confirmedTask": record.confirmed.task,
-                    "confirmedCommit": record.confirmed.commit,
-                },
+                "facts": facts,
             }
         )
     return items
@@ -162,12 +256,17 @@ def mark_items(
     *,
     candidate_files: Mapping[str, str] | None = None,
     renamed: Mapping[str, str] | None = None,
+    deleted: DeletedDocContext | None = None,
 ) -> list[dict[str, Any]]:
     """Both mark kinds' items for one run, each raised once."""
 
     return [
         *weakness_anchor_items(base, changed_paths),
         *changed_document_items(
-            base, changed_paths, candidate_files=candidate_files, renamed=renamed
+            base,
+            changed_paths,
+            candidate_files=candidate_files,
+            renamed=renamed,
+            deleted=deleted,
         ),
     ]

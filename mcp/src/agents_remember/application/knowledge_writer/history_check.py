@@ -136,11 +136,18 @@ def owner_history_problems(state: MemoryState, owner: Owner) -> list[Problem]:
                 Problem(
                     where,
                     f"invalid item {item!r}: new history items must be sha256:<64 hex>; {remedy}",
+                    where_section="history",
+                    target_id=row.subject,
                 )
                 for item in invalid_history_items(row.items)
             )
         problems.extend(
-            Problem(where, message.replace(_REMEDY, remedy))
+            Problem(
+                where,
+                message.replace(_REMEDY, remedy),
+                where_section="history",
+                target_id=row.subject,
+            )
             for message in _row_messages(state, row, anchors, earlier)
         )
     return problems

@@ -16,10 +16,15 @@ from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
 
+from agents_remember.application.curation_pipeline.config import HarnessAbort
 from agents_remember.application.curation_pipeline.formal_preflight import (
     FORMAL_VERIFICATION_REQUIRED,
     FormalPreflightResult,
     evaluate_formal_preflight,
+)
+from agents_remember.application.curation_pipeline.repair.scoped_repair import (
+    RepairVerdictSpec,
+    load_verified_repair_verdict,
 )
 from agents_remember.cli.pipeline.delivery_ledger import (
     FailureIntentSpec,
@@ -27,6 +32,7 @@ from agents_remember.cli.pipeline.delivery_ledger import (
 )
 from agents_remember.cli.pipeline.observer_journal import emit_journal_event_for_receipt
 from agents_remember.cli.pipeline.seat_store import (
+    PipelineExecutionError,
     PipelineSeatStore,
     SeatIdentityGuard,
     now_iso,
@@ -49,8 +55,10 @@ __all__ = [
     "check_formal_preflight_for_task",
     "commit_and_route_formal_refusal",
     "directives_from_repair_verdict",
+    "directives_from_verdict_spec",
     "extract_sealed_directives",
     "held_preflight_refusal",
+    "load_and_verify_bound_repair_verdict",
     "refuse_held_open_if_formal",
     "require_no_formal_surface_for_task",
 ]
@@ -72,6 +80,46 @@ def extract_sealed_directives(sealed_findings: Sequence[Mapping[str, Any]]) -> t
         if isinstance(raw, (list, tuple)):
             collected.extend(raw)
     return tuple(collected)
+
+
+def directives_from_verdict_spec(spec: RepairVerdictSpec | None) -> tuple[Any, ...]:
+    """Flatten typed ``RepairDirective`` entries from an already-verified ``RepairVerdictSpec``."""
+    if spec is None:
+        return ()
+    return tuple(d for finding in spec.sealed_findings for d in (finding.directives or ()))
+
+
+def load_and_verify_bound_repair_verdict(
+    receipt: Mapping[str, Any], repair_verdict_path: Path | None
+) -> RepairVerdictSpec | None:
+    """Read, SHA-verify, parse, and receipt-bind ``repair_verdict.json`` once before preflight."""
+    if repair_verdict_path is None:
+        return None
+    expected_sha = str(receipt.get("repairVerdictSha256") or "").strip()
+    if not expected_sha:
+        raise PipelineExecutionError("Repair receipt lacks repairVerdictSha256.")
+    try:
+        spec = load_verified_repair_verdict(repair_verdict_path, expected_sha)
+    except HarnessAbort as err:
+        raise PipelineExecutionError(f"Repair verdict verification failed: {err.detail}") from err
+    launch = receipt.get("pipelineLaunchSpec")
+    launch_map = launch if isinstance(launch, Mapping) else {}
+    exp_round = receipt.get("repairRound")
+    if type(exp_round) is not int or spec.repair_round != exp_round:
+        raise PipelineExecutionError(
+            f"Repair verdict repairRound {spec.repair_round!r} does not match receipt {exp_round!r}."
+        )
+    exp_leaf = str(launch_map.get("leafId") or "").strip()
+    if not exp_leaf or spec.leaf_id != exp_leaf:
+        raise PipelineExecutionError(f"Repair verdict leafId {spec.leaf_id!r} mismatch.")
+    exp_contract = str(launch_map.get("contractPath") or "").strip()
+    if not exp_contract or Path(spec.contract_path).resolve() != Path(exp_contract).resolve():
+        raise PipelineExecutionError("Repair verdict contractPath does not match receipt.")
+    req_id = str(receipt.get("requestId") or "").strip()
+    ag_id = str(receipt.get("agentId") or "").strip()
+    if req_id and ag_id and (spec.receipt_request_id != req_id or spec.receipt_agent_id != ag_id):
+        raise PipelineExecutionError("Repair verdict receipt identity does not match receipt.")
+    return spec
 
 
 def directives_from_repair_verdict(repair_verdict_path: Path | None) -> tuple[Any, ...]:

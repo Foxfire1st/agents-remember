@@ -408,7 +408,12 @@ def check_history_rows(context: ValidationContext) -> Iterator[Finding]:
                 "the writer so it records the entries' anchors",
             )
     for path, row, hidden in _hidden_changes(context):
-        yield Finding(path, f"rows.{row.id}.disposition", _hidden_change_message(row, hidden))
+        yield Finding(
+            path,
+            f"rows.{row.id}.disposition",
+            _hidden_change_message(row, hidden),
+            subject=row.subject,
+        )
 
 
 def check_merged_history_rows(context: ValidationContext) -> Iterator[Finding]:

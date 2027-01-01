@@ -8,14 +8,21 @@ lifetime through the enclosure's reserved ``reports`` directory.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
-from collections.abc import Mapping
+import os
+import stat
+import tempfile
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from agents_remember.kernel.atomic_write import atomic_write_text
+from agents_remember.kernel.file_lock import exclusive_file_lock
 from agents_remember.kernel.git_command import run_git
 from agents_remember.memory_quality.knowledge_review import (
     AssessmentSummary,
@@ -34,6 +41,119 @@ REPORT_DIRECTORY_NAME = "reports"
 REPORT_FILE_NAME = "curator-memory-quality.md"
 ATTESTATION_FILE_NAME = "curator-memory-quality.json"
 PROVENANCE_MISSING = "citation_provenance_missing"
+QUALITY_PAIR_LOCK_RESOURCE = "curator-memory-quality"
+
+
+@dataclass(frozen=True, slots=True)
+class ChecklistWriteReceipt:
+    """Exact before/after snapshot captured at the quality-pair write boundary under lock."""
+
+    path: Path
+    prior_bytes: bytes | None
+    prior_mode: int
+    written_bytes: bytes
+    written_mode: int
+
+
+@dataclass(frozen=True, slots=True)
+class _ChecklistWriteRecorder:
+    receipts: list[ChecklistWriteReceipt]
+    shield: Callable[[], AbstractContextManager[None]] = contextlib.nullcontext
+
+
+_CHECKLIST_WRITE_RECORDER: ContextVar[_ChecklistWriteRecorder | None] = ContextVar(
+    "_ar_checklist_write_recorder", default=None
+)
+
+
+@contextmanager
+def record_checklist_writes(
+    *, shield: Callable[[], AbstractContextManager[None]] = contextlib.nullcontext
+) -> Iterator[list[ChecklistWriteReceipt]]:
+    """Capture proven quality-pair writes made by this invocation under shared lock."""
+    receipts: list[ChecklistWriteReceipt] = []
+    token = _CHECKLIST_WRITE_RECORDER.set(_ChecklistWriteRecorder(receipts, shield))
+    try:
+        yield receipts
+    finally:
+        _CHECKLIST_WRITE_RECORDER.reset(token)
+
+
+@contextmanager
+def quality_pair_lock(report_path: Path) -> Iterator[None]:
+    """Acquire shared exclusive coordination lock for one enclosure's quality report pair."""
+    resolved = report_path.parent.resolve() / report_path.name
+    if resolved.parent.parent != resolved.parent:
+        lock_base = resolved.parent.parent / f".{resolved.parent.name}-{resolved.name}"
+    else:
+        digest = hashlib.sha256(resolved.as_posix().encode("utf-8")).hexdigest()[:16]
+        lock_base = Path(tempfile.gettempdir()) / f".ar-quality-pair-{digest}"
+    with exclusive_file_lock(lock_base, QUALITY_PAIR_LOCK_RESOURCE):
+        yield
+
+
+def _read_existing_regular_strict(path: Path) -> tuple[bytes | None, int]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except FileNotFoundError:
+        return None, 0o644
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"quality artifact is not a regular file: {path}")
+        handle = os.fdopen(fd, "rb")
+        fd = -1
+        with handle:
+            data = handle.read()
+        return data, (0o755 if (st.st_mode & 0o100) else 0o644)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _write_tracked_quality_file(
+    path: Path,
+    text: str,
+    expected_bytes: bytes,
+    recorder: _ChecklistWriteRecorder | None,
+) -> ChecklistWriteReceipt:
+    prior, prior_mode = _read_existing_regular_strict(path)
+    receipt = ChecklistWriteReceipt(path, prior, prior_mode, expected_bytes, 0o644)
+    wrote = False
+    try:
+        atomic_write_text(path, text)
+        wrote = True
+    finally:
+        if not wrote:
+            with contextlib.suppress(OSError):
+                live, live_mode = _read_existing_regular_strict(path)
+                wrote = (live == expected_bytes and live_mode == 0o644) and (
+                    prior != expected_bytes or prior_mode != 0o644
+                )
+        if wrote and recorder is not None:
+            recorder.receipts.append(receipt)
+    return receipt
+
+
+def write_quality_pair_files(
+    report_path: Path, report_text: str, attestation_text: str
+) -> tuple[ChecklistWriteReceipt, ChecklistWriteReceipt]:
+    """Atomically write report and attestation under lock, recording each proven write."""
+    resolved_report = report_path.parent.resolve() / report_path.name
+    attestation_path = resolved_report.with_name(ATTESTATION_FILE_NAME)
+    report_bytes = report_text.encode("utf-8")
+    att_bytes = attestation_text.encode("utf-8")
+    recorder = _CHECKLIST_WRITE_RECORDER.get()
+    shield_fn = recorder.shield if recorder is not None else contextlib.nullcontext
+    with quality_pair_lock(resolved_report), shield_fn():
+        rep_receipt = _write_tracked_quality_file(
+            resolved_report, report_text, report_bytes, recorder
+        )
+        att_receipt = _write_tracked_quality_file(
+            attestation_path, attestation_text, att_bytes, recorder
+        )
+    return rep_receipt, att_receipt
 
 
 @dataclass(frozen=True)
@@ -131,6 +251,48 @@ def curator_actionable_count(repair: int, missing: int, stale: int) -> int:
     return repair + missing + stale
 
 
+def _build_attestation_document(
+    checklist: CuratorChecklist,
+    sections: _ChecklistSections,
+    report: str,
+    report_path: Path,
+    onboarding_root: Path,
+) -> dict[str, Any]:
+    actionable_count = curator_actionable_count(
+        len(sections.repair), len(sections.missing), len(sections.stale)
+    )
+    report_sha = hashlib.sha256(report.encode("utf-8")).hexdigest()
+    attestation: dict[str, Any] = {
+        "schema": "ar-curator-memory-quality/v1",
+        "checklistStatus": sections.status,
+        "curatorActionableCount": actionable_count,
+        "memoryRepairCount": len(sections.repair),
+        "missingOnboardingCount": len(sections.missing),
+        "staleRouteIndexCount": len(sections.stale),
+        "sourceChangeCandidateCount": len(sections.source_candidates),
+        "sourceChangeCandidates": [
+            {
+                "sourceFile": str(row.get("source_file", "")),
+                "onboardingFile": str(row.get("onboarding_file", "")),
+                "classification": str(row.get("classification", "")),
+            }
+            for row in sections.source_candidates
+        ],
+        "pairIdentity": checklist.pair_identity.model_dump(mode="json"),
+        "onboardingRoot": onboarding_root.as_posix(),
+        "reportPath": report_path.as_posix(),
+        "reportSha256": report_sha,
+        "measuredReportSha256": measured_report_sha256(report),
+        "dependencies": memory_quality_attestation_dependencies(
+            pair_identity=checklist.pair_identity,
+            code_candidate_tree=checklist.code_candidate_tree,
+            memory_candidate_tree=checklist.memory_candidate_tree,
+            report_sha256=report_sha,
+        ).model_dump(mode="json"),
+    }
+    return attestation
+
+
 def write_curator_checklist(checklist: CuratorChecklist) -> dict[str, Any]:
     """Atomically replace the deterministic checklist and return its compact wire summary."""
     missing = sorted(
@@ -165,42 +327,14 @@ def write_curator_checklist(checklist: CuratorChecklist) -> dict[str, Any]:
         knowledge_review=knowledge_review_section(checklist.knowledge_review),
     )
     report = _render(checklist, sections)
-    report_path = checklist.report_path.resolve()
+    report_path = checklist.report_path.parent.resolve() / checklist.report_path.name
     onboarding_root = checklist.onboarding_root.resolve()
-    atomic_write_text(report_path, report)
     attestation_path = report_path.with_name(ATTESTATION_FILE_NAME)
-    attestation = {
-        "schema": "ar-curator-memory-quality/v1",
-        "checklistStatus": status,
-        "curatorActionableCount": actionable_count,
-        "memoryRepairCount": len(repair),
-        "missingOnboardingCount": len(missing),
-        "staleRouteIndexCount": len(stale),
-        "sourceChangeCandidateCount": len(source_candidates),
-        "sourceChangeCandidates": [
-            {
-                "sourceFile": str(row.get("source_file", "")),
-                "onboardingFile": str(row.get("onboarding_file", "")),
-                "classification": str(row.get("classification", "")),
-            }
-            for row in source_candidates
-        ],
-        "pairIdentity": checklist.pair_identity.model_dump(mode="json"),
-        "onboardingRoot": onboarding_root.as_posix(),
-        "reportPath": report_path.as_posix(),
-        "reportSha256": hashlib.sha256(report.encode("utf-8")).hexdigest(),
-        "measuredReportSha256": measured_report_sha256(report),
-    }
-    attestation["dependencies"] = memory_quality_attestation_dependencies(
-        pair_identity=checklist.pair_identity,
-        code_candidate_tree=checklist.code_candidate_tree,
-        memory_candidate_tree=checklist.memory_candidate_tree,
-        report_sha256=str(attestation["reportSha256"]),
-    ).model_dump(mode="json")
-    atomic_write_text(
-        attestation_path,
-        json.dumps(attestation, sort_keys=True, separators=(",", ":")) + "\n",
+    attestation = _build_attestation_document(
+        checklist, sections, report, report_path, onboarding_root
     )
+    att_text = json.dumps(attestation, sort_keys=True, separators=(",", ":")) + "\n"
+    write_quality_pair_files(report_path, report, att_text)
     return {
         "reportPath": report_path.as_posix(),
         "attestationPath": attestation_path.as_posix(),
@@ -217,12 +351,6 @@ def write_curator_checklist(checklist: CuratorChecklist) -> dict[str, Any]:
         ),
         "closeoutOwnedFindingCount": len(commit_owned),
         "noteworthyFindingCount": len(report_only),
-        # MIK-R110 rule 4: the complete blocking populations beside their
-        # counts, in the order the repair loop works them -- repairable
-        # findings (including census and gate blockers), missing onboarding,
-        # then stale route indexes. The answer projects the first entries up
-        # to the list bound; the checklist report above renders every row and
-        # the log records this whole result.
         "repairFindings": repair,
         "missingOnboardingRows": missing,
         "staleRouteIndexes": stale,

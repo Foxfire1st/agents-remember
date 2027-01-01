@@ -1078,11 +1078,9 @@ def test_orchestrator_end_to_end_and_always_flush_provenance_on_abort(
 
     # Abort path still closes backend and flushes run_provenance.json + llm_calls.jsonl.
     abort_cfg = _make_cfg(tmp_path / "abort_case")
-    abort_bridge = _StubBridge(
-        memory_root=abort_cfg.memory_root,
-        code_root=abort_cfg.code_root,
-        bundle={"obligations": {"worklistItems": [{"kind": "unknown_kind_xyz"}]}},
-    )
+    obs = {"worklistItems": [{"kind": "unknown_kind_xyz"}]}
+    abort_b = {"state": "complete", "obligations": obs}
+    abort_bridge = _StubBridge(abort_cfg.memory_root, abort_cfg.code_root, bundle=abort_b)
     monkeypatch.setattr(
         "agents_remember.application.curation_pipeline.orchestrator.InProcessARBridge",
         lambda _cfg: abort_bridge,
@@ -1151,7 +1149,7 @@ def _assert_stage0_stage2_and_alignment_edge_helpers(
 ) -> None:
     (tmp_path / "code").mkdir()
     (tmp_path / "code" / "new.py").write_text("a = 1\n", encoding="utf-8")
-    outputs = iter([b"tracked.py\n", b"new.py\n", b"+diff line\n"])
+    outputs = iter([b"tracked.py\0", b"new.py\0", b"+diff line\n"])
     monkeypatch.setattr(
         stage0_prep._d,
         "git_run",

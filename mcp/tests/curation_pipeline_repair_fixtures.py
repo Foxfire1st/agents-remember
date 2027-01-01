@@ -599,6 +599,51 @@ def build_paseo_impact_fixture(root: Path) -> tuple[Path, dict[str, RepositorySc
     return mem_dir, repos
 
 
+def _build_repair_verdict_payload(
+    ckpt_path: Path,
+    trees: tuple[str, str],
+    verdict_md: Path,
+    verdict_text: str,
+    dirs: tuple[list[RepairDirective], list[RepairDirective]],
+) -> str:
+    code_tree, mem_tree = trees
+    mf1_dirs, mf2_dirs = dirs
+    ckpt_doc = json.loads(ckpt_path.read_text(encoding="utf-8"))
+    verdict_md_sha = hashlib.sha256(verdict_text.encode("utf-8")).hexdigest()
+    return json.dumps(
+        {
+            "schema": "ar-curation-repair-verdict/v1",
+            "leafId": str(ckpt_doc.get("leafId") or ""),
+            "contractPath": str(ckpt_doc.get("contractPath") or ""),
+            "receiptRequestId": str(ckpt_doc.get("receiptRequestId") or ""),
+            "receiptAgentId": str(ckpt_doc.get("receiptAgentId") or ""),
+            "reviewRound": 1,
+            "repairRound": 2,
+            "expectedMemoryTree": mem_tree,
+            "expectedCodeTree": code_tree,
+            "checkpointPath": ckpt_path.as_posix(),
+            "verdictRef": "block-v.md",
+            "verdictFilePath": verdict_md.as_posix(),
+            "verdictFileSha256": verdict_md_sha,
+            "verdictFileText": verdict_text,
+            "remainingFindingIds": ["MF-1", "MF-2"],
+            "allSealedFindingIds": ["MF-1", "MF-2", "MF-10"],
+            "sealedFindings": [
+                {
+                    "findingId": "MF-1",
+                    "description": "Fix onboarding/src/app.py.md prose.",
+                    "directives": [d.model_dump(mode="json") for d in mf1_dirs],
+                },
+                {
+                    "findingId": "MF-2",
+                    "description": "Re-evaluate INV-AAA111 and defer DPD-222BBB (OM-6).",
+                    "directives": [d.model_dump(mode="json") for d in mf2_dirs],
+                },
+            ],
+        }
+    )
+
+
 def write_repair_verdict_fixture(
     root: Path, ckpt_path: Path, code_tree: str, mem_tree: str, task_dir: Path
 ) -> tuple[Path, str]:
@@ -610,7 +655,6 @@ def write_repair_verdict_fixture(
         "- MF-10: Closed check on INV-BBB222 and onboarding/src/other.py.md (must stay excluded).\n"
     )
     verdict_md.write_text(verdict_text, encoding="utf-8")
-    verdict_md_sha = hashlib.sha256(verdict_text.encode("utf-8")).hexdigest()
     base_state = make_review_state(mem_tree, rounds=1, actionable=True)
     updated_rounds = [base_state.recordedRounds[0].model_copy(update={"verdictRef": "block-v.md"})]
     mf1_dirs = [
@@ -622,14 +666,10 @@ def write_repair_verdict_fixture(
     ]
     mf2_dirs = [
         RepairDirective(
-            action="rejudge_invariant",
-            target="INV-AAA111",
-            reason="Re-evaluate INV-AAA111.",
+            action="rejudge_invariant", target="INV-AAA111", reason="Re-evaluate INV-AAA111."
         ),
         RepairDirective(
-            action="update_record",
-            target="DPD-222BBB",
-            reason="Defer DPD-222BBB (OM-6).",
+            action="update_record", target="DPD-222BBB", reason="Defer DPD-222BBB (OM-6)."
         ),
     ]
     write_mem_state(
@@ -655,33 +695,8 @@ def write_repair_verdict_fixture(
     )
     verdict_json = root / "round-2" / "repair_verdict.json"
     verdict_json.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(
-        {
-            "schema": "ar-curation-repair-verdict/v1",
-            "reviewRound": 1,
-            "repairRound": 2,
-            "expectedMemoryTree": mem_tree,
-            "expectedCodeTree": code_tree,
-            "checkpointPath": ckpt_path.as_posix(),
-            "verdictRef": "block-v.md",
-            "verdictFilePath": verdict_md.as_posix(),
-            "verdictFileSha256": verdict_md_sha,
-            "verdictFileText": verdict_text,
-            "remainingFindingIds": ["MF-1", "MF-2"],
-            "allSealedFindingIds": ["MF-1", "MF-2", "MF-10"],
-            "sealedFindings": [
-                {
-                    "findingId": "MF-1",
-                    "description": "Fix onboarding/src/app.py.md prose.",
-                    "directives": [d.model_dump(mode="json") for d in mf1_dirs],
-                },
-                {
-                    "findingId": "MF-2",
-                    "description": "Re-evaluate INV-AAA111 and defer DPD-222BBB (OM-6).",
-                    "directives": [d.model_dump(mode="json") for d in mf2_dirs],
-                },
-            ],
-        }
+    payload = _build_repair_verdict_payload(
+        ckpt_path, (code_tree, mem_tree), verdict_md, verdict_text, (mf1_dirs, mf2_dirs)
     )
     verdict_json.write_text(payload, encoding="utf-8")
     return verdict_json, hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -761,6 +776,23 @@ def build_full_repair_backend(*, include_bad_first_card: bool = False) -> Script
     return ScriptedBackend(items)
 
 
+def _bind_repair_receipt_ids(verdict_json: Path, verdict_sha: str) -> tuple[str, str, str]:
+    vdoc = json.loads(verdict_json.read_text(encoding="utf-8"))
+    req_id = str(vdoc.get("receiptRequestId") or "").strip() or str(uuid.uuid4())
+    agent_id = str(vdoc.get("receiptAgentId") or "").strip() or str(uuid.uuid4())
+    if vdoc.get("receiptRequestId") != req_id or vdoc.get("receiptAgentId") != agent_id:
+        vdoc["receiptRequestId"], vdoc["receiptAgentId"] = req_id, agent_id
+        raw = json.dumps(vdoc)
+        verdict_json.write_text(raw, encoding="utf-8")
+        verdict_sha = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        ckpt_p = Path(str(vdoc.get("checkpointPath") or ""))
+        if ckpt_p.is_file():
+            cdoc = json.loads(ckpt_p.read_text(encoding="utf-8"))
+            cdoc["receiptRequestId"], cdoc["receiptAgentId"] = req_id, agent_id
+            ckpt_p.write_text(json.dumps(cdoc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return req_id, agent_id, verdict_sha
+
+
 def make_repair_receipt_fixture(
     root: Path,
     world: tuple[McpRuntimeConfig, TaskDocumentRef, WorktreeContract],
@@ -769,14 +801,15 @@ def make_repair_receipt_fixture(
 ) -> tuple[Path, Path, dict[str, Any], Any]:
     config, task_ref, contract = world
     verdict_json, verdict_sha = verdict
+    req_id, agent_id, verdict_sha = _bind_repair_receipt_ids(verdict_json, verdict_sha)
     rec_path = root / "coordination/role-executions/rep.json"
     rec_path.parent.mkdir(parents=True, exist_ok=True)
     report_path = root / "notes/reports/role-launch/cumul.md"
     base_rec: dict[str, Any] = {
         "schema": "ar-role-execution/v1",
-        "requestId": str(uuid.uuid4()),
+        "requestId": req_id,
         "role": "curator",
-        "agentId": str(uuid.uuid4()),
+        "agentId": agent_id,
         "selection": {
             "role": "curator",
             "masterDocumentRef": {"repository": "demo-repo", "path": "261210_demo/task.json"},
@@ -1090,7 +1123,7 @@ def make_route_index_world(root: Path) -> tuple[Path, Path, wt_mod.TransactionCo
 
 
 def _make_probe_copy_hook(mem: Path, sc: str, orig: Any) -> Any:
-    def _cp(src: Path, dst: Path) -> None:
+    def _cp(dst: Path, data: bytes, mode: int = 0o644) -> None:
         if dst.name == "001.md" and sc == "second_write":
             raise OSError("disk full")
         if dst.name == "000.md":
@@ -1100,7 +1133,7 @@ def _make_probe_copy_hook(mem: Path, sc: str, orig: Any) -> Any:
                 write_text(mem / "001.md", "external")
             elif sc == "same_file":
                 write_text(dst, "external")
-        orig(src, dst)
+        orig(dst, data, mode)
 
     return _cp
 
@@ -1116,13 +1149,13 @@ def run_tx_probe(
         calls.append("mqc")
         return {"ok": False, "blockingCount": 1} if sc == "mqc" else {"ok": True}
 
-    copy_hook = _make_probe_copy_hook(mem, sc, wt_mod._atomic_copy_file)
+    copy_hook = _make_probe_copy_hook(mem, sc, wt_mod._write_candidate_bytes)
     out, cfg = "completed", wt_mod.TransactionConfig(mem, root / "code", root / "coord")
     try:
         with (
             wt_mod.MemoryTransaction(cfg) as tx,
             curation_lease.sigterm_guard(),
-            patch.object(wt_mod, "_atomic_copy_file", copy_hook),
+            patch.object(wt_mod, "_write_candidate_bytes", copy_hook),
         ):
             for i in range(n):
                 write_text(tx.active_memory_root / f"{i:03}.md", "candidate")

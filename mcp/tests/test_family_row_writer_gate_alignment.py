@@ -15,7 +15,18 @@ from agents_remember.application.knowledge_worklist.knowledge import KnowledgeSi
 from agents_remember.application.knowledge_worklist.leaf import CandidateTrees
 from agents_remember.application.knowledge_writer import Owner, WriteRequest
 from agents_remember.application.knowledge_writer import write_knowledge as native_write_knowledge
-from agents_remember.memory_quality.knowledge_validator import knowledge_tree_from_directory
+from agents_remember.application.knowledge_writer.handoff import Problem
+from agents_remember.application.knowledge_writer.report import _violation_problem
+from agents_remember.memory_quality.knowledge_validator import (
+    knowledge_tree_from_directory,
+    validate_tree,
+)
+from agents_remember.memory_quality.knowledge_validator.registry import Finding
+from agents_remember.memory_quality.knowledge_validator.report import Violation
+from agents_remember.memory_quality.knowledge_validator.trees import (
+    code_tree_from_working_directory,
+)
+from agents_remember.memory_quality.knowledge_validator.validator import LeafCommit
 from agents_remember.models.knowledge_files import canonical_text, derived_record_id
 from agents_remember.models.knowledge_files.history import HistoryFile
 from agents_remember.worktrees.modules.git import worktree_candidate_tree
@@ -504,3 +515,298 @@ def test_examined_member_neither_stored_nor_in_worklist_facts_is_refused(tmp_pat
         assert refused.state == "refused"
         assert "examined member 'INV-GHOST1' is not a stored invariant" in refused.render()
         assert tree_bytes(world.memory) == before
+
+
+def test_hidden_change_subject_propagation_and_zero_regex_problem_locations(
+    tmp_path: Path,
+) -> None:
+    """Upstream subject propagation on Finding/Violation, zero-regex Problem parsing, and structured family refusals."""
+    # 1. Violation.subject preserves ordering, equality, and wire to_document() contract.
+    v_with = Violation(
+        rule="R15.1",
+        path="knowledge/history/L1.json",
+        field="rows[0].disposition",
+        message="hidden change on FAM-AAAAAA",
+        subject="FAM-AAAAAA",
+    )
+    v_plain = Violation(
+        rule="R15.1",
+        path="knowledge/history/L1.json",
+        field="rows[0].disposition",
+        message="hidden change on FAM-AAAAAA",
+    )
+    assert v_with == v_plain
+    assert sorted([v_with, v_plain]) == [v_with, v_plain]
+    assert "subject" not in v_with.to_document()
+    vp_from_subj = _violation_problem(v_with)
+    assert vp_from_subj.where_section == "history"
+    assert vp_from_subj.target_id == "FAM-AAAAAA"
+    assert _violation_problem(v_plain).target_id == "knowledge/history/L1.json"
+    assert (
+        Finding(
+            path="knowledge/history/L1.json",
+            field="rows[0].disposition",
+            message="m",
+            subject="FAM-AAAAAA",
+        ).subject
+        == "FAM-AAAAAA"
+    )
+
+    # 2. Zero-regex Problem.to_validation_problem() parses entries[N]/records[N]/history[N].
+    p_hist = Problem("history[37]", "missing examined").to_validation_problem()
+    assert (p_hist.where_section, p_hist.where_index, p_hist.where_field, p_hist.target_id) == (
+        "history",
+        37,
+        None,
+        None,
+    )
+    p_ent = Problem("entries[2] (ENT-2)", "bad entry").to_validation_problem()
+    assert (p_ent.where_section, p_ent.where_index, p_ent.target_id) == ("entries", 2, "ENT-2")
+    p_rec = Problem("records[1].fields", "bad record").to_validation_problem()
+    assert (p_rec.where_section, p_rec.where_index, p_rec.where_field) == ("records", 1, "fields")
+    p_eff = Problem("history[3].effect", "needs effect").to_validation_problem()
+    assert (p_eff.where_section, p_eff.where_index, p_eff.where_field) == ("history", 3, "effect")
+    p_other = Problem("knowledge/history/L1.json", "closed").to_validation_problem()
+    assert (p_other.where_section, p_other.where_index) == ("other", None)
+    # C-07: Non-ASCII digit like '²' in brackets must never raise ValueError during parsing.
+    p_non_ascii = Problem("records[²]", "bad non-ascii key").to_validation_problem()
+    assert (p_non_ascii.where_section, p_non_ascii.where_index) == ("other", None)
+
+    # 3. Family empty-examined refusal emits structured where_section="history", where_index=1, target_id=BASE_FAMILY.
+    world = build_world(tmp_path / "structured_refusal")
+    prepared_empty = prepare_worklist(
+        WriteRequest(
+            world.memory,
+            world.code,
+            OWNER,
+            "notes/handoff.json",
+            {
+                "history": [
+                    {
+                        "subject": BASE_FAMILY,
+                        "disposition": "no_impact",
+                        "reason": "Forgot examined.",
+                        "examined": [],
+                    }
+                ]
+            },
+            commit=True,
+        ),
+        contract=world.contract,
+    )
+    refused_empty = native_write_knowledge(prepared_empty)
+    assert refused_empty.state == "refused"
+    vps_empty = refused_empty.to_document()["validationProblems"]
+    assert any(
+        vp["where_section"] == "history"
+        and vp["where_index"] == 1
+        and vp["where_field"] == "examined"
+        and vp["target_id"] == BASE_FAMILY
+        for vp in vps_empty
+    ), vps_empty
+
+    # 4. Hidden-change family downgrade (after guarantee edit on leaf branch) propagates target_id=BASE_FAMILY!
+    world_hc = build_world(tmp_path / "hidden_change")
+    k_b = git(world_hc.memory, "rev-parse", "HEAD")
+    _set_family(
+        world_hc,
+        guarantee="Landing strengthens the pair guarantee against drift.",
+        revision=2,
+    )
+    prepared_hc = prepare_worklist(
+        WriteRequest(
+            world_hc.memory,
+            world_hc.code,
+            OWNER,
+            "notes/handoff.json",
+            {
+                "history": [
+                    {
+                        "subject": BASE_FAMILY,
+                        "disposition": "no_impact",
+                        "reason": "Attempted downgrade after guarantee change.",
+                        "examined": [BASE_INVARIANT],
+                    }
+                ]
+            },
+            commit=True,
+            memory_base=k_b,
+        ),
+        contract=world_hc.contract,
+    )
+    refused_hc = native_write_knowledge(prepared_hc)
+    assert refused_hc.state == "refused"
+    doc_hc = refused_hc.to_document()
+    assert any(
+        vp["where_section"] == "history" and vp["target_id"] == BASE_FAMILY
+        for vp in doc_hc["validationProblems"]
+    ), doc_hc
+    assert any(p.target_id == BASE_FAMILY for p in refused_hc.problems)
+    _assert_validator_crossing_and_d7_targeting(tmp_path)
+
+
+def _assert_validator_crossing_and_d7_targeting(tmp_path: Path) -> None:
+    # 5. C-07: Validator-reached hidden-change refusal propagates Violation.subject == BASE_FAMILY directly.
+    world_val = build_world(tmp_path / "validator_hidden_change")
+    base_tree = knowledge_tree_from_directory(world_val.memory)
+    _set_family(
+        world_val,
+        guarantee="Validator catches multi-attempt hidden guarantee downgrade.",
+        revision=2,
+    )
+    write(
+        world_val.memory,
+        {
+            HISTORY_PATH: canonical_text(
+                {
+                    "schema": "ar-history/v1",
+                    "leaf": LEAF_ID,
+                    "closed": True,
+                    "rows": [
+                        {
+                            "id": "ROW-VA0001",
+                            "subject": BASE_FAMILY,
+                            "disposition": "changed",
+                            "effect": "strengthen",
+                            "revision": 2,
+                            "items": [],
+                            "examined": [{"id": BASE_INVARIANT, "revision": 1}],
+                            "reason": "Attempt 1 strengthened family.",
+                        }
+                    ],
+                }
+            ),
+            f"knowledge/history/{LEAF_ID}-attempt-2.json": canonical_text(
+                {
+                    "schema": "ar-history/v1",
+                    "leaf": LEAF_ID,
+                    "attempt": 2,
+                    "closed": False,
+                    "rows": [
+                        {
+                            "id": "ROW-VA0002",
+                            "subject": BASE_FAMILY,
+                            "disposition": "no_impact",
+                            "items": [],
+                            "examined": [{"id": BASE_INVARIANT, "revision": 1}],
+                            "reason": "Attempt 2 attempted downgrade.",
+                        }
+                    ],
+                }
+            ),
+        },
+    )
+    cand_tree = knowledge_tree_from_directory(world_val.memory)
+    val_report = validate_tree(
+        cand_tree,
+        bases=(base_tree,),
+        code=code_tree_from_working_directory(world_val.code),
+        leaf_publication=LeafCommit(),
+    )
+    subj_violations = [v for v in val_report.violations if v.subject == BASE_FAMILY]
+    assert subj_violations, val_report.violations
+    vp_val = _violation_problem(subj_violations[0])
+    assert vp_val.where_section == "history"
+    assert vp_val.target_id == BASE_FAMILY
+
+    # 6. C-07: Crossing owner refusal on non-ASCII/numeric record keys serializes cleanly with target_id.
+    world_cross = build_world(tmp_path / "crossing_keys")
+    crossing_owner = Owner(task=TASK_ID, kind="crossing", id=f"{TASK_ID}-crossing-1")
+    refused_cross = native_write_knowledge(
+        WriteRequest(
+            world_cross.memory,
+            world_cross.code,
+            crossing_owner,
+            "notes/handoff.json",
+            {
+                "records": [
+                    {"key": "²", "kind": "decision", "fields": {"title": "Non-ASCII key"}},
+                    {"key": "1", "kind": "decision", "fields": {"title": "Numeric key"}},
+                ]
+            },
+            commit=False,
+        )
+    )
+    assert refused_cross.state == "refused"
+    vps_cross = refused_cross.to_document()["validationProblems"]
+    for rk in ("²", "1"):
+        assert any(
+            vp["where_section"] == "records"
+            and vp.get("where_index") is None
+            and vp["target_id"] == rk
+            for vp in vps_cross
+        ), vps_cross
+
+    # 7. C-07: D7 family refusal (stale examined member revision) emits where_section="history", target_id=BASE_FAMILY.
+    world_d7 = build_world(tmp_path / "d7_family_refusal")
+    att1_d7 = native_write_knowledge(
+        prepare_worklist(
+            WriteRequest(
+                world_d7.memory,
+                world_d7.code,
+                OWNER,
+                "notes/handoff.json",
+                {
+                    "history": [
+                        {
+                            "subject": BASE_FAMILY,
+                            "disposition": "no_impact",
+                            "reason": "Examined member at rev 1.",
+                            "examined": [BASE_INVARIANT],
+                        }
+                    ]
+                },
+                commit=True,
+            ),
+            contract=world_d7.contract,
+        )
+    )
+    assert att1_d7.state == "written", att1_d7
+    refused_d7 = native_write_knowledge(
+        prepare_worklist(
+            WriteRequest(
+                world_d7.memory,
+                world_d7.code,
+                OWNER,
+                "notes/handoff.json",
+                {
+                    "records": [
+                        {
+                            "key": BASE_INVARIANT,
+                            "kind": "invariant",
+                            "id": BASE_INVARIANT,
+                            "fields": {
+                                "statement": "Updated invariant bumps revision to trigger D7.",
+                            },
+                            "keep": [
+                                "applicability",
+                                "conditions",
+                                "exclusions",
+                                "supersedes",
+                                "admission",
+                            ],
+                        }
+                    ],
+                    "history": [
+                        {
+                            "subject": BASE_INVARIANT,
+                            "disposition": "changed",
+                            "effect": "clarify",
+                            "reason": "Bumped member revision.",
+                        }
+                    ],
+                },
+                commit=True,
+            ),
+            contract=world_d7.contract,
+        )
+    )
+    assert refused_d7.state == "refused"
+    vps_d7 = refused_d7.to_document()["validationProblems"]
+    assert any(
+        vp["where_section"] == "history"
+        and vp["target_id"] == BASE_FAMILY
+        and "(D7)" in vp["message"]
+        and BASE_FAMILY not in vp["message"]
+        for vp in vps_d7
+    ), vps_d7

@@ -531,18 +531,15 @@ class RoleMessageTests(RoleToolsTestCase):
                 {"agent_id": str(uuid.uuid4())},
                 "No role execution of this AR line",
             ),
-            "an id and a role together": (
-                {"agent_id": worker, "role": "worker"},
-                "not both and not neither",
+            "an id with a contradicting role": (
+                {"agent_id": worker, "role": "reviewer"},
+                "contradicts requested role 'reviewer'",
             ),
             # The refusal names the arguments that address a recipient: a call that named it
             # under another argument name arrives here without one.
             "neither an id nor a role": (
                 {},
-                "Name the recipient either with agent_id, or with role plus the task references "
-                "its class requires (sprint_document_ref, master_document_ref, "
-                "task_document_ref); not both and not neither. No other argument names a "
-                "recipient.",
+                "Neither agent_id nor role was supplied; no other argument names a recipient.",
             ),
             "the caller itself": ({"agent_id": caller_agent}, "is the calling agent itself"),
         }

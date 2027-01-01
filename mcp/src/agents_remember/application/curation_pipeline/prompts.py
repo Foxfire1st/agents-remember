@@ -317,6 +317,11 @@ def build_stage1_cards_prompt(
         "For EVERY new citation (and ALWAYS on `action='create'`), set `reference_number: null` "
         "(the renderer assigns numbers automatically); set `reference_number: N` ONLY to re-author "
         "an existing marker `N` already present on the card.\n"
+        "Obey each card's `allowed_actions` strictly. When `exists=false`, NEVER emit "
+        "`action='delete'` or `action='update'`; emit `action='create'` ONLY when `'create'` "
+        "is in `allowed_actions` (absent card and sidecar for a live source file or overview), "
+        "and emit `action='unchanged'` when `'unchanged'` is the only allowed action (for "
+        "example, a deleted/missing source file or an orphan sidecar).\n"
     )
     return f"{hdr}\n--- CARDS ---\n{compact_json(pay)}\nExpected cards: {compact_json(expected)}.\n{extra}"
 
@@ -339,7 +344,9 @@ def build_stage2a_knowledge_prompt(
         schema = (
             "DEFAULT=`moved`/`no_impact`; `changed`/`extended` need quotes. "
             'ALWAYS include `{"id":"<ENT-id>"}` in `history_row.covers` for EVERY ID in `required_cover_ids` '
-            "(touched/stale existing anchors; do NOT duplicate existing realizations in `entries[].target` — "
+            '(touched/stale existing anchors; use `{"id":"<id>"}` ONLY for stored IDs in `owned_entry_ids` '
+            'and `{"handoff":"<handle>"}` ONLY for local draft handles in `existing_handoff_handles` or '
+            "this reply's `entries[]`; do NOT duplicate existing realizations in `entries[].target` — "
             "re-anchor them via `covers` and only put genuinely NEW targets/proofs in `entries`). "
             "`extended` keeps the stored invariant statement/scope/revision UNCHANGED and REQUIRES at "
             "least one added `entries[]` item (unless an existing handoff entry for this subject is already retained in the draft) "
@@ -408,8 +415,12 @@ def build_stage2b_prompt(
         fd, md = "|".join(LEAF_FAMILY_DISPOSITIONS), "|".join(_hist.MEMBERSHIP_DISPOSITIONS)
         schema = (
             f"`FAM-*`: `disposition` in `{fd}` (DEFAULT `no_impact` MUST leave `records:[]`!), "
-            f"`history_row.examined` MUST list EVERY stored `INV-*` from `required_members`. {FAMILY_NO_BECAUSE_NOTE}\n"
-            f'`disposition:"changed"` on `FAM-*` REQUIRES BOTH a matching `FAM-*` record in `records[]` updating the changed family fields (e.g. `guarantee`, `members`, `routes`) AND `history_row.effect` in `{effs}`; '
+            "`history_row.examined` MUST list EVERY stored `INV-*` from `required_members` "
+            "(EXCEPT when replacing `fields.members` in `records[]`, where `examined` MUST equal "
+            "the exact union of `base_members` and the replacement `fields.members`, omitting any "
+            f"transient dirty members removed by the replacement). {FAMILY_NO_BECAUSE_NOTE}\n"
+            f'`disposition:"changed"` on `FAM-*` REQUIRES BOTH a matching `FAM-*` record in `records[]` updating the changed family fields (e.g. `guarantee`, `members`, `routes`) AND `history_row.effect` in `{effs}` '
+            '(EXCEPT when `prior_leaf_changed_row` is present and the family record/members did not change again: NEVER downgrade a `FAM-*` with `prior_leaf_changed_row` to `no_impact`/`assigned`/`rerouted`; emit `disposition:"changed"` carrying its original `effect` and full `required_members` in `examined` with `records:[]`, or include an updated `FAM-*` record in `records[]` if the family changed again, or `retired` if retiring); '
             "emit `records` ONLY on `FAM-*` `changed` or `handoff:*` `assigned`: "
             '`{"id":"<FAM-id>","key":"<FAM-id>","kind":"family","fields":{...},"keep":["<unchanged field>",...]}` '
             "(`fields` MUST be a JSON object, NEVER null/omitted; put `keep` beside `fields` without overlapping).\n"
@@ -429,16 +440,23 @@ def build_stage2b_prompt(
         schema = (
             "EVERY action except `skip_deferred_unedited` REQUIRES a non-null singular `history_row` JSON object "
             '(NEVER `"history_row":null`, NEVER plural `"history_rows"`). '
-            f"Actions: `confirm` (for stale non-deferred dependents `stalenessState='stale'` or `document_edited=true`, "
+            "When `document_deleted=true` (`document_state='deleted'`): ONLY `action:'retire'` is valid "
+            '(NEVER `confirm`, `redefer`, or `skip_deferred_unedited`, even when `deferred=true`); set `"record":null` '
+            "(the pipeline deterministically constructs canonical `remove:true, fields:{}` with zero `confirmed` injection) "
+            "AND `history_row` with `disposition:'retired'` + `effect:'retire'`. "
+            "When `document_deleted=false` (`live`/`edited`/`renamed`/`unknown`): NEVER use `action:'retire'`, "
+            "NEVER inject a `'remove'` key in `record`, and NEVER emit a `'retired'` row. "
+            f"Actions: `confirm` (when `document_deleted=false`; for stale non-deferred `stalenessState='stale'` or `document_edited=true`/`renamed`/`unknown`, "
             f"you MUST include BOTH `record` with `confirmed.statement` + `stands_on_patch` AND `history_row` with disposition `changed` + `effect` in `{effs}`), "
-            '`skip_deferred_unedited` (ONLY when `deferred=true` & `document_edited=false`; set `"record":null,"history_row":null`), '
-            "`retire` (`history_row` with disposition `retired` + `effect` `retire`), "
-            "`redefer` (ONLY when `document_edited=false`; `history_row` with disposition `deferred`|`re_deferred`, no `effect`; "
+            '`skip_deferred_unedited` (ONLY when `document_state=\'live\'`, `deferred=true`, `has_blocking_deferral=false`, and `document_edited=false`; set `"record":null,"history_row":null`), '
+            '`retire` (ONLY when `document_deleted=true`; set `"record":null` + `history_row` with disposition `retired` + `effect` `retire`), '
+            "`redefer` (ONLY when `document_state='live'` & `document_edited=false`; deferral-only `record.fields` with `defer`/`redefer`/`lift` — NEVER include confirmation keys `confirmed`/`document`/`stands_on`/`stands_on_patch`/`resolveDeferrals`; "
+            "when `has_blocking_deferral=true`, you MUST resolve every ID in `blocking_deferral_ids` via `action:'redefer'` with `record.fields.redefer` (`disposition:'re_deferred'`) or `record.fields.lift` (`disposition:'deferral_lifted'`), NEVER `skip_deferred_unedited` or unedited `confirm`; "
             "when `document_edited=true`, you MUST use `confirm` with `record` + `disposition:'changed'` + `effect` — NEVER `redefer` or `skip_deferred_unedited`).\n"
             f"{BECAUSE_FIELD_NOTE}{STANDS_ON_LINK_SHAPES_NOTE}"
             'Item: {"id":"<DPD-id>","action":"confirm"|"skip_deferred_unedited"|"retire"|"redefer",'
             '"record":null|{"id":"<DPD-id>","key":"<DPD-id>","kind":"dependent","fields":{"document":"<doc>","confirmed":{"statement":"..."},"stands_on_patch":{"keep_unchanged":true}}},'
-            '"history_row":{"subject":"<DPD-id>","disposition":"changed"|"no_impact"|"retired"|"deferred"|"re_deferred","effect":"<eff if changed|retired>","reason":"..."}}\n'
+            '"history_row":null|{"subject":"<DPD-id>","disposition":"changed"|"no_impact"|"retired"|"deferred"|"re_deferred"|"deferral_lifted","effect":"<eff if changed|retired>","reason":"..."}}\n'
         )
     else:
         p1, p2 = "/".join(_hist.RECORD_ROW_PREFIXES), "|".join(_hist.RECORD_DISPOSITIONS)
@@ -476,7 +494,7 @@ def build_stage3_repair_prompt(
         "(keep `upsert_entries:[]` for record-field updates; every entry in `upsert_entries` MUST carry `'id'`, include `'invariant_id'` ONLY when targeting an existing stored invariant, and OMIT `'invariant_id'` when repairing a newly authored entry which carries `title`/`statement`/`scope`/`admission`; "
         "NOTE: 'an extended invariant row covers an added entry' means an `extended` row MUST have a new entry in `upsert_entries` + `covers:[{'handoff':'<id>'}]` (unless an existing handoff entry for this subject is already retained in the draft) — NEVER drop `covers` or add `fields.covers`! If no new or retained entry belongs, request fresh rejudgment via `request_fresh_rejudgment_subjects`; "
         "for `update_history` targeting `ROW-*`, look up its exact `subject` and `disposition` in `affected.history` or `row_id_to_subject` and emit THAT `subject` — NEVER `subject:'ROW-...'`; "
-        'for `FAM-*` history rows, include `"examined":["INV-...",...]` listing every stored member from `affected.records` or `problems[].facts.members` (leave `upsert_records:[]` on `no_impact`); '
+        'for `FAM-*` history rows, include `"examined":["INV-...",...]` listing every stored/required member from `context.stored_families`, `affected.records`, or `problems[].facts.members` (leave `upsert_records:[]` on `no_impact` or when restating `context.prior_leaf_changed_rows` with its original `effect` without changing the family record again); '
         f"for `update_record` on an invariant, emit BOTH `upsert_records[]` AND a matching `upsert_history[]` row with `disposition:'changed'` and `effect` in `{effs}`).\n"
     )
     return (

@@ -51,6 +51,7 @@ from agents_remember.application.knowledge_writer.handoff import (
     EntryRequest,
     HandoffDocument,
     Problem,
+    ProblemLocation,
     ProofRequest,
     RecordRequest,
     TargetRequest,
@@ -240,8 +241,24 @@ class Authoring(RepointRowAuthoring):
                     )
                 )
 
-    def problem(self, where: str, message: str) -> None:
-        self.problems.append(Problem(where, message))
+    def problem(
+        self,
+        where: str,
+        message: str,
+        *,
+        location: ProblemLocation | None = None,
+    ) -> None:
+        loc = location or ProblemLocation()
+        self.problems.append(
+            Problem(
+                where,
+                message,
+                where_section=loc.where_section,
+                where_index=loc.where_index,
+                where_field=loc.where_field,
+                target_id=loc.target_id,
+            )
+        )
 
     def mint(self, kind: RecordKind | EntryKind | RowKind) -> str:
         while True:

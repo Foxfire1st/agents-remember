@@ -14,13 +14,17 @@ re-ask before failing closed.
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, Final, NoReturn
 
 from agents_remember.application.curation_pipeline.backends.protocol import CurationModelBackend
-from agents_remember.application.curation_pipeline.backends.token_gate import count_tokens
+from agents_remember.application.curation_pipeline.backends.token_gate import (
+    count_tokens,
+    sanitize_profile_fingerprint,
+)
 from agents_remember.models.curation_pipeline import LLMCallRequest, stage_response_schema
 
 from .config import HarnessAbort, PipelineEventSink, StopReason, emit_pipeline_event
@@ -506,11 +510,13 @@ class BatchModelClient:
         total = sys_tok + prefix_tok + user_tok
         if total > budget:
             self.telemetry.slice_overflows += 1
+            safe_fp = sanitize_profile_fingerprint(self.backend.profile_fingerprint())
+            profile_summary = json.dumps(safe_fp, sort_keys=True, separators=(",", ":"))
             raise HarnessAbort(
                 StopReason.SLICE_OVERFLOW,
                 f"{phase}:{slice_label}: prompt tokens {total} exceed "
                 f"prompt_budget {budget} (system={sys_tok}, shared_prefix={prefix_tok}, "
-                f"user={user_tok}, profile={self.backend.profile_fingerprint()})",
+                f"user={user_tok}, profile={profile_summary})",
                 overflow_kind="prompt_budget",
             )
         return total, budget

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -15,11 +17,13 @@ from agents_remember.kernel.atomic_write import atomic_write_bytes, atomic_write
 from agents_remember.memory.conversion import card_authoring as _ca
 from agents_remember.memory_quality.converted_cards import card_sidecar_path
 from agents_remember.models.curation_pipeline.contracts import WriteManifest
+from agents_remember.models.knowledge_files.documents import ONBOARDING_ROOT
 from agents_remember.worktrees.modules import onboarding_trace as _ot
 
 from . import config as _cfg
 from .draft import as_map, git_run, read_json_dict
-from .stage1.renderer import CardApplyPlan, resolve_confined_card_path
+from .lease import shield_sigterm
+from .stage1.renderer import CardApplyPlan, canonical_card_paths, resolve_confined_card_path
 
 if TYPE_CHECKING:
     from .worktree_tx import MemoryTransaction
@@ -84,18 +88,69 @@ def write_card_markdown(
     return WriteManifest(written=(card_rel,))
 
 
+def _resolve_confined_pair_paths(memory_root: Path, card_rel: str) -> tuple[str, Path, str, Path]:
+    norm_card, sc_rel = canonical_card_paths(card_rel)
+    onb = (memory_root / ONBOARDING_ROOT).resolve()
+    raw_cp, raw_sp = memory_root / norm_card, memory_root / sc_rel
+    for label, raw in (("card", raw_cp), ("sidecar", raw_sp)):
+        if raw.is_symlink():
+            raise ValueError(f"refusing symlink {label} path: {raw.name!r}")
+    cp = resolve_confined_card_path(memory_root, norm_card)
+    sp = raw_sp.resolve()
+    if not sp.is_relative_to(onb):
+        raise ValueError(f"sidecar path escapes onboarding root: {sc_rel!r}")
+    return norm_card, cp, sc_rel, sp
+
+
+def _read_regular_bytes_optional(path: Path) -> bytes | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except FileNotFoundError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"card delete target is not a regular file: {path.name!r}")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            return handle.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def delete_card_pair(
     memory_root: Path, card_rel: str, *, tx: MemoryTransaction | None = None
 ) -> WriteManifest:
-    cp, sc_rel = resolve_confined_card_path(memory_root, card_rel), card_sidecar_path(card_rel)
-    removed = [
-        rel
-        for p, rel in ((cp, card_rel), (memory_root / sc_rel, sc_rel))
-        if p.is_file() and (p.unlink() or True)
-    ]
-    if tx is not None and removed:
-        tx.record_authorized_effects(paths=removed)
-    return WriteManifest(removed=tuple(removed))
+    norm_card, cp, sc_rel, sp = _resolve_confined_pair_paths(memory_root, card_rel)
+    snapshots: list[tuple[Path, str, bytes]] = []
+    for path, rel in ((cp, norm_card), (sp, sc_rel)):
+        if (data := _read_regular_bytes_optional(path)) is not None:
+            snapshots.append((path, rel, data))
+    unlinked: list[tuple[Path, str, bytes]] = []
+    with shield_sigterm():
+        try:
+            for path, rel, data in snapshots:
+                path.unlink()
+                unlinked.append((path, rel, data))
+            removed = tuple(rel for _, rel, _ in unlinked)
+            if tx is not None and removed:
+                tx.record_authorized_effects(paths=removed)
+        except BaseException as unlink_err:
+            with shield_sigterm(raise_on_exit=False):
+                for path, _rel, data in reversed(unlinked):
+                    try:
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        atomic_write_bytes(path, data)
+                    except OSError as restore_err:
+                        if isinstance(unlink_err, OSError):
+                            raise OSError(
+                                f"delete_card_pair failed ({unlink_err}) and rollback restore "
+                                f"failed ({restore_err})"
+                            ) from unlink_err
+            raise
+    return WriteManifest(removed=removed)
 
 
 def _apply_note_revisions(
@@ -160,6 +215,19 @@ def _apply_error_kind(err: Exception) -> str:
     return "plan"
 
 
+def _apply_delete_plan(
+    memory_root: Path, plan: CardApplyPlan, *, tx: MemoryTransaction | None = None
+) -> CardApplyResult:
+    try:
+        m = delete_card_pair(memory_root, plan.card_rel, tx=tx)
+    except (ValueError, OSError) as err:
+        return CardApplyResult(
+            False, WriteManifest(), error=str(err), error_kind=_apply_error_kind(err)
+        )
+    norm_card, norm_sc = canonical_card_paths(plan.card_rel)
+    return CardApplyResult(True, m, norm_card in m.removed, norm_sc in m.removed)
+
+
 def apply_card_plan(
     memory_root: Path,
     code_root: Path,
@@ -180,8 +248,7 @@ def apply_card_plan(
             False, WriteManifest(), error="note-only apply forbids card edits", error_kind="plan"
         )
     if plan.action == "delete":
-        m = delete_card_pair(memory_root, plan.card_rel, tx=tx)
-        return CardApplyResult(True, m, plan.card_rel in m.removed, plan.sidecar_rel in m.removed)
+        return _apply_delete_plan(memory_root, plan, tx=tx)
     snap = read_card_pair_bytes(memory_root, plan.card_rel)
     pre_u = sidecar_unresolved_targets(memory_root, plan.card_rel)
     try:
@@ -213,8 +280,8 @@ def format_card_failures_detail(stage: str, res: Any) -> str:
         ("created", res.created_cards),
         ("deleted", res.deleted_cards),
     )
-    surv = ", ".join(f"{lbl}={sorted(vals)}" for lbl, vals in pairs if vals)
-    return f"{stage}: card failure(s): {failed}" + (f" | surviving {surv}" if surv else "")
+    edits = ", ".join(f"{lbl}={sorted(vals)}" for lbl, vals in pairs if vals)
+    return f"{stage}: card failure(s): {failed}" + (f" | scratch_edits {edits}" if edits else "")
 
 
 def abort_on_card_failures(stage: str, res: Any) -> None:

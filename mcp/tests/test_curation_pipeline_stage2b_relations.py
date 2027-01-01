@@ -69,6 +69,9 @@ def _patch_err(rec: dict[str, Any], existing: list[dict[str, Any]], dep_id: str)
 
 def test_stage2b_families_spillover_dependents_and_generic(tmp_path: Path) -> None:
     cfg = _make_cfg(tmp_path)
+    (cfg.code_root / "docs").mkdir(parents=True, exist_ok=True)
+    (cfg.code_root / "docs" / "guide.md").write_text("# Guide\n", encoding="utf-8")
+    (cfg.code_root / "docs" / "untouched.md").write_text("# Untouched\n", encoding="utf-8")
     fam_dir = cfg.memory_root / "knowledge" / "families"
     fam_dir.mkdir(parents=True)
     (fam_dir / "FAM-SPILL.json").write_text(
@@ -805,17 +808,54 @@ def test_dependent_confirm_requires_changed_and_admitted_effect_never_coerced() 
         )
         is None
     )
+    # Non-deleted documents refuse action='retire'; only verified deleted documents admit it
+    # (and only with record=null and history_row disposition='retired', effect='retire').
+    err_retire_live = stage2_relations._validate_dependent_reply(
+        item,
+        {
+            "action": "retire",
+            "record": None,
+            "history_row": {
+                "subject": "DPD-Q4APMS",
+                "disposition": "retired",
+                "effect": "retire",
+                "reason": "Dependent retired after removal.",
+            },
+        },
+    )
+    assert err_retire_live is not None and "retire_requires_deleted_document" in err_retire_live
+
+    deleted_item = {
+        **item,
+        "document_state": "deleted",
+        "document_deleted": True,
+        "document_edited": False,
+    }
+    err_retire_with_rec = stage2_relations._validate_dependent_reply(
+        deleted_item,
+        {
+            "action": "retire",
+            "record": bad_no_impact["record"],
+            "history_row": {
+                "subject": "DPD-Q4APMS",
+                "disposition": "retired",
+                "effect": "retire",
+                "reason": "Dependent retired after removal.",
+            },
+        },
+    )
+    assert err_retire_with_rec is not None and "retire_forbids_record" in err_retire_with_rec
     assert (
         stage2_relations._validate_dependent_reply(
-            item,
+            deleted_item,
             {
                 "action": "retire",
-                "record": bad_no_impact["record"],
+                "record": None,
                 "history_row": {
                     "subject": "DPD-Q4APMS",
                     "disposition": "retired",
                     "effect": "retire",
-                    "reason": "Dependent retired after removal.",
+                    "reason": "Dependent retired after tracked document deletion.",
                 },
             },
         )
@@ -823,10 +863,10 @@ def test_dependent_confirm_requires_changed_and_admitted_effect_never_coerced() 
     )
     assert (
         stage2_relations._validate_dependent_reply(
-            item,
+            deleted_item,
             {
                 "action": "retire",
-                "record": bad_no_impact["record"],
+                "record": None,
                 "history_row": {
                     "subject": "DPD-Q4APMS",
                     "disposition": "changed",
@@ -837,12 +877,33 @@ def test_dependent_confirm_requires_changed_and_admitted_effect_never_coerced() 
         )
         is not None
     )
+    err_confirm_deleted = stage2_relations._validate_dependent_reply(
+        deleted_item,
+        good_confirm,
+    )
+    assert (
+        err_confirm_deleted is not None
+        and "deleted_document_requires_retire" in err_confirm_deleted
+    )
+    deferral_only_rec = {
+        "key": "DPD-Q4APMS",
+        "kind": "dependent",
+        "id": "DPD-Q4APMS",
+        "fields": {
+            "defer": {
+                "passage": "Section 1",
+                "reason": "Deferred for follow-up.",
+                "owner": "worker",
+                "condition": {"note": "follow up later"},
+            }
+        },
+    }
     assert (
         stage2_relations._validate_dependent_reply(
             item,
             {
                 "action": "redefer",
-                "record": bad_no_impact["record"],
+                "record": deferral_only_rec,
                 "history_row": {
                     "subject": "DPD-Q4APMS",
                     "disposition": "deferred",
@@ -857,7 +918,7 @@ def test_dependent_confirm_requires_changed_and_admitted_effect_never_coerced() 
             item,
             {
                 "action": "redefer",
-                "record": bad_no_impact["record"],
+                "record": deferral_only_rec,
                 "history_row": {
                     "subject": "DPD-Q4APMS",
                     "disposition": "changed",

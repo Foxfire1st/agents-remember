@@ -61,9 +61,9 @@ from agents_remember.cli.paseo_role_caller import (
 )
 from agents_remember.cli.paseo_role_recipients import (
     _archived,
-    _line_receipts,
     _locate_recipient_store,
     _not_found,
+    _receipt_path_by_agent_id,
     _resolve_recipient,
     _unfinished_start,
 )
@@ -714,14 +714,8 @@ def _refusal_receipt_path(
 
     agent_id = refused.fields.get("recipientAgentId")
     if isinstance(agent_id, str) and agent_id:
-        fallback = None
-        for path, receipt in _line_receipts(config):
-            if receipt.get("agentId") == agent_id:
-                if path.parent.name != "history":
-                    return path
-                fallback = fallback or path
-        return fallback
-    if call.role is None:
+        return _receipt_path_by_agent_id(config, agent_id)
+    if call.agent_id is not None or call.role is None:
         return None
     try:
         selection = RoleSelection.model_validate(

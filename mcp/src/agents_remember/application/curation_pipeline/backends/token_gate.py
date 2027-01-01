@@ -37,10 +37,16 @@ __all__ = [
     "compute_prompt_budget",
     "count_tokens",
     "profile_fingerprint_with_digest",
+    "sanitize_extra_body_for_fingerprint",
+    "sanitize_profile_fingerprint",
 ]
 
 DEFAULT_ENCODING: Final[str] = "o200k_base"
 _FALLBACK_CHARS_PER_TOKEN: Final[int] = 4
+
+
+class _RedactedExtraBody(dict[str, Any]):
+    """Internal marker dict emitted solely by ``sanitize_extra_body_for_fingerprint``."""
 
 
 @lru_cache(maxsize=4)
@@ -79,11 +85,54 @@ def compute_prompt_budget(
     return compute_curator_prompt_budget(max_context, max_tokens, overhead_tokens=overhead_tokens)
 
 
+def sanitize_extra_body_for_fingerprint(extra_body: Mapping[str, Any]) -> dict[str, Any]:
+    """Replace raw ``extraBody`` values with sorted key names plus a canonical SHA-256 digest."""
+    if isinstance(extra_body, _RedactedExtraBody):
+        return _RedactedExtraBody(extra_body)
+    ordered = {str(k): extra_body[k] for k in sorted(extra_body, key=str)}
+    canonical = json.dumps(
+        ordered, sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str
+    )
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return _RedactedExtraBody({"keys": list(ordered.keys()), "sha256": digest})
+
+
+def sanitize_profile_fingerprint(fields: Mapping[str, Any]) -> dict[str, Any]:
+    """Ensure ``extraBody`` / ``extra_body`` values are redacted to key names + SHA-256 digest."""
+    out = dict(fields)
+    changed = False
+    for key in ("extraBody", "extra_body"):
+        if key not in out:
+            continue
+        raw = out[key]
+        if isinstance(raw, _RedactedExtraBody):
+            continue
+        if isinstance(raw, Mapping):
+            out[key] = sanitize_extra_body_for_fingerprint(raw)
+        else:
+            canonical = json.dumps(
+                raw, sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str
+            )
+            out[key] = _RedactedExtraBody(
+                {"keys": [], "sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest()}
+            )
+        changed = True
+    if changed and "sha256" in out:
+        body = {k: v for k, v in out.items() if k != "sha256"}
+        canonical = json.dumps(
+            body, sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str
+        )
+        out["sha256"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return out
+
+
 def profile_fingerprint_with_digest(fields: Mapping[str, Any]) -> dict[str, Any]:
     """Attach a canonical SHA-256 digest over sorted sanitized profile fields."""
-    canonical = json.dumps(fields, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    sanitized = sanitize_profile_fingerprint(fields)
+    body = {k: v for k, v in sanitized.items() if k != "sha256"}
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-    return {**fields, "sha256": digest}
+    return {**body, "sha256": digest}
 
 
 def check_request_budget(
@@ -98,7 +147,8 @@ def check_request_budget(
     user_tokens = count_tokens(request.user_prompt)
     total = sys_tokens + prefix_tokens + user_tokens
     if total > budget:
-        profile_summary = json.dumps(fingerprint, sort_keys=True, separators=(",", ":"))
+        safe_fp = sanitize_profile_fingerprint(fingerprint)
+        profile_summary = json.dumps(safe_fp, sort_keys=True, separators=(",", ":"))
         return (
             f"slice_overflow: prompt tokens {total} exceed prompt_budget {budget} "
             f"(system={sys_tokens}, shared_prefix={prefix_tokens}, user={user_tokens}, "

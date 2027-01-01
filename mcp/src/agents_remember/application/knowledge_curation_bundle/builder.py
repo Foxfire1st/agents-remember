@@ -6,11 +6,14 @@ that touches a linked item or stayed unexplained. Nothing here decides anything 
 from :mod:`agents_remember.application.knowledge_worklist` (kept 1:1 with ``knowledge_worklist``
 and the gate), and the only bytes this module adds are diff text clamped to a byte budget.
 
-**Shape.** ``invariantCatalog`` and ``familyCatalog`` hold each record's prose once; ``linkedItems``
-holds one record per touched/stale invariant worklist item, in the worklist's order, with the
-hunks its anchors intersect; ``unexplainedHunks`` holds one record per unlinked hunk (or non-text
-change). Every count in ``summary`` is a whole-population count, and a complete bundle never drops
-an item: the byte cap only clamps ``diffText`` strings.
+**Shape.** ``invariantCatalog`` and ``familyCatalog`` hold each record's prose once
+(``familyCatalog`` entries also emit ``baseMembers`` whenever the candidate family's member set
+differs from base ``K_B``, omitting it when unchanged); ``linkedItems`` holds one record per
+touched/stale invariant worklist item, in the worklist's order, with its base and prior-pass
+knowledge-change anchors (``added``, ``retired``, ``reanchored``) and the hunks they intersect;
+``unexplainedHunks`` holds one record per unlinked hunk (or non-text change). Every count in
+``summary`` is a whole-population count, and a complete bundle never drops an item: the byte cap
+only clamps ``diffText`` strings.
 
 **Digest.** ``bundleDigest`` is computed over the canonical pre-insertion JSON payload and the
 pre-insertion Markdown body, then inserted into both. It never covers itself, and a verifier
@@ -404,23 +407,95 @@ def _linked_items(
         facts = _mapping(item.get("facts"))
         entries = [one for one in facts.get("entries") or () if isinstance(one, Mapping)]
         anchors = [_anchor(inputs.base, one, kind) for one in entries]
+        knowledge_changes = _project_knowledge_change_anchors(inputs, facts, anchors)
         hunks = _item_hunks(
             [one["entryId"] for one in anchors], by_entry, reader, inputs.max_hunk_bytes
         )
         invariant = str(item.get("subject"))
-        linked.append(
-            {
-                "worklistItemId": item.get("id"),
-                "worklistItemKind": kind,
-                "invariantId": invariant,
-                "planning": item.get("planning"),
-                "satisfiedBy": item.get("satisfiedBy"),
-                "hasDiffHunks": bool(hunks),
-                "anchors": anchors,
-                "hunks": hunks,
-            }
-        )
+        record: dict[str, Any] = {
+            "worklistItemId": item.get("id"),
+            "worklistItemKind": kind,
+            "invariantId": invariant,
+            "planning": item.get("planning"),
+            "satisfiedBy": item.get("satisfiedBy"),
+            "hasDiffHunks": bool(hunks),
+            "anchors": anchors,
+            "hunks": hunks,
+        }
+        if knowledge_changes is not None:
+            record["knowledgeChanges"] = knowledge_changes
+        linked.append(record)
     return linked
+
+
+def _knowledge_change_anchor(
+    side: KnowledgeSide, fact: Mapping[str, Any], change_kind: str
+) -> dict[str, Any]:
+    """Synthesize a canonical anchor record for a prior-pass ``added``/``retired``/``reanchored`` entry."""
+
+    entry_id = str(fact.get("id"))
+    indexed = side.entries.get(entry_id)
+    model = None if indexed is None else indexed.entry
+    anchor_doc = _mapping(fact.get("after") if change_kind == "reanchored" else fact.get("anchor"))
+    recorded = {} if model is None else model.anchor.to_document()
+    return {
+        "entryId": entry_id,
+        "entryKind": _entry_kind(model),
+        "path": anchor_doc.get("path") or (None if indexed is None else indexed.path),
+        "entryClass": change_kind,
+        "knowledgeChange": change_kind,
+        "locator": anchor_doc.get("locator") or recorded.get("locator"),
+        "recordedBlob": anchor_doc.get("blob") or recorded.get("blob"),
+        "recordedBlobMatchesBase": None,
+        "baseSpan": None,
+        "candidateSpan": None,
+        "renamedTo": None,
+        "uniqueMatch": None,
+    }
+
+
+def _apply_change_group(
+    anchors: list[dict[str, Any]],
+    by_id: dict[str, dict[str, Any]],
+    group: tuple[str, Sequence[Mapping[str, Any]], KnowledgeSide],
+) -> None:
+    change_kind, rows, side = group
+    for one in rows:
+        entry_id = str(one.get("id") or "")
+        if not entry_id:
+            continue
+        if existing := by_id.get(entry_id):
+            existing["knowledgeChange"] = change_kind
+            if change_kind == "reanchored":
+                after_path = _mapping(one.get("after")).get("path")
+                if after_path and after_path != existing.get("path"):
+                    existing["reanchoredPath"] = after_path
+            continue
+        synthesized = _knowledge_change_anchor(side, one, change_kind)
+        anchors.append(synthesized)
+        by_id[entry_id] = synthesized
+
+
+def _project_knowledge_change_anchors(
+    inputs: BundleInputs,
+    facts: Mapping[str, Any],
+    anchors: list[dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]] | None:
+    """Project prior-pass ``added``, ``retired``, and ``reanchored`` facts onto ``anchors``."""
+
+    added = [dict(one) for one in facts.get("added") or () if isinstance(one, Mapping)]
+    retired = [dict(one) for one in facts.get("retired") or () if isinstance(one, Mapping)]
+    reanchored = [dict(one) for one in facts.get("reanchored") or () if isinstance(one, Mapping)]
+    if not (added or retired or reanchored):
+        return None
+    by_id = {str(one["entryId"]): one for one in anchors}
+    for group in (
+        ("retired", retired, inputs.base),
+        ("reanchored", reanchored, inputs.candidate),
+        ("added", added, inputs.candidate),
+    ):
+        _apply_change_group(anchors, by_id, group)
+    return {"added": added, "retired": retired, "reanchored": reanchored}
 
 
 def _hunks_by_entry(hunks: Sequence[LinkedHunk]) -> dict[str, list[LinkedHunk]]:
@@ -678,7 +753,13 @@ def _family_catalog(inputs: BundleInputs, families: Mapping[str, list[str]]) -> 
         if found is None:
             continue
         record, record_path = found
-        catalog[family] = {
+        base_indexed = inputs.base.parsed.records.get(family)
+        base_members = (
+            list(base_indexed.record.members)
+            if base_indexed is not None and isinstance(base_indexed.record, FamilyRecord)
+            else []
+        )
+        entry: dict[str, Any] = {
             "id": record.id,
             "recordPath": record_path,
             "revision": record.revision,
@@ -689,6 +770,9 @@ def _family_catalog(inputs: BundleInputs, families: Mapping[str, list[str]]) -> 
             "routes": list(record.routes),
             "reachedBy": reached_by,
         }
+        if set(base_members) != set(record.members):
+            entry["baseMembers"] = base_members
+        catalog[family] = entry
     return catalog
 
 

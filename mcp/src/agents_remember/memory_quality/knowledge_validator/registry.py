@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final
 
 from agents_remember.memory_quality.knowledge_census.files import (
@@ -80,6 +80,10 @@ class Finding:
     """A comparison base already holds this finding's state (MIK-R53 rule 10): a ``migration_debt``
     rule's validator reports it while the migration is not complete, and a finding no base holds
     is new and refuses at once."""
+    subject: str | None = field(default=None, compare=False)
+    """Optional structured subject identifier (for example ``FAM-*`` or ``INV-*``) propagated into
+    :class:`~agents_remember.models.curation_pipeline.contracts.ValidationProblem` without
+    altering equality or wire payload contracts."""
 
 
 RuleCheck = Callable[["ValidationContext"], Iterable[Finding]]

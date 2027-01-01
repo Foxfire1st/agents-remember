@@ -42,6 +42,7 @@ from agents_remember.worktrees.integration.closeout import curator_coherence_pub
 from agents_remember.worktrees.knowledge_gate import closed_out_memory
 from agents_remember.worktrees.worktree_contract import WorktreeContract, load_contract
 
+from . import bundle_gate as _bg
 from . import config as _cfg
 from . import draft as _d
 from . import scratch_routes as _sr
@@ -293,9 +294,11 @@ class InProcessARBridge:
             built, _ = _kcb.view.build_for_request(req)
         except (_kcb.view.BundleRefusal, _kcb.view.BundleIncomplete) as err:
             _cfg.abort(_SR.SCHEMA_OR_REGISTRY_DRIFT, f"curation bundle refused: {err}")
+        doc = dict(built.document)
+        _bg.require_complete_bundle(doc, stage="ar_bridge.build_bundle")
         self._bundle_path.parent.mkdir(parents=True, exist_ok=True)
         self._bundle_path.write_bytes(built.json_bytes)
-        return dict(built.document)
+        return doc
 
     def _scratch_questions(
         self, tx: MemoryTransaction | None
@@ -476,11 +479,11 @@ class InProcessARBridge:
         prep = self.curator_coherence({"action": "prepare", "contract_path": cpath})
         if not prep.get("ok") or not prep.get("preparedBindingDigest"):
             return fail, dict(prep)
-        if eff is not None and (cerr := _sr.verify_live_coherence_candidates(prep, eff)):
+        if eff is not None and (cerr := _sr.verify_live_coherence_prepare(prep, eff)):
             return fail, {"error": cerr}
-        pay = {**dict(staged_request), "action": "publish", "contract_path": cpath}
-        pay["expected_prepared_binding_digest"] = str(prep["preparedBindingDigest"])
-        pay["caller"] = self._declared_caller()
+        pay = _sr.build_live_coherence_publish_payload(
+            staged_request, cpath, prep, self._declared_caller(), eff
+        )
         ev = dict(eff.evidence_digests) if eff is not None else None
         req = CuratorCoherenceRequest.model_validate(pay)
         pub = _ccp.publish_curator_coherence(live_c, req, expected_evidence_digests=ev)

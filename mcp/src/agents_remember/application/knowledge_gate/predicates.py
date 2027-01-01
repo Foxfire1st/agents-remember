@@ -677,17 +677,25 @@ def changed_document_open(item: Mapping[str, Any], context: GateContext) -> str 
     record = indexed.record
     if not isinstance(record, DependentRecord):
         return f"{subject} is a {type(record).__name__}, not the dependent record this item names"
+    if (item.get("facts") or {}).get("documentDeleted") is True:
+        return (
+            f"{subject} names {record.document!r}, which this leaf deleted; a confirmation "
+            "cannot answer a deleted document while its dependent record still exists in K_C "
+            "-- remove the dependent record (remove: true, fields: {}) and answer it with a "
+            "retired RecordRow (effect='retire') through the writer"
+        )
     return _confirmation_answers(item, context, record)
 
 
 def _removed_document_reason(subject: str, row: RecordRow) -> str | None:
     """Why a row does not answer for a record K_C no longer holds, or ``None`` when it does."""
 
-    if row.disposition == "retired":
+    if row.disposition == "retired" and row.effect == "retire":
         return None
     return (
         f"row {row.id} is a {row.disposition} row, but K_C holds no record {subject}: the "
-        "document it named was removed, so the row that answers it is a retired row about it"
+        "document it named was removed, so the row that answers it is a retired row "
+        "(effect='retire') about it"
     )
 
 
