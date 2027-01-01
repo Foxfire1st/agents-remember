@@ -138,10 +138,10 @@ These directions stay with code. Each starts from what the product does today.
   records by words. The direction is that this understanding becomes more useful
   with every task: agents draw on more of it when they plan and build, and the memory stays
   consistent as it grows.
-- **A local model for routine curation.** Today a frontier model runs every curation turn, and
-  the memory's Git history records each curation change alongside the invariants, families,
-  decisions and proofs they govern. The direction is a local decision model trained on that
-  history for repeatable curation judgments, and maybe a full local Curator model.
+- **A local model for routine curation.** Today `orchestration.curatorPipeline` runs routine
+  curation on local OpenAI-compatible models with frontier model step-up and fallback, while the
+  memory's Git history records each curation change alongside the invariants, families, decisions
+  and proofs they govern. The direction is a dedicated local Curator model trained on that history.
 - **One truth across repositories.** Today the context of one repository can include the code
   and the memory of another repository that its settings allow. The direction is that the
   memories of several repositories refer to each other, so that an invariant reaches every

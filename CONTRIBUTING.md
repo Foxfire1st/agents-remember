@@ -12,7 +12,7 @@ vulnerability as the [Security Policy](SECURITY.md) says, not in a public issue.
 | Path | Content |
 | --- | --- |
 | `mcp/src/agents_remember/` | The Python package: the tool server, the command `agents-remember`, [the dashboard's server](docs/concepts.md#dashboard), and the worktree and knowledge code. |
-| `mcp/src/agents_remember/package_data/` | What the wheel carries beside the code: the generated copies under `runtime/` and `benchmarks/`; the presentation kit and the explainer's instructions (`canvas/`); the npm package that installs the host, with the pinned versions of Paseo and of Node (`paseo_host/`); the plug-in for the host (`paseo_plugin/`); the vocabulary of the token counter, so that the tool server starts without the network (`tiktoken/`); two lists of environment variables, those that name a harness's own folder (`host-harness-homes.json`) and those of a calling session, which the commands that install and run the host do not inherit (`host-session-environment.json`); and, in a wheel built after `scripts/sync-dashboard.py`, the built dashboard (`dashboard/`). |
+| `mcp/src/agents_remember/package_data/` | What the wheel carries beside the code: the generated copies under `runtime/` and `benchmarks/`; the presentation kit and the explainer's instructions (`canvas/`); the locked tree-sitter language catalog and query files (`citations/`); the npm package that installs the host, with the pinned versions of Paseo and of Node (`paseo_host/`); the plug-in for the host (`paseo_plugin/`); the vocabulary of the token counter, so that the tool server starts without the network (`tiktoken/`); the pinned formal-verification toolchain manifest (`verification/`); two lists of environment variables, those that name a harness's own folder (`host-harness-homes.json`) and those of a calling session, which the commands that install and run the host do not inherit (`host-session-environment.json`); and, in a wheel built after `scripts/sync-dashboard.py`, the built dashboard (`dashboard/`). |
 | `mcp/tests/` | The pytest suite and its two test catalogs: the lane manifest `mcp/tests/test-evidence-lanes.toml` and the lifecycle catalog `mcp/tests/evidence-lifecycle.toml`. |
 | `mcp/test_support/` | The package `agents_remember_test_support`: pytest plug-ins, the quality code and the validator of the two test catalogs. The wheel does not ship it. |
 | `mcp/pyproject.toml` | The package's metadata, its dependencies and the `dev` extra. |
@@ -71,7 +71,7 @@ npm --prefix dashboard ci
 ./setup-hooks.sh
 ```
 
-`scripts/bootstrap-mcp-venv.sh` does three things.
+`scripts/bootstrap-mcp-venv.sh` does four things.
 
 1. It checks that the `uv` on the `PATH` is the contract's uv minor line or newer. It installs no uv and
    refuses an older or missing one before it creates anything. It prints the version and the
@@ -84,11 +84,16 @@ npm --prefix dashboard ci
    `scripts/check-python-runtime.py` checks the minor version and the environment's recorded
    base directory. It reports the interpreter, its modules and the Linux pidfd proof.
    `uv pip check` verifies that the installed packages fit together.
+4. Outside the virtual-environment transaction, it runs
+   `mcp/.venv/bin/agents-remember languages warm --repo` against the checkout to pre-warm
+   tree-sitter grammars. If pre-warming fails (for example offline), it warns and keeps the valid
+   environment so grammars warm lazily on demand.
 
 If an existing `mcp/.venv` uses a different base interpreter, bootstrap moves it aside and
 recreates it from the checkout's lock. Use `scripts/bootstrap-mcp-venv.sh --replace` to recreate
-an environment that already uses the right base. Both routes restore the previous environment
-if recreation fails.
+an environment that already uses the right base, or `scripts/bootstrap-mcp-venv.sh --ensure` to
+exit cleanly when a current `mcp/.venv` is already ready. Both recreation routes restore the
+previous environment if recreation fails.
 
 `npm --prefix dashboard ci` installs the dashboard's dependencies. The hooks need them.
 
