@@ -1,93 +1,14 @@
 import { css, cva } from '../../../styled-system/css';
 import { viewTabMetrics } from '../../grammar/viewTabLook';
 
-export const curatorSplitGrid = css({
-  display: 'grid',
-  gridTemplateColumns: 'minmax(0, 38fr) minmax(0, 62fr)',
-  gap: '0.75rem',
-  flex: '1',
-  minHeight: '0',
-  minWidth: '0',
-  overflow: 'hidden',
-  '@media (max-width: 64rem)': {
-    gridTemplateColumns: 'minmax(0, 1fr)',
-    overflow: 'visible',
-    flex: '0 0 auto',
-  },
-});
-
-export const workflowSplitGrid = css({
-  display: 'grid',
-  gridTemplateColumns: 'minmax(0, 58fr) minmax(0, 42fr)',
-  gap: '0.75rem',
-  flex: '1',
-  minHeight: '0',
-  minWidth: '0',
-  overflow: 'hidden',
-  '@media (max-width: 64rem)': {
-    gridTemplateColumns: 'minmax(0, 1fr)',
-    overflow: 'visible',
-    flex: '0 0 auto',
-  },
-});
-
-export const installationSplitGrid = css({
-  display: 'grid',
-  gridTemplateColumns: 'minmax(0, 55fr) minmax(0, 45fr)',
-  gap: '0.75rem',
-  flex: '1',
-  minHeight: '0',
-  minWidth: '0',
-  overflow: 'hidden',
-  '@media (max-width: 64rem)': {
-    gridTemplateColumns: 'minmax(0, 1fr)',
-    overflow: 'visible',
-    flex: '0 0 auto',
-  },
-});
-
-export const inspectorIdentityBar = css({
-  display: 'flex',
-  flexWrap: 'wrap',
-  alignItems: 'center',
-  justifyContent: 'space-between',
-  gap: '0.5rem',
-  paddingBottom: '0.45rem',
-  borderBottomWidth: '1px',
-  borderBottomStyle: 'solid',
-  borderBottomColor: 'oklch(0.3 0.02 250 / 0.55)',
-});
-
-export const inspectorTitleGroup = css({
-  display: 'inline-flex',
-  alignItems: 'baseline',
-  gap: '0.45rem',
-  minWidth: '0',
-});
-
-export const inspectorHeading = css({
-  margin: '0',
-  fontSize: '1rem',
-  fontWeight: '700',
-  color: 'ink',
-  lineHeight: '1.25',
-  textTransform: 'none',
-  letterSpacing: '0',
-});
-
-export const inspectorSubtitle = css({
-  fontSize: '0.74rem',
-  color: 'muted',
-});
-
 export const ghostActionButton = css({
   font: 'inherit',
   fontSize: '0.72rem',
   color: 'muted',
   background: 'transparent',
   border: 'none',
-  paddingInline: '0.3rem',
-  paddingBlock: '0.15rem',
+  paddingInline: '0.32rem',
+  paddingBlock: '0.16rem',
   cursor: 'pointer',
   whiteSpace: 'nowrap',
   _hover: { color: 'ink' },
@@ -103,7 +24,7 @@ export const ghostActionButton = css({
 export const stepUpPrimaryGrid = cva({
   base: {
     display: 'grid',
-    gap: '0.5rem',
+    gap: '0.65rem',
     minWidth: '0',
     '@media (max-width: 40rem)': {
       gridTemplateColumns: 'minmax(0, 1fr)',
@@ -112,7 +33,7 @@ export const stepUpPrimaryGrid = cva({
   variants: {
     columns: {
       two: { gridTemplateColumns: 'repeat(2, minmax(0, 1fr))' },
-      three: { gridTemplateColumns: 'minmax(0, 1.38fr) minmax(0, 1.07fr) minmax(0, 0.72fr)' },
+      three: { gridTemplateColumns: 'minmax(0, 1.35fr) minmax(0, 1.15fr) minmax(0, 0.8fr)' },
     },
   },
 });
@@ -124,7 +45,7 @@ export const afterTriesBox = css({
   borderStyle: 'solid',
   borderColor: 'grid',
   borderRadius: '2px',
-  background: 'bgPanel',
+  background: 'bg',
   paddingRight: '0.5rem',
   minWidth: '0',
   '&:focus-within': {
@@ -139,6 +60,7 @@ export const afterTriesBox = css({
 export const afterTriesInput = css({
   font: 'inherit',
   fontSize: '0.76rem',
+  fontVariantNumeric: 'tabular-nums',
   paddingInline: '0.55rem',
   paddingBlock: '0.3rem',
   border: 'none',
@@ -165,7 +87,7 @@ export const segmentedGroup = css({
   borderStyle: 'solid',
   borderColor: 'grid',
   borderRadius: '2px',
-  background: 'bgPanel',
+  background: 'bg',
   overflow: 'hidden',
 });
 
@@ -207,14 +129,23 @@ export const segmentedOption = cva({
   },
 });
 
-export const compactDefaultsSummary = css({
+export const compactDefaultsBar = css({
   display: 'flex',
   flexWrap: 'wrap',
   alignItems: 'center',
-  gap: '0.45rem 0.6rem',
-  paddingInline: '0.75rem',
-  paddingBlock: '0.48rem',
-  fontSize: '0.76rem',
+  justifyContent: 'space-between',
+  gap: '0.5rem 0.75rem',
+  paddingInline: '0.95rem',
+  paddingBlock: '0.58rem',
+  fontSize: '0.75rem',
+});
+
+export const compactDefaultsEditor = css({
+  paddingInline: '0.95rem',
+  paddingBottom: '0.85rem',
+  display: 'flex',
+  flexDirection: 'column',
+  gap: '0.75rem',
 });
 
 export const harnessChipPill = css({
@@ -261,12 +192,12 @@ export const modelStackCell = css({
   display: 'flex',
   flexDirection: 'column',
   minWidth: '0',
-  gap: '0.06rem',
+  gap: '0.08rem',
 });
 
 export const modelPrimaryLine = css({
   color: 'ink',
-  fontSize: '0.69rem',
+  fontSize: '0.73rem',
   lineHeight: '1.3',
   overflow: 'hidden',
   textOverflow: 'ellipsis',
@@ -275,7 +206,7 @@ export const modelPrimaryLine = css({
 
 export const modelSubLine = css({
   color: 'muted',
-  fontSize: '0.65rem',
+  fontSize: '0.67rem',
   lineHeight: '1.25',
   overflow: 'hidden',
   textOverflow: 'ellipsis',
@@ -300,6 +231,7 @@ export const stepUpTargetText = css({
 export const stepUpTriesText = css({
   flexShrink: 0,
   whiteSpace: 'nowrap',
+  color: 'muted',
 });
 
 export const destructiveButton = css({
@@ -326,10 +258,11 @@ export const destructiveButton = css({
 
 export const definitionGrid = css({
   display: 'grid',
-  gridTemplateColumns: 'minmax(10rem, 13.5rem) minmax(0, 1fr)',
-  gap: '0.42rem 0.75rem',
+  gridTemplateColumns: 'minmax(10.5rem, 13.5rem) minmax(0, 1fr)',
+  gap: '0.52rem 1rem',
   margin: '0',
   fontSize: '0.76rem',
+  fontVariantNumeric: 'tabular-nums',
   lineHeight: '1.5',
   '@media (max-width: 40rem)': {
     gridTemplateColumns: 'minmax(0, 1fr)',
@@ -339,9 +272,8 @@ export const definitionGrid = css({
 
 export const definitionTerm = css({
   color: 'muted',
-  fontSize: '0.69rem',
-  letterSpacing: '0.07em',
-  textTransform: 'uppercase',
+  fontSize: '0.71rem',
+  fontWeight: '500',
 });
 
 export const definitionDetail = css({
@@ -356,13 +288,26 @@ export const commandRow = css({
   flexWrap: 'wrap',
   alignItems: 'center',
   justifyContent: 'space-between',
-  gap: '0.45rem',
-  padding: '0.42rem 0.55rem',
-  borderWidth: '1px',
-  borderStyle: 'solid',
-  borderColor: 'grid',
-  borderRadius: '2px',
-  background: 'bg',
+  gap: '0.5rem',
+  paddingBlock: '0.32rem',
+  minWidth: '0',
+  '& > code': {
+    flex: '1 1 14rem',
+    minWidth: '0',
+  },
+});
+
+export const providerListRow = css({
+  display: 'flex',
+  flexWrap: 'wrap',
+  alignItems: 'center',
+  justifyContent: 'space-between',
+  gap: '0.5rem',
+  paddingBlock: '0.38rem',
+  borderBottomWidth: '1px',
+  borderBottomStyle: 'solid',
+  borderBottomColor: 'oklch(0.3 0.02 250 / 0.42)',
+  '&:last-child': { borderBottomWidth: '0' },
 });
 
 export const profileListBox = css({
@@ -376,69 +321,65 @@ export const profileRow = css({
   flexWrap: 'wrap',
   alignItems: 'center',
   justifyContent: 'space-between',
-  gap: '0.4rem',
-  padding: '0.5rem 0.75rem',
+  gap: '0.5rem',
+  padding: '0.68rem 0.95rem',
   borderBottomWidth: '1px',
   borderBottomStyle: 'solid',
-  borderBottomColor: 'oklch(0.3 0.02 250 / 0.5)',
+  borderBottomColor: 'oklch(0.3 0.02 250 / 0.42)',
   background: 'transparent',
   transition: 'background-color 120ms ease',
   '&:last-child': { borderBottomWidth: '0' },
   _hover: { background: 'oklch(0.22 0.02 250)' },
   '&[data-selected="true"]': {
     background: 'oklch(0.24 0.025 250)',
-    boxShadow: 'inset 3px 0 0 var(--amber)',
   },
-});
-
-export const subCard = css({
-  borderWidth: '1px',
-  borderStyle: 'solid',
-  borderColor: 'grid',
-  borderRadius: '3px',
-  background: 'bg',
-  padding: '0.6rem 0.7rem',
-  display: 'flex',
-  flexDirection: 'column',
-  gap: '0.5rem',
-  minWidth: '0',
 });
 
 export const hairlineGroup = css({
   display: 'flex',
   flexDirection: 'column',
-  gap: '0.55rem',
-  paddingTop: '0.55rem',
+  gap: '0.65rem',
+  paddingTop: '1rem',
   borderTopWidth: '1px',
   borderTopStyle: 'solid',
-  borderTopColor: 'oklch(0.3 0.02 250 / 0.55)',
+  borderTopColor: 'oklch(0.3 0.02 250 / 0.5)',
   minWidth: '0',
 });
 
-export const switchFieldRow = css({
+export const quietReadoutBlock = css({
+  display: 'flex',
+  flexDirection: 'column',
+  gap: '0.28rem',
+  padding: '0.65rem 0.8rem',
+  background: 'bg',
+  borderWidth: '1px',
+  borderStyle: 'solid',
+  borderColor: 'oklch(0.3 0.02 250 / 0.55)',
+  borderRadius: '2px',
+  fontVariantNumeric: 'tabular-nums',
+  minWidth: '0',
+});
+
+export const flatSwitchRow = css({
   display: 'flex',
   flexWrap: 'wrap',
   alignItems: 'center',
   justifyContent: 'space-between',
-  gap: '0.5rem',
-  padding: '0.5rem 0.65rem',
-  borderWidth: '1px',
-  borderStyle: 'solid',
-  borderColor: 'grid',
-  borderRadius: '2px',
-  background: 'bg',
+  gap: '0.65rem',
+  paddingBlock: '0.25rem',
+  minWidth: '0',
 });
 
 export const codeTextarea = css({
   font: 'inherit',
   fontSize: '0.75rem',
   lineHeight: '1.5',
-  padding: '0.45rem 0.55rem',
+  padding: '0.48rem 0.6rem',
   borderWidth: '1px',
   borderStyle: 'solid',
   borderColor: 'grid',
   borderRadius: '2px',
-  background: 'bgPanel',
+  background: 'bg',
   color: 'ink',
   minHeight: '4.5rem',
   resize: 'vertical',
@@ -456,15 +397,15 @@ export const codeTextarea = css({
 export const literalChip = css({
   display: 'inline-flex',
   alignItems: 'center',
-  fontSize: '0.73rem',
+  fontSize: '0.72rem',
   lineHeight: '1.35',
-  paddingInline: '0.45rem',
-  paddingBlock: '0.16rem',
+  paddingInline: '0.44rem',
+  paddingBlock: '0.14rem',
   borderWidth: '1px',
   borderStyle: 'solid',
-  borderColor: 'grid',
+  borderColor: 'oklch(0.3 0.02 250 / 0.8)',
   borderRadius: '2px',
-  background: 'bg',
+  background: 'bgPanel',
   color: 'ink',
   overflowWrap: 'anywhere',
 });
@@ -472,15 +413,15 @@ export const literalChip = css({
 export const inlineGrowInput = css({
   font: 'inherit',
   fontSize: '0.75rem',
-  paddingInline: '0.5rem',
-  paddingBlock: '0.28rem',
+  paddingInline: '0.55rem',
+  paddingBlock: '0.3rem',
   borderWidth: '1px',
   borderStyle: 'solid',
   borderColor: 'grid',
   borderRadius: '2px',
   background: 'bg',
   color: 'ink',
-  flex: '1 1 9rem',
+  flex: '1 1 10rem',
   minWidth: '0',
   _focusVisible: {
     outlineWidth: '2px',
@@ -490,6 +431,12 @@ export const inlineGrowInput = css({
     borderColor: 'amber',
   },
   _disabled: { opacity: '0.55', cursor: 'not-allowed' },
+});
+
+export const boundedSelectWrap = css({
+  width: '100%',
+  maxWidth: '20rem',
+  minWidth: '0',
 });
 
 export const profileSelectButton = css({
@@ -520,6 +467,132 @@ export const profileSelectButton = css({
     outlineColor: 'amber',
     outlineOffset: '2px',
   },
+});
+
+export const detailBackBar = css({
+  display: 'flex',
+  alignItems: 'center',
+  justifyContent: 'space-between',
+  gap: '0.5rem',
+  minWidth: '0',
+});
+
+export const detailBackButton = css({
+  font: 'inherit',
+  display: 'inline-flex',
+  alignItems: 'center',
+  gap: '0.35rem',
+  paddingInline: '0.55rem',
+  paddingBlock: '0.3rem',
+  background: 'transparent',
+  borderWidth: '1px',
+  borderStyle: 'solid',
+  borderColor: 'oklch(0.32 0.022 250)',
+  borderRadius: '2px',
+  color: 'ink',
+  fontSize: '0.76rem',
+  fontWeight: '600',
+  cursor: 'pointer',
+  transition: 'border-color 120ms ease, color 120ms ease, background-color 120ms ease',
+  _hover: { borderColor: 'cyan', color: 'cyan', background: 'oklch(0.2 0.02 250 / 0.45)' },
+  _focusVisible: {
+    outlineWidth: '2px',
+    outlineStyle: 'solid',
+    outlineColor: 'amber',
+    outlineOffset: '2px',
+  },
+});
+
+export const detailSwapShell = css({
+  opacity: 0,
+  transform: 'translateY(4px)',
+  transition: 'opacity 160ms cubic-bezier(0.16, 1, 0.3, 1), transform 160ms cubic-bezier(0.16, 1, 0.3, 1)',
+  '&[data-entered="true"]': {
+    opacity: 1,
+    transform: 'translateY(0)',
+  },
+  '&:focus': {
+    outline: 'none',
+  },
+  _focusVisible: {
+    outlineWidth: '2px',
+    outlineStyle: 'solid',
+    outlineColor: 'amber',
+    outlineOffset: '-2px',
+  },
+  '@media (prefers-reduced-motion: reduce)': {
+    transition: 'none',
+  },
+});
+
+export const detailHeader = css({
+  display: 'flex',
+  flexWrap: 'wrap',
+  alignItems: 'center',
+  justifyContent: 'space-between',
+  gap: '0.45rem 0.75rem',
+  paddingInline: '1.15rem',
+  paddingBlock: '0.82rem',
+  borderBottomWidth: '1px',
+  borderBottomStyle: 'solid',
+  borderBottomColor: 'grid',
+  '@media (max-width: 40rem)': {
+    paddingInline: '0.85rem',
+    paddingBlock: '0.68rem',
+  },
+});
+
+export const detailTitleGroup = css({
+  display: 'inline-flex',
+  alignItems: 'baseline',
+  gap: '0.45rem',
+  minWidth: '0',
+});
+
+export const detailTitle = css({
+  margin: '0',
+  fontSize: '1.06rem',
+  fontWeight: '700',
+  textTransform: 'none',
+  color: 'ink',
+  lineHeight: '1.25',
+  letterSpacing: '-0.01em',
+});
+
+export const detailSubtitle = css({
+  fontSize: '0.76rem',
+  color: 'muted',
+});
+
+export const detailHeaderActions = css({
+  display: 'flex',
+  flexWrap: 'wrap',
+  alignItems: 'center',
+  gap: '0.45rem',
+  minWidth: '0',
+});
+
+export const detailBody = css({
+  padding: '1.15rem 1.15rem 1.5rem',
+  display: 'flex',
+  flexDirection: 'column',
+  gap: '1.05rem',
+  minWidth: '0',
+  '@media (max-width: 40rem)': {
+    padding: '0.9rem 0.85rem 1.25rem',
+  },
+});
+
+export const srOnly = css({
+  position: 'absolute',
+  width: '1px',
+  height: '1px',
+  padding: '0',
+  margin: '-1px',
+  overflow: 'hidden',
+  clip: 'rect(0, 0, 0, 0)',
+  whiteSpace: 'nowrap',
+  border: '0',
 });
 
 export const footerPathButton = css({

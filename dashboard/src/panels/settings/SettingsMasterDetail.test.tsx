@@ -102,7 +102,8 @@ function richState(): SettingsStateResponse {
       fileExists: true,
       fileOpen: false,
       folderOpen: false,
-      closeCommand: 'chmod 444 ~/.config/agents-remember/settings.json && chmod 555 ~/.config/agents-remember',
+      closeCommand:
+        'chmod 444 ~/.config/agents-remember/settings.json && chmod 555 ~/.config/agents-remember',
       editCommand: 'chmod u+w ~/.config/agents-remember ~/.config/agents-remember/settings.json',
     },
     settings: {
@@ -117,6 +118,20 @@ function richState(): SettingsStateResponse {
           stepUp: {
             model: 'gemini-4-neon-high',
             afterTries: 3,
+          },
+        },
+        manager: {
+          harness: 'antigravity-acp',
+          model: 'gemini-4-neon-high',
+          effort: 'high',
+          mode: 'auto',
+          notes: 'Manager role note.',
+          stepUp: {
+            harness: 'antigravity-acp',
+            model: 'gemini-4-neon-high',
+            effort: 'high',
+            mode: 'auto',
+            notes: 'Step-up fallback note.',
           },
         },
         architect: {
@@ -212,17 +227,19 @@ afterEach(() => {
   dashboardStore.getState().reset();
 });
 
-describe('Settings v2 native Master–Detail console', () => {
-  it('renders single-row top tablist with roving tabIndex, ArrowLeft/ArrowRight, Read-only tag, hoisted Catalog, and slim footer', async () => {
+describe('Settings centered single-column & progressive-disclosure console', () => {
+  it('renders centered single-column resting state with top tablist, hoisted Catalog, slim footer, and 0 axe violations', async () => {
     const writeText = vi.fn(async () => undefined);
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
     const { fetchMock } = stubRichBackend();
     const view = render(<SettingsPanel active={true} />);
     await waitFor(() => expect(view.getByTestId('settings-fleet-table')).toBeTruthy());
 
-    // Zero left rail or SidebarToggle.
+    // Zero left rail, zero SidebarToggle, zero permanently open inspector on initial load.
     expect(view.queryByTestId('settings-section-rail')).toBeNull();
     expect(view.queryByTestId('sidebar-toggle-settings-left')).toBeNull();
+    expect(view.queryByTestId('settings-role-editor')).toBeNull();
+    expect(view.queryByTestId('settings-inspector-backdrop')).toBeNull();
 
     // Horizontal tablist with roving tabIndex and spelled-out Read-only chip (never 'ro').
     const tablist = view.getByTestId('settings-section-tablist');
@@ -260,57 +277,93 @@ describe('Settings v2 native Master–Detail console', () => {
     await waitFor(() => expect(view.getByTestId('settings-user-path').textContent).toContain('Copied'));
     expect(writeText).toHaveBeenCalledWith('/home/firefox/.config/agents-remember/settings.json');
 
-    // Desktop accessibility check.
+    // Desktop resting state passes axe-core with zero violations.
     expect((await axe.run(view.container)).violations).toEqual([]);
   });
 
-  it('supports Fleet Roster keyboard traversal, amber caution modes, quiet user provenance, Revert vs Clear overrides, and Step-Up More disclosure', async () => {
+  it('swaps Role detail page in place on click, returns via Back/Escape/active-tab with focus return, collapses step-up details, and omits eyebrow kickers', async () => {
     stubRichBackend();
     const view = render(<SettingsPanel active={true} />);
     await waitFor(() => expect(view.getByTestId('settings-fleet-table')).toBeTruthy());
 
-    // Clean Inspector title (never "Worker (worker)"), and Review Presenter · explainer subtitle.
-    expect(view.getByTestId('settings-inspector-title').textContent).toBe('Worker');
-    expect(view.getByTestId('settings-role-editor').textContent).not.toContain('Worker (worker)');
-
-    // Uniform user provenance stays quiet in Fleet Roster; non-user repo override shows badge.
+    // Resting state shows menu only (no detail open); check quiet provenance, amber caution, and keyboard row traversal.
+    expect(view.queryByTestId('settings-role-editor')).toBeNull();
     expect(view.queryByTestId('fleet-provenance-worker')).toBeNull();
     expect(view.getByTestId('fleet-provenance-architect').textContent).toBe('repo');
+    expect(
+      view.getByTestId('settings-fleet-table').querySelectorAll('[data-caution="true"]').length,
+    ).toBeGreaterThanOrEqual(2);
 
-    // Amber caution tint on bypassPermissions and full-access rows.
-    const table = view.getByTestId('settings-fleet-table');
-    const cautionCells = table.querySelectorAll('[data-caution="true"]');
-    expect(cautionCells.length).toBeGreaterThanOrEqual(2);
-
-    // Fleet keyboard traversal with ArrowDown / End / Home.
-    const workerRow = view.getByTestId('fleet-role-row-worker');
-    workerRow.focus();
-    fireEvent.keyDown(workerRow, { key: 'ArrowDown' });
+    const workerRowInitial = view.getByTestId('fleet-role-row-worker');
+    workerRowInitial.focus();
+    fireEvent.keyDown(workerRowInitial, { key: 'ArrowDown' });
     expect(document.activeElement).toBe(view.getByTestId('fleet-role-row-reviewer'));
-    expect(view.getByTestId('settings-inspector-title').textContent).toBe('Reviewer');
+    expect(view.queryByTestId('settings-role-editor')).toBeNull();
     fireEvent.keyDown(view.getByTestId('fleet-role-row-reviewer'), { key: 'Home' });
-    expect(document.activeElement).toBe(workerRow);
+    expect(document.activeElement).toBe(workerRowInitial);
 
-    // Review Presenter shows explainer subtitle.
+    // Clicking Manager swaps menu out in place for the Manager detail page (no backdrop, no simultaneous menu).
+    fireEvent.click(view.getByTestId('fleet-role-row-manager'));
+    expect(view.queryByTestId('settings-fleet-table')).toBeNull();
+    expect(view.queryByTestId('settings-inspector-backdrop')).toBeNull();
+    expect(view.getByTestId('settings-back-to-roles').textContent).toBe('← Back to Agent Roles');
+    expect(view.getByTestId('settings-inspector-title').textContent).toBe('Manager');
+    expect(view.getByTestId('settings-role-editor').textContent).not.toContain('ROLE INSPECTOR');
+    expect(view.getByTestId('settings-role-editor').textContent).not.toContain('Role Inspector');
+    expect(view.queryByTestId('settings-stepup-more-fields')).toBeNull();
+    expect(view.queryByTestId('settings-level-override')).toBeNull();
+    expect((await axe.run(view.container)).violations).toEqual([]);
+
+    // Clicking "← Back to Agent Roles" returns to menu and restores focus to Manager row.
+    fireEvent.click(view.getByTestId('settings-back-to-roles'));
+    expect(view.queryByTestId('settings-role-editor')).toBeNull();
+    expect(view.getByTestId('settings-fleet-table')).toBeTruthy();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(view.getByTestId('fleet-role-row-manager')),
+    );
+
+    // Pressing Escape returns to menu and restores focus.
+    fireEvent.click(view.getByTestId('fleet-role-row-manager'));
+    expect(view.getByTestId('settings-role-editor')).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(view.queryByTestId('settings-role-editor')).toBeNull();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(view.getByTestId('fleet-role-row-manager')),
+    );
+
+    // Clicking the active "Agent Roles" tab returns to menu and restores focus.
+    fireEvent.click(view.getByTestId('fleet-role-row-manager'));
+    fireEvent.click(view.getByTestId('settings-nav-roles'));
+    expect(view.queryByTestId('settings-role-editor')).toBeNull();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(view.getByTestId('fleet-role-row-manager')),
+    );
+
+    // Review Presenter detail shows explainer subtitle.
     fireEvent.click(view.getByTestId('fleet-role-row-review-presenter'));
     expect(view.getByTestId('settings-inspector-title').textContent).toBe('Review Presenter');
     expect(view.getByTestId('settings-role-editor').textContent).toContain('· explainer');
-    fireEvent.click(workerRow);
+    fireEvent.click(view.getByTestId('settings-back-to-roles'));
 
-    // Auto Accept starts On in amber caution state; Clear override restores Default.
+    // Open Worker: Auto Accept starts On in amber caution state; Clear override restores Default.
+    fireEvent.click(view.getByTestId('fleet-role-row-worker'));
+    expect(view.getByTestId('settings-inspector-title').textContent).toBe('Worker');
+    expect(view.getByTestId('settings-role-editor').textContent).not.toContain('Worker (worker)');
     const autoAccept = view.getByRole('radiogroup', { name: 'Auto Accept' });
     const onBtn = within(autoAccept).getByRole('radio', { name: 'On' });
     expect(onBtn.getAttribute('aria-checked')).toBe('true');
     expect(onBtn.getAttribute('data-caution')).toBe('true');
-    fireEvent.click(view.getByRole('button', { name: 'Clear Auto Accept' }));
+    fireEvent.click(view.getByRole('button', { name: 'Clear override for Auto Accept' }));
     expect(within(autoAccept).getByRole('radio', { name: 'Default' }).getAttribute('aria-checked')).toBe(
       'true',
     );
 
     // Revert Worker edits undoes only Worker while keeping edits on Architect.
+    fireEvent.click(view.getByTestId('settings-back-to-roles'));
     fireEvent.click(view.getByTestId('fleet-role-row-architect'));
     fireEvent.change(view.getByLabelText('Architect mode'), { target: { value: 'default' } });
-    fireEvent.click(workerRow);
+    fireEvent.click(view.getByTestId('settings-back-to-roles'));
+    fireEvent.click(view.getByTestId('fleet-role-row-worker'));
     expect(view.getByTestId('settings-revert-role').textContent).toBe('Revert Worker edits');
     fireEvent.click(view.getByTestId('settings-revert-role'));
     const restoredAutoAccept = view.getByRole('radiogroup', { name: 'Auto Accept' });
@@ -339,6 +392,9 @@ describe('Settings v2 native Master–Detail console', () => {
     const view = render(<SettingsPanel active={true} />);
     await waitFor(() => expect(view.getByTestId('settings-fleet-table')).toBeTruthy());
 
+    // Open Worker drawer.
+    fireEvent.click(view.getByTestId('fleet-role-row-worker'));
+
     // Clicking already-active Append leaves bytes untouched (dirty count stays absent).
     const modeGroup = view.getByTestId('settings-instructions-mode');
     fireEvent.click(within(modeGroup).getByRole('radio', { name: 'Append' }));
@@ -352,11 +408,12 @@ describe('Settings v2 native Master–Detail console', () => {
     expect((view.getByRole('button', { name: /^Save/ }) as HTMLButtonElement).disabled).toBe(true);
     expect(view.getByTestId('settings-tab-error-roles')).toBeTruthy();
 
-    // Navigate away to Workflow & Gates, then click Fix error to jump straight back to Worker.
+    // Navigate away to Workflow & Gates, then click Fix error to jump straight back to Worker drawer.
     fireEvent.click(view.getByTestId('settings-nav-workflow'));
     expect(view.getByTestId('settings-workflow-section')).toBeTruthy();
     fireEvent.click(view.getByTestId('settings-jump-to-error'));
     expect(view.getByTestId('settings-role-editor')).toBeTruthy();
+    expect(view.getByTestId('settings-inspector-title').textContent).toBe('Worker');
 
     // Switch back to Append -> dirty count clears cleanly when body restored.
     fireEvent.change(view.getByLabelText('Worker instructions'), {
@@ -366,16 +423,19 @@ describe('Settings v2 native Master–Detail console', () => {
     fireEvent.click(within(currentModeGroup).getByRole('radio', { name: 'Append' }));
     expect(view.queryByTestId('settings-dirty-count')).toBeNull();
 
-    // Open non-modal JSON diff and press Escape -> closes and restores focus to trigger.
+    // Open non-modal JSON diff while drawer is open: first Escape closes diff (keeping drawer open) and restores focus to trigger; second Escape closes drawer.
     const diffBtn = view.getByRole('button', { name: 'Review JSON diff' });
     fireEvent.click(diffBtn);
     await waitFor(() => expect(view.getByTestId('settings-diff-panel')).toBeTruthy());
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(view.queryByTestId('settings-diff-panel')).toBeNull();
+    expect(view.getByTestId('settings-role-editor')).toBeTruthy();
     await waitFor(() => expect(document.activeElement).toBe(diffBtn));
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(view.queryByTestId('settings-role-editor')).toBeNull();
     view.unmount();
 
-    // Narrow <= 40rem drill-in resets tabpanel scrollTop to 0, restores scroll & focus on Back to roles,
+    // Narrow <= 40rem drawer keeps roster scroll position intact, restores focus on Back to roles,
     // and resets scrollTop to 0 when switching sections.
     const media = { matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() };
     window.matchMedia = ((query: string) =>
@@ -386,8 +446,8 @@ describe('Settings v2 native Master–Detail console', () => {
     tabPanel.scrollTop = 220;
     fireEvent.click(narrowView.getByTestId('fleet-role-row-architect'));
     expect(narrowView.getByTestId('settings-inspector-title').textContent).toBe('Architect');
-    expect(tabPanel.scrollTop).toBe(0);
     fireEvent.click(narrowView.getByTestId('settings-back-to-roles'));
+    expect(narrowView.queryByTestId('settings-role-editor')).toBeNull();
     expect(tabPanel.scrollTop).toBe(220);
     await waitFor(() =>
       expect(document.activeElement).toBe(narrowView.getByTestId('fleet-role-row-architect')),
@@ -396,5 +456,196 @@ describe('Settings v2 native Master–Detail console', () => {
     fireEvent.click(narrowView.getByTestId('settings-nav-curator-pipeline'));
     expect(narrowView.getByTestId('settings-curator-pipeline-section')).toBeTruthy();
     expect(tabPanel.scrollTop).toBe(0);
+  });
+
+  it('keeps step-up and level-override disclosures open mid-keystroke and reopens + focuses collapsed errors on Fix error', async () => {
+    stubRichBackend();
+    const view = render(<SettingsPanel active={true} />);
+    await waitFor(() => expect(view.getByTestId('settings-fleet-table')).toBeTruthy());
+
+    // Step-up <overwrite> note stays expanded when user types the first valid character.
+    fireEvent.click(view.getByTestId('fleet-role-row-worker'));
+    fireEvent.click(view.getByTestId('settings-stepup-more-toggle'));
+    const stepUpMode = within(view.getByTestId('settings-stepup-more-fields')).getByTestId(
+      'settings-instructions-mode',
+    );
+    fireEvent.click(within(stepUpMode).getByRole('radio', { name: 'Overwrite' }));
+    expect(view.getByTestId('settings-jump-to-error')).toBeTruthy();
+
+    // Manually collapsing More step-up options while invalid, then clicking Fix error reopens and focuses the textarea.
+    fireEvent.click(view.getByTestId('settings-stepup-more-toggle'));
+    expect(view.queryByTestId('settings-stepup-more-fields')).toBeNull();
+    fireEvent.click(view.getByTestId('settings-jump-to-error'));
+    await waitFor(() => expect(view.getByTestId('settings-stepup-more-fields')).toBeTruthy());
+    const stepUpNotes = view.getByLabelText('Worker step-up instructions');
+    await waitFor(() => expect(document.activeElement).toBe(stepUpNotes));
+
+    // Typing valid text clears the error without slamming the disclosure shut.
+    fireEvent.change(stepUpNotes, { target: { value: 'Escalate cleanly.' } });
+    expect(view.getByTestId('settings-stepup-more-fields')).toBeTruthy();
+    expect(view.queryByTestId('settings-jump-to-error')).toBeNull();
+
+    // Level-override <overwrite> inside Advanced behaves identically.
+    fireEvent.click(view.getByTestId('settings-advanced-toggle'));
+    const levelMode = within(view.getByTestId('settings-level-override')).getByTestId(
+      'settings-instructions-mode',
+    );
+    fireEvent.click(within(levelMode).getByRole('radio', { name: 'Overwrite' }));
+    fireEvent.click(view.getByTestId('settings-advanced-toggle'));
+    expect(view.queryByTestId('settings-level-override')).toBeNull();
+    fireEvent.click(view.getByTestId('settings-jump-to-error'));
+    await waitFor(() => expect(view.getByTestId('settings-level-override')).toBeTruthy());
+    const levelNotes = view.getByLabelText('Worker leaf override instructions');
+    await waitFor(() => expect(document.activeElement).toBe(levelNotes));
+    fireEvent.change(levelNotes, { target: { value: 'Leaf baseline replacement.' } });
+    expect(view.getByTestId('settings-level-override')).toBeTruthy();
+  });
+
+  it('ignores Escape while inactive (keep-alive) and moves focus into swapped Role detail without inert overlays', async () => {
+    stubRichBackend();
+    const view = render(<SettingsPanel active={true} />);
+    await waitFor(() => expect(view.getByTestId('settings-fleet-table')).toBeTruthy());
+
+    fireEvent.click(view.getByTestId('fleet-role-row-manager'));
+    const detail = view.getByTestId('settings-role-editor');
+    expect(detail.getAttribute('data-entered')).toBe('true');
+    expect(detail.getAttribute('data-detail-surface')).toBe('settings-role-editor');
+    expect(view.queryByTestId('settings-fleet-table')).toBeNull();
+    expect(detail.contains(document.activeElement)).toBe(true);
+    expect(view.getByRole('tabpanel').hasAttribute('inert')).toBe(false);
+
+    const diffBtn = view.getByRole('button', { name: 'Review JSON diff' });
+    fireEvent.click(diffBtn);
+    await waitFor(() => expect(view.getByTestId('settings-diff-panel')).toBeTruthy());
+
+    // While hidden under keep-alive, Escape must not dismiss diff or swapped detail view.
+    view.rerender(<SettingsPanel active={false} />);
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(view.getByTestId('settings-diff-panel')).toBeTruthy();
+    expect(view.getByTestId('settings-role-editor')).toBeTruthy();
+
+    // Reactivating restores layered Escape handling (diff first, then detail -> menu).
+    view.rerender(<SettingsPanel active={true} />);
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(view.queryByTestId('settings-diff-panel')).toBeNull();
+    expect(view.getByTestId('settings-role-editor')).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(view.queryByTestId('settings-role-editor')).toBeNull();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(view.getByTestId('fleet-role-row-manager')),
+    );
+    view.unmount();
+
+    // Narrow viewport swaps in place inside the same tabpanel (no inert overlay) and restores row focus.
+    const media = { matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() };
+    window.matchMedia = ((query: string) =>
+      query === '(max-width: 40rem)' ? media : originalMedia(query)) as typeof window.matchMedia;
+    const narrowView = render(<SettingsPanel active={true} />);
+    await waitFor(() => expect(narrowView.getByTestId('settings-fleet-table')).toBeTruthy());
+    const tabPanel = narrowView.getByRole('tabpanel');
+    fireEvent.click(narrowView.getByTestId('fleet-role-row-worker'));
+    const narrowDetail = narrowView.getByTestId('settings-role-editor');
+    expect(narrowView.queryByTestId('settings-fleet-table')).toBeNull();
+    expect(tabPanel.hasAttribute('inert')).toBe(false);
+    expect(tabPanel.contains(narrowDetail)).toBe(true);
+    expect(narrowDetail.contains(document.activeElement)).toBe(true);
+    fireEvent.click(narrowView.getByTestId('settings-back-to-roles'));
+    expect(narrowView.getByTestId('settings-fleet-table')).toBeTruthy();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(narrowView.getByTestId('fleet-role-row-worker')),
+    );
+  });
+
+  it('captures menu scrollTop before swap and scrolls lower role rows into view across Back, Escape, and active-tab returns', async () => {
+    stubRichBackend();
+    const view = render(<SettingsPanel active={true} />);
+    await waitFor(() => expect(view.getByTestId('settings-fleet-table')).toBeTruthy());
+    const tabPanel = view.getByRole('tabpanel');
+
+    // Simulate a tall scrolled menu where unmounting clamps scrollTop if read post-render.
+    tabPanel.scrollTop = 360;
+    const origRect = tabPanel.getBoundingClientRect.bind(tabPanel);
+    vi.spyOn(tabPanel, 'getBoundingClientRect').mockImplementation(
+      () => ({ ...origRect(), top: 0, bottom: 320, height: 320 }) as DOMRect,
+    );
+
+    const scrollSpy = vi.fn();
+    const origScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scrollSpy;
+    const origBtnRect = HTMLButtonElement.prototype.getBoundingClientRect;
+    const rectSpy = vi
+      .spyOn(HTMLButtonElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function mockRect(this: HTMLButtonElement) {
+        if (this.dataset.testid === 'fleet-role-row-consolidation-reviewer') {
+          return { ...origBtnRect.call(this), top: 440, bottom: 484, height: 44 } as DOMRect;
+        }
+        return origBtnRect.call(this);
+      });
+
+    try {
+      for (const triggerReturn of [
+        () => fireEvent.click(view.getByTestId('settings-back-to-roles')),
+        () => fireEvent.keyDown(window, { key: 'Escape' }),
+        () => fireEvent.click(view.getByTestId('settings-nav-roles')),
+      ]) {
+        scrollSpy.mockClear();
+        tabPanel.scrollTop = 360;
+        fireEvent.click(view.getByTestId('fleet-role-row-consolidation-reviewer'));
+        expect(tabPanel.scrollTop).toBe(0);
+        triggerReturn();
+        expect(tabPanel.scrollTop).toBe(360);
+        await waitFor(() =>
+          expect(document.activeElement).toBe(
+            view.getByTestId('fleet-role-row-consolidation-reviewer'),
+          ),
+        );
+        expect(scrollSpy).toHaveBeenCalledWith({ block: 'nearest' });
+      }
+    } finally {
+      rectSpy.mockRestore();
+      Element.prototype.scrollIntoView = origScrollIntoView;
+    }
+  });
+
+  it('preserves pending Global Defaults custom-harness draft across role detail swap and resets on Done, submit, and Reload', async () => {
+    stubRichBackend();
+    const view = render(<SettingsPanel active={true} />);
+    await waitFor(() => expect(view.getByTestId('settings-fleet-table')).toBeTruthy());
+
+    // Open Global Defaults inline editor and type an unsubmitted custom harness ID.
+    fireEvent.click(view.getByTestId('settings-global-defaults-toggle'));
+    fireEvent.change(view.getByLabelText('New custom harness ID'), {
+      target: { value: 'draft-custom-runner' },
+    });
+
+    // Swapping to role detail and returning via Back must preserve expanded state + typed text.
+    fireEvent.click(view.getByTestId('fleet-role-row-manager'));
+    expect(view.getByTestId('settings-role-editor')).toBeTruthy();
+    fireEvent.click(view.getByTestId('settings-back-to-roles'));
+    const restoredInput = view.getByLabelText('New custom harness ID') as HTMLInputElement;
+    expect(restoredInput.value).toBe('draft-custom-runner');
+    await waitFor(() =>
+      expect(document.activeElement).toBe(view.getByTestId('fleet-role-row-manager')),
+    );
+
+    // Collapsing with Done clears the unsubmitted draft cleanly.
+    fireEvent.click(view.getByTestId('settings-global-defaults-toggle'));
+    fireEvent.click(view.getByTestId('settings-global-defaults-toggle'));
+    expect((view.getByLabelText('New custom harness ID') as HTMLInputElement).value).toBe('');
+
+    // Submitting adds the harness chip and clears the input cleanly.
+    fireEvent.change(view.getByLabelText('New custom harness ID'), {
+      target: { value: 'submitted-runner' },
+    });
+    fireEvent.click(view.getByRole('button', { name: 'Add harness' }));
+    expect(view.getByTestId('custom-harnesses-list').textContent).toContain('submitted-runner');
+    expect((view.getByLabelText('New custom harness ID') as HTMLInputElement).value).toBe('');
+
+    // Reload resets both the open state and any pending unsubmitted text.
+    fireEvent.change(view.getByLabelText('New custom harness ID'), {
+      target: { value: 'before-reload' },
+    });
+    fireEvent.click(view.getByRole('button', { name: 'Reload' }));
+    await waitFor(() => expect(view.queryByLabelText('New custom harness ID')).toBeNull());
   });
 });

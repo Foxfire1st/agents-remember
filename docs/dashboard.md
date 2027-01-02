@@ -100,8 +100,9 @@ The chat sidebar of the review page is the one exception: it is closed each time
 
 At a width of 40rem and less the body of the dashboard is one column. The Knowledge page then
 shows a button "Browse" or "Document" that switches between the tree and the document, a diff
-starts in the inline form, and the Settings "Agent Roles" tab switches between its roster and
-"Role Inspector" with "← Back to roles" (all two-pane Settings tabs stack at 64rem and less).
+starts in the inline form, and the Settings "Agent Roles" menu table hides secondary columns
+while the swapped detail pages on "Agent Roles" and "Curator Pipeline" fill the single column
+with "← Back to Agent Roles" / "← Back to Curator Profiles".
 
 ## Chats
 
@@ -729,13 +730,15 @@ replay or simulation mode.
 
 ### Top bar, diff and save
 
-The single-row sticky top header places the horizontal section tabs on the left ("Agent Roles",
-"Curator Pipeline", "Workflow & Gates", and "Installation" with a "Read-only" badge; each tab
-shows its count or status badge plus an amber dot for unsaved changes or a red dot for validation
-errors) and a compact utility bar on the right. The utility bar shows a live host indicator
-("Host Online" or "Host Offline"), a protection status chip ("Protected at rest" or "Unlocked"),
-a conditional "N unsaved" badge and "Fix error" jump button when a validation error blocks saving,
-and five actions:
+All four Settings sections and their aligned chrome sit inside a centered single column (max
+width 920 px) so navigation, controls, and "Save" stay within one calm reading span on desktop
+and ultrawide displays. The sticky top header places the compact utility bar directly above the
+single-row horizontal section tabs ("Agent Roles", "Curator Pipeline", "Workflow & Gates", and
+"Installation" with a "Read-only" badge; each tab shows its count or status badge plus an amber
+dot for unsaved changes or a red dot for validation errors). The utility bar shows a live host
+indicator ("Host Online" or "Host Offline"), a protection status chip ("Protected at rest" or
+"Unlocked"), a conditional "N unsaved" badge and "Fix error" jump button when a validation error
+blocks saving, and five actions:
 
 - **"Catalog ↻"** (accessible name "Refresh catalog") refreshes the host harness and model catalog
   once for the entire Settings tab.
@@ -745,8 +748,8 @@ and five actions:
   focus returned to "Review JSON diff") together with any validation errors, catalog warnings,
   dependent-field clears, or preserved Claude `extraArgs` removal confirmations. Any subsequent
   edit invalidates and closes the open diff immediately.
-- **"Discard"** reverts the draft (including any invalid local inputs) to the last loaded disk
-  state.
+- **"Discard"** (shown while unsaved changes or invalid local inputs are pending) reverts the
+  draft to the last loaded disk state.
 - **"Reload"** reads fresh state from disk.
 - **"Save"** (or **"Save all · N"** when changes are pending) writes the validated patch through
   `POST /api/settings/user` with the raw-bytes ETag and a memory-only runtime
@@ -777,60 +780,68 @@ intact in the browser, and "Refresh" rechecks host reachability without discardi
 
 ### Sections
 
-The horizontal top tablist ("Settings sections") switches between four two-pane sections that sit
-side by side above 64rem and stack vertically at 64rem and less:
+The horizontal top tablist ("Settings sections") switches between four centered single-column
+sections:
 
-- **Agent Roles** (default): a two-pane Master–Detail console. The left pane pairs a collapsible
-  one-line "Global Defaults" bar ("Spawn: …" for `orchestration.spawn.harness`, removable custom
-  `orchestration.harnesses` chips, "+ Add", and "Edit ▾" / "Done ▴") with the 11-row
-  "Agent Roles Fleet" table covering all 9 roles plus "Review Presenter" (`explainer`) and
+- **Agent Roles** (default): opens to a centered single column pairing a compact collapsible
+  "Global Defaults" bar ("Spawn: …" for `orchestration.spawn.harness`, removable custom
+  `orchestration.harnesses` chips, "+ Add", and "Edit ▾" / "Done ▴") above the 11-row
+  "Agent Roles" menu covering all 9 roles plus "Review Presenter" (`explainer`) and
   "Consolidation Reviewer" across "Role", "Model & Harness", "Effort / Mode" (highlighting
   high-autonomy modes such as `bypass` or `full-access` in amber caution styling), and "Step-Up",
-  with unsaved/error dots and non-user provenance chips ("repo", "host", "host + repo"). The
-  right pane ("Role Inspector") edits the selected role with "Revert <Role> edits" (undoing only
-  unsaved draft edits for that role) and "Clear overrides" (clearing saved overrides back to
-  inherited defaults); live Paseo catalog selectors for "Harness" (with case-sensitive
-  `curator-pipeline` on Curator only), "Model", "Effort", "Mode" (including "Custom mode…"
-  pass-through), and "Service Tier"; an aligned features strip where permission-bearing toggles
-  show an amber "permission" badge and an amber-caution "Default" / "Off" / "On" tri-state control
-  with "Clear override"; a "Step-Up Alternative" strip (omitted on "Review Presenter") with an
-  "Enabled" / "Off" switch, "Harness", "Model", a numeric "After Tries" input in `rounds` (on
-  Worker, Curator, and Consolidator), and a collapsed "More step-up options (effort, mode, tier,
-  features, notes)" disclosure; an "Instructions" block with a byte-safe "Append" / "Overwrite"
-  segmented toggle managing the leading `<overwrite>` marker and blocking Save with an inline
-  alert when "Overwrite" has no replacement text; and a collapsed "ADVANCED · Level Override,
-  Preserved ExtraArgs & Provenance" disclosure covering per-level overrides, preserved Claude
+  with unsaved/error dots, non-user provenance chips ("repo", "host", "host + repo"), and a
+  trailing chevron. Clicking a role row swaps the menu panel in place inside the same centered
+  920 px column for that role's detail page, topped by a "← Back to Agent Roles" button (returning
+  to the menu via "← Back to Agent Roles", Escape, or clicking the active "Agent Roles" tab while
+  preserving unsaved edits and restoring focus to the triggering role row). The detail page edits
+  the selected role with "Revert <Role> edits" (undoing only unsaved draft edits for that role)
+  and "Clear overrides" (clearing saved overrides back to inherited defaults); live Paseo catalog
+  selectors for "Harness" (with case-sensitive `curator-pipeline` on Curator only), "Model",
+  "Effort", "Mode" (including "Custom mode…" pass-through), and "Service Tier"; an aligned
+  features strip where permission-bearing toggles show an amber "permission" badge and an
+  amber-caution "Default" / "Off" / "On" tri-state control with "Clear override"; a "Step-Up
+  Alternative" section (omitted on "Review Presenter") with an "Enabled" / "Off" switch,
+  "Harness", "Model", a numeric "After Tries" input in `rounds` (on Worker, Curator, and
+  Consolidator), and a collapsed-by-default "More step-up options (effort, mode, tier, features,
+  notes)" disclosure; an "Instructions" section with a byte-safe "Append" / "Overwrite" segmented
+  toggle managing the leading `<overwrite>` marker and blocking Save with an inline alert when
+  "Overwrite" has no replacement text; and a collapsed-by-default "Advanced (Level Override,
+  Preserved ExtraArgs & Provenance)" disclosure covering per-level overrides, preserved Claude
   `extraArgs` (with explicit removal confirmation when switching off Claude), and per-field
-  repository and host-profile provenance. At 40rem and less, "Agent Roles" uses single-pane
-  drill-in (hiding "Effort / Mode" and "Step-Up" in the roster) and opens "Role Inspector" with
-  "← Back to roles", restoring roster scroll position and focus on return.
-- **Curator Pipeline**: two-pane layout with "Default Profile"
-  (`orchestration.curatorPipeline.defaultProfile`), "Profile Roster", and "Add Curator Profile" on
-  the left, and "Profile Inspector" on the right for adding, editing, renaming, or deleting
-  `openai_compatible` and `host_seat` profiles. Each profile displays its live "Computed Token
-  Budget" (`effective_max_tokens`, optional `harnessOverhead`, protocol margin, and prompt
+  repository and host-profile provenance. At 40rem and less, the menu table hides "Effort / Mode"
+  and "Step-Up" and the swapped detail page fills the single column cleanly.
+- **Curator Pipeline**: opens to a centered single column with "Default Profile"
+  (`orchestration.curatorPipeline.defaultProfile`) above the "Curator Profiles" menu and a
+  collapsed "+ Add profile" toggle (showing a "low budget" warning badge on any profile whose
+  prompt budget falls below the minimum). Clicking a profile row (or creating a new profile) swaps
+  the menu panel in place inside the same centered 920 px column for that profile's detail page
+  with "← Back to Curator Profiles" (also returning to the menu on Escape or clicking the active
+  "Curator Pipeline" tab with focus restored to that profile row) for editing, renaming, or
+  deleting `openai_compatible` and `host_seat` profiles. Each profile displays its live "Computed
+  token budget" (`effective_max_tokens`, optional `harnessOverhead`, protocol margin, and prompt
   budget), validates `apiKeyEnv` as an environment variable name (never an inline secret), groups
-  `timeoutSeconds` and JSON-object `extraBody` under "ADVANCED · Extra Request Body & Timeout" on
-  `openai_compatible` profiles, notes that `claude` is the supported `host_seat` harness on pinned
-  Paseo `0.17.4`, guards against deleting or renaming a profile still referenced by
-  `defaultProfile` or Curator role settings (with one-click atomic reference updates in the same
-  save), and provides a copyable `agents-remember curate --check --profile <id>` command instead
-  of a browser-triggered probe.
-- **Workflow & Gates**: two-pane layout with grouped per-use runtime-read settings ("Review &
-  Messaging", "Landing", and "Quality Gate") on the left —
+  `timeoutSeconds` and JSON-object `extraBody` under collapsed "Advanced (Extra request body &
+  timeout)" on `openai_compatible` profiles, notes that `claude` is the supported `host_seat`
+  harness on pinned Paseo `0.17.4`, guards against deleting or renaming a profile still referenced
+  by `defaultProfile` or Curator role settings (with one-click atomic reference updates in the
+  same save), and provides a copyable `agents-remember curate --check --profile <id>` command
+  instead of a browser-triggered probe.
+- **Workflow & Gates**: centered single column with hairline-separated sections ("Review &
+  Messaging", "Landing", and "Quality Gate") for the five per-use runtime-read settings —
   `orchestration.loops.defaults.maxRounds`, `orchestration.roleMessageLimit`,
-  `orchestration.landing.commitCheckTimeoutSeconds`, the "Master Full-Check Gate" switch
+  `orchestration.landing.commitCheckTimeoutSeconds`, the "Master full-check gate" switch
   (`orchestration.qualityGate.masterFullCheck`), and `orchestration.qualityGate.memoryCapBytes`
-  with a human-readable GiB/MiB readout and "Clear cap" — beside a read-only "Preserved On Disk"
-  panel on the right disclosing any preserved top-level, deferred, `extraArgs`, or inert keys
-  present on disk without fake editable controls.
-- **Installation** ("Read-only"): two-pane read-only layout displaying an allowlist-redacted
-  summary of `agents-remember-settings.json` ("Installation · agents-remember-settings.json", with
-  "Read-only" and "redacted" badges) on the left — paths, registered repositories, dashboard
-  port/autoStart, tool log bounds, and "Paseo Runtime" with provider environment variable names
-  only (zero secret values, commands, or headers) — beside "Protection & Trust Boundary" on the
-  right with `settings.json` `444/555` protection status, the honest loopback trust boundary note,
-  and copyable "Close Protection Command" and "Manual Edit Unlock Command" blocks.
+  with a human-readable GiB/MiB readout and "Clear cap" — followed by a collapsed-by-default
+  "Preserved on disk" disclosure at the bottom listing any preserved top-level, deferred,
+  `extraArgs`, or inert keys present on disk read-only without fake editable controls.
+- **Installation** ("Read-only"): centered single read-only column separated by hairline dividers
+  displaying the allowlist-redacted summary of `agents-remember-settings.json` ("Installation ·
+  agents-remember-settings.json", with "Read-only · Redacted" badge) — paths, registered
+  repositories, dashboard port/autoStart, and tool log bounds — followed by "Paseo Runtime",
+  "Configured Providers" (environment variable names only; zero secret values, commands, or
+  headers), and "Protection & Trust Boundary" with `settings.json` `444/555` protection status,
+  the honest loopback trust boundary note, and copyable "Close protection command" and "Manual
+  edit unlock command" rows.
 
 ## The tray
 
@@ -912,7 +923,8 @@ tab, a selected task, a chat and an open file have none.
 | Knowledge toolbar | Enter | Submits "Commit or branch" or "Record ID". |
 | File Viewer gutter | Enter or Space; Shift+Enter | Adds the line; adds the range. |
 | Settings section tabs | ArrowLeft, ArrowRight, ArrowUp, ArrowDown, Home, End | Move focus and switch between Settings sections. |
-| Settings "Agent Roles Fleet" | ArrowUp, ArrowDown, Home, End | Move focus and selection across roles (Enter or Space opens "Role Inspector" on narrow screens). |
+| Settings "Agent Roles" menu | ArrowUp, ArrowDown, Home, End | Move focus across roles; Enter or Space opens that role's detail page. |
+| Settings detail page | Escape | Returns to the "Agent Roles" or "Curator Profiles" menu and restores focus to the triggering row. |
 | Settings JSON diff preview | Escape | Closes the preview and returns focus to "Review JSON diff". |
 
 The review keys that are letters do not run while the focus is in a text field.

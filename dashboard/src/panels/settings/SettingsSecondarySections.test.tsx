@@ -208,9 +208,14 @@ describe('SettingsPanel secondary sections (Curator Pipeline, Workflow & Quality
 
     fireEvent.click(view.getByTestId('settings-nav-curator-pipeline'));
     expect(view.getByTestId('settings-curator-pipeline-section')).toBeTruthy();
+    // Resting state hides both the profile inspector drawer and the add-profile form until clicked.
+    expect(view.queryByTestId('curator-profile-editor')).toBeNull();
+    expect(view.queryByTestId('curator-add-profile-form')).toBeNull();
 
-    // Select local-qwen openai_compatible profile and check live effective_max_tokens + CLI command.
+    // Select local-qwen openai_compatible profile and check live effective_max_tokens + CLI command + zero eyebrow kicker.
     fireEvent.click(view.getByTestId('curator-profile-select-local-qwen'));
+    expect(view.getByTestId('curator-profile-editor').textContent).not.toContain('Profile Inspector');
+    expect(view.getByTestId('curator-profile-editor').textContent).not.toContain('PROFILE INSPECTOR');
     expect(view.getByTestId('curator-effective-max-tokens').textContent).toContain('65,536');
     expect(view.getByTestId('curator-cli-check-command').textContent).toBe(
       'agents-remember curate --check --profile local-qwen',
@@ -254,6 +259,7 @@ describe('SettingsPanel secondary sections (Curator Pipeline, Workflow & Quality
     });
 
     // host_seat profile shows claude on pinned Paseo 0.17.4 note, warns on non-claude, and toggles reuseSession.
+    fireEvent.click(view.getByTestId('curator-back-to-profiles'));
     fireEvent.click(view.getByTestId('curator-profile-select-claude-seat'));
     expect(view.getByTestId('curator-profile-editor').textContent).toContain('0.17.4');
     fireEvent.change(view.getByLabelText('Profile harness'), { target: { value: 'codex' } });
@@ -265,7 +271,9 @@ describe('SettingsPanel secondary sections (Curator Pipeline, Workflow & Quality
     fireEvent.click(reuseSwitch);
     expect(reuseSwitch.getAttribute('aria-checked')).toBe('false');
 
-    // Add a new profile with a space in its ID and verify shell-quoted CLI command.
+    // Return to menu, add a new profile with a space in its ID via collapsed "+ Add profile" toggle, and verify shell-quoted CLI command.
+    fireEvent.click(view.getByTestId('curator-back-to-profiles'));
+    fireEvent.click(view.getByTestId('curator-add-profile-toggle'));
     fireEvent.change(view.getByLabelText('New curator profile ID'), {
       target: { value: 'my profile' },
     });
@@ -273,6 +281,10 @@ describe('SettingsPanel secondary sections (Curator Pipeline, Workflow & Quality
     expect(view.getByTestId('curator-cli-check-command').textContent).toBe(
       "agents-remember curate --check --profile 'my profile'",
     );
+
+    // Returning from Curator detail via Escape restores the menu and focuses the triggering row.
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(view.queryByTestId('curator-profile-editor')).toBeNull();
 
     // Zero outbound browser preflight calls ever made.
     expect(backend.calls.some((call) => call.url.includes('preflight'))).toBe(false);
@@ -392,8 +404,11 @@ describe('SettingsPanel secondary sections (Curator Pipeline, Workflow & Quality
     });
     expect(view.getByTestId('quality-gate-memory-cap-readout').textContent).toContain('8.00 GiB');
 
-    // Preserved keys disclosure card lists top-level, deferred, extraArgs, and unused keys with zero editable inputs.
+    // Preserved keys disclosure starts collapsed by default; expanding lists top-level, deferred, extraArgs, and unused keys with zero editable inputs.
     const preserved = view.getByTestId('settings-preserved-keys-section');
+    expect(view.queryByTestId('settings-preserved-keys-body')).toBeNull();
+    fireEvent.click(view.getByTestId('settings-preserved-keys-toggle'));
+    expect(view.getByTestId('settings-preserved-keys-body')).toBeTruthy();
     expect(preserved.textContent).toContain('languages');
     expect(preserved.textContent).toContain('$comment');
     expect(preserved.textContent).toContain('orchestration.gateDelegation');
@@ -425,18 +440,21 @@ describe('SettingsPanel secondary sections (Curator Pipeline, Workflow & Quality
     await waitFor(() => expect(view.getByTestId('settings-nav-installation')).toBeTruthy());
     fireEvent.click(view.getByTestId('settings-nav-installation'));
 
+    const installColumn = view.getByTestId('settings-installation-column');
     const install = view.getByTestId('settings-installation-section');
     expect(install.textContent).toContain('agents-remember-settings.json');
     expect(install.textContent).toContain('/home/user/projects/ar-coordination');
     expect(install.textContent).toContain('rh-proof-skeleton');
     expect(install.textContent).toContain('8765');
-    expect(install.textContent).toContain('127.0.0.1:6767');
-    expect(install.querySelectorAll('input, select, textarea')).toHaveLength(0);
+    expect(view.getByTestId('installation-paseo-runtime').textContent).toContain('127.0.0.1:6767');
+    expect(installColumn.querySelectorAll('input, select, textarea')).toHaveLength(0);
 
+    const providersSection = view.getByTestId('installation-providers-section');
+    expect(providersSection.textContent).toContain('Redacted');
     const provider = view.getByTestId('installation-provider-codex');
     expect(provider.textContent).toContain('OPENAI_API_KEY');
     expect(provider.textContent).toContain('CUSTOM_SECRET');
-    expect(provider.textContent).toContain('redacted');
+    expect(provider.textContent).not.toContain('redacted');
 
     const protection = view.getByTestId('settings-protection-section');
     expect(protection.textContent).toContain('Closed at rest (444/555)');
@@ -445,17 +463,17 @@ describe('SettingsPanel secondary sections (Curator Pipeline, Workflow & Quality
     expect(view.getByTestId('installation-close-command').textContent).toContain('chmod 444');
     expect(view.getByTestId('installation-edit-command').textContent).toContain('chmod u+w');
 
-    fireEvent.click(view.getByRole('button', { name: 'Copy Close Protection Command' }));
+    fireEvent.click(view.getByRole('button', { name: 'Copy Close protection command' }));
     await waitFor(() =>
-      expect(view.getByRole('button', { name: 'Copy Close Protection Command' }).textContent).toBe(
+      expect(view.getByRole('button', { name: 'Copy Close protection command' }).textContent).toBe(
         'Copied',
       ),
     );
     expect(writeText).toHaveBeenCalledWith(expect.stringContaining('chmod 444'));
-    fireEvent.click(view.getByRole('button', { name: 'Copy Manual Edit Unlock Command' }));
+    fireEvent.click(view.getByRole('button', { name: 'Copy Manual edit unlock command' }));
     await waitFor(() =>
       expect(
-        view.getByRole('button', { name: 'Copy Manual Edit Unlock Command' }).textContent,
+        view.getByRole('button', { name: 'Copy Manual edit unlock command' }).textContent,
       ).toBe('Copied'),
     );
     expect(writeText).toHaveBeenCalledWith(expect.stringContaining('chmod u+w'));
@@ -486,7 +504,7 @@ describe('SettingsPanel secondary sections (Curator Pipeline, Workflow & Quality
     expect((view.getByLabelText('Default curator pipeline profile') as HTMLSelectElement).disabled).toBe(
       true,
     );
-    expect((view.getByLabelText('New curator profile ID') as HTMLInputElement).disabled).toBe(true);
+    expect((view.getByTestId('curator-add-profile-toggle') as HTMLButtonElement).disabled).toBe(true);
     expect((await axe.run(view.container)).violations).toEqual([]);
 
     // ArrowDown -> Workflow & Quality Gates: all controls disabled offline + 0 axe violations.
@@ -502,7 +520,7 @@ describe('SettingsPanel secondary sections (Curator Pipeline, Workflow & Quality
     fireEvent.keyDown(view.getByTestId('settings-nav-workflow'), { key: 'End' });
     expect(view.getByTestId('settings-installation-section')).toBeTruthy();
     expect(
-      (view.getByRole('button', { name: 'Copy Close Protection Command' }) as HTMLButtonElement)
+      (view.getByRole('button', { name: 'Copy Close protection command' }) as HTMLButtonElement)
         .disabled,
     ).toBe(false);
     expect((await axe.run(view.container)).violations).toEqual([]);
@@ -558,8 +576,10 @@ describe('SettingsPanel secondary sections (Curator Pipeline, Workflow & Quality
     fireEvent.change(view.getByLabelText('Profile extraBody JSON'), { target: { value: '[1, 2]' } });
     expect(view.getByTestId('curator-extrabody-error')).toBeTruthy();
     expect((view.getByRole('button', { name: /^Save/ }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(view.getByTestId('curator-back-to-profiles'));
     fireEvent.click(view.getByTestId('curator-profile-select-claude-seat'));
     expect((view.getByRole('button', { name: /^Save/ }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(view.getByTestId('curator-back-to-profiles'));
     fireEvent.click(view.getByTestId('curator-profile-select-local-qwen'));
     expect((view.getByLabelText('Profile extraBody JSON') as HTMLTextAreaElement).value).toBe('[1, 2]');
     fireEvent.click(view.getByRole('button', { name: 'Discard' }));
@@ -567,7 +587,9 @@ describe('SettingsPanel secondary sections (Curator Pipeline, Workflow & Quality
     fireEvent.click(view.getByTestId('curator-profile-advanced-toggle'));
     expect((view.getByLabelText('Profile extraBody JSON') as HTMLTextAreaElement).value).toBe('');
 
-    // 3. Adding an unsaved profile, opening Delete, and clicking Discard closes the drawer instead of shifting target.
+    // 3. Adding an unsaved profile, opening Delete, and clicking Discard returns to menu cleanly.
+    fireEvent.click(view.getByTestId('curator-back-to-profiles'));
+    fireEvent.click(view.getByTestId('curator-add-profile-toggle'));
     fireEvent.change(view.getByLabelText('New curator profile ID'), {
       target: { value: 'zzz-temp' },
     });
@@ -576,5 +598,333 @@ describe('SettingsPanel secondary sections (Curator Pipeline, Workflow & Quality
     expect(view.getByTestId('curator-delete-panel').textContent).toContain('zzz-temp');
     fireEvent.click(view.getByRole('button', { name: 'Discard' }));
     expect(view.queryByTestId('curator-delete-panel')).toBeNull();
+    expect(view.queryByTestId('curator-profile-editor')).toBeNull();
+  });
+
+  it('consumes Fix-error Curator profile jumps once so the drawer stays closed across subsequent edits and tab switches', async () => {
+    stubBackend();
+    const view = render(<SettingsPanel active={true} />);
+    await waitFor(() => expect(view.getByTestId('settings-nav-curator-pipeline')).toBeTruthy());
+
+    // Trigger an invalid apiKeyEnv on local-qwen, dismiss the drawer, and navigate away.
+    fireEvent.click(view.getByTestId('settings-nav-curator-pipeline'));
+    fireEvent.click(view.getByTestId('curator-profile-select-local-qwen'));
+    fireEvent.change(view.getByLabelText('Profile apiKeyEnv'), {
+      target: { value: 'sk-inline-secret' },
+    });
+    expect(view.getByTestId('curator-apikeyenv-error')).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(view.queryByTestId('curator-profile-editor')).toBeNull();
+    fireEvent.click(view.getByTestId('settings-nav-roles'));
+    expect(view.getByTestId('settings-fleet-table')).toBeTruthy();
+
+    // Fix error jumps to Curator Pipeline and opens local-qwen once.
+    fireEvent.click(view.getByTestId('settings-jump-to-error'));
+    expect(view.getByTestId('curator-profile-editor')).toBeTruthy();
+    expect(view.getByTestId('curator-inspector-title').textContent).toBe('local-qwen');
+
+    // Dismissing with Escape restores focus and stays closed even when draft mutations clone profiles.
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(view.queryByTestId('curator-profile-editor')).toBeNull();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(view.getByTestId('curator-profile-select-local-qwen')),
+    );
+    fireEvent.change(view.getByLabelText('Default curator pipeline profile'), {
+      target: { value: 'claude-seat' },
+    });
+    expect(view.queryByTestId('curator-profile-editor')).toBeNull();
+
+    // Switching away and returning to Curator Pipeline keeps the resting roster closed without a click.
+    fireEvent.click(view.getByTestId('settings-nav-roles'));
+    expect(view.getByTestId('settings-fleet-table')).toBeTruthy();
+    fireEvent.click(view.getByTestId('settings-nav-curator-pipeline'));
+    expect(view.getByTestId('settings-curator-pipeline-section')).toBeTruthy();
+    expect(view.queryByTestId('curator-profile-editor')).toBeNull();
+
+    // Clicking Fix error again still reopens the broken profile drawer on demand.
+    fireEvent.click(view.getByTestId('settings-jump-to-error'));
+    expect(view.getByTestId('curator-profile-editor')).toBeTruthy();
+    expect(view.getByTestId('curator-inspector-title').textContent).toBe('local-qwen');
+  });
+
+  it('keeps Curator Advanced open on recovery, reopens + focuses on Fix error, and exposes low-budget warning when closed', async () => {
+    stubBackend();
+    const view = render(<SettingsPanel active={true} />);
+    await waitFor(() => expect(view.getByTestId('settings-nav-curator-pipeline')).toBeTruthy());
+
+    fireEvent.click(view.getByTestId('settings-nav-curator-pipeline'));
+    fireEvent.click(view.getByTestId('curator-profile-select-local-qwen'));
+    fireEvent.click(view.getByTestId('curator-profile-advanced-toggle'));
+    fireEvent.change(view.getByLabelText('Profile extraBody JSON'), { target: { value: '{bad' } });
+    expect(view.getByTestId('curator-extrabody-error')).toBeTruthy();
+
+    // Manually collapsing Advanced and clicking Fix error reopens Advanced and focuses the textarea on the same profile.
+    fireEvent.click(view.getByTestId('curator-profile-advanced-toggle'));
+    expect(view.queryByLabelText('Profile extraBody JSON')).toBeNull();
+    fireEvent.click(view.getByTestId('settings-jump-to-error'));
+    const extraBodyInput = await waitFor(() => view.getByLabelText('Profile extraBody JSON'));
+    await waitFor(() => expect(document.activeElement).toBe(extraBodyInput));
+
+    // Completing valid JSON must not collapse Advanced mid-keystroke.
+    fireEvent.change(extraBodyInput, { target: { value: '{"temperature": 0.2}' } });
+    expect(view.queryByTestId('curator-extrabody-error')).toBeNull();
+    expect(view.getByLabelText('Profile extraBody JSON')).toBeTruthy();
+
+    // Lowering maxContext below the prompt budget minimum leaves a discoverable badge on the roster row once closed.
+    fireEvent.change(view.getByLabelText('Profile maxContext'), { target: { value: '20000' } });
+    expect(view.getByTestId('curator-prompt-budget-error')).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(view.queryByTestId('curator-profile-editor')).toBeNull();
+    expect(view.getByTestId('curator-profile-budget-warning-local-qwen').textContent).toBe(
+      'low budget',
+    );
+  });
+
+  it('swaps Curator detail in place without inert overlays, returns via Back/Escape/active-tab, gates Escape on active, and dismisses diff on local edits', async () => {
+    const fetchMock = vi.fn(async (input: string) => {
+      const url = String(input);
+      if (url.startsWith('/api/settings/state')) return Response.json(secondaryState());
+      if (url === '/api/settings/catalog') {
+        return Response.json({
+          ok: true,
+          hostOnline: true,
+          agents: SAMPLE_AGENTS,
+          curatorPipelineAgent: null,
+          roleProfiles: [],
+          roleProfilesReadAt: null,
+          catalogOrigin: 'paseo:live',
+          catalogDiscovery: { source: 'fresh', readAt: '2026-12-31T16:00:00Z' },
+          modelOptions: null,
+          error: null,
+        });
+      }
+      if (url === '/api/settings/user/validate') {
+        return Response.json({
+          ok: true,
+          valid: true,
+          hostOnline: true,
+          changedPaths: ['orchestration.loops.defaults.maxRounds'],
+          diffText: '@@ -1 +1 @@\n+maxRounds: 6',
+          fieldErrors: [],
+          catalogErrors: [],
+          catalogWarnings: [],
+          dependentClears: [],
+          deferredExtraArgsConflicts: [],
+        });
+      }
+      return Response.json({ ok: false }, { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const media = { matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() };
+    window.matchMedia = ((query: string) =>
+      query === '(max-width: 40rem)' ? media : originalMedia(query)) as typeof window.matchMedia;
+
+    const view = render(<SettingsPanel active={true} />);
+    await waitFor(() => expect(view.getByTestId('settings-nav-curator-pipeline')).toBeTruthy());
+
+    // Opening Curator detail at <= 40rem swaps menu out in place inside tabpanel with zero inert overlay.
+    fireEvent.click(view.getByTestId('settings-nav-curator-pipeline'));
+    const tabPanel = view.getByRole('tabpanel');
+    fireEvent.click(view.getByTestId('curator-profile-select-local-qwen'));
+    const detail = view.getByTestId('curator-profile-editor');
+    expect(view.queryByTestId('settings-curator-pipeline-section')).toBeNull();
+    expect(tabPanel.hasAttribute('inert')).toBe(false);
+    expect(tabPanel.contains(detail)).toBe(true);
+    expect(detail.contains(document.activeElement)).toBe(true);
+    expect(view.getByTestId('curator-back-to-profiles').textContent).toBe(
+      '← Back to Curator Profiles',
+    );
+
+    // Inactive keep-alive panel ignores Escape on Curator detail too.
+    view.rerender(<SettingsPanel active={false} />);
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(view.getByTestId('curator-profile-editor')).toBeTruthy();
+
+    view.rerender(<SettingsPanel active={true} />);
+    fireEvent.click(view.getByTestId('curator-back-to-profiles'));
+    expect(view.queryByTestId('curator-profile-editor')).toBeNull();
+    expect(view.getByTestId('settings-curator-pipeline-section')).toBeTruthy();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(view.getByTestId('curator-profile-select-local-qwen')),
+    );
+
+    // Returning via Escape and via clicking the active Curator Pipeline tab both restore row focus.
+    fireEvent.click(view.getByTestId('curator-profile-select-claude-seat'));
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(view.queryByTestId('curator-profile-editor')).toBeNull();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(view.getByTestId('curator-profile-select-claude-seat')),
+    );
+    fireEvent.click(view.getByTestId('curator-profile-select-claude-seat'));
+    fireEvent.click(view.getByTestId('settings-nav-curator-pipeline'));
+    expect(view.queryByTestId('curator-profile-editor')).toBeNull();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(view.getByTestId('curator-profile-select-claude-seat')),
+    );
+
+    // Local invalid workflow edit immediately dismisses an open JSON diff preview.
+    fireEvent.click(view.getByTestId('settings-nav-workflow'));
+    fireEvent.click(view.getByRole('button', { name: 'Review JSON diff' }));
+    await waitFor(() => expect(view.getByTestId('settings-diff-panel')).toBeTruthy());
+    fireEvent.change(view.getByLabelText('Max review rounds'), { target: { value: '0' } });
+    expect(view.queryByTestId('settings-diff-panel')).toBeNull();
+    fireEvent.click(view.getByTestId('settings-jump-to-error'));
+    await waitFor(() =>
+      expect(document.activeElement).toBe(view.getByLabelText('Max review rounds')),
+    );
+  });
+
+  it('ignores a delayed validation response that resolves after a local invalid workflow edit', async () => {
+    const pending: { resolve: ((response: Response) => void) | null } = { resolve: null };
+    const fetchMock = vi.fn((input: string) => {
+      const url = String(input);
+      if (url.startsWith('/api/settings/state')) return Promise.resolve(Response.json(secondaryState()));
+      if (url === '/api/settings/catalog') {
+        return Promise.resolve(
+          Response.json({
+            ok: true,
+            hostOnline: true,
+            agents: SAMPLE_AGENTS,
+            curatorPipelineAgent: null,
+            roleProfiles: [],
+            roleProfilesReadAt: null,
+            catalogOrigin: 'paseo:live',
+            catalogDiscovery: { source: 'fresh', readAt: '2026-12-31T16:00:00Z' },
+            modelOptions: null,
+            error: null,
+          }),
+        );
+      }
+      if (url === '/api/settings/user/validate') {
+        return new Promise<Response>((resolve) => {
+          pending.resolve = resolve;
+        });
+      }
+      return Promise.resolve(Response.json({ ok: false }, { status: 404 }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const view = render(<SettingsPanel active={true} />);
+    await waitFor(() => expect(view.getByTestId('settings-nav-workflow')).toBeTruthy());
+    fireEvent.click(view.getByTestId('settings-nav-workflow'));
+
+    fireEvent.change(view.getByLabelText('Max review rounds'), { target: { value: '6' } });
+    fireEvent.click(view.getByRole('button', { name: 'Review JSON diff' }));
+    await waitFor(() => expect(pending.resolve).not.toBeNull());
+
+    // Enter invalid local value while validation for 6 is still in flight.
+    fireEvent.change(view.getByLabelText('Max review rounds'), { target: { value: '0' } });
+    expect(view.getByTestId('settings-jump-to-error')).toBeTruthy();
+
+    // Delayed validation response for 6 resolves — stale diff must NOT reopen beside invalid 0.
+    pending.resolve?.(
+      Response.json({
+        ok: true,
+        valid: true,
+        hostOnline: true,
+        changedPaths: ['orchestration.loops.defaults.maxRounds'],
+        diffText: '@@ -1 +1 @@\n+maxRounds: 6',
+        fieldErrors: [],
+        catalogErrors: [],
+        catalogWarnings: [],
+        dependentClears: [],
+        deferredExtraArgsConflicts: [],
+      }),
+    );
+    await new Promise((r) => window.setTimeout(r, 20));
+    expect(view.queryByTestId('settings-diff-panel')).toBeNull();
+    expect(view.getByTestId('workflow-error-maxRounds')).toBeTruthy();
+  });
+
+  it('captures Curator menu scrollTop before swap, scrolls lower profile rows into view, and preserves Add profile draft across swap', async () => {
+    stubBackend();
+    const view = render(<SettingsPanel active={true} />);
+    await waitFor(() => expect(view.getByTestId('settings-nav-curator-pipeline')).toBeTruthy());
+    fireEvent.click(view.getByTestId('settings-nav-curator-pipeline'));
+    const tabPanel = view.getByRole('tabpanel');
+
+    // Open Add profile and enter unsubmitted ID + host_seat kind.
+    fireEvent.click(view.getByTestId('curator-add-profile-toggle'));
+    fireEvent.change(view.getByLabelText('New curator profile ID'), {
+      target: { value: 'draft-curator-box' },
+    });
+    fireEvent.change(view.getByLabelText('New curator profile kind'), {
+      target: { value: 'host_seat' },
+    });
+
+    const origRect = tabPanel.getBoundingClientRect.bind(tabPanel);
+    vi.spyOn(tabPanel, 'getBoundingClientRect').mockImplementation(
+      () => ({ ...origRect(), top: 0, bottom: 260, height: 260 }) as DOMRect,
+    );
+    const scrollSpy = vi.fn();
+    const origScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scrollSpy;
+    const origBtnRect = HTMLButtonElement.prototype.getBoundingClientRect;
+    const rectSpy = vi
+      .spyOn(HTMLButtonElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function mockRect(this: HTMLButtonElement) {
+        if (this.dataset.testid === 'curator-profile-select-local-qwen') {
+          return { ...origBtnRect.call(this), top: 410, bottom: 452, height: 42 } as DOMRect;
+        }
+        return origBtnRect.call(this);
+      });
+
+    try {
+      for (const triggerReturn of [
+        () => fireEvent.click(view.getByTestId('curator-back-to-profiles')),
+        () => fireEvent.keyDown(window, { key: 'Escape' }),
+        () => fireEvent.click(view.getByTestId('settings-nav-curator-pipeline')),
+      ]) {
+        scrollSpy.mockClear();
+        tabPanel.scrollTop = 290;
+        fireEvent.click(view.getByTestId('curator-profile-select-local-qwen'));
+        expect(tabPanel.scrollTop).toBe(0);
+        triggerReturn();
+        expect(tabPanel.scrollTop).toBe(290);
+        await waitFor(() =>
+          expect(document.activeElement).toBe(view.getByTestId('curator-profile-select-local-qwen')),
+        );
+        expect(scrollSpy).toHaveBeenCalledWith({ block: 'nearest' });
+        expect((view.getByLabelText('New curator profile ID') as HTMLInputElement).value).toBe(
+          'draft-curator-box',
+        );
+        expect((view.getByLabelText('New curator profile kind') as HTMLSelectElement).value).toBe(
+          'host_seat',
+        );
+      }
+    } finally {
+      rectSpy.mockRestore();
+      Element.prototype.scrollIntoView = origScrollIntoView;
+    }
+
+    // Cancel clears pending Add profile inputs cleanly.
+    fireEvent.click(within(view.getByTestId('curator-add-profile-form')).getByRole('button', { name: 'Cancel' }));
+    expect(view.queryByTestId('curator-add-profile-form')).toBeNull();
+    fireEvent.click(view.getByTestId('curator-add-profile-toggle'));
+    expect((view.getByLabelText('New curator profile ID') as HTMLInputElement).value).toBe('');
+    expect((view.getByLabelText('New curator profile kind') as HTMLSelectElement).value).toBe(
+      'openai_compatible',
+    );
+
+    // Submitting creates the profile and clears Add profile draft on return.
+    fireEvent.change(view.getByLabelText('New curator profile ID'), {
+      target: { value: 'fresh-seat' },
+    });
+    fireEvent.change(view.getByLabelText('New curator profile kind'), {
+      target: { value: 'host_seat' },
+    });
+    fireEvent.click(within(view.getByTestId('curator-add-profile-form')).getByRole('button', { name: 'Add profile' }));
+    expect(view.getByTestId('curator-inspector-title').textContent).toBe('fresh-seat');
+    fireEvent.click(view.getByTestId('curator-back-to-profiles'));
+    expect(view.queryByTestId('curator-add-profile-form')).toBeNull();
+
+    // Reload resets pending Add profile inputs cleanly.
+    fireEvent.click(view.getByTestId('curator-add-profile-toggle'));
+    fireEvent.change(view.getByLabelText('New curator profile ID'), {
+      target: { value: 'unsaved-before-reload' },
+    });
+    fireEvent.click(view.getByRole('button', { name: 'Reload' }));
+    await waitFor(() => expect(view.queryByTestId('curator-add-profile-form')).toBeNull());
   });
 });

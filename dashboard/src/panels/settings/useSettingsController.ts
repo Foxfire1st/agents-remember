@@ -581,17 +581,35 @@ function useControllerToolbarActions(args: {
   diffOpen: boolean;
   selectedRepo: string | null;
   setters: SettingsSetters;
+  draftMutationGenRef: { current: number };
+  validateSeqRef: { current: number };
   runValidate: (openDiffPanel: boolean) => Promise<void>;
   loadInitial: (repoId: string | null, signal?: AbortSignal) => Promise<boolean>;
   revalidateKeepingDraft: (opts?: { repoId?: string | null; reloadCatalogIfOnline?: boolean }) => Promise<void>;
   loadCatalog: (opts?: { refresh?: boolean; savedOnly?: boolean; signal?: AbortSignal }) => Promise<void>;
 }) {
-  const { diffOpen, selectedRepo, setters, runValidate, loadInitial, revalidateKeepingDraft, loadCatalog } = args;
+  const {
+    diffOpen,
+    selectedRepo,
+    setters,
+    draftMutationGenRef,
+    validateSeqRef,
+    runValidate,
+    loadInitial,
+    revalidateKeepingDraft,
+    loadCatalog,
+  } = args;
   return {
     toggleDiff: useCallback(() => {
       if (diffOpen) setters.setDiffOpen(false);
       else void runValidate(true);
     }, [diffOpen, runValidate, setters]),
+    closeDiff: useCallback(() => {
+      setters.setDiffOpen(false);
+    }, [setters]),
+    invalidateValidation: useCallback(() => {
+      invalidateDraftValidation(setters, draftMutationGenRef, validateSeqRef);
+    }, [draftMutationGenRef, setters, validateSeqRef]),
     reloadFromDisk: useCallback(() => {
       setters.setProtectionRestoreError(null);
       setters.setDurabilityWarning(null);
@@ -718,6 +736,8 @@ export function useSettingsController(active: boolean) {
     diffOpen: stateValues.diffOpen,
     selectedRepo: stateValues.selectedRepo,
     setters,
+    draftMutationGenRef: refs.draftMutationGenRef,
+    validateSeqRef: refs.validateSeqRef,
     runValidate,
     loadInitial,
     revalidateKeepingDraft,

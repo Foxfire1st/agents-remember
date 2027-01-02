@@ -20,13 +20,11 @@ const settingsFeatureRow = css({
   alignItems: 'center',
   justifyContent: 'space-between',
   gap: '0.6rem',
-  paddingBlock: '0.5rem',
-  paddingInline: '0.65rem',
-  borderWidth: '1px',
-  borderStyle: 'solid',
-  borderColor: 'grid',
-  borderRadius: '3px',
-  background: 'bg',
+  paddingBlock: '0.6rem',
+  paddingInline: '0',
+  borderTopWidth: '1px',
+  borderTopStyle: 'solid',
+  borderTopColor: 'oklch(0.3 0.02 250 / 0.45)',
 });
 
 const settingsFeatureMeta = css({
@@ -327,7 +325,7 @@ function SettingsToggleFeature({
         <button
           type="button"
           className={clearOverrideLink}
-          aria-label={`Clear ${feature.label}`}
+          aria-label={`Clear override for ${feature.label}`}
           disabled={disabled}
           onClick={() => onChange(undefined)}
         >

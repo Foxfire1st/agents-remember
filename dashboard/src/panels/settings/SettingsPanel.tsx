@@ -3,9 +3,20 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { useNarrowCockpit } from '../../cockpit/layout';
 import { SettingsActionBar, SettingsDiffPanel, SettingsFooter } from './ActionBar';
 import { SettingsBanners } from './Banners';
-import { CuratorPipelineSection } from './CuratorPipelineSection';
+import {
+  CuratorPipelineSection,
+  INITIAL_ADD_PROFILE_DRAFT,
+  type AddProfileDraft,
+  type ProfileJumpRequest,
+} from './CuratorPipelineSection';
 import { isValidEnvVarName, type LocalFieldDraft } from './curatorPipelineModel';
-import { FleetOverviewTable, GlobalRoleDefaultsStrip } from './FleetTable';
+import { restoreTriggerFocus } from './DetailSubpage';
+import {
+  FleetOverviewTable,
+  GlobalRoleDefaultsStrip,
+  INITIAL_GLOBAL_DEFAULTS_DRAFT,
+  type GlobalDefaultsDraft,
+} from './FleetTable';
 import { InstallationSection } from './InstallationSection';
 import {
   dirtySectionsForOperations,
@@ -13,15 +24,15 @@ import {
   roleMetaFor,
   type SettingsSectionId,
 } from './model';
-import { RoleEditor } from './RoleEditor';
+import { RoleEditor, type RoleErrorJumpRequest } from './RoleEditor';
 import { SettingsTabs } from './SettingsTabs';
 import {
   hintText,
-  masterDetailGrid,
-  paneScrollColumn,
   settingsShell,
+  singleColumnStack,
   tabPanelContainer,
   topHeaderBar,
+  topHeaderInner,
 } from './styles';
 import { useSettingsController } from './useSettingsController';
 import { WorkflowQualitySection } from './WorkflowQualitySection';
@@ -61,14 +72,18 @@ function updateDraftMap(
   return { ...prev, [key]: next };
 }
 
-function useLocalValidationDrafts() {
+function useLocalValidationDrafts(onLocalEdit: () => void) {
   const [extraBodyDrafts, setExtraBodyDrafts] = useState<Record<string, LocalFieldDraft>>({});
   const [workflowDrafts, setWorkflowDrafts] = useState<Record<string, LocalFieldDraft>>({});
   const [resetGeneration, setResetGeneration] = useState(0);
 
-  const setExtraBodyDraft = useCallback((profileId: string, next: LocalFieldDraft | null) => {
-    setExtraBodyDrafts((prev) => updateDraftMap(prev, profileId, next));
-  }, []);
+  const setExtraBodyDraft = useCallback(
+    (profileId: string, next: LocalFieldDraft | null) => {
+      onLocalEdit();
+      setExtraBodyDrafts((prev) => updateDraftMap(prev, profileId, next));
+    },
+    [onLocalEdit],
+  );
 
   const renameExtraBodyDraft = useCallback((oldId: string, newId: string) => {
     setExtraBodyDrafts((prev) => {
@@ -80,9 +95,13 @@ function useLocalValidationDrafts() {
     });
   }, []);
 
-  const setWorkflowDraft = useCallback((key: string, next: LocalFieldDraft | null) => {
-    setWorkflowDrafts((prev) => updateDraftMap(prev, key, next));
-  }, []);
+  const setWorkflowDraft = useCallback(
+    (key: string, next: LocalFieldDraft | null) => {
+      onLocalEdit();
+      setWorkflowDrafts((prev) => updateDraftMap(prev, key, next));
+    },
+    [onLocalEdit],
+  );
 
   const resetAll = useCallback(() => {
     setExtraBodyDrafts({});
@@ -128,10 +147,53 @@ function extractErrorRoles(controller: Controller): Set<string> {
   return roles;
 }
 
+const WORKFLOW_FIELD_ARIA_LABELS: Readonly<Record<string, string>> = {
+  maxRounds: 'Max review rounds',
+  roleMessageLimit: 'Role message character limit',
+  commitCheckTimeoutSeconds: 'Commit check timeout seconds',
+  memoryCapBytes: 'Quality gate memory cap in bytes',
+};
+
 interface ValidationBlocker {
   section: SettingsSectionId;
   roleId?: string;
+  roleSection?: 'base' | 'stepup' | 'advanced';
+  roleTargetLabel?: string;
+  profileId?: string;
+  profileFocusField?: 'extraBody' | 'apiKeyEnv';
+  workflowTargetLabel?: string;
   reason: string;
+}
+
+function roleOverwriteBlocker(path: string): ValidationBlocker {
+  const parts = path.split('.');
+  const roleId = roleIdFromSettingsPath(path) ?? undefined;
+  const label = roleId ? roleMetaFor(roleId).label : 'Agent Roles';
+  if (parts[1] === 'rolesPerLevel' && parts[2] && roleId) {
+    return {
+      section: 'roles',
+      roleId,
+      roleSection: 'advanced',
+      roleTargetLabel: `${label} ${parts[2]} override instructions`,
+      reason: `Fix empty <overwrite> instructions in ${label} before saving`,
+    };
+  }
+  if (parts[1] === 'roles' && parts[3] === 'stepUp' && roleId) {
+    return {
+      section: 'roles',
+      roleId,
+      roleSection: 'stepup',
+      roleTargetLabel: `${label} step-up instructions`,
+      reason: `Fix empty <overwrite> instructions in ${label} before saving`,
+    };
+  }
+  return {
+    section: 'roles',
+    roleId,
+    roleSection: 'base',
+    roleTargetLabel: `${label} instructions`,
+    reason: `Fix empty <overwrite> instructions in ${label} before saving`,
+  };
 }
 
 function firstValidationBlocker(
@@ -140,24 +202,22 @@ function firstValidationBlocker(
   invalidApiKeys: string[],
 ): ValidationBlocker | null {
   if (controller.emptyOverwritePaths.length > 0) {
-    const roleId = roleIdFromSettingsPath(controller.emptyOverwritePaths[0]) ?? undefined;
-    const label = roleId ? roleMetaFor(roleId).label : 'Agent Roles';
-    return {
-      section: 'roles',
-      roleId,
-      reason: `Fix empty <overwrite> instructions in ${label} before saving`,
-    };
+    return roleOverwriteBlocker(controller.emptyOverwritePaths[0]);
   }
   const extraBodyKeys = Object.keys(localDrafts.extraBodyDrafts);
   if (extraBodyKeys.length > 0) {
     return {
       section: 'curator-pipeline',
+      profileId: extraBodyKeys[0],
+      profileFocusField: 'extraBody',
       reason: `Fix invalid extraBody JSON in Curator Pipeline (${extraBodyKeys[0]}) before saving`,
     };
   }
   if (invalidApiKeys.length > 0) {
     return {
       section: 'curator-pipeline',
+      profileId: invalidApiKeys[0],
+      profileFocusField: 'apiKeyEnv',
       reason: `Fix invalid apiKeyEnv in Curator Pipeline (${invalidApiKeys[0]}) before saving`,
     };
   }
@@ -165,132 +225,209 @@ function firstValidationBlocker(
   if (workflowKeys.length > 0) {
     return {
       section: 'workflow',
+      workflowTargetLabel: WORKFLOW_FIELD_ARIA_LABELS[workflowKeys[0]],
       reason: `Fix invalid input in Workflow & Gates (${workflowKeys[0]}) before saving`,
     };
   }
   return null;
 }
 
-interface AgentRolesTabProps {
-  active: boolean;
-  narrow: boolean;
-  mobileDetailOpen: boolean;
-  controller: Controller;
-  selectedRole: string;
-  errorRoles: ReadonlySet<string>;
-  readOnly: boolean;
-  rowRefs: { current: Record<string, HTMLButtonElement | null> };
-  onSelectRole: (roleId: string) => void;
-  onTraverseRole: (roleId: string) => void;
-  onBackToRoles: () => void;
+function useMenuFormDrafts() {
+  const [globalDefaults, setGlobalDefaults] = useState<GlobalDefaultsDraft>(
+    INITIAL_GLOBAL_DEFAULTS_DRAFT,
+  );
+  const [addProfile, setAddProfile] = useState<AddProfileDraft>(INITIAL_ADD_PROFILE_DRAFT);
+
+  const resetAll = useCallback(() => {
+    setGlobalDefaults(INITIAL_GLOBAL_DEFAULTS_DRAFT);
+    setAddProfile(INITIAL_ADD_PROFILE_DRAFT);
+  }, []);
+
+  return {
+    globalDefaults,
+    addProfile,
+    setGlobalDefaults,
+    setAddProfile,
+    resetAll,
+  };
 }
 
-function AgentRolesTabContent(props: AgentRolesTabProps) {
-  const { draft, loadedState: state } = props.controller;
+type MenuFormDrafts = ReturnType<typeof useMenuFormDrafts>;
+
+interface AgentRolesRosterProps {
+  controller: Controller;
+  errorRoles: ReadonlySet<string>;
+  readOnly: boolean;
+  defaultsDraft: GlobalDefaultsDraft;
+  rowRefs: { current: Record<string, HTMLButtonElement | null> };
+  onDefaultsDraftChange: (next: GlobalDefaultsDraft) => void;
+  onOpenRole: (roleId: string) => void;
+}
+
+function AgentRolesRoster({
+  controller,
+  errorRoles,
+  readOnly,
+  defaultsDraft,
+  rowRefs,
+  onDefaultsDraftChange,
+  onOpenRole,
+}: AgentRolesRosterProps) {
+  const { draft, loadedState: state } = controller;
   if (!draft || !state) return null;
-  const showRoster = !props.narrow || !props.mobileDetailOpen;
-  const showInspector = !props.narrow || props.mobileDetailOpen;
 
   return (
-    <div className={masterDetailGrid} data-testid="settings-agent-roles-split">
-      {showRoster ? (
-        <div className={paneScrollColumn} data-testid="settings-roster-pane">
-          <GlobalRoleDefaultsStrip
-            draft={draft}
-            agents={props.controller.catalog.agents}
-            preservedExtraArgs={state.preservedExtraArgs}
-            disabled={props.readOnly}
-            onUpdateDraft={props.controller.updateDraft}
-          />
-          <FleetOverviewTable
-            draft={draft}
-            provenance={state.provenance}
-            operations={props.controller.operations}
-            errorRoles={props.errorRoles}
-            selectedRole={props.selectedRole}
-            rowRefs={props.rowRefs}
-            onSelectRole={props.onSelectRole}
-            onTraverseRole={props.onTraverseRole}
-          />
-        </div>
-      ) : null}
-      {showInspector ? (
-        <div className={paneScrollColumn} data-testid="settings-inspector-pane">
-          <RoleEditor
-            active={props.active}
-            hostOnline={state.hostOnline}
-            roleId={props.selectedRole}
-            draft={draft}
-            catalog={props.controller.catalog}
-            catalogGeneration={props.controller.catalogGeneration}
-            preservedExtraArgs={state.preservedExtraArgs}
-            removedExtraArgs={props.controller.removedExtraArgs}
-            provenance={state.provenance}
-            availableRepos={state.availableRepos}
-            selectedRepo={props.controller.selectedRepo}
-            roleDirty={isRoleDirty(props.selectedRole, props.controller.operations)}
-            disabled={props.readOnly}
-            narrow={props.narrow}
-            onBackToRoles={props.onBackToRoles}
-            onUpdateDraft={props.controller.updateDraft}
-            onRevertRole={props.controller.revertRoleDraft}
-            onClearRoleOverrides={props.controller.clearRoleOverrides}
-            onToggleRemoveExtraArgs={props.controller.toggleRemoveExtraArgs}
-            onSelectRepo={props.controller.selectRepo}
-          />
-        </div>
-      ) : null}
+    <div className={singleColumnStack} data-testid="settings-agent-roles-column">
+      <GlobalRoleDefaultsStrip
+        draft={draft}
+        agents={controller.catalog.agents}
+        preservedExtraArgs={state.preservedExtraArgs}
+        disabled={readOnly}
+        defaultsDraft={defaultsDraft}
+        onDefaultsDraftChange={onDefaultsDraftChange}
+        onUpdateDraft={controller.updateDraft}
+      />
+      <div data-testid="settings-roster-pane">
+        <FleetOverviewTable
+          draft={draft}
+          provenance={state.provenance}
+          operations={controller.operations}
+          errorRoles={errorRoles}
+          rowRefs={rowRefs}
+          onSelectRole={onOpenRole}
+        />
+      </div>
     </div>
   );
 }
 
-interface SettingsMainContentProps extends AgentRolesTabProps {
-  activeSection: SettingsSectionId;
+function RoleDetailView({
+  active,
+  roleId,
+  controller,
+  chrome,
+  nav,
+}: {
+  active: boolean;
+  roleId: string;
+  controller: Controller;
+  chrome: ReturnType<typeof useDerivedPanelChrome>;
+  nav: ReturnType<typeof usePanelNavigation>;
+}) {
+  const { draft, loadedState: state } = controller;
+  if (!draft || !state) return null;
+  return (
+    <RoleEditor
+      active={active}
+      hostOnline={state.hostOnline}
+      roleId={roleId}
+      draft={draft}
+      catalog={controller.catalog}
+      catalogGeneration={controller.catalogGeneration}
+      preservedExtraArgs={state.preservedExtraArgs}
+      removedExtraArgs={controller.removedExtraArgs}
+      provenance={state.provenance}
+      availableRepos={state.availableRepos}
+      selectedRepo={controller.selectedRepo}
+      roleDirty={isRoleDirty(roleId, controller.operations)}
+      disabled={chrome.readOnly}
+      escapeBlocked={!active || controller.diffOpen}
+      focusSeq={nav.roleFocusSeq}
+      errorJumpRequest={nav.roleErrorJump}
+      onBack={nav.closeRoleDetail}
+      onUpdateDraft={controller.updateDraft}
+      onRevertRole={controller.revertRoleDraft}
+      onClearRoleOverrides={controller.clearRoleOverrides}
+      onToggleRemoveExtraArgs={controller.toggleRemoveExtraArgs}
+      onSelectRepo={controller.selectRepo}
+    />
+  );
+}
+
+interface SettingsMainContentProps {
+  active: boolean;
+  controller: Controller;
+  chrome: ReturnType<typeof useDerivedPanelChrome>;
+  nav: ReturnType<typeof usePanelNavigation>;
   localDrafts: LocalValidationDrafts;
+  menuDrafts: MenuFormDrafts;
+  onCuratorDetailOpenChange: (open: boolean) => void;
 }
 
 function SettingsMainContent(props: SettingsMainContentProps) {
-  const { draft, loadedState: state } = props.controller;
-  if (props.controller.loading && !draft) {
+  const { active, controller, chrome, nav, localDrafts, menuDrafts } = props;
+  const { draft, loadedState: state } = controller;
+  if (controller.loading && !draft) {
     return (
-      <p className={hintText} role="status">
-        Loading settings…
-      </p>
+      <div className={singleColumnStack}>
+        <p className={hintText} role="status">
+          Loading settings…
+        </p>
+      </div>
     );
   }
   if (!draft || !state) return null;
-  if (props.activeSection === 'curator-pipeline') {
+  if (nav.activeSection === 'curator-pipeline') {
     return (
       <CuratorPipelineSection
+        active={active}
         draft={draft}
-        agents={props.controller.catalog.agents}
-        operations={props.controller.operations}
-        extraBodyDrafts={props.localDrafts.extraBodyDrafts}
-        resetGeneration={props.localDrafts.resetGeneration}
-        disabled={props.readOnly}
-        onUpdateDraft={props.controller.updateDraft}
-        onExtraBodyDraftChange={props.localDrafts.setExtraBodyDraft}
-        onRenameExtraBodyDraft={props.localDrafts.renameExtraBodyDraft}
+        agents={controller.catalog.agents}
+        operations={controller.operations}
+        extraBodyDrafts={localDrafts.extraBodyDrafts}
+        resetGeneration={localDrafts.resetGeneration}
+        disabled={chrome.readOnly}
+        escapeBlocked={!active || controller.diffOpen}
+        returnToMenuSeq={nav.curatorReturnSeq}
+        openProfileRequest={nav.profileJumpRequest}
+        addProfileDraft={menuDrafts.addProfile}
+        onAddProfileDraftChange={menuDrafts.setAddProfile}
+        onConsumeProfileJump={nav.consumeProfileJump}
+        onCaptureMenuScroll={nav.captureCuratorMenuScroll}
+        onDetailOpenChange={props.onCuratorDetailOpenChange}
+        onUpdateDraft={controller.updateDraft}
+        onExtraBodyDraftChange={localDrafts.setExtraBodyDraft}
+        onRenameExtraBodyDraft={localDrafts.renameExtraBodyDraft}
       />
     );
   }
-  if (props.activeSection === 'workflow') {
+  if (nav.activeSection === 'workflow') {
     return (
       <WorkflowQualitySection
         draft={draft}
         baseSettings={state.settings}
         state={state}
-        workflowDrafts={props.localDrafts.workflowDrafts}
-        disabled={props.readOnly}
-        onUpdateDraft={props.controller.updateDraft}
-        onWorkflowDraftChange={props.localDrafts.setWorkflowDraft}
+        workflowDrafts={localDrafts.workflowDrafts}
+        errorFocusRequest={nav.workflowFocusRequest}
+        disabled={chrome.readOnly}
+        onUpdateDraft={controller.updateDraft}
+        onWorkflowDraftChange={localDrafts.setWorkflowDraft}
       />
     );
   }
-  if (props.activeSection === 'installation') {
-    return <InstallationSection state={state} />;
+  if (nav.activeSection === 'installation') return <InstallationSection state={state} />;
+  if (nav.selectedRole !== null) {
+    return (
+      <RoleDetailView
+        active={active}
+        roleId={nav.selectedRole}
+        controller={controller}
+        chrome={chrome}
+        nav={nav}
+      />
+    );
   }
-  return <AgentRolesTabContent {...props} />;
+  return (
+    <AgentRolesRoster
+      controller={controller}
+      errorRoles={chrome.errorRoles}
+      readOnly={chrome.readOnly}
+      defaultsDraft={menuDrafts.globalDefaults}
+      rowRefs={nav.roleRowRefs}
+      onDefaultsDraftChange={menuDrafts.setGlobalDefaults}
+      onOpenRole={nav.openRole}
+    />
+  );
 }
 
 function useDerivedPanelChrome(controller: Controller, localDrafts: LocalValidationDrafts) {
@@ -324,100 +461,181 @@ function useDerivedPanelChrome(controller: Controller, localDrafts: LocalValidat
   };
 }
 
-function useTabPanelScrollHandoff(activeSection: SettingsSectionId, mobileDetailOpen: boolean) {
+function useTabPanelScroll(activeSection: SettingsSectionId, inDetail: boolean) {
   const tabPanelRef = useRef<HTMLDivElement | null>(null);
-  const savedRosterScrollRef = useRef(0);
-  const prevStateRef = useRef<{ section: SettingsSectionId; detailOpen: boolean }>({
-    section: activeSection,
-    detailOpen: mobileDetailOpen,
-  });
+  const prevRef = useRef({ section: activeSection, inDetail });
+  const savedMenuScrollRef = useRef<Partial<Record<SettingsSectionId, number>>>({});
+  const preCapturedSectionRef = useRef<SettingsSectionId | null>(null);
 
-  const rememberRosterScroll = useCallback(() => {
-    savedRosterScrollRef.current = tabPanelRef.current?.scrollTop ?? 0;
+  const captureMenuScroll = useCallback((section: SettingsSectionId) => {
+    const el = tabPanelRef.current;
+    if (!el) return;
+    savedMenuScrollRef.current[section] = el.scrollTop;
+    preCapturedSectionRef.current = section;
   }, []);
 
   useLayoutEffect(() => {
     const el = tabPanelRef.current;
-    const prev = prevStateRef.current;
-    prevStateRef.current = { section: activeSection, detailOpen: mobileDetailOpen };
+    const prev = prevRef.current;
+    prevRef.current = { section: activeSection, inDetail };
+    const preCaptured = preCapturedSectionRef.current;
+    preCapturedSectionRef.current = null;
     if (!el) return;
     if (prev.section !== activeSection) {
-      savedRosterScrollRef.current = 0;
+      if (preCaptured !== activeSection) savedMenuScrollRef.current[activeSection] = 0;
       el.scrollTop = 0;
       return;
     }
-    if (!prev.detailOpen && mobileDetailOpen) {
+    if (!prev.inDetail && inDetail) {
+      if (preCaptured !== activeSection) savedMenuScrollRef.current[activeSection] = el.scrollTop;
       el.scrollTop = 0;
-      return;
+    } else if (prev.inDetail && !inDetail) {
+      el.scrollTop = savedMenuScrollRef.current[activeSection] ?? 0;
     }
-    if (prev.detailOpen && !mobileDetailOpen) {
-      el.scrollTop = savedRosterScrollRef.current;
-    }
-  }, [activeSection, mobileDetailOpen]);
+  }, [activeSection, inDetail]);
 
-  return { tabPanelRef, rememberRosterScroll };
+  return { tabPanelRef, captureMenuScroll };
 }
 
-function usePanelNavigation(narrow: boolean, blocker: ValidationBlocker | null) {
+interface ErrorJumpTargets {
+  roleErrorJump: RoleErrorJumpRequest | null;
+  profileJumpRequest: ProfileJumpRequest | null;
+  workflowFocusRequest: { ariaLabel: string; seq: number } | null;
+}
+
+const NO_ERROR_JUMPS: ErrorJumpTargets = {
+  roleErrorJump: null,
+  profileJumpRequest: null,
+  workflowFocusRequest: null,
+};
+
+function buildJumpTargets(blocker: ValidationBlocker, seq: number): ErrorJumpTargets {
+  if (blocker.section === 'roles' && blocker.roleId) {
+    return {
+      ...NO_ERROR_JUMPS,
+      roleErrorJump: {
+        roleId: blocker.roleId,
+        section: blocker.roleSection ?? 'base',
+        targetLabel: blocker.roleTargetLabel ?? `${roleMetaFor(blocker.roleId).label} instructions`,
+        seq,
+      },
+    };
+  }
+  if (blocker.section === 'curator-pipeline' && blocker.profileId) {
+    return {
+      ...NO_ERROR_JUMPS,
+      profileJumpRequest: { id: blocker.profileId, focusField: blocker.profileFocusField, seq },
+    };
+  }
+  return {
+    ...NO_ERROR_JUMPS,
+    workflowFocusRequest: blocker.workflowTargetLabel
+      ? { ariaLabel: blocker.workflowTargetLabel, seq }
+      : null,
+  };
+}
+
+function useRoleReturnFocusEffect(args: {
+  active: boolean;
+  activeSection: SettingsSectionId;
+  selectedRole: string | null;
+  pendingReturnRoleId: string | null;
+  roleRowRefs: { current: Record<string, HTMLButtonElement | null> };
+  tabPanelRef: { current: HTMLDivElement | null };
+  onCleared: () => void;
+}) {
+  const { active, activeSection, selectedRole, pendingReturnRoleId, roleRowRefs, tabPanelRef, onCleared } = args;
+  useEffect(() => {
+    if (!pendingReturnRoleId || !active || activeSection !== 'roles' || selectedRole !== null) return;
+    restoreTriggerFocus(roleRowRefs.current[pendingReturnRoleId], tabPanelRef.current);
+    onCleared();
+  }, [active, activeSection, onCleared, pendingReturnRoleId, roleRowRefs, selectedRole, tabPanelRef]);
+}
+
+function usePanelNavigation(
+  active: boolean,
+  blocker: ValidationBlocker | null,
+  curatorDetailOpen: boolean,
+  setCuratorDetailOpen: (open: boolean) => void,
+) {
   const [activeSection, setActiveSection] = useState<SettingsSectionId>('roles');
-  const [selectedRole, setSelectedRole] = useState<string>('worker');
-  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
+  const [selectedRole, setSelectedRole] = useState<string | null>(null);
+  const [pendingReturnRoleId, setPendingReturnRoleId] = useState<string | null>(null);
+  const [roleFocusSeq, setRoleFocusSeq] = useState(0);
+  const [curatorReturnSeq, setCuratorReturnSeq] = useState(0);
+  const [jumps, setJumps] = useState<ErrorJumpTargets>(NO_ERROR_JUMPS);
+  const jumpSeqRef = useRef(0);
   const roleRowRefs = useRef<Record<string, HTMLButtonElement | null>>({});
-  const { tabPanelRef, rememberRosterScroll } = useTabPanelScrollHandoff(
-    activeSection,
-    mobileDetailOpen,
-  );
+  const inDetail =
+    (activeSection === 'roles' && selectedRole !== null) ||
+    (activeSection === 'curator-pipeline' && curatorDetailOpen);
+  const { tabPanelRef, captureMenuScroll } = useTabPanelScroll(activeSection, inDetail);
+  const clearPendingRoleReturn = useCallback(() => setPendingReturnRoleId(null), []);
+  useRoleReturnFocusEffect({
+    active, activeSection, selectedRole, pendingReturnRoleId, roleRowRefs, tabPanelRef,
+    onCleared: clearPendingRoleReturn,
+  });
 
-  const selectSection = useCallback((section: SettingsSectionId) => {
-    setActiveSection(section);
-    if (section !== 'roles') setMobileDetailOpen(false);
+  const closeRoleDetail = useCallback(() => {
+    setJumps((prev) => (prev.roleErrorJump ? { ...prev, roleErrorJump: null } : prev));
+    setSelectedRole((current) => {
+      if (current) setPendingReturnRoleId(current);
+      return null;
+    });
   }, []);
-
-  const selectRole = useCallback(
-    (roleId: string) => {
-      setSelectedRole(roleId);
-      if (narrow) {
-        rememberRosterScroll();
-        setMobileDetailOpen(true);
+  const selectSection = useCallback(
+    (section: SettingsSectionId) => {
+      if (section === activeSection) {
+        if (section === 'roles') closeRoleDetail();
+        else if (section === 'curator-pipeline') {
+          setCuratorDetailOpen(false);
+          setCuratorReturnSeq((seq) => seq + 1);
+        }
+        return;
       }
+      setActiveSection(section);
+      setSelectedRole(null);
+      setCuratorDetailOpen(false);
+      setPendingReturnRoleId(null);
+      setJumps(NO_ERROR_JUMPS);
     },
-    [narrow, rememberRosterScroll],
+    [activeSection, closeRoleDetail, setCuratorDetailOpen],
   );
-
-  const backToRoles = useCallback(() => {
-    setMobileDetailOpen(false);
-    window.setTimeout(() => {
-      roleRowRefs.current[selectedRole]?.focus({ preventScroll: true });
-    }, 0);
-  }, [selectedRole]);
-
+  const consumeProfileJump = useCallback(() => {
+    setJumps((prev) => (prev.profileJumpRequest ? { ...prev, profileJumpRequest: null } : prev));
+  }, []);
+  const captureCuratorMenuScroll = useCallback(() => captureMenuScroll('curator-pipeline'), [captureMenuScroll]);
+  const openRole = useCallback(
+    (roleId: string) => {
+      captureMenuScroll('roles');
+      setJumps((prev) => (prev.roleErrorJump ? { ...prev, roleErrorJump: null } : prev));
+      setPendingReturnRoleId(null);
+      setSelectedRole(roleId);
+      setRoleFocusSeq((seq) => seq + 1);
+    },
+    [captureMenuScroll],
+  );
   const jumpToError = useCallback(() => {
     if (!blocker) return;
+    if (blocker.section === activeSection && !inDetail) captureMenuScroll(activeSection);
+    jumpSeqRef.current += 1;
     setActiveSection(blocker.section);
-    if (blocker.section === 'roles' && blocker.roleId) {
-      setSelectedRole(blocker.roleId);
-      if (narrow) {
-        rememberRosterScroll();
-        setMobileDetailOpen(true);
-      }
-    }
-  }, [blocker, narrow, rememberRosterScroll]);
+    setPendingReturnRoleId(null);
+    setJumps(buildJumpTargets(blocker, jumpSeqRef.current));
+    const roleId = blocker.section === 'roles' ? (blocker.roleId ?? null) : null;
+    setSelectedRole(roleId);
+    if (roleId) setRoleFocusSeq((cur) => cur + 1);
+  }, [activeSection, blocker, captureMenuScroll, inDetail]);
 
   return {
-    activeSection,
-    selectedRole,
-    mobileDetailOpen,
-    roleRowRefs,
-    tabPanelRef,
-    selectSection,
-    selectRole,
-    setSelectedRole,
-    backToRoles,
-    jumpToError,
+    activeSection, selectedRole, roleFocusSeq, curatorReturnSeq, ...jumps, roleRowRefs,
+    tabPanelRef, selectSection, consumeProfileJump, captureCuratorMenuScroll, openRole,
+    closeRoleDetail, jumpToError,
   };
 }
 
 function SettingsTopChrome({
+  active,
   controller,
   chrome,
   nav,
@@ -426,6 +644,7 @@ function SettingsTopChrome({
   onReload,
   onCloseDiff,
 }: {
+  active: boolean;
   controller: Controller;
   chrome: ReturnType<typeof useDerivedPanelChrome>;
   nav: ReturnType<typeof usePanelNavigation>;
@@ -437,32 +656,34 @@ function SettingsTopChrome({
   return (
     <>
       <header className={topHeaderBar}>
-        <SettingsTabs
-          activeSection={nav.activeSection}
-          profileCount={chrome.profileCount}
-          dirtySections={chrome.dirtySections}
-          errorSections={chrome.errorSections}
-          onSelectSection={nav.selectSection}
-        />
-        <SettingsActionBar
-          state={controller.loadedState}
-          catalog={controller.catalog}
-          catalogRefreshing={controller.catalogRefreshing}
-          dirtyCount={controller.operations.length}
-          canDiscard={chrome.canDiscard}
-          canSave={chrome.canSave}
-          saveBlockedReason={chrome.blocker?.reason ?? null}
-          saving={controller.saving}
-          validating={controller.validating}
-          diffOpen={controller.diffOpen}
-          diffTriggerRef={diffTriggerRef}
-          onRefreshCatalog={controller.refreshCatalog}
-          onToggleDiff={controller.toggleDiff}
-          onDiscard={onDiscard}
-          onReload={onReload}
-          onSave={() => void controller.runSave()}
-          onJumpToError={chrome.blocker ? nav.jumpToError : undefined}
-        />
+        <div className={topHeaderInner}>
+          <SettingsActionBar
+            state={controller.loadedState}
+            catalog={controller.catalog}
+            catalogRefreshing={controller.catalogRefreshing}
+            dirtyCount={controller.operations.length}
+            canDiscard={chrome.canDiscard}
+            canSave={chrome.canSave}
+            saveBlockedReason={chrome.blocker?.reason ?? null}
+            saving={controller.saving}
+            validating={controller.validating}
+            diffOpen={controller.diffOpen}
+            diffTriggerRef={diffTriggerRef}
+            onRefreshCatalog={controller.refreshCatalog}
+            onToggleDiff={controller.toggleDiff}
+            onDiscard={onDiscard}
+            onReload={onReload}
+            onSave={() => void controller.runSave()}
+            onJumpToError={chrome.blocker ? nav.jumpToError : undefined}
+          />
+          <SettingsTabs
+            activeSection={nav.activeSection}
+            profileCount={chrome.profileCount}
+            dirtySections={chrome.dirtySections}
+            errorSections={chrome.errorSections}
+            onSelectSection={nav.selectSection}
+          />
+        </div>
       </header>
       <SettingsBanners
         state={controller.loadedState}
@@ -480,6 +701,7 @@ function SettingsTopChrome({
         onToggleRemoveExtraArgs={controller.toggleRemoveExtraArgs}
       />
       <SettingsDiffPanel
+        active={active}
         open={controller.diffOpen}
         validation={controller.validation}
         onClose={onCloseDiff}
@@ -491,28 +713,33 @@ function SettingsTopChrome({
 function SettingsPanelImpl({ active = true }: { active?: boolean }) {
   const controller = useSettingsController(active);
   const narrow = useNarrowCockpit();
-  const localDrafts = useLocalValidationDrafts();
+  const localDrafts = useLocalValidationDrafts(controller.invalidateValidation);
+  const menuDrafts = useMenuFormDrafts();
   const diffTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const [curatorDetailOpen, setCuratorDetailOpen] = useState(false);
   const chrome = useDerivedPanelChrome(controller, localDrafts);
-  const nav = usePanelNavigation(narrow, chrome.blocker);
+  const nav = usePanelNavigation(active, chrome.blocker, curatorDetailOpen, setCuratorDetailOpen);
 
   const { resetAll } = localDrafts;
+  const { resetAll: resetMenuDrafts } = menuDrafts;
   useEffect(() => {
     if (controller.saveNotice) resetAll();
   }, [controller.saveNotice, resetAll]);
 
   const handleDiscard = useCallback(() => {
     resetAll();
+    resetMenuDrafts();
     controller.discardDraft();
-  }, [controller, resetAll]);
+  }, [controller, resetAll, resetMenuDrafts]);
 
   const handleReload = useCallback(() => {
     resetAll();
+    resetMenuDrafts();
     controller.reloadFromDisk();
-  }, [controller, resetAll]);
+  }, [controller, resetAll, resetMenuDrafts]);
 
   const handleCloseDiff = useCallback(() => {
-    controller.toggleDiff();
+    controller.closeDiff();
     window.setTimeout(() => diffTriggerRef.current?.focus(), 0);
   }, [controller]);
 
@@ -523,6 +750,7 @@ function SettingsPanelImpl({ active = true }: { active?: boolean }) {
       data-narrow={narrow ? 'true' : 'false'}
     >
       <SettingsTopChrome
+        active={active}
         controller={controller}
         chrome={chrome}
         nav={nav}
@@ -540,18 +768,12 @@ function SettingsPanelImpl({ active = true }: { active?: boolean }) {
       >
         <SettingsMainContent
           active={active}
-          narrow={narrow}
-          mobileDetailOpen={nav.mobileDetailOpen}
-          activeSection={nav.activeSection}
           controller={controller}
-          selectedRole={nav.selectedRole}
-          errorRoles={chrome.errorRoles}
-          readOnly={chrome.readOnly}
+          chrome={chrome}
+          nav={nav}
           localDrafts={localDrafts}
-          rowRefs={nav.roleRowRefs}
-          onSelectRole={nav.selectRole}
-          onTraverseRole={nav.setSelectedRole}
-          onBackToRoles={nav.backToRoles}
+          menuDrafts={menuDrafts}
+          onCuratorDetailOpenChange={setCuratorDetailOpen}
         />
       </div>
       <SettingsFooter state={controller.loadedState} catalog={controller.catalog} narrow={narrow} />

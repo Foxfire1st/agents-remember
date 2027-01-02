@@ -26,6 +26,7 @@ import {
   afterTriesBox,
   afterTriesInput,
   afterTriesUnit,
+  hairlineGroup,
   segmentedGroup,
   segmentedOption,
 } from './secondaryStyles';
@@ -39,8 +40,8 @@ import {
   hintText,
   inlineInputRow,
   notesTextarea,
-  recessedBox,
   sectionHead,
+  sectionTitle,
   textInput,
   warningText,
 } from './styles';
@@ -561,9 +562,9 @@ export function NotesField({
   };
 
   return (
-    <div className={recessedBox} data-testid="settings-instructions-block">
+    <div className={hairlineGroup} data-testid="settings-instructions-block">
       <div className={sectionHead}>
-        <span className={fieldLabel}>Instructions</span>
+        <span className={sectionTitle}>Instructions</span>
         <InstructionModeToggle
           labelPrefix={labelPrefix}
           mode={parsed.mode}

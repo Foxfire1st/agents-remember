@@ -12,6 +12,7 @@ import {
   TimeoutInput,
   updateProfileField,
 } from './CuratorHostSeatFields';
+import { useErrorAwareDisclosure } from './DetailSubpage';
 import {
   computePromptBudgetReadout,
   curateCheckCommand,
@@ -27,7 +28,7 @@ import {
   codeTextarea,
   commandRow,
   hairlineGroup,
-  subCard,
+  quietReadoutBlock,
 } from './secondaryStyles';
 import {
   collapsibleToggle,
@@ -37,7 +38,6 @@ import {
   fieldLabel,
   formGrid,
   hintText,
-  recessedBox,
   sectionTitle,
   statusChip,
   textInput,
@@ -47,8 +47,8 @@ function PromptBudgetBanner({ profile }: { profile: CuratorProfileSettings }) {
   const readout = computePromptBudgetReadout(profile);
   const maxSource = profile.maxTokens !== undefined ? 'explicit' : 'auto from maxContext';
   return (
-    <div className={subCard} data-testid="curator-effective-max-tokens">
-      <span className={fieldLabel}>Computed Token Budget</span>
+    <div className={quietReadoutBlock} data-testid="curator-effective-max-tokens">
+      <span className={fieldLabel}>Computed token budget</span>
       <span className={hintText}>
         effective_max_tokens: <strong>{readout.effectiveMaxTokens.toLocaleString()}</strong> (
         {maxSource})
@@ -87,7 +87,7 @@ function CliCheckRow({ profileId }: { profileId: string }) {
   };
   return (
     <div className={hairlineGroup}>
-      <span className={fieldLabel}>CLI Preflight Check · Run In Terminal</span>
+      <span className={sectionTitle}>CLI Preflight Check</span>
       <div className={commandRow}>
         <code className={commandCode} data-testid="curator-cli-check-command">
           {command}
@@ -97,7 +97,7 @@ function CliCheckRow({ profileId }: { profileId: string }) {
         </button>
       </div>
       <span className={hintText}>
-        Preflight runs from the CLI only; the browser never triggers outbound profile probes.
+        Run in a terminal; the browser never triggers outbound profile probes.
       </span>
     </div>
   );
@@ -157,7 +157,7 @@ function ExtraBodyEditor({
 
   return (
     <label className={fieldBox}>
-      <span className={fieldLabel}>Extra Request Body · extraBody JSON</span>
+      <span className={fieldLabel}>Extra request body (JSON)</span>
       <textarea
         className={codeTextarea}
         aria-label="Profile extraBody JSON"
@@ -192,6 +192,7 @@ function OpenAiAdvancedDisclosure({
   profile,
   invalidExtraBodyDraft,
   resetGeneration,
+  forceOpenSeq,
   disabled,
   onChange,
   onExtraBodyDraftChange,
@@ -200,38 +201,37 @@ function OpenAiAdvancedDisclosure({
   profile: CuratorProfileSettings;
   invalidExtraBodyDraft: LocalFieldDraft | undefined;
   resetGeneration: number;
+  forceOpenSeq?: number;
   disabled: boolean;
   onChange: (next: CuratorProfileSettings) => void;
   onExtraBodyDraftChange: (profileId: string, next: LocalFieldDraft | null) => void;
 }) {
   const populated = isOpenAiAdvancedPopulated(profile, invalidExtraBodyDraft);
-  const [open, setOpen] = useState(populated);
-
-  useEffect(() => {
-    setOpen(populated);
-  }, [profileId, populated]);
+  const hasError = Boolean(invalidExtraBodyDraft);
+  const [open, toggleOpen] = useErrorAwareDisclosure(
+    `${profileId}:${resetGeneration}`,
+    hasError,
+    forceOpenSeq,
+  );
 
   return (
-    <div className={recessedBox} data-testid="curator-profile-advanced">
+    <div className={hairlineGroup} data-testid="curator-profile-advanced">
       <button
         type="button"
         className={collapsibleToggle}
         aria-expanded={open}
         data-testid="curator-profile-advanced-toggle"
-        onClick={() => setOpen((cur) => !cur)}
+        onClick={toggleOpen}
       >
-        <span>
-          {open ? '▾' : '▸'} <strong style={{ color: 'var(--ink)' }}>ADVANCED</strong> · Extra
-          Request Body &amp; Timeout
-        </span>
+        <span>{open ? '▾' : '▸'} Advanced (Extra request body &amp; timeout)</span>
         {!open && populated ? (
-          <span className={statusChip({ tone: invalidExtraBodyDraft ? 'alarm' : 'info' })}>
-            {invalidExtraBodyDraft ? 'error' : 'configured'}
+          <span className={statusChip({ tone: hasError ? 'alarm' : 'quiet' })}>
+            {hasError ? 'error' : 'configured'}
           </span>
         ) : null}
       </button>
       {open ? (
-        <div className={hairlineGroup}>
+        <div className={fieldBox} style={{ gap: '0.75rem' }}>
           <TimeoutInput
             value={profile.timeoutSeconds}
             defaultSeconds={DEFAULT_TIMEOUT_SECONDS}
@@ -267,7 +267,7 @@ function OpenAiAuthAndOutputRow({
   return (
     <>
       <label className={fieldBox}>
-        <span className={fieldLabel}>API Key Env · apiKeyEnv</span>
+        <span className={fieldLabel}>API key env var</span>
         <input
           type="text"
           className={textInput}
@@ -287,7 +287,7 @@ function OpenAiAuthAndOutputRow({
         )}
       </label>
       <label className={fieldBox}>
-        <span className={fieldLabel}>Structured Output · structuredOutput</span>
+        <span className={fieldLabel}>Structured output</span>
         <select
           className={launcherSelect}
           aria-label="Profile structuredOutput"
@@ -324,11 +324,11 @@ function OpenAiConnectionGroup({
   onChange: (next: CuratorProfileSettings) => void;
 }) {
   return (
-    <div className={fieldBox}>
+    <div className={fieldBox} style={{ gap: '0.6rem' }}>
       <span className={sectionTitle}>Connection</span>
       <div className={formGrid}>
         <label className={fieldBox}>
-          <span className={fieldLabel}>Base URL · baseUrl</span>
+          <span className={fieldLabel}>Base URL</span>
           <input
             type="text"
             className={textInput}
@@ -340,7 +340,7 @@ function OpenAiConnectionGroup({
           />
         </label>
         <label className={fieldBox}>
-          <span className={fieldLabel}>Model · model</span>
+          <span className={fieldLabel}>Model</span>
           <input
             type="text"
             className={textInput}
@@ -372,7 +372,7 @@ function OpenAiBudgetGroup({
       <span className={sectionTitle}>Prompt &amp; Token Budget</span>
       <div className={formGrid}>
         <PositiveIntInput
-          label="Max Context · maxContext"
+          label="Max context"
           ariaLabel="Profile maxContext"
           value={profile.maxContext}
           placeholder="131072"
@@ -380,7 +380,7 @@ function OpenAiBudgetGroup({
           onChange={(val) => onChange(updateProfileField(profile, 'maxContext', val))}
         />
         <PositiveIntInput
-          label="Max Tokens · maxTokens"
+          label="Max tokens"
           ariaLabel="Profile maxTokens"
           value={profile.maxTokens}
           placeholder={`${effMax} (auto)`}
@@ -388,7 +388,7 @@ function OpenAiBudgetGroup({
           onChange={(val) => onChange(updateProfileField(profile, 'maxTokens', val))}
         />
         <PositiveIntInput
-          label="Max Items / Batch · maxItemsPerBatch"
+          label="Max items per batch"
           ariaLabel="Profile maxItemsPerBatch"
           value={profile.maxItemsPerBatch}
           placeholder={`${DEFAULT_MAX_ITEMS_OPENAI} (default)`}
@@ -406,6 +406,7 @@ interface OpenAiCompatibleFieldsProps {
   profile: CuratorProfileSettings;
   invalidExtraBodyDraft: LocalFieldDraft | undefined;
   resetGeneration: number;
+  advancedForceOpenSeq?: number;
   disabled: boolean;
   onChange: (next: CuratorProfileSettings) => void;
   onExtraBodyDraftChange: (profileId: string, next: LocalFieldDraft | null) => void;
@@ -429,6 +430,7 @@ function OpenAiCompatibleFields(props: OpenAiCompatibleFieldsProps) {
         profile={props.profile}
         invalidExtraBodyDraft={props.invalidExtraBodyDraft}
         resetGeneration={props.resetGeneration}
+        forceOpenSeq={props.advancedForceOpenSeq}
         disabled={props.disabled}
         onChange={props.onChange}
         onExtraBodyDraftChange={props.onExtraBodyDraftChange}
@@ -444,6 +446,7 @@ export interface CuratorProfileFieldsProps {
   customHarnesses: Record<string, Record<string, never>>;
   invalidExtraBodyDraft: LocalFieldDraft | undefined;
   resetGeneration: number;
+  advancedForceOpenSeq?: number;
   disabled: boolean;
   onChange: (next: CuratorProfileSettings) => void;
   onExtraBodyDraftChange: (profileId: string, next: LocalFieldDraft | null) => void;
@@ -459,6 +462,7 @@ export function CuratorProfileFields(props: CuratorProfileFieldsProps) {
           profile={profile}
           invalidExtraBodyDraft={props.invalidExtraBodyDraft}
           resetGeneration={props.resetGeneration}
+          advancedForceOpenSeq={props.advancedForceOpenSeq}
           disabled={disabled}
           onChange={props.onChange}
           onExtraBodyDraftChange={props.onExtraBodyDraftChange}
