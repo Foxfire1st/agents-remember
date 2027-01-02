@@ -312,6 +312,9 @@ describe('SettingsPanel core behavior and safety chrome', () => {
   it('edits role + permission-bearing feature, previews inline diff, saves with X-AR-Settings-Token, and bumps settingsRevision', async () => {
     const backend = stubSettingsBackend();
     const view = render(<SettingsPanel active={true} />);
+    await waitFor(() => expect(view.getByTestId('fleet-role-row-worker')).toBeTruthy());
+    expect(view.queryByTestId('settings-role-editor')).toBeNull();
+    fireEvent.click(view.getByTestId('fleet-role-row-worker'));
     await waitFor(() => expect(view.getByLabelText('Worker effort')).toBeTruthy());
 
     // Permission-bearing feature is editable in Settings with an amber-caution tri-state control + permission badge.
@@ -362,6 +365,8 @@ describe('SettingsPanel core behavior and safety chrome', () => {
     let online = true;
     stubSettingsBackend({ state: () => sampleState({ hostOnline: online, hostStatusDetail: online ? null : 'daemon stopped' }) });
     const view = render(<SettingsPanel active={true} />);
+    await waitFor(() => expect(view.getByTestId('fleet-role-row-worker')).toBeTruthy());
+    fireEvent.click(view.getByTestId('fleet-role-row-worker'));
     await waitFor(() => expect(view.getByLabelText('Worker effort')).toBeTruthy());
 
     fireEvent.change(view.getByLabelText('Worker effort'), { target: { value: 'max' } });
@@ -405,6 +410,8 @@ describe('SettingsPanel core behavior and safety chrome', () => {
     });
 
     const view = render(<SettingsPanel active={true} />);
+    await waitFor(() => expect(view.getByTestId('fleet-role-row-worker')).toBeTruthy());
+    fireEvent.click(view.getByTestId('fleet-role-row-worker'));
     await waitFor(() => expect(view.getByLabelText('Worker effort')).toBeTruthy());
     fireEvent.change(view.getByLabelText('Worker effort'), { target: { value: 'max' } });
     fireEvent.click(view.getByRole('button', { name: /^Save/ }));
@@ -433,6 +440,8 @@ describe('SettingsPanel core behavior and safety chrome', () => {
         }),
     });
     const restoreView = render(<SettingsPanel active={true} />);
+    await waitFor(() => expect(restoreView.getByTestId('fleet-role-row-worker')).toBeTruthy());
+    fireEvent.click(restoreView.getByTestId('fleet-role-row-worker'));
     await waitFor(() => expect(restoreView.getByLabelText('Worker effort')).toBeTruthy());
     fireEvent.change(restoreView.getByLabelText('Worker effort'), { target: { value: 'max' } });
     fireEvent.click(restoreView.getByRole('button', { name: /^Save/ }));
@@ -465,9 +474,13 @@ describe('SettingsPanel core behavior and safety chrome', () => {
     });
 
     const view = render(<SettingsPanel active={true} />);
+    await waitFor(() => expect(view.getByTestId('fleet-role-row-worker')).toBeTruthy());
+    fireEvent.click(view.getByTestId('fleet-role-row-worker'));
     await waitFor(() => expect(view.getByLabelText('Worker harness')).toBeTruthy());
 
-    // Preserved extraArgs chip opens Advanced automatically; switching off claude shows inline prompt.
+    // Advanced stays collapsed by default; expanding shows preserved extraArgs chip, and switching off claude shows inline prompt.
+    expect(view.queryByTestId('settings-preserved-extra-args')).toBeNull();
+    fireEvent.click(view.getByTestId('settings-advanced-toggle'));
     expect(view.getByTestId('settings-preserved-extra-args').textContent).toContain('--beta-flag');
     fireEvent.change(view.getByLabelText('Worker harness'), { target: { value: 'codex' } });
     const prompt = view.getByTestId('extra-args-confirm-orchestration.roles.worker.extraArgs');
@@ -504,16 +517,19 @@ describe('SettingsPanel core behavior and safety chrome', () => {
     });
 
     // Review Presenter hides Step-Up and level override; Consolidation Reviewer shows leaf note.
+    fireEvent.click(view.getByTestId('settings-back-to-roles'));
     fireEvent.click(view.getByTestId('fleet-role-row-review-presenter'));
     expect(view.queryByTestId('settings-stepup-section')).toBeNull();
     fireEvent.click(view.getByRole('button', { name: /Advanced/i }));
     expect(view.queryByTestId('settings-level-override')).toBeNull();
 
+    fireEvent.click(view.getByTestId('settings-back-to-roles'));
     fireEvent.click(view.getByTestId('fleet-role-row-consolidation-reviewer'));
     fireEvent.click(view.getByRole('button', { name: /Advanced/i }));
     expect(view.getByTestId('settings-level-override').textContent).toContain('leaf level');
 
     // Curator allows curator-pipeline and hides Mode when selected; Worker step-up shows afterTries, Reviewer does not.
+    fireEvent.click(view.getByTestId('settings-back-to-roles'));
     fireEvent.click(view.getByTestId('fleet-role-row-curator'));
     fireEvent.change(view.getByLabelText('Curator harness'), { target: { value: 'curator-pipeline' } });
     expect(view.queryByLabelText('Curator mode')).toBeNull();
@@ -522,6 +538,7 @@ describe('SettingsPanel core behavior and safety chrome', () => {
     const stepUpHarness = view.getByLabelText('Curator step-up harness') as HTMLSelectElement;
     expect([...stepUpHarness.options].map((o) => o.value)).not.toContain('curator-pipeline');
 
+    fireEvent.click(view.getByTestId('settings-back-to-roles'));
     fireEvent.click(view.getByTestId('fleet-role-row-reviewer'));
     fireEvent.click(view.getByRole('switch', { name: 'Enable step-up for Reviewer' }));
     expect(view.queryByLabelText('Reviewer step-up after tries')).toBeNull();
@@ -580,6 +597,8 @@ describe('SettingsPanel core behavior and safety chrome', () => {
       },
     });
     const view = render(<SettingsPanel active={true} />);
+    await waitFor(() => expect(view.getByTestId('fleet-role-row-worker')).toBeTruthy());
+    fireEvent.click(view.getByTestId('fleet-role-row-worker'));
     await waitFor(() => expect(view.getByLabelText('Worker effort')).toBeTruthy());
 
     // Custom mode shows non-blocking warning and Discard reverts unsaved changes.
@@ -591,7 +610,8 @@ describe('SettingsPanel core behavior and safety chrome', () => {
     expect(view.queryByTestId('settings-custom-mode-warning')).toBeNull();
     expect(view.queryByTestId('settings-dirty-count')).toBeNull();
 
-    // Global defaults strip: expands inline to edit spawn.harness and add/remove custom harnesses.
+    // Global defaults strip lives on the Agent Roles menu view: return to menu to edit spawn.harness and custom harnesses.
+    fireEvent.click(view.getByTestId('settings-back-to-roles'));
     fireEvent.click(view.getByTestId('settings-global-defaults-toggle'));
     fireEvent.change(view.getByLabelText('Default spawn harness'), { target: { value: 'codex' } });
     fireEvent.change(view.getByLabelText('New custom harness ID'), { target: { value: 'my-local' } });
@@ -611,6 +631,8 @@ describe('SettingsPanel core behavior and safety chrome', () => {
     expect(view.queryByTestId('settings-dirty-count')).toBeNull();
 
     // Validation dependentClears banner offers one-click clear of incompatible fields and closes stale diff.
+    fireEvent.click(view.getByTestId('fleet-role-row-worker'));
+    await waitFor(() => expect(view.getByLabelText('Worker model')).toBeTruthy());
     fireEvent.change(view.getByLabelText('Worker model'), { target: { value: 'claude-sonnet' } });
     fireEvent.click(view.getByRole('button', { name: 'Review JSON diff' }));
     await waitFor(() => expect(view.getByTestId('settings-validation-errors')).toBeTruthy());
@@ -678,7 +700,8 @@ describe('SettingsPanel core behavior and safety chrome', () => {
     await waitFor(() => expect(plain.getByTestId('settings-fleet-table')).toBeTruthy());
     await waitFor(() => expect(completedUrls).toContain('/api/settings/catalog'));
     expect(abortedUrls).toEqual([]);
-    expect(plain.getByLabelText('Worker effort')).toBeTruthy();
+    fireEvent.click(plain.getByTestId('fleet-role-row-worker'));
+    await waitFor(() => expect(plain.getByLabelText('Worker effort')).toBeTruthy());
     plain.unmount();
 
     // StrictMode render: recovers cleanly from simulated unmount abort and preserves dirty draft across tab toggles.
@@ -691,7 +714,8 @@ describe('SettingsPanel core behavior and safety chrome', () => {
     );
     await waitFor(() => expect(strict.getByTestId('settings-fleet-table')).toBeTruthy());
     await waitFor(() => expect(completedUrls).toContain('/api/settings/catalog'));
-    expect(strict.getByLabelText('Worker effort')).toBeTruthy();
+    fireEvent.click(strict.getByTestId('fleet-role-row-worker'));
+    await waitFor(() => expect(strict.getByLabelText('Worker effort')).toBeTruthy());
 
     fireEvent.change(strict.getByLabelText('Worker effort'), { target: { value: 'max' } });
     const stateCompletedBeforeHide = completedUrls.filter((u) =>
@@ -745,6 +769,8 @@ describe('SettingsPanel core behavior and safety chrome', () => {
     });
 
     const view = render(<SettingsPanel active={true} />);
+    await waitFor(() => expect(view.getByTestId('fleet-role-row-worker')).toBeTruthy());
+    fireEvent.click(view.getByTestId('fleet-role-row-worker'));
     await waitFor(() => expect(view.getByLabelText('Worker effort')).toBeTruthy());
 
     // First edit + open diff.
@@ -859,6 +885,8 @@ describe('SettingsPanel core behavior and safety chrome', () => {
     );
 
     const view = render(<SettingsPanel active={true} />);
+    await waitFor(() => expect(view.getByTestId('fleet-role-row-worker')).toBeTruthy());
+    fireEvent.click(view.getByTestId('fleet-role-row-worker'));
     await waitFor(() => expect(view.getByLabelText('Worker effort')).toBeTruthy());
 
     // Start validate #1 while delayed in flight.

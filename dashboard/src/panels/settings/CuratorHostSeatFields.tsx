@@ -9,7 +9,7 @@ import {
   SUPPORTED_HOST_SEAT_HARNESS,
 } from './curatorPipelineModel';
 import { harnessesForRole } from './model';
-import { switchFieldRow } from './secondaryStyles';
+import { flatSwitchRow, hairlineGroup } from './secondaryStyles';
 import {
   fieldBox,
   fieldLabel,
@@ -95,7 +95,7 @@ export function TimeoutInput({
 }) {
   return (
     <label className={fieldBox}>
-      <span className={fieldLabel}>Timeout · timeoutSeconds</span>
+      <span className={fieldLabel}>Timeout (s)</span>
       <input
         type="number"
         min={1}
@@ -144,7 +144,7 @@ function HostSeatHarnessField({
 
   return (
     <label className={fieldBox}>
-      <span className={fieldLabel}>Host Seat Harness · harness</span>
+      <span className={fieldLabel}>Harness</span>
       <select
         className={launcherSelect}
         aria-label="Profile harness"
@@ -191,7 +191,7 @@ function HostSeatBudgetFields({
   return (
     <>
       <PositiveIntInput
-        label="Max Context · maxContext"
+        label="Max context"
         ariaLabel="Profile maxContext"
         value={profile.maxContext}
         placeholder="200000"
@@ -199,7 +199,7 @@ function HostSeatBudgetFields({
         onChange={(val) => onChange(updateProfileField(profile, 'maxContext', val))}
       />
       <PositiveIntInput
-        label="Max Tokens · maxTokens"
+        label="Max tokens"
         ariaLabel="Profile maxTokens"
         value={profile.maxTokens}
         placeholder={`${effMax} (auto)`}
@@ -207,7 +207,7 @@ function HostSeatBudgetFields({
         onChange={(val) => onChange(updateProfileField(profile, 'maxTokens', val))}
       />
       <PositiveIntInput
-        label="Max Items / Batch · maxItemsPerBatch"
+        label="Max items per batch"
         ariaLabel="Profile maxItemsPerBatch"
         value={profile.maxItemsPerBatch}
         placeholder={`${DEFAULT_MAX_ITEMS_HOST_SEAT} (default)`}
@@ -215,7 +215,7 @@ function HostSeatBudgetFields({
         onChange={(val) => onChange(updateProfileField(profile, 'maxItemsPerBatch', val))}
       />
       <PositiveIntInput
-        label="Harness Overhead · harnessOverheadTokens"
+        label="Harness overhead"
         ariaLabel="Profile harnessOverheadTokens"
         value={profile.harnessOverheadTokens}
         placeholder={`${DEFAULT_HARNESS_OVERHEAD_TOKENS} (default)`}
@@ -223,7 +223,7 @@ function HostSeatBudgetFields({
         onChange={(val) => onChange(updateProfileField(profile, 'harnessOverheadTokens', val))}
       />
       <PositiveIntInput
-        label="Max Message Chars · maxMessageChars"
+        label="Max message chars"
         ariaLabel="Profile maxMessageChars"
         value={profile.maxMessageChars}
         placeholder="default"
@@ -237,6 +237,38 @@ function HostSeatBudgetFields({
         onChange={(val) => onChange(updateProfileField(profile, 'timeoutSeconds', val))}
       />
     </>
+  );
+}
+
+function ReuseSessionRow({
+  reuseSession,
+  disabled,
+  onToggle,
+}: {
+  reuseSession: boolean;
+  disabled: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <div className={hairlineGroup}>
+      <div className={flatSwitchRow}>
+        <div className={fieldBox} style={{ gap: '0.15rem' }}>
+          <span className={fieldLabel}>Reuse session</span>
+          <span className={hintText}>Reuse the host seat session across batches in a run.</span>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={reuseSession}
+          aria-label="Reuse host_seat session"
+          className={switchButton({ checked: reuseSession })}
+          disabled={disabled}
+          onClick={onToggle}
+        >
+          {reuseSession ? 'On' : 'Off'}
+        </button>
+      </div>
+    </div>
   );
 }
 
@@ -269,7 +301,7 @@ export function HostSeatFields({
           onChange={onChange}
         />
         <label className={fieldBox}>
-          <span className={fieldLabel}>Model · optional</span>
+          <span className={fieldLabel}>Model</span>
           <input
             type="text"
             className={textInput}
@@ -281,7 +313,7 @@ export function HostSeatFields({
           />
         </label>
         <label className={fieldBox}>
-          <span className={fieldLabel}>Effort · optional</span>
+          <span className={fieldLabel}>Effort</span>
           <input
             type="text"
             className={textInput}
@@ -300,23 +332,11 @@ export function HostSeatFields({
           onChange={onChange}
         />
       </div>
-      <div className={switchFieldRow}>
-        <div>
-          <span className={fieldLabel}>Reuse Session · reuseSession</span>
-          <div className={hintText}>Reuse the host seat session across batches in a run.</div>
-        </div>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={reuseSession}
-          aria-label="Reuse host_seat session"
-          className={switchButton({ checked: reuseSession })}
-          disabled={disabled}
-          onClick={() => onChange(updateProfileField(profile, 'reuseSession', !reuseSession))}
-        >
-          {reuseSession ? 'On' : 'Off'}
-        </button>
-      </div>
+      <ReuseSessionRow
+        reuseSession={reuseSession}
+        disabled={disabled}
+        onToggle={() => onChange(updateProfileField(profile, 'reuseSession', !reuseSession))}
+      />
     </>
   );
 }

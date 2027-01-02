@@ -1,3 +1,5 @@
+import { useEffect, useState } from 'react';
+
 import type {
   EditableSettings,
   PreservedExtraArgs,
@@ -5,28 +7,25 @@ import type {
 } from '../../data/settingsApi';
 import { launcherButton } from '../../grammar/viewTabLook';
 import { formatBytesHuman, type LocalFieldDraft } from './curatorPipelineModel';
+import { focusControlByAriaLabel } from './DetailSubpage';
+import { flatSwitchRow, hairlineGroup, literalChip } from './secondaryStyles';
 import {
-  hairlineGroup,
-  literalChip,
-  switchFieldRow,
-  workflowSplitGrid,
-} from './secondaryStyles';
-import {
-  cardBody,
-  cardHeaderBar,
+  barGroup,
+  boundedNumericInput,
   chipRow,
+  collapsibleToggle,
   errorText,
   fieldBox,
   fieldLabel,
+  flowSection,
   formGrid,
   hintText,
   inlineInputRow,
-  paneScrollColumn,
-  sectionCard,
+  sectionHead,
   sectionTitle,
+  singleColumnStack,
   statusChip,
   switchButton,
-  textInput,
 } from './styles';
 
 type IntParseOutcome =
@@ -49,6 +48,7 @@ function PositiveIntWorkflowField({
   label,
   ariaLabel,
   hint,
+  settingKey,
   placeholder,
   value,
   invalidDraft,
@@ -60,6 +60,7 @@ function PositiveIntWorkflowField({
   label: string;
   ariaLabel: string;
   hint: string;
+  settingKey: string;
   placeholder: string;
   value: number | undefined;
   invalidDraft: LocalFieldDraft | undefined;
@@ -87,7 +88,7 @@ function PositiveIntWorkflowField({
       <input
         type="text"
         inputMode="numeric"
-        className={textInput}
+        className={boundedNumericInput}
         aria-label={ariaLabel}
         placeholder={placeholder}
         disabled={disabled}
@@ -99,7 +100,9 @@ function PositiveIntWorkflowField({
           {error}
         </span>
       ) : (
-        <span className={hintText}>{hint}</span>
+        <span className={hintText}>
+          {hint} · <code>{settingKey}</code>
+        </span>
       )}
     </label>
   );
@@ -145,7 +148,8 @@ function PreservedKeyGroup({
   );
 }
 
-function PreservedDiskKeysCard({ state }: { state: SettingsStateResponse }) {
+function PreservedDiskKeysDisclosure({ state }: { state: SettingsStateResponse }) {
+  const [open, setOpen] = useState(false);
   const topLevel = state.preservedTopLevelKeys;
   const deferred = state.preservedDeferredKeys ?? [];
   const extraArgs = collectExtraArgsPaths(state.preservedExtraArgs);
@@ -153,19 +157,28 @@ function PreservedDiskKeysCard({ state }: { state: SettingsStateResponse }) {
   const total = topLevel.length + deferred.length + extraArgs.length + unused.length;
 
   return (
-    <div className={paneScrollColumn}>
-      <section
-        className={sectionCard}
-        aria-label="Preserved inert and deferred keys"
-        data-testid="settings-preserved-keys-section"
+    <section
+      className={flowSection}
+      aria-label="Preserved inert and deferred keys"
+      data-testid="settings-preserved-keys-section"
+    >
+      <button
+        type="button"
+        className={collapsibleToggle}
+        aria-expanded={open}
+        data-testid="settings-preserved-keys-toggle"
+        onClick={() => setOpen((cur) => !cur)}
       >
-        <div className={cardHeaderBar}>
-          <h3 className={sectionTitle}>Preserved On Disk</h3>
+        <span className={barGroup}>
+          <span>{open ? '▾' : '▸'} Preserved on disk</span>
           <span className={statusChip({ tone: 'quiet' })}>
-            {total} {total === 1 ? 'entry' : 'entries'}
+            {total} {total === 1 ? 'key' : 'keys'}
           </span>
-        </div>
-        <div className={cardBody}>
+        </span>
+        <span className={hintText}>{open ? 'Hide' : 'Inspect read-only keys'}</span>
+      </button>
+      {open ? (
+        <div className={fieldBox} style={{ gap: '0.75rem' }} data-testid="settings-preserved-keys-body">
           <span className={hintText}>
             Untouched top-level, deferred, and inert keys (such as <code>languages</code>,{' '}
             <code>gateDelegation</code>, <code>concurrency</code>, <code>extraArgs</code>, and{' '}
@@ -179,12 +192,12 @@ function PreservedDiskKeysCard({ state }: { state: SettingsStateResponse }) {
           ) : (
             <>
               <PreservedKeyGroup
-                label="Top-Level Keys"
+                label="Top-level keys"
                 items={topLevel}
                 testId="preserved-top-level-keys"
               />
               <PreservedKeyGroup
-                label="Deferred Orchestration Keys"
+                label="Deferred orchestration keys"
                 items={deferred}
                 testId="preserved-deferred-keys"
               />
@@ -194,15 +207,15 @@ function PreservedDiskKeysCard({ state }: { state: SettingsStateResponse }) {
                 testId="preserved-extra-args-keys"
               />
               <PreservedKeyGroup
-                label="Inert / Unused Orchestration Keys"
+                label="Inert / unused orchestration keys"
                 items={unused}
                 testId="preserved-unused-keys"
               />
             </>
           )}
         </div>
-      </section>
-    </div>
+      ) : null}
+    </section>
   );
 }
 
@@ -220,14 +233,18 @@ function ReviewAndMessagingGroup({
   onWorkflowDraftChange: (key: string, next: LocalFieldDraft | null) => void;
 }) {
   return (
-    <div className={fieldBox}>
-      <span className={sectionTitle}>Review &amp; Messaging</span>
+    <div className={flowSection}>
+      <div className={sectionHead}>
+        <h2 className={sectionTitle}>Review &amp; Messaging</h2>
+        <span className={statusChip({ tone: 'info' })}>per-use runtime-read</span>
+      </div>
       <div className={formGrid}>
         <PositiveIntWorkflowField
           fieldKey="maxRounds"
-          label="Max Review Rounds · loops.defaults.maxRounds"
+          label="Max review rounds"
           ariaLabel="Max review rounds"
-          hint="Default: 5 rounds per review stretch."
+          hint="Default: 5 rounds per review stretch"
+          settingKey="loops.defaults.maxRounds"
           placeholder="5 (default)"
           value={draft.loops.defaults?.maxRounds}
           invalidDraft={workflowDrafts.maxRounds}
@@ -243,9 +260,10 @@ function ReviewAndMessagingGroup({
         />
         <PositiveIntWorkflowField
           fieldKey="roleMessageLimit"
-          label="Role Message Limit · roleMessageLimit"
+          label="Role message limit"
           ariaLabel="Role message character limit"
-          hint="Default: 1000 characters per role_message text."
+          hint="Default: 1000 characters per role_message"
+          settingKey="roleMessageLimit"
           placeholder="1000 (default)"
           value={draft.roleMessageLimit ?? undefined}
           invalidDraft={workflowDrafts.roleMessageLimit}
@@ -276,13 +294,14 @@ function LandingGroup({
   onWorkflowDraftChange: (key: string, next: LocalFieldDraft | null) => void;
 }) {
   return (
-    <div className={hairlineGroup}>
-      <span className={sectionTitle}>Landing</span>
+    <div className={flowSection}>
+      <h2 className={sectionTitle}>Landing</h2>
       <PositiveIntWorkflowField
         fieldKey="commitCheckTimeoutSeconds"
-        label="Commit Check Timeout (s) · landing.commitCheckTimeoutSeconds"
+        label="Commit check timeout (s)"
         ariaLabel="Commit check timeout seconds"
-        hint="Default: 900 seconds for landing and code-sync commit checks."
+        hint="Default: 900 seconds for landing and code-sync commit checks"
+        settingKey="landing.commitCheckTimeoutSeconds"
         placeholder="900 (default)"
         value={draft.landing.commitCheckTimeoutSeconds}
         invalidDraft={workflowDrafts.commitCheckTimeoutSeconds}
@@ -312,50 +331,72 @@ function MemoryCapRow({
   onUpdateDraft: (mutator: (next: EditableSettings) => void) => void;
   onWorkflowDraftChange: (key: string, next: LocalFieldDraft | null) => void;
 }) {
+  const syncedText = memoryCapBytes === undefined ? '' : String(memoryCapBytes);
+  const displayText = invalidDraft ? invalidDraft.raw : syncedText;
+  const error = invalidDraft?.error ?? null;
+
+  const handleChange = (raw: string) => {
+    const outcome = parsePositiveIntText(raw);
+    if (!outcome.ok) {
+      onWorkflowDraftChange('memoryCapBytes', { raw, error: outcome.error });
+      return;
+    }
+    onWorkflowDraftChange('memoryCapBytes', null);
+    onUpdateDraft((next) => {
+      if (outcome.value === undefined) delete next.qualityGate.memoryCapBytes;
+      else next.qualityGate.memoryCapBytes = outcome.value;
+    });
+  };
+
   return (
-    <div className={inlineInputRow} style={{ alignItems: 'flex-end' }}>
-      <div style={{ flex: '1 1 16rem', minWidth: '0' }}>
-        <PositiveIntWorkflowField
-          fieldKey="memoryCapBytes"
-          label="Memory Cap Bytes · qualityGate.memoryCapBytes"
-          ariaLabel="Quality gate memory cap in bytes"
-          hint="Optional positive integer in bytes; leave empty for host-managed memory."
+    <div className={fieldBox}>
+      <label htmlFor="settings-quality-memory-cap" className={fieldLabel}>
+        Memory cap (bytes)
+      </label>
+      <div className={inlineInputRow}>
+        <input
+          id="settings-quality-memory-cap"
+          type="text"
+          inputMode="numeric"
+          className={boundedNumericInput}
+          aria-label="Quality gate memory cap in bytes"
           placeholder="Host-managed (unset)"
-          value={memoryCapBytes}
-          invalidDraft={invalidDraft}
           disabled={disabled}
-          onCommit={(val) =>
-            onUpdateDraft((next) => {
-              if (val === undefined) delete next.qualityGate.memoryCapBytes;
-              else next.qualityGate.memoryCapBytes = val;
-            })
-          }
-          onInvalidChange={onWorkflowDraftChange}
+          value={displayText}
+          onChange={(event) => handleChange(event.target.value)}
         />
-      </div>
-      <span
-        className={statusChip({ tone: memoryCapBytes ? 'info' : 'quiet' })}
-        data-testid="quality-gate-memory-cap-readout"
-        style={{ marginBottom: '1.35rem' }}
-      >
-        {formatBytesHuman(memoryCapBytes)}
-      </span>
-      {memoryCapBytes !== undefined || invalidDraft !== undefined ? (
-        <button
-          type="button"
-          className={launcherButton({ selected: false })}
-          disabled={disabled}
-          style={{ marginBottom: '1.35rem' }}
-          onClick={() => {
-            onWorkflowDraftChange('memoryCapBytes', null);
-            onUpdateDraft((next) => {
-              delete next.qualityGate.memoryCapBytes;
-            });
-          }}
+        <span
+          className={statusChip({ tone: memoryCapBytes ? 'info' : 'quiet' })}
+          data-testid="quality-gate-memory-cap-readout"
         >
-          Clear cap
-        </button>
-      ) : null}
+          {formatBytesHuman(memoryCapBytes)}
+        </span>
+        {memoryCapBytes !== undefined || invalidDraft !== undefined ? (
+          <button
+            type="button"
+            className={launcherButton({ selected: false })}
+            disabled={disabled}
+            onClick={() => {
+              onWorkflowDraftChange('memoryCapBytes', null);
+              onUpdateDraft((next) => {
+                delete next.qualityGate.memoryCapBytes;
+              });
+            }}
+          >
+            Clear cap
+          </button>
+        ) : null}
+      </div>
+      {error ? (
+        <span role="alert" className={errorText} data-testid="workflow-error-memoryCapBytes">
+          {error}
+        </span>
+      ) : (
+        <span className={hintText}>
+          Optional positive integer in bytes; leave empty for host-managed memory ·{' '}
+          <code>qualityGate.memoryCapBytes</code>
+        </span>
+      )}
     </div>
   );
 }
@@ -387,17 +428,15 @@ function QualityGateGroup({
     });
   };
   return (
-    <div className={hairlineGroup}>
-      <span className={sectionTitle}>Quality Gate</span>
-      <div className={switchFieldRow}>
-        <div>
-          <span className={fieldLabel}>
-            Master Full-Check Gate · qualityGate.masterFullCheck
+    <div className={flowSection}>
+      <h2 className={sectionTitle}>Quality Gate</h2>
+      <div className={flatSwitchRow}>
+        <div className={fieldBox} style={{ gap: '0.18rem' }}>
+          <span className={fieldLabel}>Master full-check gate</span>
+          <span className={hintText}>
+            Require an attested isolated Dagger full run for pre-PR previews and final master
+            landings (user-layer only) · <code>qualityGate.masterFullCheck</code>
           </span>
-          <div className={hintText}>
-            Default: false (user-layer only). When enabled, pre-PR previews and final master
-            landings require an attested isolated Dagger full run.
-          </div>
         </div>
         <button
           type="button"
@@ -427,6 +466,7 @@ export function WorkflowQualitySection({
   baseSettings,
   state,
   workflowDrafts,
+  errorFocusRequest,
   disabled,
   onUpdateDraft,
   onWorkflowDraftChange,
@@ -435,49 +475,44 @@ export function WorkflowQualitySection({
   baseSettings: EditableSettings;
   state: SettingsStateResponse;
   workflowDrafts: Record<string, LocalFieldDraft>;
+  errorFocusRequest?: { ariaLabel: string; seq: number } | null;
   disabled: boolean;
   onUpdateDraft: (mutator: (next: EditableSettings) => void) => void;
   onWorkflowDraftChange: (key: string, next: LocalFieldDraft | null) => void;
 }) {
+  useEffect(() => {
+    if (!errorFocusRequest) return;
+    const timer = window.setTimeout(() => {
+      focusControlByAriaLabel('settings-workflow-section', errorFocusRequest.ariaLabel);
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [errorFocusRequest]);
+
   return (
-    <div className={workflowSplitGrid} data-testid="settings-workflow-split">
-      <div className={paneScrollColumn}>
-        <section
-          className={sectionCard}
-          aria-label="Workflow and Quality Gates"
-          data-testid="settings-workflow-section"
-        >
-          <div className={cardHeaderBar}>
-            <h2 className={sectionTitle}>Workflow &amp; Gates</h2>
-            <span className={statusChip({ tone: 'info' })}>per-use runtime-read</span>
-          </div>
-          <div className={cardBody}>
-            <ReviewAndMessagingGroup
-              draft={draft}
-              workflowDrafts={workflowDrafts}
-              disabled={disabled}
-              onUpdateDraft={onUpdateDraft}
-              onWorkflowDraftChange={onWorkflowDraftChange}
-            />
-            <LandingGroup
-              draft={draft}
-              workflowDrafts={workflowDrafts}
-              disabled={disabled}
-              onUpdateDraft={onUpdateDraft}
-              onWorkflowDraftChange={onWorkflowDraftChange}
-            />
-            <QualityGateGroup
-              draft={draft}
-              baseSettings={baseSettings}
-              workflowDrafts={workflowDrafts}
-              disabled={disabled}
-              onUpdateDraft={onUpdateDraft}
-              onWorkflowDraftChange={onWorkflowDraftChange}
-            />
-          </div>
-        </section>
-      </div>
-      <PreservedDiskKeysCard state={state} />
+    <div className={singleColumnStack} data-testid="settings-workflow-section">
+      <ReviewAndMessagingGroup
+        draft={draft}
+        workflowDrafts={workflowDrafts}
+        disabled={disabled}
+        onUpdateDraft={onUpdateDraft}
+        onWorkflowDraftChange={onWorkflowDraftChange}
+      />
+      <LandingGroup
+        draft={draft}
+        workflowDrafts={workflowDrafts}
+        disabled={disabled}
+        onUpdateDraft={onUpdateDraft}
+        onWorkflowDraftChange={onWorkflowDraftChange}
+      />
+      <QualityGateGroup
+        draft={draft}
+        baseSettings={baseSettings}
+        workflowDrafts={workflowDrafts}
+        disabled={disabled}
+        onUpdateDraft={onUpdateDraft}
+        onWorkflowDraftChange={onWorkflowDraftChange}
+      />
+      <PreservedDiskKeysDisclosure state={state} />
     </div>
   );
 }

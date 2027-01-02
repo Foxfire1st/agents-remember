@@ -9,6 +9,7 @@ import type {
   SettingsProvenance,
 } from '../../data/settingsApi';
 import { launcherButton, launcherSelect } from '../../grammar/viewTabLook';
+import { ChevronRightIcon } from './DetailSubpage';
 import {
   harnessesForRole,
   isCautionMode,
@@ -18,15 +19,17 @@ import {
   type SettingsRoleMeta,
 } from './model';
 import {
+  boundedSelectWrap,
   chipRemoveButton,
-  compactDefaultsSummary,
+  compactDefaultsBar,
+  compactDefaultsEditor,
   ghostActionButton,
   hairlineGroup,
   harnessChipPill,
   inlineGrowInput,
   modelPrimaryLine,
-  modelSubLine,
   modelStackCell,
+  modelSubLine,
   stepUpInlineCell,
   stepUpTargetText,
   stepUpTriesText,
@@ -34,8 +37,7 @@ import {
 import {
   alarmDot,
   amberDot,
-  cardBody,
-  cardHeaderBar,
+  barGroup,
   cautionCell,
   chipRow,
   errorText,
@@ -43,11 +45,14 @@ import {
   fieldLabel,
   fleetRowButton,
   fleetTable,
+  hintText,
   inlineInputRow,
   mutedCell,
-  sectionCard,
+  rowChevron,
+  sectionSurface,
   sectionTitle,
   statusChip,
+  surfaceHeader,
   tableScroll,
 } from './styles';
 
@@ -174,7 +179,6 @@ function FleetRoleRow({
           ref={buttonRef}
           type="button"
           className={fleetRowButton({ selected })}
-          aria-pressed={selected}
           data-testid={`fleet-role-row-${role.id}`}
           onClick={onSelect}
           onKeyDown={onKeyDown}
@@ -212,7 +216,35 @@ function FleetRoleRow({
       <td>
         <StepUpCell role={role} row={row} />
       </td>
+      <td>
+        <span className={rowChevron({ selected })} aria-hidden="true">
+          <ChevronRightIcon />
+        </span>
+      </td>
     </tr>
+  );
+}
+
+function FleetTableHeader() {
+  return (
+    <>
+      <colgroup>
+        <col />
+        <col />
+        <col />
+        <col />
+        <col />
+      </colgroup>
+      <thead>
+        <tr>
+          <th scope="col">Role</th>
+          <th scope="col">Model &amp; Harness</th>
+          <th scope="col">Effort / Mode</th>
+          <th scope="col">Step-Up</th>
+          <td aria-hidden="true" />
+        </tr>
+      </thead>
+    </>
   );
 }
 
@@ -221,19 +253,15 @@ export function FleetOverviewTable({
   provenance,
   operations,
   errorRoles,
-  selectedRole,
   rowRefs,
   onSelectRole,
-  onTraverseRole,
 }: {
   draft: EditableSettings;
   provenance: SettingsProvenance;
   operations: readonly SettingsPatchOperation[];
   errorRoles?: ReadonlySet<string>;
-  selectedRole: string;
   rowRefs?: RefObject<Record<string, HTMLButtonElement | null>>;
   onSelectRole: (roleId: string) => void;
-  onTraverseRole?: (roleId: string) => void;
 }) {
   const localRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const refs = rowRefs ?? localRefs;
@@ -244,36 +272,18 @@ export function FleetOverviewTable({
     if (nextIdx < 0) return;
     event.preventDefault();
     const nextRole = SETTINGS_ROLES[nextIdx];
-    if (onTraverseRole) onTraverseRole(nextRole.id);
-    else onSelectRole(nextRole.id);
     refs.current[nextRole.id]?.focus();
   };
 
   return (
-    <section
-      className={sectionCard}
-      aria-label="Agent Roles Fleet Overview"
-      data-testid="settings-fleet-table"
-    >
-      <div className={cardHeaderBar}>
-        <h2 className={sectionTitle}>Agent Roles Fleet</h2>
+    <section className={sectionSurface} aria-label="Agent Roles" data-testid="settings-fleet-table">
+      <div className={surfaceHeader}>
+        <h2 className={sectionTitle}>Agent Roles</h2>
+        <span className={hintText}>Select a role to configure</span>
       </div>
       <div className={tableScroll}>
         <table className={fleetTable}>
-          <colgroup>
-            <col />
-            <col />
-            <col />
-            <col />
-          </colgroup>
-          <thead>
-            <tr>
-              <th scope="col">Role</th>
-              <th scope="col">Model &amp; Harness</th>
-              <th scope="col">Effort / Mode</th>
-              <th scope="col">Step-Up</th>
-            </tr>
-          </thead>
+          <FleetTableHeader />
           <tbody>
             {SETTINGS_ROLES.map((role, idx) => (
               <FleetRoleRow
@@ -282,7 +292,7 @@ export function FleetOverviewTable({
                 row={draft.roles[role.id]}
                 spawnHarness={spawnHarness}
                 provenance={provenance}
-                selected={selectedRole === role.id}
+                selected={false}
                 dirty={isRoleDirty(role.id, operations)}
                 hasError={Boolean(errorRoles?.has(role.id))}
                 buttonRef={(el) => {
@@ -317,30 +327,32 @@ function SpawnHarnessPicker({
     !spawnChoices.some((agent) => agent.id.toLowerCase() === currentSpawn.toLowerCase());
   return (
     <label className={fieldBox}>
-      <span className={fieldLabel}>Default Spawn Harness</span>
-      <select
-        className={launcherSelect}
-        aria-label="Default spawn harness"
-        disabled={disabled}
-        value={currentSpawn}
-        onChange={(event) => {
-          const value = event.target.value;
-          onUpdateDraft((next) => {
-            if (value) next.spawn.harness = value;
-            else delete next.spawn.harness;
-          });
-        }}
-      >
-        <option value="">Auto-detect (unset)</option>
-        {spawnChoices.map((agent) => (
-          <option key={agent.id} value={agent.id}>
-            {agent.label}
-          </option>
-        ))}
-        {spawnUnlisted ? (
-          <option value={currentSpawn}>{currentSpawn} · no longer listed</option>
-        ) : null}
-      </select>
+      <span className={fieldLabel}>Default spawn harness</span>
+      <div className={boundedSelectWrap}>
+        <select
+          className={launcherSelect}
+          aria-label="Default spawn harness"
+          disabled={disabled}
+          value={currentSpawn}
+          onChange={(event) => {
+            const value = event.target.value;
+            onUpdateDraft((next) => {
+              if (value) next.spawn.harness = value;
+              else delete next.spawn.harness;
+            });
+          }}
+        >
+          <option value="">Auto-detect (unset)</option>
+          {spawnChoices.map((agent) => (
+            <option key={agent.id} value={agent.id}>
+              {agent.label}
+            </option>
+          ))}
+          {spawnUnlisted ? (
+            <option value={currentSpawn}>{currentSpawn} · no longer listed</option>
+          ) : null}
+        </select>
+      </div>
     </label>
   );
 }
@@ -385,51 +397,60 @@ function CustomHarnessChips({
   );
 }
 
-function GlobalDefaultsInlineEditor({
-  draft,
-  agents,
-  disabled,
-  addInputRef,
-  onUpdateDraft,
-}: {
+export interface GlobalDefaultsDraft {
+  expanded: boolean;
+  newHarness: string;
+  error: string | null;
+}
+
+export const INITIAL_GLOBAL_DEFAULTS_DRAFT: GlobalDefaultsDraft = {
+  expanded: false,
+  newHarness: '',
+  error: null,
+};
+
+interface GlobalDefaultsInlineEditorProps {
   draft: EditableSettings;
   agents: RoleAgentChoice[];
   disabled: boolean;
   addInputRef: RefObject<HTMLInputElement | null>;
+  newHarness: string;
+  harnessError: string | null;
+  onNewHarnessChange: (value: string) => void;
+  onHarnessErrorChange: (error: string | null) => void;
   onUpdateDraft: (mutator: (next: EditableSettings) => void) => void;
-}) {
-  const [newHarness, setNewHarness] = useState('');
-  const [harnessError, setHarnessError] = useState<string | null>(null);
+}
 
+function GlobalDefaultsInlineEditor(props: GlobalDefaultsInlineEditorProps) {
+  const { draft, agents, disabled, addInputRef, newHarness, harnessError } = props;
   const addCustomHarness = () => {
     const trimmed = newHarness.trim();
     if (!trimmed) return;
     if (trimmed === CURATOR_PIPELINE_AGENT_ID) {
-      setHarnessError('curator-pipeline cannot be registered in orchestration.harnesses.');
+      props.onHarnessErrorChange('curator-pipeline cannot be registered in orchestration.harnesses.');
       return;
     }
     if (trimmed in draft.harnesses) {
-      setHarnessError(`Harness "${trimmed}" is already registered.`);
+      props.onHarnessErrorChange(`Harness "${trimmed}" is already registered.`);
       return;
     }
-    setHarnessError(null);
-    setNewHarness('');
-    onUpdateDraft((next) => {
+    props.onNewHarnessChange('');
+    props.onUpdateDraft((next) => {
       next.harnesses[trimmed] = {};
     });
   };
 
   return (
-    <div className={cardBody}>
+    <div className={compactDefaultsEditor}>
       <div className={hairlineGroup}>
         <SpawnHarnessPicker
           draft={draft}
           agents={agents}
           disabled={disabled}
-          onUpdateDraft={onUpdateDraft}
+          onUpdateDraft={props.onUpdateDraft}
         />
         <div className={fieldBox}>
-          <span className={fieldLabel}>Custom Harness IDs (orchestration.harnesses)</span>
+          <span className={fieldLabel}>Custom harness IDs</span>
           <div className={inlineInputRow}>
             <input
               ref={addInputRef}
@@ -439,10 +460,7 @@ function GlobalDefaultsInlineEditor({
               placeholder="custom-harness-id"
               disabled={disabled}
               value={newHarness}
-              onChange={(event) => {
-                setNewHarness(event.target.value);
-                setHarnessError(null);
-              }}
+              onChange={(event) => props.onNewHarnessChange(event.target.value)}
             />
             <button
               type="button"
@@ -464,77 +482,87 @@ function GlobalDefaultsInlineEditor({
   );
 }
 
-export function GlobalRoleDefaultsStrip({
-  draft,
-  agents,
-  preservedExtraArgs,
-  disabled,
-  onUpdateDraft,
-}: {
+interface GlobalRoleDefaultsStripProps {
   draft: EditableSettings;
   agents: RoleAgentChoice[];
   preservedExtraArgs: PreservedExtraArgs;
   disabled: boolean;
+  defaultsDraft?: GlobalDefaultsDraft;
+  onDefaultsDraftChange?: (next: GlobalDefaultsDraft) => void;
   onUpdateDraft: (mutator: (next: EditableSettings) => void) => void;
-}) {
-  const [expanded, setExpanded] = useState(false);
+}
+
+export function GlobalRoleDefaultsStrip(props: GlobalRoleDefaultsStripProps) {
+  const { draft, agents, preservedExtraArgs, disabled, onUpdateDraft } = props;
+  const [localDraft, setLocalDraft] = useState<GlobalDefaultsDraft>(INITIAL_GLOBAL_DEFAULTS_DRAFT);
+  const currentDraft = props.defaultsDraft ?? localDraft;
+  const setDraftState = props.onDefaultsDraftChange ?? setLocalDraft;
   const addInputRef = useRef<HTMLInputElement | null>(null);
   const customIds = Object.keys(draft.harnesses).sort();
   const spawnLabel = draft.spawn.harness || 'Auto-detect';
 
   const openAndFocusAdd = () => {
-    setExpanded(true);
+    setDraftState({ ...currentDraft, expanded: true });
     window.setTimeout(() => addInputRef.current?.focus(), 0);
+  };
+  const toggleExpanded = () => {
+    setDraftState(
+      currentDraft.expanded ? INITIAL_GLOBAL_DEFAULTS_DRAFT : { ...currentDraft, expanded: true },
+    );
   };
 
   return (
     <section
-      className={sectionCard}
+      className={sectionSurface}
       aria-label="Global Role Defaults"
       data-testid="settings-global-defaults"
     >
-      <div className={cardHeaderBar}>
-        <h2 className={sectionTitle}>Global Defaults</h2>
+      <div className={compactDefaultsBar}>
+        <div className={barGroup}>
+          <span className={sectionTitle}>Global Defaults</span>
+          <span className={mutedCell} aria-hidden="true">
+            ·
+          </span>
+          <span>
+            <span className={mutedCell}>Spawn: </span>
+            <strong>{spawnLabel}</strong>
+          </span>
+          <CustomHarnessChips
+            customIds={customIds}
+            preservedExtraArgs={preservedExtraArgs}
+            disabled={disabled}
+            onRemove={(id) =>
+              onUpdateDraft((next) => {
+                delete next.harnesses[id];
+              })
+            }
+          />
+        </div>
+        <div className={barGroup}>
+          <button type="button" className={ghostActionButton} disabled={disabled} onClick={openAndFocusAdd}>
+            + Add
+          </button>
+          <button
+            type="button"
+            className={ghostActionButton}
+            aria-expanded={currentDraft.expanded}
+            data-testid="settings-global-defaults-toggle"
+            onClick={toggleExpanded}
+          >
+            {currentDraft.expanded ? 'Done ▴' : 'Edit ▾'}
+          </button>
+        </div>
       </div>
-      <div className={compactDefaultsSummary}>
-        <span>
-          <span className={mutedCell}>Spawn: </span>
-          <strong>{spawnLabel}</strong>
-        </span>
-        <CustomHarnessChips
-          customIds={customIds}
-          preservedExtraArgs={preservedExtraArgs}
-          disabled={disabled}
-          onRemove={(id) =>
-            onUpdateDraft((next) => {
-              delete next.harnesses[id];
-            })
-          }
-        />
-        <button
-          type="button"
-          className={ghostActionButton}
-          disabled={disabled}
-          onClick={openAndFocusAdd}
-        >
-          + Add
-        </button>
-        <button
-          type="button"
-          className={ghostActionButton}
-          aria-expanded={expanded}
-          data-testid="settings-global-defaults-toggle"
-          onClick={() => setExpanded((cur) => !cur)}
-        >
-          {expanded ? 'Done ▴' : 'Edit ▾'}
-        </button>
-      </div>
-      {expanded ? (
+      {currentDraft.expanded ? (
         <GlobalDefaultsInlineEditor
           draft={draft}
           agents={agents}
           disabled={disabled}
           addInputRef={addInputRef}
+          newHarness={currentDraft.newHarness}
+          harnessError={currentDraft.error}
+          onNewHarnessChange={(value) => setDraftState({ ...currentDraft, newHarness: value, error: null })}
+          onHarnessErrorChange={(error) => setDraftState({ ...currentDraft, error })}
           onUpdateDraft={onUpdateDraft}
         />
       ) : null}

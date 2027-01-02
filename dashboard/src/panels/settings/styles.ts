@@ -2,6 +2,7 @@ import { css, cva } from '../../../styled-system/css';
 import { viewTabMetrics } from '../../grammar/viewTabLook';
 
 export const settingsShell = css({
+  position: 'relative',
   display: 'flex',
   flexDirection: 'column',
   flex: '1',
@@ -11,39 +12,66 @@ export const settingsShell = css({
   overflow: 'hidden',
   background: 'bg',
   color: 'ink',
+  isolation: 'isolate',
+  '& ::selection': {
+    background: 'oklch(0.82 0.16 75 / 0.28)',
+    color: 'ink',
+  },
+  '& input, & textarea': {
+    caretColor: 'amber',
+  },
 });
 
 export const topHeaderBar = css({
-  display: 'flex',
-  flexWrap: 'wrap',
-  alignItems: 'center',
-  justifyContent: 'space-between',
-  gap: '0.2rem 0.3rem',
-  paddingInline: '0.55rem',
+  width: '100%',
   background: 'bg',
   borderBottomWidth: '1px',
   borderBottomStyle: 'solid',
   borderBottomColor: 'grid',
   flexShrink: 0,
+  zIndex: 5,
+});
+
+export const topHeaderInner = css({
+  width: '100%',
+  maxWidth: '57.5rem',
+  marginInline: 'auto',
+  paddingInline: '1.25rem',
+  display: 'flex',
+  flexDirection: 'column',
+  minWidth: '0',
   '@media (max-width: 40rem)': {
-    paddingInline: '0.5rem',
-    gap: '0.3rem',
+    paddingInline: '0.75rem',
   },
+});
+
+export const utilityBar = css({
+  display: 'flex',
+  flexWrap: 'wrap',
+  alignItems: 'center',
+  justifyContent: 'space-between',
+  gap: '0.35rem 0.65rem',
+  paddingTop: '0.52rem',
+  paddingBottom: '0.34rem',
+  minWidth: '0',
+});
+
+export const utilityCluster = css({
+  display: 'flex',
+  flexWrap: 'wrap',
+  alignItems: 'center',
+  gap: '0.28rem',
+  minWidth: '0',
 });
 
 export const sectionTabList = css({
   display: 'flex',
   alignItems: 'stretch',
-  gap: '0.04rem',
+  gap: '0.28rem',
   minWidth: '0',
   overflowX: 'auto',
   scrollbarWidth: 'thin',
-  '@media (max-width: 40rem)': {
-    width: '100%',
-    borderBottomWidth: '1px',
-    borderBottomStyle: 'solid',
-    borderBottomColor: 'oklch(0.3 0.02 250 / 0.5)',
-  },
+  scrollbarColor: 'var(--grid) transparent',
 });
 
 export const sectionTabButton = cva({
@@ -52,11 +80,12 @@ export const sectionTabButton = cva({
     position: 'relative',
     display: 'inline-flex',
     alignItems: 'center',
-    gap: '0.24rem',
-    paddingInline: '0.36rem',
-    paddingBlock: '0.52rem',
+    gap: '0.32rem',
+    paddingInline: '0.3rem',
+    paddingTop: '0.32rem',
+    paddingBottom: '0.52rem',
     marginBottom: '-1px',
-    fontSize: '0.72rem',
+    fontSize: '0.74rem',
     fontWeight: '500',
     letterSpacing: '0.01em',
     background: 'transparent',
@@ -96,9 +125,10 @@ export const tabCountBadge = cva({
     alignItems: 'center',
     justifyContent: 'center',
     fontSize: '0.63rem',
+    fontVariantNumeric: 'tabular-nums',
     lineHeight: '1.2',
-    paddingInline: '0.28rem',
-    paddingBlock: '0.05rem',
+    paddingInline: '0.3rem',
+    paddingBlock: '0.06rem',
     borderWidth: '1px',
     borderStyle: 'solid',
     borderRadius: '2px',
@@ -108,38 +138,24 @@ export const tabCountBadge = cva({
     tone: {
       active: {
         color: 'amber',
-        borderColor: 'oklch(0.82 0.16 75 / 0.5)',
-        background: 'oklch(0.82 0.16 75 / 0.12)',
+        borderColor: 'oklch(0.82 0.16 75 / 0.45)',
+        background: 'oklch(0.82 0.16 75 / 0.1)',
       },
       idle: {
         color: 'muted',
-        borderColor: 'grid',
+        borderColor: 'oklch(0.3 0.02 250 / 0.85)',
         background: 'bgPanel',
       },
     },
   },
 });
 
-export const utilityBar = css({
-  display: 'flex',
-  flexWrap: 'wrap',
-  alignItems: 'center',
-  justifyContent: 'flex-end',
-  gap: '0.2rem',
-  paddingBlock: '0.3rem',
-  minWidth: '0',
-  '@media (max-width: 40rem)': {
-    width: '100%',
-    justifyContent: 'flex-start',
-    gap: '0.3rem',
-  },
-});
-
 export const utilityDivider = css({
   width: '1px',
-  height: '1rem',
+  height: '0.95rem',
   background: 'grid',
   flexShrink: 0,
+  marginInline: '0.12rem',
   '@media (max-width: 40rem)': { display: 'none' },
 });
 
@@ -147,7 +163,7 @@ export const barGroup = css({
   display: 'flex',
   flexWrap: 'wrap',
   alignItems: 'center',
-  gap: '0.4rem',
+  gap: '0.45rem',
   minWidth: '0',
 });
 
@@ -155,11 +171,10 @@ export const hostIndicator = cva({
   base: {
     display: 'inline-flex',
     alignItems: 'center',
-    gap: '0.25rem',
+    gap: '0.3rem',
     fontSize: '0.7rem',
     fontWeight: '600',
     whiteSpace: 'nowrap',
-    paddingInline: '0.1rem',
   },
   variants: {
     online: {
@@ -171,8 +186,8 @@ export const hostIndicator = cva({
 
 export const hostDot = cva({
   base: {
-    width: '7px',
-    height: '7px',
+    width: '6px',
+    height: '6px',
     borderRadius: '999px',
     display: 'inline-block',
     flexShrink: 0,
@@ -189,10 +204,10 @@ export const protectionStatusBadge = cva({
   base: {
     display: 'inline-flex',
     alignItems: 'center',
-    gap: '0.22rem',
+    gap: '0.24rem',
     fontSize: '0.69rem',
-    paddingInline: '0.22rem',
-    paddingBlock: '0.16rem',
+    paddingInline: '0.26rem',
+    paddingBlock: '0.14rem',
     borderWidth: '1px',
     borderStyle: 'solid',
     borderRadius: '2px',
@@ -217,10 +232,10 @@ export const utilityButton = cva({
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: '0.22rem',
-    fontSize: '0.69rem',
+    gap: '0.24rem',
+    fontSize: '0.7rem',
     lineHeight: '1.25',
-    paddingInline: '0.36rem',
+    paddingInline: '0.46rem',
     paddingBlock: '0.24rem',
     borderWidth: '1px',
     borderStyle: 'solid',
@@ -258,13 +273,14 @@ export const unsavedPill = css({
   alignItems: 'center',
   fontSize: '0.69rem',
   fontWeight: '600',
-  paddingInline: '0.38rem',
-  paddingBlock: '0.19rem',
+  fontVariantNumeric: 'tabular-nums',
+  paddingInline: '0.4rem',
+  paddingBlock: '0.18rem',
   borderWidth: '1px',
   borderStyle: 'solid',
-  borderColor: 'oklch(0.82 0.16 75 / 0.55)',
+  borderColor: 'oklch(0.82 0.16 75 / 0.5)',
   borderRadius: '2px',
-  background: 'oklch(0.82 0.16 75 / 0.14)',
+  background: 'oklch(0.82 0.16 75 / 0.12)',
   color: 'amber',
   whiteSpace: 'nowrap',
 });
@@ -277,8 +293,9 @@ export const primarySaveButton = cva({
     justifyContent: 'center',
     fontSize: '0.71rem',
     fontWeight: '700',
+    fontVariantNumeric: 'tabular-nums',
     lineHeight: '1.25',
-    paddingInline: '0.58rem',
+    paddingInline: '0.65rem',
     paddingBlock: '0.24rem',
     borderWidth: '1px',
     borderStyle: 'solid',
@@ -315,7 +332,7 @@ export const primarySaveButton = cva({
 export const blockedHintButton = css({
   font: 'inherit',
   fontSize: '0.69rem',
-  paddingInline: '0.38rem',
+  paddingInline: '0.42rem',
   paddingBlock: '0.2rem',
   borderWidth: '1px',
   borderStyle: 'solid',
@@ -336,11 +353,12 @@ export const blockedHintButton = css({
 
 export const statusChip = cva({
   base: {
-    fontSize: '0.67rem',
+    fontSize: '0.64rem',
     letterSpacing: '0.06em',
     textTransform: 'uppercase',
-    paddingInline: '0.42rem',
-    paddingBlock: '0.14rem',
+    fontVariantNumeric: 'tabular-nums',
+    paddingInline: '0.38rem',
+    paddingBlock: '0.12rem',
     borderWidth: '1px',
     borderStyle: 'solid',
     borderRadius: '2px',
@@ -349,22 +367,28 @@ export const statusChip = cva({
   },
   variants: {
     tone: {
-      live: { color: 'mint', borderColor: 'oklch(0.88 0.16 165 / 0.5)' },
-      warn: { color: 'amber', borderColor: 'oklch(0.82 0.16 75 / 0.55)' },
-      alarm: { color: 'alarm', borderColor: 'oklch(0.67 0.22 25 / 0.6)' },
-      info: { color: 'cyan', borderColor: 'oklch(0.85 0.13 200 / 0.5)' },
+      live: { color: 'mint', borderColor: 'oklch(0.88 0.16 165 / 0.45)' },
+      warn: { color: 'amber', borderColor: 'oklch(0.82 0.16 75 / 0.5)' },
+      alarm: { color: 'alarm', borderColor: 'oklch(0.67 0.22 25 / 0.55)' },
+      info: { color: 'cyan', borderColor: 'oklch(0.85 0.13 200 / 0.45)' },
       quiet: { color: 'muted', borderColor: 'grid' },
     },
   },
 });
 
 export const bannerStack = css({
+  width: '100%',
+  maxWidth: '57.5rem',
+  marginInline: 'auto',
+  paddingInline: '1.25rem',
+  paddingTop: '0.65rem',
   display: 'flex',
   flexDirection: 'column',
-  gap: '0.4rem',
-  paddingInline: '0.75rem',
-  paddingTop: '0.5rem',
+  gap: '0.45rem',
   flexShrink: 0,
+  '@media (max-width: 40rem)': {
+    paddingInline: '0.75rem',
+  },
 });
 
 export const bannerBox = cva({
@@ -374,13 +398,13 @@ export const bannerBox = cva({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: '0.5rem',
-    paddingInline: '0.65rem',
-    paddingBlock: '0.45rem',
+    paddingInline: '0.75rem',
+    paddingBlock: '0.5rem',
     borderWidth: '1px',
     borderStyle: 'solid',
     borderRadius: '3px',
     background: 'bgPanel',
-    fontSize: '0.76rem',
+    fontSize: '0.75rem',
     lineHeight: '1.45',
   },
   variants: {
@@ -407,28 +431,38 @@ export const bannerTitle = cva({
 
 export const commandCode = css({
   display: 'inline-block',
-  paddingInline: '0.45rem',
-  paddingBlock: '0.18rem',
+  paddingInline: '0.4rem',
+  paddingBlock: '0.22rem',
   background: 'bg',
   borderWidth: '1px',
   borderStyle: 'solid',
-  borderColor: 'grid',
+  borderColor: 'oklch(0.3 0.02 250 / 0.8)',
   borderRadius: '2px',
   color: 'amber',
-  fontSize: '0.74rem',
+  fontSize: '0.65rem',
+  letterSpacing: '-0.01em',
   overflowWrap: 'anywhere',
 });
 
+export const diffWrap = css({
+  width: '100%',
+  maxWidth: '57.5rem',
+  marginInline: 'auto',
+  paddingInline: '1.25rem',
+  paddingTop: '0.6rem',
+  flexShrink: 0,
+  '@media (max-width: 40rem)': {
+    paddingInline: '0.75rem',
+  },
+});
+
 export const diffContainer = css({
-  marginInline: '0.75rem',
-  marginTop: '0.5rem',
   borderWidth: '1px',
   borderStyle: 'solid',
   borderColor: 'cyan',
   borderRadius: '3px',
   background: 'bgPanel',
   overflow: 'hidden',
-  flexShrink: 0,
 });
 
 export const diffHeader = css({
@@ -437,8 +471,8 @@ export const diffHeader = css({
   alignItems: 'center',
   justifyContent: 'space-between',
   gap: '0.5rem',
-  paddingInline: '0.65rem',
-  paddingBlock: '0.35rem',
+  paddingInline: '0.75rem',
+  paddingBlock: '0.4rem',
   borderBottomWidth: '1px',
   borderBottomStyle: 'solid',
   borderBottomColor: 'grid',
@@ -450,12 +484,14 @@ export const diffHeader = css({
 
 export const diffPre = css({
   margin: '0',
-  padding: '0.55rem 0.65rem',
+  padding: '0.6rem 0.75rem',
   maxHeight: '13rem',
   overflow: 'auto',
-  fontSize: '0.75rem',
+  fontSize: '0.74rem',
   lineHeight: '1.5',
   background: 'bg',
+  scrollbarWidth: 'thin',
+  scrollbarColor: 'var(--grid) transparent',
 });
 
 export const diffLine = cva({
@@ -476,46 +512,32 @@ export const tabPanelContainer = css({
   flex: '1',
   minHeight: '0',
   minWidth: '0',
-  overflow: 'hidden',
-  padding: '0.65rem 0.75rem',
-  '@media (max-width: 64rem)': {
-    overflowY: 'auto',
-    overscrollBehavior: 'contain',
-  },
-  '@media (max-width: 40rem)': {
-    padding: '0.5rem',
-  },
-});
-
-export const masterDetailGrid = css({
-  display: 'grid',
-  gridTemplateColumns: 'minmax(0, 53fr) minmax(0, 47fr)',
-  gap: '0.65rem',
-  flex: '1',
-  minHeight: '0',
-  minWidth: '0',
-  overflow: 'hidden',
-  '@media (max-width: 64rem)': {
-    gridTemplateColumns: 'minmax(0, 1fr)',
-    overflow: 'visible',
-    flex: '0 0 auto',
-  },
-});
-
-export const paneScrollColumn = css({
-  display: 'flex',
-  flexDirection: 'column',
-  gap: '0.65rem',
-  minWidth: '0',
-  minHeight: '0',
   overflowY: 'auto',
   overscrollBehavior: 'contain',
-  '@media (max-width: 64rem)': {
-    overflowY: 'visible',
+  paddingBlock: '1.25rem 2rem',
+  scrollbarWidth: 'thin',
+  scrollbarColor: 'var(--grid) transparent',
+  '@media (max-width: 40rem)': {
+    paddingBlock: '0.85rem 1.4rem',
   },
 });
 
-export const sectionCard = css({
+export const singleColumnStack = css({
+  width: '100%',
+  maxWidth: '57.5rem',
+  marginInline: 'auto',
+  paddingInline: '1.25rem',
+  display: 'flex',
+  flexDirection: 'column',
+  gap: '1.1rem',
+  minWidth: '0',
+  '@media (max-width: 40rem)': {
+    paddingInline: '0.75rem',
+    gap: '0.85rem',
+  },
+});
+
+export const sectionSurface = css({
   background: 'bgPanel',
   borderWidth: '1px',
   borderStyle: 'solid',
@@ -526,25 +548,17 @@ export const sectionCard = css({
   minWidth: '0',
 });
 
-export const cardHeaderBar = css({
+export const surfaceHeader = css({
   display: 'flex',
   flexWrap: 'wrap',
   alignItems: 'center',
   justifyContent: 'space-between',
   gap: '0.5rem',
-  paddingInline: '0.75rem',
-  paddingBlock: '0.46rem',
+  paddingInline: '0.95rem',
+  paddingBlock: '0.6rem',
   borderBottomWidth: '1px',
   borderBottomStyle: 'solid',
-  borderBottomColor: 'oklch(0.3 0.02 250 / 0.7)',
-});
-
-export const cardBody = css({
-  padding: '0.65rem 0.75rem',
-  display: 'flex',
-  flexDirection: 'column',
-  gap: '0.65rem',
-  minWidth: '0',
+  borderBottomColor: 'oklch(0.3 0.02 250 / 0.65)',
 });
 
 export const sectionHead = css({
@@ -557,11 +571,26 @@ export const sectionHead = css({
 
 export const sectionTitle = css({
   margin: '0',
-  fontSize: '0.72rem',
+  fontSize: '0.73rem',
   fontWeight: '700',
-  letterSpacing: '0.12em',
+  letterSpacing: '0.1em',
   textTransform: 'uppercase',
   color: 'cyan',
+});
+
+export const flowSection = css({
+  display: 'flex',
+  flexDirection: 'column',
+  gap: '0.72rem',
+  paddingTop: '1.1rem',
+  borderTopWidth: '1px',
+  borderTopStyle: 'solid',
+  borderTopColor: 'oklch(0.3 0.02 250 / 0.55)',
+  minWidth: '0',
+  '&:first-child': {
+    paddingTop: '0',
+    borderTopWidth: '0',
+  },
 });
 
 export const tableScroll = css({
@@ -573,20 +602,22 @@ export const fleetTable = css({
   width: '100%',
   borderCollapse: 'collapse',
   tableLayout: 'fixed',
-  fontSize: '0.68rem',
-  '& col:nth-child(1)': { width: '23.5%' },
-  '& col:nth-child(2)': { width: '30.5%' },
-  '& col:nth-child(3)': { width: '19.5%' },
-  '& col:nth-child(4)': { width: '26.5%' },
+  fontSize: '0.72rem',
+  fontVariantNumeric: 'tabular-nums',
+  '& col:nth-child(1)': { width: '21.5%' },
+  '& col:nth-child(2)': { width: '28.5%' },
+  '& col:nth-child(3)': { width: '22.5%' },
+  '& col:nth-child(4)': { width: 'auto' },
+  '& col:nth-child(5)': { width: '2.1rem' },
   '& th': {
     textAlign: 'left',
-    fontSize: '0.64rem',
+    fontSize: '0.66rem',
     fontWeight: '600',
-    letterSpacing: '0.06em',
+    letterSpacing: '0.07em',
     textTransform: 'uppercase',
     color: 'muted',
-    paddingInline: '0.32rem',
-    paddingBlock: '0.42rem',
+    paddingInline: '0.45rem',
+    paddingBlock: '0.5rem',
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: 'grid',
@@ -595,17 +626,21 @@ export const fleetTable = css({
     whiteSpace: 'nowrap',
   },
   '& th:first-child, & td:first-child': {
-    paddingLeft: '0.52rem',
+    paddingLeft: '0.95rem',
   },
   '& th:last-child, & td:last-child': {
-    paddingRight: '0.52rem',
+    paddingLeft: '0.2rem',
+    paddingRight: '0.85rem',
+    textAlign: 'right',
+    overflow: 'visible',
+    textOverflow: 'clip',
   },
   '& td': {
-    paddingInline: '0.32rem',
-    paddingBlock: '0.44rem',
+    paddingInline: '0.45rem',
+    paddingBlock: '0.6rem',
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
-    borderBottomColor: 'oklch(0.3 0.02 250 / 0.5)',
+    borderBottomColor: 'oklch(0.3 0.02 250 / 0.42)',
     color: 'ink',
     verticalAlign: 'middle',
     overflow: 'hidden',
@@ -623,19 +658,16 @@ export const fleetTable = css({
   '& tbody tr[data-selected="true"]': {
     background: 'oklch(0.24 0.025 250)',
   },
-  '& tbody tr[data-selected="true"] td:first-child': {
-    boxShadow: 'inset 3px 0 0 var(--amber)',
-  },
   '@media (max-width: 40rem)': {
-    '& col:nth-child(1)': { width: '44%' },
-    '& col:nth-child(2)': { width: '56%' },
+    '& col:nth-child(1)': { width: '40%' },
+    '& col:nth-child(2)': { width: 'auto' },
     '& col:nth-child(3), & col:nth-child(4)': { display: 'none' },
+    '& col:nth-child(5)': { width: '2rem' },
     '& th:nth-child(3), & td:nth-child(3), & th:nth-child(4), & td:nth-child(4)': {
       display: 'none',
     },
-    '& th:nth-child(2), & td:nth-child(2)': {
-      paddingRight: '0.6rem',
-    },
+    '& th:first-child, & td:first-child': { paddingLeft: '0.7rem' },
+    '& th:last-child, & td:last-child': { paddingLeft: '0.15rem', paddingRight: '0.6rem' },
   },
 });
 
@@ -644,7 +676,7 @@ export const fleetRowButton = cva({
     font: 'inherit',
     display: 'inline-flex',
     alignItems: 'center',
-    gap: '0.28rem',
+    gap: '0.32rem',
     maxWidth: '100%',
     overflow: 'hidden',
     background: 'transparent',
@@ -652,7 +684,7 @@ export const fleetRowButton = cva({
     padding: '0',
     cursor: 'pointer',
     textAlign: 'left',
-    fontSize: '0.71rem',
+    fontSize: '0.75rem',
     '& > span:first-child': {
       overflow: 'hidden',
       textOverflow: 'ellipsis',
@@ -678,10 +710,27 @@ export const fleetRowButton = cva({
   },
 });
 
+export const rowChevron = cva({
+  base: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+    transition: 'color 120ms ease, transform 120ms ease',
+    '@media (prefers-reduced-motion: reduce)': { transition: 'none' },
+  },
+  variants: {
+    selected: {
+      true: { color: 'amber', transform: 'translateX(1px)' },
+      false: { color: 'oklch(0.55 0.02 250)' },
+    },
+  },
+});
+
 export const formGrid = css({
   display: 'grid',
   gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
-  gap: '0.6rem 0.75rem',
+  gap: '0.75rem 0.9rem',
   minWidth: '0',
   '@media (max-width: 40rem)': {
     gridTemplateColumns: 'minmax(0, 1fr)',
@@ -691,15 +740,14 @@ export const formGrid = css({
 export const fieldBox = css({
   display: 'flex',
   flexDirection: 'column',
-  gap: '0.24rem',
+  gap: '0.28rem',
   minWidth: '0',
 });
 
 export const fieldLabel = css({
-  fontSize: '0.68rem',
-  fontWeight: '600',
-  letterSpacing: '0.09em',
-  textTransform: 'uppercase',
+  fontSize: '0.72rem',
+  fontWeight: '500',
+  letterSpacing: '0.01em',
   color: 'muted',
 });
 
@@ -707,10 +755,11 @@ export const textInput = css({
   font: 'inherit',
   ...viewTabMetrics,
   textTransform: 'none',
-  letterSpacing: '0.02em',
+  letterSpacing: '0.01em',
   fontSize: '0.76rem',
-  paddingInline: '0.55rem',
-  paddingBlock: '0.3rem',
+  fontVariantNumeric: 'tabular-nums',
+  paddingInline: '0.58rem',
+  paddingBlock: '0.32rem',
   borderStyle: 'solid',
   borderColor: 'grid',
   background: 'bg',
@@ -727,18 +776,44 @@ export const textInput = css({
   _disabled: { opacity: '0.55', cursor: 'not-allowed' },
 });
 
+export const boundedNumericInput = css({
+  font: 'inherit',
+  ...viewTabMetrics,
+  textTransform: 'none',
+  letterSpacing: '0.01em',
+  fontSize: '0.76rem',
+  fontVariantNumeric: 'tabular-nums',
+  paddingInline: '0.58rem',
+  paddingBlock: '0.32rem',
+  borderStyle: 'solid',
+  borderColor: 'grid',
+  background: 'bgPanel',
+  color: 'ink',
+  minWidth: '0',
+  width: '100%',
+  maxWidth: '14rem',
+  _focusVisible: {
+    outlineWidth: '2px',
+    outlineStyle: 'solid',
+    outlineColor: 'amber',
+    outlineOffset: '1px',
+    borderColor: 'amber',
+  },
+  _disabled: { opacity: '0.55', cursor: 'not-allowed' },
+});
+
 export const notesTextarea = css({
   font: 'inherit',
   fontSize: '0.76rem',
   lineHeight: '1.5',
-  padding: '0.48rem 0.6rem',
+  padding: '0.52rem 0.65rem',
   borderWidth: '1px',
   borderStyle: 'solid',
   borderColor: 'grid',
   borderRadius: '2px',
-  background: 'bgPanel',
+  background: 'bg',
   color: 'ink',
-  minHeight: '4.6rem',
+  minHeight: '5rem',
   resize: 'vertical',
   width: '100%',
   _focusVisible: {
@@ -753,9 +828,10 @@ export const notesTextarea = css({
 
 export const hintText = css({
   fontSize: '0.72rem',
+  fontWeight: '400',
   color: 'muted',
-  lineHeight: '1.45',
-  maxWidth: '90ch',
+  lineHeight: '1.48',
+  maxWidth: '72ch',
 });
 
 export const warningText = css({
@@ -773,20 +849,7 @@ export const errorText = css({
 export const featureList = css({
   display: 'flex',
   flexDirection: 'column',
-  gap: '0.45rem',
-});
-
-export const recessedBox = css({
-  borderWidth: '1px',
-  borderStyle: 'solid',
-  borderColor: 'grid',
-  borderRadius: '3px',
-  background: 'bg',
-  padding: '0.58rem 0.7rem',
-  display: 'flex',
-  flexDirection: 'column',
-  gap: '0.55rem',
-  minWidth: '0',
+  gap: '0.5rem',
 });
 
 export const collapsibleToggle = css({
@@ -798,9 +861,10 @@ export const collapsibleToggle = css({
   width: '100%',
   background: 'transparent',
   border: 'none',
-  padding: '0',
+  paddingBlock: '0.2rem',
+  paddingInline: '0',
   color: 'muted',
-  fontSize: '0.73rem',
+  fontSize: '0.74rem',
   fontWeight: '600',
   cursor: 'pointer',
   textAlign: 'left',
@@ -822,14 +886,14 @@ export const chipRow = css({
   display: 'flex',
   flexWrap: 'wrap',
   alignItems: 'center',
-  gap: '0.35rem',
+  gap: '0.38rem',
 });
 
 export const inlineInputRow = css({
   display: 'flex',
   flexWrap: 'wrap',
   alignItems: 'center',
-  gap: '0.4rem',
+  gap: '0.45rem',
 });
 
 export const switchButton = cva({
@@ -839,8 +903,8 @@ export const switchButton = cva({
     fontWeight: '700',
     letterSpacing: '0.08em',
     textTransform: 'uppercase',
-    paddingInline: '0.58rem',
-    paddingBlock: '0.2rem',
+    paddingInline: '0.62rem',
+    paddingBlock: '0.22rem',
     borderWidth: '1px',
     borderStyle: 'solid',
     borderRadius: '2px',
@@ -859,13 +923,13 @@ export const switchButton = cva({
     checked: {
       true: {
         color: 'cyan',
-        borderColor: 'oklch(0.85 0.13 200 / 0.65)',
+        borderColor: 'oklch(0.85 0.13 200 / 0.6)',
         background: 'oklch(0.85 0.13 200 / 0.12)',
       },
       false: {
         color: 'muted',
         borderColor: 'grid',
-        background: 'bgPanel',
+        background: 'bg',
       },
     },
   },
@@ -880,23 +944,32 @@ export const provenanceList = css({
 });
 
 export const statusFooter = css({
+  width: '100%',
+  background: 'bgPanel',
+  borderTopWidth: '1px',
+  borderTopStyle: 'solid',
+  borderTopColor: 'grid',
+  fontSize: '0.71rem',
+  fontVariantNumeric: 'tabular-nums',
+  color: 'muted',
+  flexShrink: 0,
+  zIndex: 5,
+});
+
+export const statusFooterInner = css({
+  width: '100%',
+  maxWidth: '57.5rem',
+  marginInline: 'auto',
+  paddingInline: '1.25rem',
+  paddingBlock: '0.42rem',
   display: 'flex',
   flexWrap: 'wrap',
   alignItems: 'center',
   justifyContent: 'space-between',
   gap: '0.25rem 0.9rem',
-  paddingInline: '0.75rem',
-  paddingBlock: '0.36rem',
-  background: 'bgPanel',
-  borderTopWidth: '1px',
-  borderTopStyle: 'solid',
-  borderTopColor: 'grid',
-  fontSize: '0.72rem',
-  color: 'muted',
-  flexShrink: 0,
   '@media (max-width: 40rem)': {
-    paddingInline: '0.5rem',
-    paddingBlock: '0.3rem',
+    paddingInline: '0.75rem',
+    paddingBlock: '0.32rem',
     fontSize: '0.68rem',
   },
 });
